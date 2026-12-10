@@ -1,0 +1,959 @@
+# ===========================================================================
+# Two-Pass Structural & Parametric Classification (ADR-005)
+# ===========================================================================
+
+"""
+    SheddingSpec
+
+Proved environmental / pathogen shedding metadata for the Milestone 2b Level-1
+shed-species extension (`T19`, ADR-005 §4).
+"""
+struct SheddingSpec
+    shed_species::Vector{Int}      # species indices w ∈ W_shed ⊆ U
+    shed_rates::Matrix{Float64}    # |U| × |W_shed| per-capita shedding rate ρ_{u,w} >= 0
+    clearance_rates::Vector{Float64} # |W_shed| constant clearance rate δ_w > 0 (w --> ∅)
+end
+
+"""
+    Level1Data
+
+Numeric matrices and autonomous progression data compiled for models certified
+at `level == :final_size` (L1.0–L1.7, plus optional proved shed-species extension).
+"""
+struct Level1Data
+    classes::Vector{Int}          # species indices of driven compartments D
+    infectious::Vector{Int}       # species indices c ∈ C ⊆ U with β_ac > 0 for some a
+    autonomous::Vector{Int}       # species indices u ∈ U
+    B::Matrix{Float64}            # |D| × |C| per-capita infection rate matrix β_{ac}
+    P::Matrix{Float64}            # |D| × (|U| + 1) destination probabilities (last col = ∅)
+    rates::Matrix{Float64}        # |U| × (|U| + 1) autonomous CTMC exit rates (last col = ∅)
+    shedding::Union{Nothing, SheddingSpec}
+end
+
+Level1Data(classes, infectious, autonomous, B, P, rates) =
+    Level1Data(classes, infectious, autonomous, B, P, rates, nothing)
+
+"""
+    StructuralClassification
+
+Output of Pass 1 (`classify_structure(adapted)`): parameter-independent structural
+analysis of an `AdaptedSystem`, cached per `ReactionSystem`.
+"""
+struct StructuralClassification
+    adapted::AdaptedSystem
+    reaction_kinds::Vector{Symbol}            # :move, :exit, :entry, :general_rtc
+    reaction_sources::Vector{Union{Int, Nothing}}
+    reaction_dests::Vector{Union{Int, Nothing}}
+    driven::Vector{Int}                       # species indices in D
+    autonomous::Vector{Int}                   # species indices in U
+    classic::Bool                             # Property P2: no infectious dependency lies in D
+    per_capita_hazards::Vector{Any}           # symbolic h_r (exact ∂a/∂x_a when linear in source, else a/x_a)
+    linear_in_source::BitVector               # true iff ∂²a/∂x_a² ≡ 0 and a|_{x_a=0} ≡ 0
+    counter_indices::Vector{Int}              # verified projected counter species
+    conserved_normalizers::Vector{Vector{Int}}# proved conserved linear combinations
+    structural_reasons::Vector{String}
+end
+
+"""
+    _ReportCache
+
+Internal thread-safe lazy cache attached to each `CompilationReport` so repeated
+`solve(prob, ...)` / `final_size(report, ...)` calls reuse compiled `RuntimeGeneratedFunction`
+evaluators, autonomous exit tables, heterogeneity distributions, and driven exit plans
+without re-running symbolic substitution or code generation.
+"""
+mutable struct _ReportCache
+    lock::ReentrantLock
+    propensities::Any
+    auto_exits_dict::Any
+    auto_exits_vec::Any
+    het_dists::Any
+    infectivity_kernels::Any
+    driven_plans::Dict{Symbol, Any}
+    l1_inf_pos_vec::Any
+    has_nonexp::Union{Nothing, Bool}
+end
+
+_ReportCache() = _ReportCache(ReentrantLock(), nothing, nothing, nothing, nothing, nothing,
+                              Dict{Symbol, Any}(), nothing, nothing)
+
+"""
+    CompilationReport
+
+Output of Pass 2 (`classify_params(struct_info, pmap; ...)` or `classify(rn, pmap; ...)`).
+Reports exact classification level, `classic` flag, active equivalence contract,
+proof status, pruned zero-rate reactions, and human-readable `reasons`.
+"""
+struct CompilationReport
+    structural::StructuralClassification
+    level::Symbol                             # :final_size, :trajectory, :rtc, :unsupported
+    classic::Bool
+    equivalence::Symbol                       # :counts, :labelled, :coupled
+    proof_status::Symbol                      # :proved, :runtime_checked, :assumed
+    pruned_reactions::Vector{Symbol}
+    active_reactions::Vector{Int}
+    param_values::Dict{Any, Float64}
+    level1::Union{Nothing, Level1Data}
+    reasons::Vector{String}
+    warnings::Vector{String}
+    cache::_ReportCache
+end
+
+function CompilationReport(structural::StructuralClassification,
+                           level::Symbol,
+                           classic::Bool,
+                           equivalence::Symbol,
+                           proof_status::Symbol,
+                           pruned_reactions::Vector{Symbol},
+                           active_reactions::Vector{Int},
+                           param_values::Dict{Any, Float64},
+                           level1::Union{Nothing, Level1Data},
+                           reasons::Vector{String},
+                           warnings::Vector{String})
+    return CompilationReport(structural, level, classic, equivalence, proof_status,
+                             pruned_reactions, active_reactions, param_values,
+                             level1, reasons, warnings, _ReportCache())
+end
+
+function _get_cached_propensities(report::CompilationReport)
+    c = report.cache
+    val = c.propensities
+    val !== nothing && return val
+    Base.@lock c.lock begin
+        c.propensities !== nothing && return c.propensities
+        adapted = report.structural.adapted
+        cp = compile_propensities(adapted, [p => v for (p, v) in report.param_values])
+        c.propensities = cp
+        return cp
+    end
+end
+
+function _get_cached_has_nonexp(report::CompilationReport)::Bool
+    c = report.cache
+    v = c.has_nonexp
+    v !== nothing && return v
+    Base.@lock c.lock begin
+        c.has_nonexp !== nothing && return c.has_nonexp::Bool
+        res = _has_nonexponential_metadata(report.structural.adapted)
+        c.has_nonexp = res
+        return res
+    end
+end
+
+function _get_cached_l1_inf_pos(report::CompilationReport)::Vector{Int}
+    c = report.cache
+    v = c.l1_inf_pos_vec
+    v !== nothing && return v::Vector{Int}
+    Base.@lock c.lock begin
+        c.l1_inf_pos_vec !== nothing && return c.l1_inf_pos_vec::Vector{Int}
+        n_sp = length(report.structural.adapted.species)
+        vec = zeros(Int, n_sp)
+        l1 = report.level1
+        if l1 !== nothing
+            for (idx, sp) in enumerate(l1.infectious)
+                vec[sp] = idx
+            end
+        end
+        c.l1_inf_pos_vec = vec
+        return vec
+    end
+end
+
+function Base.show(io::IO, rep::CompilationReport)
+    println(io, "Sellke CompilationReport")
+    println(io, "  level        : ", rep.level)
+    println(io, "  classic      : ", rep.classic)
+    println(io, "  equivalence  : ", rep.equivalence)
+    println(io, "  proof_status : ", rep.proof_status)
+    sps = rep.structural.adapted.species_names
+    println(io, "  driven (D)   : ", [sps[i] for i in rep.structural.driven])
+    println(io, "  autonomous(U): ", [sps[i] for i in rep.structural.autonomous])
+    if !isempty(rep.pruned_reactions)
+        println(io, "  pruned (0)   : ", rep.pruned_reactions)
+    end
+    if !isempty(rep.reasons)
+        println(io, "  reasons:")
+        for r in rep.reasons
+            println(io, "    - ", r)
+        end
+    end
+    if !isempty(rep.warnings)
+        println(io, "  warnings:")
+        for w in rep.warnings
+            println(io, "    ! ", w)
+        end
+    end
+end
+
+# ---------------------------------------------------------------------------
+# Symbolic helpers (Symbolics v7 / SymbolicUtils v4 safe)
+# ---------------------------------------------------------------------------
+
+function _extract_const_float(expr)
+    v = Symbolics.unwrap(expr)
+    if v isa Number
+        return Float64(v)
+    end
+    if Symbolics.SymbolicUtils.isconst(v)
+        c = Symbolics.SymbolicUtils.unwrap_const(v)
+        return c isa Number ? Float64(c) : nothing
+    end
+    try
+        if isempty(Symbolics.get_variables(v))
+            ex = Symbolics.toexpr(v)
+            val = Base.invokelatest(eval, ex)
+            return val isa Number ? Float64(val) : nothing
+        end
+        s = Symbolics.unwrap(Symbolics.simplify(Symbolics.expand(expr)))
+        if s isa Number
+            return Float64(s)
+        end
+        if Symbolics.SymbolicUtils.isconst(s)
+            c = Symbolics.SymbolicUtils.unwrap_const(s)
+            return c isa Number ? Float64(c) : nothing
+        end
+        if isempty(Symbolics.get_variables(s))
+            ex = Symbolics.toexpr(s)
+            val = Base.invokelatest(eval, ex)
+            return val isa Number ? Float64(val) : nothing
+        end
+    catch
+    end
+    return nothing
+end
+
+function _depends_on_var(expr, var)
+    vars = Symbolics.get_variables(expr)
+    return any(v -> isequal(v, var), vars)
+end
+
+function _depends_on_any_species(expr, sps::Vector{Any})
+    vars = Symbolics.get_variables(expr)
+    return any(v -> any(sp -> isequal(v, sp), sps), vars)
+end
+
+"""
+Check symbolically whether `expr` is linear in variable `x` with zero constant term:
+`∂²expr/∂x² ≡ 0` and `expr|_{x=0} ≡ 0`.
+Returns `(true, ∂expr/∂x)` if proved linear with zero intercept, else `(false, expr / x)`.
+"""
+function _linear_factor_in(expr, x)
+    if !_depends_on_var(expr, x)
+        return (false, expr / x)
+    end
+    d1 = Symbolics.derivative(expr, x)
+    d2 = Symbolics.derivative(d1, x)
+    if _is_symbolically_zero(d2)
+        at0 = Symbolics.substitute(expr, Dict(x => 0))
+        if _is_symbolically_zero(at0)
+            return (true, d1)
+        end
+    end
+    return (false, expr / x)
+end
+
+"""
+Check whether integer vector `v` lies in the row space of `claws` (conservation laws matrix).
+"""
+function _is_conserved_combination(v::Vector{Int}, claws::Matrix{Int})
+    isempty(claws) && return false
+    # Check if rank([claws; v']) == rank(claws) using rational arithmetic (exact)
+    A = Rational{BigInt}.(claws)
+    aug = vcat(A, reshape(Rational{BigInt}.(v), 1, :))
+    return _rational_rank(aug) == _rational_rank(A)
+end
+
+function _rational_rank(M::Matrix{Rational{BigInt}})
+    A = copy(M)
+    m, n = size(A)
+    r = 0
+    for col in 1:n
+        r == m && break
+        piv = findfirst(row -> A[row, col] != 0, (r + 1):m)
+        piv === nothing && continue
+        piv += r
+        r += 1
+        if piv != r
+            A[r, :], A[piv, :] = A[piv, :], A[r, :]
+        end
+        pv = A[r, col]
+        for j in col:n
+            A[r, j] //= pv
+        end
+        for row in (r + 1):m
+            f = A[row, col]
+            f == 0 && continue
+            for j in col:n
+                A[row, j] -= f * A[r, j]
+            end
+        end
+    end
+    return r
+end
+
+# ---------------------------------------------------------------------------
+# Pass 1: Structural Classification (parameter-independent)
+# ---------------------------------------------------------------------------
+
+"""
+    classify_structure(adapted::AdaptedSystem;
+                       counter_species = Symbol[],
+                       declared_normalizers = Vector{Vector{Int}}()) -> StructuralClassification
+
+Pass 1 of the two-pass ADR-005 classifier (parameter-independent, cached per system).
+Operates strictly on `adapted.reactions[r].propensity_expr` (`jumpratelaw`) and
+`net` stoichiometry.
+"""
+function classify_structure(adapted::AdaptedSystem;
+                            counter_species::AbstractVector{Symbol} = Symbol[],
+                            declared_normalizers::AbstractVector{<:AbstractVector{<:Integer}} = Vector{Int}[])
+    reasons = String[]
+    n_sp = length(adapted.species)
+    n_rx = length(adapted.reactions)
+
+    # Validate declared counter species (including DSL `[sellke_species = :counter]` tags)
+    all_counters = collect(Symbol, counter_species)
+    if adapted.system_metadata !== nothing
+        for (sp_sym, sp_spec) in adapted.system_metadata.species_specs
+            if sp_spec isa SpeciesSellkeSpec && sp_spec.is_counter && !(sp_sym in all_counters)
+                push!(all_counters, sp_sym)
+            end
+        end
+    end
+    counter_set = Set{Int}()
+    for cname in all_counters
+        ci = findfirst(==(cname), adapted.species_names)
+        if ci === nothing
+            push!(reasons, "Structural: declared counter species `$cname` not found in system.")
+            continue
+        end
+        used_in_rate = any(rx -> ci in rx.dependencies, adapted.reactions)
+        if used_in_rate
+            push!(reasons, "Structural: declared counter species `$cname` appears in a reaction propensity and cannot be projected out.")
+        else
+            push!(counter_set, ci)
+        end
+    end
+
+    # Prove any declared normalizers via Catalyst.conservationlaws (ADR-005 §1)
+    proved_normalizers = Vector{Int}[]
+    for norm_vec in declared_normalizers
+        nv = Int.(norm_vec)
+        if length(nv) != n_sp || !_is_conserved_combination(nv, adapted.conservation_laws)
+            push!(reasons, "Structural: declared normalizer `$nv` is NOT a conservation law of `netstoichmat`.")
+        else
+            push!(proved_normalizers, nv)
+        end
+    end
+
+    # Classify each reaction's net stoichiometry (excluding verified pure counters)
+    rx_kinds   = Vector{Symbol}(undef, n_rx)
+    rx_sources = Vector{Union{Int, Nothing}}(undef, n_rx)
+    rx_dests   = Vector{Union{Int, Nothing}}(undef, n_rx)
+    h_exprs    = Vector{Any}(undef, n_rx)
+    lin_src    = falses(n_rx)
+
+    for (r, rx) in enumerate(adapted.reactions)
+        eff_net = [p for p in rx.net if !(p.first in counter_set)]
+        neg = [p for p in eff_net if p.second < 0]
+        pos = [p for p in eff_net if p.second > 0]
+
+        if length(neg) == 1 && neg[1].second == -1 && length(pos) == 1 && pos[1].second == 1
+            rx_kinds[r]   = :move
+            rx_sources[r] = neg[1].first
+            rx_dests[r]   = pos[1].first
+        elseif length(neg) == 1 && neg[1].second == -1 && isempty(pos)
+            rx_kinds[r]   = :exit
+            rx_sources[r] = neg[1].first
+            rx_dests[r]   = nothing
+        elseif isempty(neg) && length(pos) == 1 && pos[1].second == 1
+            rx_kinds[r]   = :entry
+            rx_sources[r] = nothing
+            rx_dests[r]   = pos[1].first
+        else
+            rx_kinds[r]   = :general_rtc
+            rx_sources[r] = nothing
+            rx_dests[r]   = nothing
+        end
+
+        src = rx_sources[r]
+        if src !== nothing
+            is_lin, h = _linear_factor_in(rx.propensity_expr, adapted.species[src])
+            lin_src[r] = is_lin
+            h_exprs[r] = h
+        else
+            lin_src[r] = false
+            h_exprs[r] = rx.propensity_expr
+        end
+    end
+
+    # Partition species into driven (D) vs autonomous (U)
+    # A species X is driven iff at least one outgoing move/exit has per-capita hazard depending on some species
+    driven = Int[]
+    autonomous = Int[]
+    for si in 1:n_sp
+        si in counter_set && continue
+        is_driven = false
+        for r in 1:n_rx
+            rx_sources[r] == si || continue
+            if !lin_src[r]
+                # Nonlinear in source => per-capita hazard depends on x_si
+                is_driven = true
+                break
+            end
+            if _depends_on_any_species(h_exprs[r], adapted.species)
+                is_driven = true
+                break
+            end
+        end
+        if is_driven
+            push!(driven, si)
+        else
+            push!(autonomous, si)
+        end
+    end
+
+    # Compute `classic::Bool` from actual propensity dependencies of driven exits (ADR-005 §1):
+    # Collect all species other than `src` appearing in h_r (plus `src` if it is a catalyst of its own exit).
+    driven_set = Set(driven)
+    external_drivers = Set{Int}()
+    for r in 1:n_rx
+        src = rx_sources[r]
+        (src !== nothing && src in driven_set) || continue
+        vars = Symbolics.get_variables(h_exprs[r])
+        for (si, sp) in enumerate(adapted.species)
+            if any(v -> isequal(v, sp), vars)
+                # Exclude `src` itself unless it is a stoichiometric catalyst (e.g., 2S --> S + I)
+                is_self_cat = any(c -> c.first == src, adapted.reactions[r].catalysts)
+                if si != src || is_self_cat
+                    push!(external_drivers, si)
+                end
+            end
+        end
+    end
+    classic = isempty(intersect(external_drivers, driven_set))
+
+    return StructuralClassification(
+        adapted,
+        rx_kinds,
+        rx_sources,
+        rx_dests,
+        driven,
+        autonomous,
+        classic,
+        h_exprs,
+        lin_src,
+        sort!(collect(counter_set)),
+        proved_normalizers,
+        reasons,
+    )
+end
+
+# ---------------------------------------------------------------------------
+# Pass 2: Parametric Classification & L1.0–L1.7 Symbolic Certification
+# ---------------------------------------------------------------------------
+
+"""
+Check L1.7 on directed graph over `U ∪ {∅}` (where index `|U|+1` is the sink `∅`):
+No infectious compartment `c ∈ C` may reach a closed communicating class (SCC with no
+outgoing edge to another SCC) that contains any infectious compartment. Equivalently,
+every infectious compartment reachable from any infectious compartment must be able to
+escape to a non-infectious absorbing/sink set (i.e. a closed SCC free of infectious nodes).
+"""
+function _check_l1_7_finite_infectiousness(rates::Matrix{Float64}, inf_local_indices::Vector{Int})
+    nU = size(rates, 1)
+    sink = nU + 1
+    nV = sink
+
+    # Adjacency list over 1:nV (sink has no outgoing edges)
+    adj = [Int[] for _ in 1:nV]
+    for u in 1:nU
+        for v in 1:nV
+            if rates[u, v] > 0.0
+                push!(adj[u], v)
+            end
+        end
+    end
+
+    # Tarjan's SCC algorithm
+    idx_counter = 0
+    indices = fill(-1, nV)
+    lowlink = fill(0, nV)
+    onstack = falses(nV)
+    stack = Int[]
+    sccs = Vector{Vector{Int}}()
+    comp_of = fill(0, nV)
+
+    function strongconnect(v)
+        idx_counter += 1
+        indices[v] = idx_counter
+        lowlink[v] = idx_counter
+        push!(stack, v)
+        onstack[v] = true
+        for w in adj[v]
+            if indices[w] == -1
+                strongconnect(w)
+                lowlink[v] = min(lowlink[v], lowlink[w])
+            elseif onstack[w]
+                lowlink[v] = min(lowlink[v], indices[w])
+            end
+        end
+        if lowlink[v] == indices[v]
+            scc = Int[]
+            cid = length(sccs) + 1
+            while true
+                w = pop!(stack)
+                onstack[w] = false
+                comp_of[w] = cid
+                push!(scc, w)
+                w == v && break
+            end
+            push!(sccs, scc)
+        end
+    end
+
+    for v in 1:nV
+        indices[v] == -1 && strongconnect(v)
+    end
+
+    # Identify closed SCCs (no outgoing edge to a different SCC)
+    n_scc = length(sccs)
+    is_closed = trues(n_scc)
+    for u in 1:nV
+        cu = comp_of[u]
+        for w in adj[u]
+            if comp_of[w] != cu
+                is_closed[cu] = false
+                break
+            end
+        end
+    end
+
+    # Any infectious compartment in a closed SCC fails L1.7
+    inf_set = Set(inf_local_indices)
+    bad = Int[]
+    for c in inf_local_indices
+        if is_closed[comp_of[c]]
+            push!(bad, c)
+        end
+    end
+    return bad
+end
+
+"""
+Diagnostic numeric probe cross-checking linearity `a(x) == x_a * sum(κ_c * x_c)` on
+a small integer grid. Used strictly for rejection/diagnostics, never for certification.
+"""
+function _diagnostic_linearity_probe(prop_sub, sps::Vector{Any}, iv, src_idx::Int,
+                                     u_indices::Vector{Int}, kappas::Vector{Float64})
+    f = Symbolics.build_function(prop_sub, sps, iv; expression = Val(false))
+    n = length(sps)
+    x = zeros(Float64, n)
+    # Deterministic small integer probes including boundary and multi-species points
+    for step in 1:12
+        for j in 1:n
+            x[j] = Float64(mod(step * 7 + j * 13, 17))
+        end
+        x[src_idx] = Float64(mod(step * 3, 11) + 1)
+        got = Float64(f(x, 0.0))
+        expected = x[src_idx] * sum(kappas[k] * x[u_indices[k]] for k in eachindex(u_indices); init = 0.0)
+        if !isapprox(got, expected; atol = 1e-10, rtol = 1e-10)
+            return false
+        end
+    end
+    return true
+end
+
+"""
+    classify_params(sc::StructuralClassification, pmap;
+                    equivalence::Symbol = :counts,
+                    allow_assumed::Bool = false) -> CompilationReport
+
+Pass 2 of the two-pass ADR-005 classifier. Binds `pmap`, prunes identically zero
+reactions, certifies L1.0–L1.7 symbolically, and enforces the requested equivalence
+contract (`:counts`, `:labelled`, `:coupled`) without silent downgrading.
+"""
+function classify_params(sc::StructuralClassification, pmap;
+                         equivalence::Symbol = :counts,
+                         allow_assumed::Bool = false,
+                         allow_shed_species::Bool = false)
+    if !(equivalence in (:counts, :labelled, :coupled))
+        throw(ArgumentError("Invalid equivalence contract `:$equivalence`; expected `:counts`, `:labelled`, or `:coupled`."))
+    end
+
+    adapted = sc.adapted
+    pdict = resolve_parameters(adapted, pmap)
+    reasons = copy(sc.structural_reasons)
+    warnings = String[]
+
+    sps = adapted.species
+    sp_names = adapted.species_names
+    n_rx = length(adapted.reactions)
+
+    # Prune zero-rate reactions after parameter substitution
+    pruned = Symbol[]
+    active = Int[]
+    sub_props = Vector{Any}(undef, n_rx)
+    sub_hs    = Vector{Any}(undef, n_rx)
+    for r in 1:n_rx
+        sp_expr = Symbolics.substitute(adapted.reactions[r].propensity_expr, pdict)
+        sub_props[r] = sp_expr
+        if _is_symbolically_zero(sp_expr)
+            push!(pruned, adapted.reactions[r].id)
+            sub_hs[r] = 0
+        else
+            push!(active, r)
+            sub_hs[r] = Symbolics.substitute(sc.per_capita_hazards[r], pdict)
+        end
+    end
+
+    # Check if any active reaction is :general_rtc
+    has_general_rtc = any(r -> sc.reaction_kinds[r] == :general_rtc, active)
+    if has_general_rtc
+        bad_ids = [adapted.reactions[r].id for r in active if sc.reaction_kinds[r] == :general_rtc]
+        push!(reasons, "L2.1: higher-order or multi-individual reaction(s) $(bad_ids) admit no single-individual lift (RTC only).")
+        if equivalence == :counts
+            return CompilationReport(sc, :rtc, false, equivalence, :proved, pruned, active, pdict, nothing, reasons, warnings)
+        else
+            push!(reasons, "Contract `:$equivalence` forbids falling back to reaction-level RTC.")
+            return CompilationReport(sc, :unsupported, false, equivalence, :proved, pruned, active, pdict, nothing, reasons, warnings)
+        end
+    end
+
+    # Recompute active driven/autonomous sets (in case zero-pruning deactivated an exit!)
+    counter_set = Set(sc.counter_indices)
+    active_driven = Int[]
+    active_auto   = Int[]
+    for si in eachindex(sps)
+        si in counter_set && continue
+        is_dr = false
+        for r in active
+            sc.reaction_sources[r] == si || continue
+            if !sc.linear_in_source[r] || _depends_on_any_species(sub_hs[r], sps)
+                is_dr = true
+                break
+            end
+        end
+        if is_dr
+            push!(active_driven, si)
+        else
+            push!(active_auto, si)
+        end
+    end
+
+    driven_set = Set(active_driven)
+    auto_set   = Set(active_auto)
+    # Recompute classic on active reactions
+    ext_drivers = Set{Int}()
+    for r in active
+        src = sc.reaction_sources[r]
+        (src !== nothing && src in driven_set) || continue
+        vars = Symbolics.get_variables(sub_hs[r])
+        for (si, sp) in enumerate(sps)
+            if any(v -> isequal(v, sp), vars)
+                is_self_cat = any(c -> c.first == src, adapted.reactions[r].catalysts)
+                if si != src || is_self_cat
+                    push!(ext_drivers, si)
+                end
+            end
+        end
+    end
+    classic_active = isempty(intersect(ext_drivers, driven_set))
+
+    # --- Evaluate L1.1 through L1.7 ---
+    l1_ok = isempty(reasons)
+
+    # L1.1: No active :entry reactions (unless proved shed-species extension enabled);
+    # no spontaneous (species-independent) exits from D
+    shed_entry_records = Tuple{Int, Int, Float64}[]  # (shedder_sp, shed_sp, ρ)
+    shed_sp_set = Set{Int}()
+
+    for r in active
+        rx = adapted.reactions[r]
+        if sc.reaction_kinds[r] == :entry
+            dst = sc.reaction_dests[r]
+            proved_shed = false
+            if allow_shed_species && dst !== nothing && dst in auto_set && !rx.time_dependent
+                # Check if prop_r = ρ * x_u for a single autonomous u != dst
+                vars = Symbolics.get_variables(sub_props[r])
+                dep_sps = [si for (si, sp) in enumerate(sps) if any(v -> isequal(v, sp), vars)]
+                if length(dep_sps) == 1 && (dep_sps[1] in auto_set) && dep_sps[1] != dst
+                    u_sh = dep_sps[1]
+                    ok_lin, coeff_ex = _linear_factor_in(sub_props[r], sps[u_sh])
+                    if ok_lin
+                        ρ_val = _extract_const_float(coeff_ex)
+                        if ρ_val !== nothing && isfinite(ρ_val) && ρ_val > 0.0
+                            # Verify all active exits of `dst` are constant sink exits `dst --> ∅`
+                            dst_outs = [rr for rr in active if sc.reaction_sources[rr] == dst]
+                            all_sink = !isempty(dst_outs) && all(rr -> sc.reaction_dests[rr] === nothing &&
+                                        !adapted.reactions[rr].time_dependent &&
+                                        !_depends_on_any_species(sub_hs[rr], sps), dst_outs)
+                            if all_sink
+                                proved_shed = true
+                                push!(shed_entry_records, (u_sh, dst, ρ_val))
+                                push!(shed_sp_set, dst)
+                            end
+                        end
+                    end
+                end
+            end
+            if !proved_shed
+                l1_ok = false
+                push!(reasons, "L1.1: active entry reaction `$(rx.id)` (`$(rx.rate_expr)` -> `$(sp_names[sc.reaction_dests[r]])`) violates closed population.")
+            end
+        elseif sc.reaction_sources[r] !== nothing && sc.reaction_sources[r] in driven_set
+            # Check if exit is spontaneous (no species in h_r and linear in source)
+            if sc.linear_in_source[r] && !_depends_on_any_species(sub_hs[r], sps)
+                l1_ok = false
+                push!(reasons, "L1.1/L1.4: spontaneous (non-infectious) exit `$(rx.id)` from driven compartment `$(sp_names[sc.reaction_sources[r]])`.")
+            end
+        end
+    end
+
+    # L1.2: Every active exit from D moves into U ∪ {∅} (no D -> D moves)
+    for r in active
+        src = sc.reaction_sources[r]
+        dst = sc.reaction_dests[r]
+        if src !== nothing && src in driven_set && dst !== nothing && dst in driven_set
+            l1_ok = false
+            push!(reasons, "L1.2: reaction `$(adapted.reactions[r].id)` moves driven `$(sp_names[src])` to driven `$(sp_names[dst])`.")
+        end
+    end
+
+    # L1.3: No positive-rate path from U back into D
+    for r in active
+        src = sc.reaction_sources[r]
+        dst = sc.reaction_dests[r]
+        if src !== nothing && src in auto_set && dst !== nothing && dst in driven_set
+            l1_ok = false
+            push!(reasons, "L1.3: re-entry reaction `$(adapted.reactions[r].id)` moves autonomous `$(sp_names[src])` back into driven `$(sp_names[dst])`.")
+        end
+    end
+
+    # L1.4: Concrete symbolic proof of linear time-invariant infection hazard for every active exit from D
+    nD = length(active_driven)
+    nU = length(active_auto)
+    u_pos = Dict(active_auto[k] => k for k in 1:nU)
+    d_pos = Dict(active_driven[k] => k for k in 1:nD)
+    sink_col = nU + 1
+
+    # K_mats[a] is nU × (nU + 1): rows = U, cols = U ∪ {∅}
+    K_mats = [zeros(Float64, nU, nU + 1) for _ in 1:nD]
+
+    for r in active
+        src = sc.reaction_sources[r]
+        (src !== nothing && src in driven_set) || continue
+        rx = adapted.reactions[r]
+        a_local = d_pos[src]
+        dst = sc.reaction_dests[r]
+        dst_col = dst === nothing ? sink_col : get(u_pos, dst, 0)
+
+        if rx.time_dependent || _depends_on_var(sub_props[r], adapted.iv)
+            l1_ok = false
+            push!(reasons, "L1.4: reaction `$(rx.id)` from `$(sp_names[src])` depends explicitly on time `$(adapted.iv)`.")
+            continue
+        end
+        if !sc.linear_in_source[r]
+            l1_ok = false
+            push!(reasons, "L1.4: reaction `$(rx.id)` propensity is not proved linear in source `$(sp_names[src])`.")
+            continue
+        end
+
+        h = sub_hs[r]
+        # Must vanish when all species = 0 (no constant/spontaneous term)
+        zero_dict = Dict(sp => 0 for sp in sps)
+        if !_is_symbolically_zero(Symbolics.substitute(h, zero_dict))
+            l1_ok = false
+            push!(reasons, "L1.4: per-capita hazard of `$(rx.id)` has non-zero constant term at zero population.")
+            continue
+        end
+
+        # Must have zero derivative wrt all driven species d ∈ D
+        has_d_dep = false
+        for d_idx in active_driven
+            if !_is_symbolically_zero(Symbolics.derivative(h, sps[d_idx]))
+                l1_ok = false
+                has_d_dep = true
+                push!(reasons, "L1.4: per-capita hazard of `$(rx.id)` depends on driven species `$(sp_names[d_idx])`.")
+            end
+        end
+        has_d_dep && continue
+
+        # Must be purely linear in U: ∂²h / (∂x_i ∂x_j) ≡ 0 and ∂h/∂x_c = constant >= 0
+        kappas = zeros(Float64, nU)
+        lin_u_ok = true
+        for (ku, u_idx) in enumerate(active_auto)
+            dh = Symbolics.derivative(h, sps[u_idx])
+            cval = _extract_const_float(dh)
+            if cval === nothing
+                l1_ok = false
+                lin_u_ok = false
+                push!(reasons, "L1.4: per-capita hazard of `$(rx.id)` is not proved linear in `$(sp_names[u_idx])` (∂h/∂x = `$dh`).")
+                break
+            end
+            if !isfinite(cval) || cval < 0.0
+                l1_ok = false
+                lin_u_ok = false
+                push!(reasons, "L1.4: negative or non-finite infection coefficient ($cval) for `$(sp_names[u_idx])` in `$(rx.id)`.")
+                break
+            end
+            kappas[ku] = cval
+        end
+        lin_u_ok || continue
+
+        # Diagnostic probe cross-check (never certifies, only catches subtle symbolic failures)
+        if !_diagnostic_linearity_probe(sub_props[r], sps, adapted.iv, src, active_auto, kappas)
+            l1_ok = false
+            push!(reasons, "L1.4: diagnostic linearity probe disagreed with symbolic coefficients for `$(rx.id)`.")
+            continue
+        end
+
+        if dst_col > 0
+            for ku in 1:nU
+                K_mats[a_local][ku, dst_col] += kappas[ku]
+            end
+        end
+    end
+
+    # L1.5: Exact 2×2 minor rank-1 check on K_a for each driven class a
+    B_full = zeros(Float64, nD, nU)
+    P_mat  = zeros(Float64, nD, nU + 1)
+    for a_local in 1:nD
+        K = K_mats[a_local]
+        nz_rows = [i for i in 1:nU if any(>(0.0), @view K[i, :])]
+        nz_cols = [j for j in 1:(nU + 1) if any(>(0.0), @view K[:, j])]
+        if length(nz_rows) >= 2 && length(nz_cols) >= 2
+            rank1_ok = true
+            for ii in 1:(length(nz_rows) - 1), jj in (ii + 1):length(nz_rows)
+                r1, r2 = nz_rows[ii], nz_rows[jj]
+                for cc in 1:(length(nz_cols) - 1), dd in (cc + 1):length(nz_cols)
+                    c1, c2 = nz_cols[cc], nz_cols[dd]
+                    m1 = K[r1, c1] * K[r2, c2]
+                    m2 = K[r1, c2] * K[r2, c1]
+                    scale = max(abs(m1), abs(m2), 1.0)
+                    if abs(m1 - m2) > 1e-12 * scale
+                        rank1_ok = false
+                        break
+                    end
+                end
+                rank1_ok || break
+            end
+            if !rank1_ok
+                l1_ok = false
+                push!(reasons, "L1.5: destination matrix K for driven class `$(sp_names[active_driven[a_local]])` has rank > 1 (infection outcome depends on infector).")
+            end
+        end
+
+        # Extract β_{ac} = sum_d K[c, d] and p_{ad} = K[c, d] / β_{ac}
+        for c in 1:nU
+            B_full[a_local, c] = sum(@view K[c, :])
+        end
+        if !isempty(nz_rows)
+            ref_row = nz_rows[1]
+            row_sum = B_full[a_local, ref_row]
+            if row_sum > 0.0
+                for d in 1:(nU + 1)
+                    P_mat[a_local, d] = K[ref_row, d] / row_sum
+                end
+            end
+        end
+    end
+
+    # L1.6: Time-homogeneous autonomous progression rates in U
+    auto_rates = zeros(Float64, nU, nU + 1)
+    for r in active
+        src = sc.reaction_sources[r]
+        (src !== nothing && src in auto_set) || continue
+        rx = adapted.reactions[r]
+        if rx.time_dependent || _depends_on_var(sub_props[r], adapted.iv)
+            l1_ok = false
+            push!(reasons, "L1.6: autonomous exit `$(rx.id)` from `$(sp_names[src])` depends on time `$(adapted.iv)`.")
+            continue
+        end
+        rval = _extract_const_float(sub_hs[r])
+        if rval === nothing || !isfinite(rval) || rval < 0.0
+            l1_ok = false
+            push!(reasons, "L1.6: autonomous exit `$(rx.id)` from `$(sp_names[src])` does not have a finite nonnegative constant rate (`$(sub_hs[r])`).")
+            continue
+        end
+        dst = sc.reaction_dests[r]
+        dst_col = dst === nothing ? sink_col : get(u_pos, dst, 0)
+        if dst_col > 0
+            auto_rates[u_pos[src], dst_col] += rval
+        end
+    end
+
+    # L1.7: Finite infectiousness via SCCs on U ∪ {∅} (including sink exits!)
+    # Also check shedders when shed-species extension is active
+    inf_local = [ku for ku in 1:nU if any(>(0.0), @view B_full[:, ku])]
+    shedder_local = [u_pos[u_sh] for (u_sh, _, _) in shed_entry_records if haskey(u_pos, u_sh)]
+    check_local = sort!(unique!(vcat(inf_local, shedder_local)))
+    if !isempty(check_local)
+        bad_inf = _check_l1_7_finite_infectiousness(auto_rates, check_local)
+        for ku in bad_inf
+            l1_ok = false
+            push!(reasons, "L1.7: infectious/shedding compartment `$(sp_names[active_auto[ku]])` lies in a closed communicating class of U ∪ {∅} (infinite lifetime pressure).")
+        end
+    end
+
+    shed_spec = nothing
+    if !isempty(shed_sp_set)
+        shed_list = sort!(collect(shed_sp_set))
+        shed_col_map = Dict(w => k for (k, w) in enumerate(shed_list))
+        shed_rates = zeros(Float64, nU, length(shed_list))
+        for (u_sh, w_sh, ρ_val) in shed_entry_records
+            if haskey(u_pos, u_sh)
+                shed_rates[u_pos[u_sh], shed_col_map[w_sh]] += ρ_val
+            end
+        end
+        clear_rates = [auto_rates[u_pos[w], sink_col] for w in shed_list]
+        if any(<=(0.0), clear_rates)
+            l1_ok = false
+            push!(reasons, "L1.7: shed species requires strictly positive clearance rate δ > 0.")
+        else
+            shed_spec = SheddingSpec(shed_list, shed_rates, clear_rates)
+        end
+    end
+
+    if nD == 0
+        l1_ok = false
+        push!(reasons, "L1: model has no driven compartments (pure autonomous/CTMC network).")
+    end
+
+    if l1_ok
+        inf_species = [active_auto[ku] for ku in inf_local]
+        B_compact = B_full[:, inf_local]
+        l1_data = Level1Data(active_driven, inf_species, active_auto, B_compact, P_mat, auto_rates, shed_spec)
+        return CompilationReport(sc, :final_size, classic_active, equivalence, :proved, pruned, active, pdict, l1_data, reasons, warnings)
+    else
+        # Level-2 trajectory eligible (all reactions are :move / :exit / :entry)
+        pstatus = :proved
+        return CompilationReport(sc, :trajectory, classic_active, equivalence, pstatus, pruned, active, pdict, nothing, reasons, warnings)
+    end
+end
+
+"""
+    classify(rn::ReactionSystem, pmap;
+             equivalence::Symbol = :counts,
+             counter_species = Symbol[],
+             declared_normalizers = Vector{Int}[],
+             allow_assumed::Bool = false) -> CompilationReport
+
+Convenience entry point running `adapt_reaction_system`, `classify_structure`, and
+`classify_params` in sequence.
+"""
+function classify(rn::ReactionSystem, pmap;
+                  equivalence::Symbol = :counts,
+                  counter_species::AbstractVector{Symbol} = Symbol[],
+                  declared_normalizers::AbstractVector{<:AbstractVector{<:Integer}} = Vector{Int}[],
+                  allow_assumed::Bool = false,
+                  allow_shed_species::Bool = false)
+    adapted = adapt_reaction_system(rn)
+    sc = classify_structure(adapted; counter_species = counter_species,
+                            declared_normalizers = declared_normalizers)
+    return classify_params(sc, pmap; equivalence = equivalence,
+                           allow_assumed = allow_assumed,
+                           allow_shed_species = allow_shed_species)
+end
+
+const analyze_sellke = classify

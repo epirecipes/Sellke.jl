@@ -1,0 +1,112 @@
+---
+title: "1. The SIR Model & Sellke Basics"
+subtitle: "First stochastic epidemic simulations with Catalyst.jl and Sellke.jl"
+engine: julia
+---
+
+## The Sellke Construction in Brief
+
+In a standard stochastic SIR epidemic with $n$ initial susceptibles, $m$ initial infectives ($N = n + m$), transmission rate $\beta$, and recovery rate $\gamma$:
+
+1. Each initially susceptible individual $i \in \{1, \dots, n\}$ is assigned an independent unit-exponential **infection resistance threshold** $Q_i \sim \mathrm{Exp}(1)$.
+2. Each infected individual $j$ draws an **infectious period** $T_j \sim \mathrm{Exp}(\gamma)$ (or any non-negative distribution in generalized Sellke models).
+3. The **cumulative infection pressure** (force of infection integrated over time) is
+   $$\Lambda(t) = \int_0^t \frac{\beta}{N} I(s)\,ds.$$
+4. Susceptible $i$ becomes infected at the exact time $t$ when $\Lambda(t)$ first reaches $Q_i$.
+
+`Sellke.jl` compiles any `Catalyst.ReactionSystem` directly into this representation while staying fully compatible with `SciMLBase.jl`.
+
+## Defining a Standard Catalyst SIR Model
+
+```{julia}
+using Catalyst
+using SciMLBase
+using Statistics
+using Sellke
+
+sir = @reaction_network begin
+    β / N, S + I --> 2I
+    γ, I --> R
+end
+
+N = 200
+u0 = [:S => N - 5, :I => 5, :R => 0]
+p  = [:β => 0.45, :γ => 0.2, :N => Float64(N)]  # R0 = β / γ = 2.25
+```
+
+## Time-Free Exact Final Size (`final_size`)
+
+When you only need the **final epidemic size** $Z$ and **total epidemic severity** $\int_0^\infty I(t)\,dt$, you do not need to simulate event times at all. `final_size` runs the lazy $O(Z)$ Rényi order-statistic least-closure algorithm (`SellkeFinalSize()`):
+
+```{julia}
+noise = SellkeNoise(42, 1)
+fs = final_size(sir, u0, p; noise = noise)
+
+println("Final size Z[:S]      = ", fs.final_size[:S], " / ", fs.initial_susceptible[:S])
+println("Total infected        = ", fs.total_infected)
+println("Severity ∫I(t)dt      = ", round(fs.severity[:I]; digits = 3))
+println("Total pressure Λ(∞)   = ", round(fs.total_pressure[:S]; digits = 3))
+```
+
+## Full Trajectory Simulation (`SellkeProblem` & `solve`)
+
+To obtain the full stochastic time course, build a `SellkeProblem` and pass it to `solve`:
+
+```{julia}
+prob = SellkeProblem(sir, u0, (0.0, 100.0), p; noise = noise, equivalence = :coupled)
+sol  = solve(prob, SellkeAuto())
+
+println("Selected engine : ", typeof(sol.alg))
+println("Return code     : ", sol.retcode)
+println("Events fired    : ", sol.n_events)
+println("Final state     : S=$(sol[:S][end]), I=$(sol[:I][end]), R=$(sol[:R][end])")
+```
+
+Because we passed the **same** `SellkeNoise(42, 1)` tape and `equivalence = :coupled`, the trajectory's final size matches the time-free `final_size` query **pathwise** on the exact same realization:
+
+```{julia}
+z_traj = (N - 5) - sol[:S][end]
+@assert z_traj == fs.final_size[:S]
+println("Exact Level-1 / Level-2 pathwise match confirmed: Z = ", z_traj)
+```
+
+## Indexing, Interpolation, `saveat`, and `remake`
+
+`SellkeSolution` implements `SymbolicIndexingInterface` and right-continuous piecewise-constant evaluation `sol(t)`:
+
+```{julia}
+# Query the state at arbitrary calendar times
+for t_query in (0.0, 5.0, 15.0, 40.0)
+    st = sol(t_query)
+    println("t = $(lpad(t_query, 4)): S=$(st[1]), I=$(st[2]), R=$(st[3])")
+end
+
+# Save on a fixed observation grid
+sol_grid = solve(prob, SellkeIndividual(); saveat = 0.0:10.0:80.0)
+println("Grid times: ", sol_grid.t)
+println("S on grid : ", sol_grid[:S])
+```
+
+Modifying parameters or initial conditions uses `SciMLBase.remake` (which automatically re-runs Pass-2 parametric classification):
+
+```{julia}
+prob_high = remake(prob; p = [:β => 0.70, :γ => 0.2, :N => Float64(N)])
+sol_high  = solve(prob_high, SellkeIndividual())
+println("Final S at β=0.45: $(sol[:S][end])  vs.  at β=0.70 (same noise): $(sol_high[:S][end])")
+```
+
+## Inspecting Peak Prevalence & Plotting with `RecipesBase`
+
+`SellkeSolution` exposes time and species vectors directly for analysis, and ships with a lightweight `RecipesBase` step-plot recipe (`seriestype = :steppost`) so `Plots.jl` works out of the box without adding `Plots` as a core dependency:
+
+```{julia}
+peak_I, peak_idx = findmax(sol[:I])
+println("Peak prevalence I_max = $peak_I at t = $(round(sol.t[peak_idx]; digits = 2))")
+println("Attack rate           = $(round(100 * (N - 5 - sol[:S][end]) / (N - 5); digits = 1))%")
+```
+
+```julia
+# With Plots.jl installed:
+using Plots
+plot(sol; species = [:S, :I, :R], title = "Stochastic SIR (Sellke Construction)")
+```

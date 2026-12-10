@@ -1,0 +1,200 @@
+# ===========================================================================
+# Experimental Research Modules (Milestone 5 — Explicitly Namespaced!)
+# Accessible via `Sellke.Experimental`
+# ===========================================================================
+
+module Experimental
+
+using Distributions
+using ..Sellke: SellkeNoise, LANE_Q_IND, LANE_DWELL, draw_exp, draw_dwell
+
+export LowRankMixing, lowrank_final_size,
+       DSASpec, dsa_survival_curve, dsa_loglikelihood
+
+# ---------------------------------------------------------------------------
+# 1. Low-Rank Separable Geometric Clocks (w_i' * H(t) >= Q_i in R^R)
+# ---------------------------------------------------------------------------
+
+"""
+    LowRankMixing(W_sus::Matrix{Float64}, W_inf::Matrix{Float64})
+
+Experimental rank-`R` separable mixing structure for `N` individuals:
+- `W_sus` (`N × R`, nonnegative): susceptibility factor loadings `w_{ir}`
+- `W_inf` (`N × R`, nonnegative): infectivity factor loadings `v_{jr}`
+Individual `i` accumulates cumulative hazard `A_i(t) = ∑_{r=1}^R w_{ir} H_r(t)`
+and becomes infected when the hyperplane condition `w_i' H(t) >= Q_i` is crossed.
+"""
+struct LowRankMixing
+    N::Int
+    R::Int
+    W_sus::Matrix{Float64}
+    W_inf::Matrix{Float64}
+    function LowRankMixing(W_sus::AbstractMatrix{<:Real}, W_inf::AbstractMatrix{<:Real})
+        N1, R1 = size(W_sus)
+        N2, R2 = size(W_inf)
+        (N1 == N2 && R1 == R2 && N1 >= 1 && R1 >= 1) ||
+            throw(ArgumentError("W_sus and W_inf must have matching (N, R) dimensions."))
+        Ws = Float64.(W_sus)
+        Wi = Float64.(W_inf)
+        (all(>=(0.0), Ws) && all(>=(0.0), Wi)) ||
+            throw(ArgumentError("LowRankMixing loadings must be non-negative."))
+        return new(N1, R1, Ws, Wi)
+    end
+end
+
+"""
+    lowrank_final_size(lr::LowRankMixing, initial_infected::Vector{Int},
+                       dwell_dist::UnivariateDistribution;
+                       noise::SellkeNoise = SellkeNoise(1, 1))
+
+Exact least-closure final size for a rank-`R` separable Sellke epidemic:
+each infected individual `j` contributes `ΔH_r = v_{jr} * τ_j` to shared hazard
+coordinates `H ∈ R^R`; susceptible `i` is infected once `∑_r W_sus[i, r] * H_r >= Q_i`.
+"""
+function lowrank_final_size(lr::LowRankMixing,
+                            initial_infected::AbstractVector{<:Integer},
+                            dwell_dist::UnivariateDistribution;
+                            noise::SellkeNoise = SellkeNoise(1, 1))
+    N, R = lr.N, lr.R
+    infected = falses(N)
+    Q = [draw_exp(noise, LANE_Q_IND, 1, 0, i) for i in 1:N]
+    H = zeros(Float64, R)
+
+    for j in initial_infected
+        (1 <= j <= N) || throw(ArgumentError("Initial infected index $j out of 1:$N."))
+        infected[j] = true
+        τ = draw_dwell(noise, dwell_dist, UInt64(j), 0, 1)
+        @inbounds for r in 1:R
+            H[r] += lr.W_inf[j, r] * τ
+        end
+    end
+
+    n_init = count(infected)
+    changed = true
+    while changed
+        changed = false
+        for i in 1:N
+            infected[i] && continue
+            pressure = 0.0
+            @inbounds for r in 1:R
+                pressure += lr.W_sus[i, r] * H[r]
+            end
+            if pressure >= Q[i]
+                infected[i] = true
+                changed = true
+                τ = draw_dwell(noise, dwell_dist, UInt64(i), 0, 1)
+                @inbounds for r in 1:R
+                    H[r] += lr.W_inf[i, r] * τ
+                end
+            end
+        end
+    end
+
+    total_inf = count(infected)
+    return (final_size = total_inf - n_init,
+            total_ever_infected = total_inf,
+            infected_mask = infected,
+            hazard_coords = H)
+end
+
+# ---------------------------------------------------------------------------
+# 2. Mean-Field Dynamic Survival Analysis (DSA — KhudaBukhsh et al. 2020–2023)
+# ---------------------------------------------------------------------------
+
+"""
+    DSASpec(β::Float64, γ::Float64, ρ::Float64)
+
+Mean-field Dynamic Survival Analysis (DSA) SIR specification:
+- `β`: transmission rate
+- `γ`: recovery rate
+- `ρ`: initial infected-to-susceptible ratio `I(0) / S(0)`
+"""
+struct DSASpec
+    β::Float64
+    γ::Float64
+    ρ::Float64
+    function DSASpec(β::Real, γ::Real, ρ::Real)
+        b, g, r = Float64(β), Float64(γ), Float64(ρ)
+        (b >= 0.0 && g > 0.0 && r > 0.0) ||
+            throw(ArgumentError("DSASpec requires β >= 0, γ > 0, ρ > 0."))
+        return new(b, g, r)
+    end
+end
+
+"""
+    dsa_survival_curve(spec::DSASpec, t_grid::AbstractVector{<:Real}; dt_max = 1e-3)
+
+Compute the exact mean-field DSA susceptible survival curve `S(t)` and infection
+density `f_T(t) = -dS/dt = β * S(t) * I(t)` on `t_grid` via RK4 integration of the
+limiting Sellke survival ODE:
+`dS/dt = -β S I`, `dI/dt = β S I - γ I` with `S(0) = 1`, `I(0) = ρ`.
+"""
+function dsa_survival_curve(spec::DSASpec, t_grid::AbstractVector{<:Real};
+                            dt_max::Float64 = 1e-3)
+    ts = Float64.(t_grid)
+    issorted(ts) && !isempty(ts) && ts[1] >= 0.0 ||
+        throw(ArgumentError("t_grid must be non-empty, sorted, and >= 0."))
+
+    β, γ = spec.β, spec.γ
+    S = 1.0
+    I = spec.ρ
+    t = 0.0
+
+    S_out = Vector{Float64}(undef, length(ts))
+    I_out = Vector{Float64}(undef, length(ts))
+    f_out = Vector{Float64}(undef, length(ts))
+
+    @inline function rk4_step(s, i, h)
+        k1s = -β * s * i;                       k1i = β * s * i - γ * i
+        s2 = s + 0.5 * h * k1s;                 i2 = i + 0.5 * h * k1i
+        k2s = -β * s2 * i2;                     k2i = β * s2 * i2 - γ * i2
+        s3 = s + 0.5 * h * k2s;                 i3 = i + 0.5 * h * k2i
+        k3s = -β * s3 * i3;                     k3i = β * s3 * i3 - γ * i3
+        s4 = s + h * k3s;                       i4 = i + h * k3i
+        k4s = -β * s4 * i4;                     k4i = β * s4 * i4 - γ * i4
+        return (max(0.0, s + (h / 6.0) * (k1s + 2k2s + 2k3s + k4s)),
+                max(0.0, i + (h / 6.0) * (k1i + 2k2i + 2k3i + k4i)))
+    end
+
+    for (idx, t_target) in enumerate(ts)
+        while t < t_target
+            h = min(dt_max, t_target - t)
+            S, I = rk4_step(S, I, h)
+            t += h
+        end
+        S_out[idx] = S
+        I_out[idx] = I
+        f_out[idx] = β * S * I
+    end
+
+    return (t = ts, S = S_out, I = I_out, infection_density = f_out)
+end
+
+"""
+    dsa_loglikelihood(spec::DSASpec, infection_times::AbstractVector{<:Real}, T_obs::Real) -> Float64
+
+KhudaBukhsh et al. (2020) mean-field Dynamic Survival Analysis (DSA) conditional
+log-likelihood for observed infection times `0 < t_1 <= ... <= t_k <= T_obs`:
+`ℓ_DSA(β, γ, ρ) = ∑_{i=1}^k log( f_T(t_i) / (1 - S(T_obs)) )`.
+"""
+function dsa_loglikelihood(spec::DSASpec,
+                           infection_times::AbstractVector{<:Real},
+                           T_obs::Real)::Float64
+    T = Float64(T_obs)
+    times = sort(Float64.(infection_times))
+    all(t -> 0.0 < t <= T, times) ||
+        throw(ArgumentError("All infection times must satisfy 0 < t_i <= T_obs."))
+    grid = isempty(times) ? Float64[T] : vcat(times, Float64[T])
+    res = dsa_survival_curve(spec, grid)
+    τ_T = 1.0 - res.S[end]
+    τ_T > 0.0 || return -Inf
+    ll = 0.0
+    for i in eachindex(times)
+        fi = res.infection_density[i]
+        fi > 0.0 || return -Inf
+        ll += log(fi / τ_T)
+    end
+    return ll
+end
+
+end # module Experimental

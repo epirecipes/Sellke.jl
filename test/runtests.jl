@@ -1,0 +1,27 @@
+using Test
+using Sellke
+
+include("oracles.jl")
+
+const ALL_TEST_FILES = [
+    "test_adapter.jl",
+    "test_classify.jl",
+    "test_rtc.jl",
+    "test_noise.jl",
+    "test_dsl.jl",
+    "test_finalsize.jl",
+    "test_individual.jl",
+    "test_m2b.jl",
+    "test_hybrid.jl",
+    "test_network.jl",
+    "test_discrete.jl",
+    "test_experimental.jl",
+]
+
+selected = isempty(ARGS) ? ALL_TEST_FILES : ARGS
+
+@testset "Sellke.jl" begin
+    for f in selected
+        include(f)
+    end
+end

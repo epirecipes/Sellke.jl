@@ -1,0 +1,1178 @@
+# ===========================================================================
+# Explicit v0.1 Trajectory Engine: SellkeIndividual (ADR-002, ADR-003, ADR-004)
+# ===========================================================================
+
+"""
+    SellkeIndividual(; rebase_interval::Int = 10_000)
+
+General well-mixed / multi-type individual-level Sellke trajectory engine (ADR-002).
+Supports:
+- All Level-1 (`:final_size`) and Level-2 (`:trajectory`) autonomous models
+- Non-exponential `CompetingRisks`, `BranchingSojourn` (`@branch`), and `:composite` exits
+- Role-based driven exit grouping (infection vs. vaccination / mortality, ADR-003)
+- Individual susceptibility and infectivity heterogeneity
+- Re-entrant driven compartments (SIRS, births/deaths)
+- Exact shared-noise pathwise replay with `SellkeFinalSize` on all Level-1 models
+- Deterministic event-count rebasing (`rebase_interval`, ADR-002)
+"""
+struct SellkeIndividual <: AbstractSellkeAlgorithm
+    rebase_interval::Int
+end
+
+SellkeIndividual(; rebase_interval::Int = 10_000) = SellkeIndividual(rebase_interval)
+
+"""
+    SellkeAuto()
+
+Automatic engine selector dispatching orthogonally on `(model class, output, equivalence)`
+per ADR-002.
+"""
+struct SellkeAuto <: AbstractSellkeAlgorithm end
+
+# Scheduled autonomous individual event in the priority queue (isbits: dest_v == 0 means sink/nothing)
+struct _AutoEvent
+    time::Float64
+    seq::Int                  # deterministic tie-breaker
+    entity_id::UInt64
+    src_u::Int
+    dest_v::Int
+    rx_idx::Int
+    hop_step::Int
+    infectivity::Float64      # ι_i contributed to u_eff[src_u] while in src_u
+    enter_time::Float64       # time individual entered src_u (for exact severity accumulation)
+end
+
+Base.isless(a::_AutoEvent, b::_AutoEvent) =
+    a.time != b.time ? (a.time < b.time) : (a.seq < b.seq)
+
+# Role-based driven exit group for one driven species `src_sp`
+struct _DrivenExitGroup
+    class_idx::Int            # 1..nD index into active driven list
+    src_sp::Int               # global species index
+    group_local::Int          # 1 = primary/infection group, 2+ = auxiliary competing exit group
+    is_infection_group::Bool
+    rx_idxs::Vector{Int}      # active reaction indices belonging to this group
+    # Unique destination outcomes grouped by net stoichiometry
+    outcome_nets::Vector{Vector{Pair{Int, Int}}}
+    outcome_dests::Vector{Union{Int, Nothing}}
+    outcome_rx_groups::Vector{Vector{Int}}  # indices into rx_idxs sharing each net outcome
+end
+
+# Compiled per-capita hazard evaluator for a set of reactions
+struct _CompiledHazards{F}
+    eval!::F
+end
+
+function _compile_hazard_functions(adapted::AdaptedSystem, exprs::Vector{Any},
+                                   param_values::Dict{Any, Float64})
+    subs_map = Dict{Any, Any}(p => v for (p, v) in param_values)
+    sub_exprs = Any[Symbolics.substitute(ex, subs_map) for ex in exprs]
+    if isempty(sub_exprs)
+        return _CompiledHazards((out, u, t) -> nothing)
+    end
+    _, fn_oop_ip = Symbolics.build_function(sub_exprs, adapted.species, adapted.iv;
+                                            expression = Val{true})
+    eval! = RuntimeGeneratedFunctions.@RuntimeGeneratedFunction(fn_oop_ip)
+    return _CompiledHazards(eval!)
+end
+
+function _build_driven_exit_groups(report::CompilationReport, exit_grouping::Symbol)
+    sc = report.structural
+    adapted = sc.adapted
+    active_driven = Int[]
+    for d in sc.driven
+        if any(r -> sc.reaction_sources[r] == d, report.active_reactions)
+            push!(active_driven, d)
+        end
+    end
+    # Ensure Level-1 class ordering matches l1.classes identically!
+    if report.level === :final_size && report.level1 !== nothing
+        active_driven = copy(report.level1.classes)
+    end
+
+    groups = _DrivenExitGroup[]
+    groups_by_class = [Int[] for _ in eachindex(active_driven)]
+
+    non_inf_roles = Set{Symbol}([:death, :mortality, :vaccination, :waning, :recovery, :migration, :non_infection])
+
+    for (c_idx, d_sp) in enumerate(active_driven)
+        out_rxs = [r for r in report.active_reactions if sc.reaction_sources[r] == d_sp]
+        isempty(out_rxs) && continue
+
+        if exit_grouping === :combined
+            buckets = [(:combined, out_rxs)]
+        else
+            # Role-based grouping (ADR-003): group infection exits together; each non-infection exit separate
+            inf_rxs = Int[]
+            other_rxs = Int[]
+            for r in out_rxs
+                rx = adapted.reactions[r]
+                role = _extract_rx_sellke_role(rx.misc)
+                if role === :infection || role === :transmission
+                    push!(inf_rxs, r)
+                elseif role !== nothing && (role in non_inf_roles)
+                    push!(other_rxs, r)
+                else
+                    # Check whether per-capita hazard depends on any species other than d_sp
+                    vars = Symbolics.get_variables(sc.per_capita_hazards[r])
+                    depends_other = false
+                    for (si, sp) in enumerate(adapted.species)
+                        if si != d_sp && any(v -> isequal(v, sp), vars)
+                            depends_other = true
+                            break
+                        end
+                    end
+                    if depends_other
+                        push!(inf_rxs, r)
+                    else
+                        push!(other_rxs, r)
+                    end
+                end
+            end
+            buckets = Tuple{Symbol, Vector{Int}}[]
+            if !isempty(inf_rxs)
+                push!(buckets, (:infection, inf_rxs))
+            end
+            for r in other_rxs
+                push!(buckets, (:other, [r]))
+            end
+        end
+
+        for (g_loc, (kind, rlist)) in enumerate(buckets)
+            # Group reactions sharing identical net stoichiometry so destination selection
+            # matches Level-1 P[a, :] identically (e.g., T5 S+E-->2E and S+I-->E+I).
+            outcome_nets = Vector{Pair{Int, Int}}[]
+            outcome_dests = Union{Int, Nothing}[]
+            outcome_rx_groups = Vector{Int}[]
+            for (local_ri, r_idx) in enumerate(rlist)
+                net = adapted.reactions[r_idx].net
+                dest = sc.reaction_dests[r_idx]
+                found = findfirst(==(net), outcome_nets)
+                if found === nothing
+                    push!(outcome_nets, net)
+                    push!(outcome_dests, dest)
+                    push!(outcome_rx_groups, [local_ri])
+                else
+                    push!(outcome_rx_groups[found], local_ri)
+                end
+            end
+
+            g_id = length(groups) + 1
+            push!(groups, _DrivenExitGroup(c_idx, d_sp, g_loc, kind === :infection,
+                                           rlist, outcome_nets, outcome_dests, outcome_rx_groups))
+            push!(groups_by_class[c_idx], g_id)
+        end
+    end
+
+    return active_driven, groups, groups_by_class
+end
+
+struct _DrivenPlan
+    active_driven::Vector{Int}
+    groups::Vector{_DrivenExitGroup}
+    groups_by_class::Vector{Vector{Int}}
+    driven_to_class_vec::Vector{Int}
+    driven_rx_list::Vector{Int}
+    driven_rx_pos::Dict{Int, Int}
+    grp_rx_pos::Vector{Vector{Int}}
+    driven_h_eval::_CompiledHazards
+    entry_rxs::Vector{Int}
+    entry_eval::_CompiledHazards
+    is_auto::BitVector
+    max_outcomes::Int
+end
+
+function _build_driven_plan(report::CompilationReport, exit_grouping::Symbol)::_DrivenPlan
+    sc = report.structural
+    adapted = sc.adapted
+    n_sp = length(adapted.species)
+    active_driven, groups, groups_by_class = _build_driven_exit_groups(report, exit_grouping)
+    driven_to_class_vec = zeros(Int, n_sp)
+    for (idx, d) in enumerate(active_driven)
+        driven_to_class_vec[d] = idx
+    end
+    driven_rx_list = Int[]
+    driven_rx_pos = Dict{Int, Int}()
+    for grp in groups
+        for r_idx in grp.rx_idxs
+            if !haskey(driven_rx_pos, r_idx)
+                push!(driven_rx_list, r_idx)
+                driven_rx_pos[r_idx] = length(driven_rx_list)
+            end
+        end
+    end
+    grp_rx_pos = [Int[driven_rx_pos[r_idx] for r_idx in grp.rx_idxs] for grp in groups]
+    driven_h_exprs = Any[sc.per_capita_hazards[r] for r in driven_rx_list]
+    driven_h_eval = _compile_hazard_functions(adapted, driven_h_exprs, report.param_values)
+
+    entry_rxs = [r for r in report.active_reactions if sc.reaction_kinds[r] === :entry]
+    entry_p_exprs = Any[adapted.reactions[r].propensity_expr for r in entry_rxs]
+    entry_eval = _compile_hazard_functions(adapted, entry_p_exprs, report.param_values)
+
+    is_auto = falses(n_sp)
+    for u_idx in sc.autonomous
+        is_auto[u_idx] = true
+    end
+    max_outcomes = isempty(groups) ? 1 : maximum(length(g.outcome_nets) for g in groups)
+
+    return _DrivenPlan(active_driven, groups, groups_by_class, driven_to_class_vec,
+                       driven_rx_list, driven_rx_pos, grp_rx_pos, driven_h_eval,
+                       entry_rxs, entry_eval, is_auto, max_outcomes)
+end
+
+function _get_cached_driven_plan(report::CompilationReport, exit_grouping::Symbol)::_DrivenPlan
+    c = report.cache
+    Base.@lock c.lock begin
+        p = get(c.driven_plans, exit_grouping, nothing)
+        if p !== nothing
+            return p::_DrivenPlan
+        end
+        plan = _build_driven_plan(report, exit_grouping)
+        c.driven_plans[exit_grouping] = plan
+        return plan
+    end
+end
+
+# Per-driven-class pool state
+mutable struct _DrivenClassPool
+    class_idx::Int
+    src_sp::Int
+    mode::Symbol                      # :lazy_ord or :per_agent
+    sus_dist::Union{Nothing, UnivariateDistribution}
+    # For :lazy_ord (single exit group, homogeneous susceptibility)
+    init_total::Int
+    init_rank::Int
+    init_Q_next::Float64
+    reentry_heap::BinaryMinHeap{Tuple{Float64, Int}}
+    reentry_seq::Int
+    # For :per_agent (heterogeneous susceptibility OR multi-exit-group driven class)
+    next_agent_id::Int
+    active_agents::Union{Nothing, Dict{Int, Float64}}  # agent_id => susceptibility α_i
+    group_heaps::Vector{BinaryMinHeap{Tuple{Float64, Int}}} # one per group in groups_by_class[class_idx]
+end
+
+function _clean_heap!(h::BinaryMinHeap{Tuple{Float64, Int}}, active::Dict{Int, Float64})
+    while !isempty(h)
+        _, ag = first(h)
+        if haskey(active, ag)
+            return
+        end
+        pop!(h)
+    end
+end
+
+function _peek_group_threshold(pool::_DrivenClassPool, g_loc::Int)::Float64
+    if pool.mode === :lazy_ord
+        q1 = pool.init_Q_next
+        q2 = isempty(pool.reentry_heap) ? Inf : first(pool.reentry_heap)[1]
+        return min(q1, q2)
+    else
+        h = pool.group_heaps[g_loc]
+        active = pool.active_agents::Dict{Int, Float64}
+        _clean_heap!(h, active)
+        return isempty(h) ? Inf : first(h)[1]
+    end
+end
+
+function _pop_group_individual!(pool::_DrivenClassPool, g_loc::Int, tape::SellkeNoise)::Tuple{Float64, UInt64}
+    if pool.mode === :lazy_ord
+        q1 = pool.init_Q_next
+        q2 = isempty(pool.reentry_heap) ? Inf : first(pool.reentry_heap)[1]
+        if q1 <= q2
+            pool.init_rank += 1
+            k = pool.init_rank
+            eid = pack_entity_id(pool.class_idx, k)
+            if k < pool.init_total
+                ek = draw_exp(tape, LANE_Q_ORD, pool.class_idx, 0, k + 1)
+                pool.init_Q_next = q1 + ek / Float64(pool.init_total - k)
+            else
+                pool.init_Q_next = Inf
+            end
+            return (q1, eid)
+        else
+            q_pop, neg_seq = pop!(pool.reentry_heap)
+            # Re-entrant individuals use class_id + 10000 to avoid colliding with initial ranks
+            eid = pack_entity_id(pool.class_idx + 10000, -neg_seq)
+            return (q_pop, eid)
+        end
+    else
+        h = pool.group_heaps[g_loc]
+        active = pool.active_agents::Dict{Int, Float64}
+        _clean_heap!(h, active)
+        q_pop, ag = pop!(h)
+        delete!(active, ag)
+        eid = pack_entity_id(pool.class_idx, ag)
+        return (q_pop, eid)
+    end
+end
+
+function _insert_reentrant!(pool::_DrivenClassPool, Λ::Vector{Float64},
+                            gids::Vector{Int}, tape::SellkeNoise)
+    if pool.mode === :lazy_ord
+        pool.reentry_seq += 1
+        e = draw_exp(tape, LANE_REENTRY, pool.class_idx, 0, pool.reentry_seq)
+        push!(pool.reentry_heap, (Λ[gids[1]] + e, -pool.reentry_seq))
+    else
+        pool.next_agent_id += 1
+        ag = pool.next_agent_id
+        α = pool.sus_dist === nothing ? 1.0 :
+            draw_from_dist(tape, LANE_HET_SUS, pool.sus_dist, pool.class_idx, 0, ag)
+        active = pool.active_agents::Dict{Int, Float64}
+        active[ag] = α
+        for g_loc in eachindex(pool.group_heaps)
+            e = draw_exp(tape, LANE_REENTRY, pool.class_idx, g_loc - 1, ag)
+            q = g_loc == 1 ? (α > 0.0 ? Λ[gids[g_loc]] + e / α : Inf) : (Λ[gids[g_loc]] + e)
+            push!(pool.group_heaps[g_loc], (q, ag))
+        end
+    end
+end
+
+function _insert_reentrant!(pool::_DrivenClassPool, Λ_class::AbstractVector{Float64},
+                            tape::SellkeNoise)
+    if pool.mode === :lazy_ord
+        pool.reentry_seq += 1
+        e = draw_exp(tape, LANE_REENTRY, pool.class_idx, 0, pool.reentry_seq)
+        push!(pool.reentry_heap, (Λ_class[1] + e, -pool.reentry_seq))
+    else
+        pool.next_agent_id += 1
+        ag = pool.next_agent_id
+        α = pool.sus_dist === nothing ? 1.0 :
+            draw_from_dist(tape, LANE_HET_SUS, pool.sus_dist, pool.class_idx, 0, ag)
+        active = pool.active_agents::Dict{Int, Float64}
+        active[ag] = α
+        for g_loc in eachindex(pool.group_heaps)
+            e = draw_exp(tape, LANE_REENTRY, pool.class_idx, g_loc - 1, ag)
+            q = g_loc == 1 ? (α > 0.0 ? Λ_class[g_loc] + e / α : Inf) : (Λ_class[g_loc] + e)
+            push!(pool.group_heaps[g_loc], (q, ag))
+        end
+    end
+end
+
+function _rebase_pools!(pools::Vector{_DrivenClassPool}, groups::Vector{_DrivenExitGroup},
+                        groups_by_class::Vector{Vector{Int}}, Λ::Vector{Float64},
+                        total_Λ::Vector{Float64})
+    for (g_id, grp) in enumerate(groups)
+        shift = Λ[g_id]
+        shift == 0.0 && continue
+        total_Λ[g_id] += shift
+        Λ[g_id] = 0.0
+        pool = pools[grp.class_idx]
+        if pool.mode === :lazy_ord
+            if isfinite(pool.init_Q_next)
+                pool.init_Q_next -= shift
+            end
+            if !isempty(pool.reentry_heap)
+                items = Tuple{Float64, Int}[]
+                while !isempty(pool.reentry_heap)
+                    q, id = pop!(pool.reentry_heap)
+                    push!(items, (q - shift, id))
+                end
+                for it in items
+                    push!(pool.reentry_heap, it)
+                end
+            end
+        else
+            h = pool.group_heaps[grp.group_local]
+            active = pool.active_agents::Dict{Int, Float64}
+            items = Tuple{Float64, Int}[]
+            while !isempty(h)
+                q, ag = pop!(h)
+                if haskey(active, ag)
+                    push!(items, (q - shift, ag))
+                end
+            end
+            for it in items
+                push!(h, it)
+            end
+        end
+    end
+end
+
+# ---------------------------------------------------------------------------
+# Core `simulate_individual` implementation (called by `solve(prob, SellkeIndividual())`)
+# ---------------------------------------------------------------------------
+
+function _analyze_donor_linearity(report::CompilationReport, groups::Vector{_DrivenExitGroup})
+    sc = report.structural
+    adapted = sc.adapted
+    sps = adapted.species
+    auto_set = Set(sc.autonomous)
+    subs_map = Dict{Any, Any}(p => v for (p, v) in report.param_values)
+
+    # For each infection-group reaction r, determine if its per-capita hazard is
+    # linear in a single autonomous species c (or zero autonomous species = import).
+    rx_donor_sp = Dict{Int, Int}()  # r_idx => donor_sp (0 = external import)
+    for grp in groups
+        grp.is_infection_group || continue
+        for r_idx in grp.rx_idxs
+            h_sub = Symbolics.substitute(sc.per_capita_hazards[r_idx], subs_map)
+            vars = Symbolics.get_variables(h_sub)
+            auto_deps = [si for (si, sp) in enumerate(sps) if (si in auto_set) && any(v -> isequal(v, sp), vars)]
+            if isempty(auto_deps)
+                rx_donor_sp[r_idx] = 0
+            elseif length(auto_deps) == 1
+                c_sp = auto_deps[1]
+                ok_lin, _ = _linear_factor_in(h_sub, sps[c_sp])
+                if ok_lin
+                    rx_donor_sp[r_idx] = c_sp
+                else
+                    return (false, rx_donor_sp, "Reaction `$(adapted.reactions[r_idx].id)` has nonlinear dependence on donor species `$(adapted.species_names[c_sp])`.")
+                end
+            else
+                return (false, rx_donor_sp, "Reaction `$(adapted.reactions[r_idx].id)` mixes multiple donor species $(adapted.species_names[auto_deps]) inside a single reaction.")
+            end
+        end
+    end
+    return (true, rx_donor_sp, "")
+end
+
+struct _TreeTracker
+    rx_donor_sp::Dict{Int, Int}
+    tree_notes::Vector{String}
+    fenwick_pools::Dict{Int, _FenwickPool}
+    node_of_eid::Dict{UInt64, Int}
+    t_node_ids::Vector{Int}
+    t_infector::Vector{Int}
+    t_inf_time::Vector{Float64}
+    t_rec_time::Vector{Float64}
+    t_comp::Vector{Symbol}
+    t_donor_comp::Vector{Union{Symbol, Nothing}}
+    t_eids::Vector{UInt64}
+end
+
+function _individual_inner_loop!(
+    driven_h_eval::_CompiledHazards{FH},
+    entry_eval::_CompiledHazards{FE},
+    tree::T,
+    l1::L1,
+    adapted::AdaptedSystem,
+    sc::StructuralClassification,
+    plan::_DrivenPlan,
+    auto_exits_vec::Vector{Union{Nothing, CompiledAutonomousExit}},
+    inf_dists::Vector{Union{Nothing, UnivariateDistribution}},
+    has_het_inf::Bool,
+    pools::Vector{_DrivenClassPool},
+    event_heap::BinaryMinHeap{_AutoEvent},
+    noise::SellkeNoise,
+    u::Vector{Int},
+    u_eff::Vector{Float64},
+    raw_sev::Vector{Float64},
+    eff_sev::Vector{Float64},
+    Λ::Vector{Float64},
+    total_Λ::Vector{Float64},
+    group_h::Vector{Float64},
+    h_buf::Vector{Float64},
+    entry_rates::Vector{Float64},
+    entry_residuals::Vector{Float64},
+    entry_fire_idx::Vector{Int},
+    outcome_w::Vector{Float64},
+    ts::Vector{Float64},
+    us::Vector{Vector{Int}},
+    save_grid::Union{Nothing, Vector{Float64}},
+    save_cursor::Int,
+    save_events::Bool,
+    ev_times::Union{Nothing, Vector{Float64}},
+    ev_rxs::Union{Nothing, Vector{Int}},
+    t::Float64,
+    t_end::Float64,
+    ev_seq::Int,
+    maxevents::Int,
+    rebase_every::Int
+) where {FH, FE, T <: Union{Nothing, _TreeTracker}, L1 <: Union{Nothing, Level1Data}}
+    n_sp = length(u)
+    groups = plan.groups
+    groups_by_class = plan.groups_by_class
+    driven_to_class_vec = plan.driven_to_class_vec
+    driven_rx_list = plan.driven_rx_list
+    grp_rx_pos = plan.grp_rx_pos
+    entry_rxs = plan.entry_rxs
+    is_auto = plan.is_auto
+    auto_list = sc.autonomous
+    nD = length(plan.active_driven)
+    nG = length(groups)
+    has_driven_rxs = !isempty(driven_rx_list)
+    has_entries = !isempty(entry_rxs)
+    track_tree = (T !== Nothing)
+    use_l1_B = (L1 !== Nothing)
+    const_tol = 1e-12
+
+    n_events = 0
+    rebase_count = 0
+    min_margin = Inf
+    retcode = SciMLBase.ReturnCode.Success
+    entry_agent_seq = 0
+    reactions = adapted.reactions
+    species_names = adapted.species_names
+
+    while t < t_end
+        if !has_het_inf
+            @inbounds for i in 1:n_sp
+                u_eff[i] = Float64(u[i])
+            end
+        else
+            @inbounds for i in 1:n_sp
+                if u[i] == 0
+                    u_eff[i] = 0.0
+                elseif inf_dists[i] === nothing
+                    u_eff[i] = Float64(u[i])
+                end
+            end
+        end
+
+        # Evaluate per-capita hazards for all driven exit groups
+        if use_l1_B
+            l1_classes = l1.classes
+            l1_inf = l1.infectious
+            l1_B = l1.B
+            n_inf = length(l1_inf)
+            @inbounds for a in 1:nD
+                if u[l1_classes[a]] == 0
+                    group_h[a] = 0.0
+                else
+                    acc = 0.0
+                    for c_col in 1:n_inf
+                        acc += l1_B[a, c_col] * u_eff[l1_inf[c_col]]
+                    end
+                    group_h[a] = acc
+                end
+            end
+        else
+            if has_driven_rxs
+                driven_h_eval.eval!(h_buf, u_eff, t)
+            end
+            @inbounds for g_id in 1:nG
+                grp = groups[g_id]
+                if u[grp.src_sp] == 0
+                    group_h[g_id] = 0.0
+                else
+                    acc = 0.0
+                    rpos = grp_rx_pos[g_id]
+                    for k in eachindex(rpos)
+                        hr = h_buf[rpos[k]]
+                        if !isfinite(hr) || hr < -const_tol
+                            error("Invalid per-capita hazard $hr for reaction #$(grp.rx_idxs[k]) at t=$t, u=$u.")
+                        end
+                        if hr > 0.0
+                            acc += hr
+                        end
+                    end
+                    group_h[g_id] = acc
+                end
+            end
+        end
+
+        # Evaluate entry channels
+        if has_entries
+            entry_eval.eval!(entry_rates, u_eff, t)
+        end
+
+        # 1. Earliest autonomous event
+        dt_auto = isempty(event_heap) ? Inf : max(0.0, first(event_heap).time - t)
+
+        # 2. Earliest driven threshold crossing
+        dt_drv = Inf
+        g_star = 0
+        @inbounds for g_id in 1:nG
+            hg = group_h[g_id]
+            hg > 0.0 || continue
+            grp = groups[g_id]
+            q_next = _peek_group_threshold(pools[grp.class_idx], grp.group_local)
+            isfinite(q_next) || continue
+            dt_g = max(0.0, (q_next - Λ[g_id]) / hg)
+            if dt_g < dt_drv
+                dt_drv = dt_g
+                g_star = g_id
+            end
+        end
+
+        # 3. Earliest spontaneous entry channel firing
+        dt_ent = Inf
+        e_star = 0
+        if has_entries
+            @inbounds for k in eachindex(entry_rxs)
+                rk = entry_rates[k]
+                if !isfinite(rk) || rk < -const_tol
+                    error("Invalid entry rate $rk for reaction #$(entry_rxs[k]) at t=$t, u=$u.")
+                end
+                if rk > 0.0
+                    dt_k = entry_residuals[k] / rk
+                    if dt_k < dt_ent
+                        dt_ent = dt_k
+                        e_star = k
+                    end
+                end
+            end
+        end
+
+        dt_min = min(dt_auto, dt_drv, dt_ent)
+
+        # Absorbing state or horizon reached
+        if !isfinite(dt_min) || t + dt_min > t_end
+            if isfinite(t_end)
+                dt_rem = t_end - t
+                if dt_rem > 0.0
+                    @inbounds for g_id in 1:nG
+                        Λ[g_id] += group_h[g_id] * dt_rem
+                    end
+                    @inbounds for u_idx in auto_list
+                        raw_sev[u_idx] += Float64(u[u_idx]) * dt_rem
+                        eff_sev[u_idx] += u_eff[u_idx] * dt_rem
+                    end
+                end
+                if save_grid !== nothing
+                    while save_cursor <= length(save_grid)
+                        push!(ts, save_grid[save_cursor])
+                        push!(us, copy(u))
+                        save_cursor += 1
+                    end
+                elseif ts[end] < t_end
+                    push!(ts, t_end)
+                    push!(us, copy(u))
+                end
+                t = t_end
+            else
+                if save_grid !== nothing
+                    while save_cursor <= length(save_grid)
+                        push!(ts, save_grid[save_cursor])
+                        push!(us, copy(u))
+                        save_cursor += 1
+                    end
+                end
+            end
+            for g_id in 1:nG
+                grp = groups[g_id]
+                q_next = _peek_group_threshold(pools[grp.class_idx], grp.group_local)
+                if isfinite(q_next)
+                    min_margin = min(min_margin, abs(q_next - Λ[g_id]))
+                end
+            end
+            break
+        end
+
+        t_next = t + dt_min
+
+        # Flush saveat strictly before t_next
+        if save_grid !== nothing
+            while save_cursor <= length(save_grid) && save_grid[save_cursor] < t_next
+                push!(ts, save_grid[save_cursor])
+                push!(us, copy(u))
+                save_cursor += 1
+            end
+        end
+
+        # Advance cumulative pressures, severities, and entry residuals across [t, t_next]
+        if dt_min > 0.0
+            @inbounds for g_id in 1:nG
+                hg = group_h[g_id]
+                if hg > 0.0
+                    Λ[g_id] += hg * dt_min
+                end
+            end
+            @inbounds for u_idx in auto_list
+                if u[u_idx] > 0
+                    raw_sev[u_idx] += Float64(u[u_idx]) * dt_min
+                    eff_sev[u_idx] += u_eff[u_idx] * dt_min
+                end
+            end
+            if has_entries
+                @inbounds for k in eachindex(entry_rxs)
+                    rk = entry_rates[k]
+                    if rk > 0.0
+                        val = entry_residuals[k] - rk * dt_min
+                        entry_residuals[k] = val < 0.0 ? 0.0 : val
+                    end
+                end
+            end
+        end
+
+        t = t_next
+        fired_rx = 0
+
+        # Execute winning event (priority: driven <= auto <= entry on exact floating ties)
+        if g_star != 0 && dt_drv <= dt_auto && dt_drv <= dt_ent
+            grp = groups[g_star]
+            pool = pools[grp.class_idx]
+            _, eid = _pop_group_individual!(pool, grp.group_local, noise)
+
+            n_out = length(grp.outcome_nets)
+            out_idx = 1
+            if n_out > 1
+                if use_l1_B
+                    u_entry = _choose_entry_compartment(noise, @view(l1.P[grp.class_idx, :]), l1.autonomous, eid)
+                    found_o = findfirst(==(u_entry), grp.outcome_dests)
+                    out_idx = found_o === nothing ? 1 : found_o
+                else
+                    rpos = grp_rx_pos[g_star]
+                    for oi in 1:n_out
+                        w = 0.0
+                        for local_ri in grp.outcome_rx_groups[oi]
+                            w += max(0.0, h_buf[rpos[local_ri]])
+                        end
+                        outcome_w[oi] = w
+                    end
+                    out_idx = draw_categorical(noise, @view(outcome_w[1:n_out]), eid, 1, 1)
+                end
+            end
+
+            fired_rx = grp.rx_idxs[grp.outcome_rx_groups[out_idx][1]]
+            net = grp.outcome_nets[out_idx]
+            dest = grp.outcome_dests[out_idx]
+
+            # Cause-conditioned donor attribution BEFORE mutating u/fenwick_pools (LANE_DONOR only!)
+            donor_nid = 0
+            donor_sp = 0
+            if track_tree && grp.is_infection_group && dest !== nothing && is_auto[dest]
+                if use_l1_B && has_driven_rxs
+                    driven_h_eval.eval!(h_buf, u_eff, t)
+                end
+                rx_cands = grp.outcome_rx_groups[out_idx]
+                rpos = grp_rx_pos[g_star]
+                chosen_r = if length(rx_cands) == 1
+                    grp.rx_idxs[rx_cands[1]]
+                else
+                    tot_w = 0.0
+                    for local_ri in rx_cands
+                        tot_w += max(0.0, h_buf[rpos[local_ri]])
+                    end
+                    u_r = draw_uniform(noise, LANE_DONOR, n_events + 1, 0, 1) * tot_w
+                    acc_w = 0.0
+                    picked = grp.rx_idxs[rx_cands[end]]
+                    for local_ri in rx_cands
+                        acc_w += max(0.0, h_buf[rpos[local_ri]])
+                        if u_r <= acc_w
+                            picked = grp.rx_idxs[local_ri]
+                            break
+                        end
+                    end
+                    picked
+                end
+                donor_sp = get(tree.rx_donor_sp, chosen_r, 0)
+                if donor_sp > 0 && haskey(tree.fenwick_pools, donor_sp)
+                    u_d = draw_uniform(noise, LANE_DONOR, n_events + 1, 1, 1)
+                    donor_nid = _fenwick_sample(tree.fenwick_pools[donor_sp], u_d)
+                end
+            end
+
+            # Apply atomic net stoichiometry
+            @inbounds for (si, dn) in net
+                u[si] += dn
+            end
+
+            if dest !== nothing
+                if is_auto[dest]
+                    spec = auto_exits_vec[dest]
+                    if !has_het_inf
+                        ι = 1.0
+                    else
+                        d_inf = inf_dists[dest]
+                        if d_inf === nothing
+                            ι = 1.0
+                        else
+                            ι = draw_from_dist(noise, LANE_HET_INF, d_inf, eid, dest, 1)
+                            u_eff[dest] += ι
+                        end
+                    end
+                    if track_tree && grp.is_infection_group && spec !== nothing && spec.policy !== :absorbing
+                        nid = length(tree.t_node_ids) + 1
+                        push!(tree.t_node_ids, nid)
+                        push!(tree.t_infector, donor_nid)
+                        push!(tree.t_inf_time, t)
+                        push!(tree.t_rec_time, Inf)
+                        push!(tree.t_comp, species_names[dest])
+                        push!(tree.t_donor_comp, donor_sp > 0 ? species_names[donor_sp] : nothing)
+                        push!(tree.t_eids, eid)
+                        tree.node_of_eid[eid] = nid
+                        _fenwick_insert!(tree.fenwick_pools[dest], nid, ι)
+                    end
+                    if spec !== nothing && spec.policy !== :absorbing
+                        τ, u_next, rx_next = _sample_autonomous_hop_int(noise, spec, eid, 1)
+                        if isfinite(τ)
+                            ev_seq += 1
+                            push!(event_heap, _AutoEvent(t + τ, ev_seq, eid, dest, u_next, rx_next, 1, ι, t))
+                        end
+                    end
+                else
+                    dest_c = driven_to_class_vec[dest]
+                    if dest_c != 0
+                        _insert_reentrant!(pools[dest_c], Λ, groups_by_class[dest_c], noise)
+                    end
+                end
+            end
+
+        elseif dt_auto <= dt_ent && !isempty(event_heap)
+            ev = pop!(event_heap)
+            fired_rx = ev.rx_idx
+            rx = reactions[fired_rx]
+            @inbounds for (si, dn) in rx.net
+                u[si] += dn
+            end
+            if has_het_inf && inf_dists[ev.src_u] !== nothing
+                u_eff[ev.src_u] = u[ev.src_u] == 0 ? 0.0 : max(0.0, u_eff[ev.src_u] - ev.infectivity)
+            end
+
+            ev_nid = 0
+            if track_tree
+                ev_nid = get(tree.node_of_eid, ev.entity_id, 0)
+                if ev_nid > 0 && haskey(tree.fenwick_pools, ev.src_u)
+                    _fenwick_remove!(tree.fenwick_pools[ev.src_u], ev_nid)
+                end
+            end
+
+            dest = ev.dest_v
+            if dest != 0
+                if is_auto[dest]
+                    spec = auto_exits_vec[dest]
+                    if !has_het_inf
+                        ι = 1.0
+                    else
+                        d_inf = inf_dists[dest]
+                        if d_inf === nothing
+                            ι = 1.0
+                        else
+                            ι = draw_from_dist(noise, LANE_HET_INF, d_inf, ev.entity_id, dest, 1)
+                            u_eff[dest] += ι
+                        end
+                    end
+                    if track_tree && ev_nid > 0
+                        if spec !== nothing && spec.policy !== :absorbing
+                            _fenwick_insert!(tree.fenwick_pools[dest], ev_nid, ι)
+                        else
+                            tree.t_rec_time[ev_nid] = t
+                            delete!(tree.node_of_eid, ev.entity_id)
+                        end
+                    end
+                    if spec !== nothing && spec.policy !== :absorbing
+                        next_hop = ev.hop_step + 1
+                        τ, u_next, rx_next = _sample_autonomous_hop_int(noise, spec, ev.entity_id, next_hop)
+                        if isfinite(τ)
+                            ev_seq += 1
+                            push!(event_heap, _AutoEvent(t + τ, ev_seq, ev.entity_id, dest, u_next, rx_next, next_hop, ι, t))
+                        end
+                    end
+                else
+                    dest_c = driven_to_class_vec[dest]
+                    if dest_c != 0
+                        if track_tree && ev_nid > 0
+                            tree.t_rec_time[ev_nid] = t
+                            delete!(tree.node_of_eid, ev.entity_id)
+                        end
+                        _insert_reentrant!(pools[dest_c], Λ, groups_by_class[dest_c], noise)
+                    end
+                end
+            else
+                if track_tree && ev_nid > 0
+                    tree.t_rec_time[ev_nid] = t
+                    delete!(tree.node_of_eid, ev.entity_id)
+                end
+            end
+
+        else
+            # Spontaneous entry channel firing (∅ --> X)
+            r_idx = entry_rxs[e_star]
+            fired_rx = r_idx
+            rx = reactions[r_idx]
+            @inbounds for (si, dn) in rx.net
+                u[si] += dn
+            end
+            entry_fire_idx[e_star] += 1
+            entry_residuals[e_star] = draw_exp(noise, LANE_CHANNEL, r_idx, 0, entry_fire_idx[e_star])
+
+            dest = sc.reaction_dests[r_idx]
+            if dest !== nothing
+                dest_c = driven_to_class_vec[dest]
+                if dest_c != 0
+                    _insert_reentrant!(pools[dest_c], Λ, groups_by_class[dest_c], noise)
+                elseif is_auto[dest]
+                    entry_agent_seq += 1
+                    eid = pack_entity_id(20000, entry_agent_seq)
+                    spec = auto_exits_vec[dest]
+                    if !has_het_inf
+                        ι = 1.0
+                    else
+                        d_inf = inf_dists[dest]
+                        if d_inf === nothing
+                            ι = 1.0
+                        else
+                            ι = draw_from_dist(noise, LANE_HET_INF, d_inf, eid, dest, 1)
+                            u_eff[dest] += ι
+                        end
+                    end
+                    if spec !== nothing && spec.policy !== :absorbing
+                        τ, u_next, rx_next = _sample_autonomous_hop_int(noise, spec, eid, 1)
+                        if isfinite(τ)
+                            ev_seq += 1
+                            push!(event_heap, _AutoEvent(t + τ, ev_seq, eid, dest, u_next, rx_next, 1, ι, t))
+                        end
+                    end
+                end
+            end
+        end
+
+        n_events += 1
+        if save_events
+            push!(ev_times::Vector{Float64}, t)
+            push!(ev_rxs::Vector{Int}, fired_rx)
+        end
+
+        if save_grid === nothing
+            push!(ts, t)
+            push!(us, copy(u))
+        else
+            while save_cursor <= length(save_grid) && save_grid[save_cursor] <= t
+                push!(ts, save_grid[save_cursor])
+                push!(us, copy(u))
+                save_cursor += 1
+            end
+        end
+
+        if n_events % rebase_every == 0
+            _rebase_pools!(pools, groups, groups_by_class, Λ, total_Λ)
+            rebase_count += 1
+        end
+
+        if n_events >= maxevents
+            retcode = SciMLBase.ReturnCode.MaxIters
+            break
+        end
+    end
+
+    return (n_events = n_events, rebase_count = rebase_count, min_margin = min_margin, retcode = retcode)
+end
+
+function _simulate_individual(report::CompilationReport,
+                              u0::Vector{Int},
+                              tspan::Tuple{Float64, Float64},
+                              alg::SellkeIndividual;
+                              noise::SellkeNoise,
+                              saveat = nothing,
+                              save_events::Bool = false,
+                              save_transmission_tree::Bool = false,
+                              maxevents::Int = 10_000_000,
+                              initial_condition = :fresh,
+                              exit_grouping::Symbol = :role)
+    validate_initial_condition(initial_condition)
+    sc = report.structural
+    adapted = sc.adapted
+
+    if !adapted.is_autonomous || any(rx -> rx.time_dependent, adapted.reactions)
+        throw(ArgumentError("SellkeIndividual supports autonomous models only; time-dependent hazards require Milestone 3 (SellkeHybrid)."))
+    end
+    if report.level === :rtc || report.level === :unsupported
+        throw(ArgumentError("SellkeIndividual requires a `:final_size` or `:trajectory` model; got `:$(report.level)`. Use SellkeRTC() for `:rtc` count-level models. Reasons: $(join(report.reasons, "; "))"))
+    end
+
+    t0, t_end = tspan
+    (isfinite(t0) && t_end >= t0) ||
+        throw(ArgumentError("Invalid tspan ($t0, $t_end): requires finite t0 and t_end >= t0 (t_end = Inf allowed for extinction runs)."))
+
+    n_sp = length(adapted.species)
+    length(u0) == n_sp || throw(ArgumentError("u0 length mismatch."))
+    all(>=(0), u0) || throw(ArgumentError("Initial species counts must be non-negative integers."))
+
+    # Warn if parameter N != sum(u0) on conserved system
+    if !isempty(adapted.conservation_laws)
+        n_idx = findfirst(==(:N), adapted.parameter_names)
+        if n_idx !== nothing
+            N_val = report.param_values[adapted.parameters[n_idx]]
+            if isapprox(N_val, round(N_val)) && round(Int, N_val) != sum(u0)
+                @warn "Parameter `N` ($N_val) does not match sum(u0) ($(sum(u0))) on a model with conservation laws."
+            end
+        end
+    end
+
+    auto_exits_vec = _get_cached_auto_exits_vec(report)
+    sus_dists, inf_dists = _get_cached_het_dists(report)
+    has_het_inf = any(!isnothing, inf_dists)
+    plan = _get_cached_driven_plan(report, exit_grouping)
+    active_driven = plan.active_driven
+    groups = plan.groups
+    groups_by_class = plan.groups_by_class
+    driven_rx_list = plan.driven_rx_list
+    entry_rxs = plan.entry_rxs
+
+    h_buf = Vector{Float64}(undef, length(driven_rx_list))
+    entry_rates = Vector{Float64}(undef, length(entry_rxs))
+    entry_residuals = isempty(entry_rxs) ? Float64[] :
+        Float64[draw_exp(noise, LANE_CHANNEL, entry_rxs[k], 0, 1) for k in eachindex(entry_rxs)]
+    entry_fire_idx = isempty(entry_rxs) ? Int[] : ones(Int, length(entry_rxs))
+
+    # State vectors
+    u = copy(u0)
+    u_eff = Vector{Float64}(undef, n_sp)
+    @inbounds for i in 1:n_sp
+        u_eff[i] = Float64(u0[i])
+    end
+    if has_het_inf
+        for u_idx in sc.autonomous
+            if inf_dists[u_idx] !== nothing
+                u_eff[u_idx] = 0.0
+            end
+        end
+    end
+
+    raw_sev = zeros(Float64, n_sp)
+    eff_sev = zeros(Float64, n_sp)
+
+    # 1. Initialize driven class pools
+    nD = length(active_driven)
+    nG = length(groups)
+    Λ = zeros(Float64, nG)
+    total_Λ = zeros(Float64, nG)
+    group_h = zeros(Float64, nG)
+    pools = Vector{_DrivenClassPool}(undef, nD)
+
+    for c_idx in 1:nD
+        d_sp = active_driven[c_idx]
+        g_ids = groups_by_class[c_idx]
+        na = u0[d_sp]
+        d_sus = sus_dists[d_sp]
+        if length(g_ids) == 1 && d_sus === nothing
+            q1 = na > 0 ? draw_exp(noise, LANE_Q_ORD, c_idx, 0, 1) / Float64(na) : Inf
+            pools[c_idx] = _DrivenClassPool(
+                c_idx, d_sp, :lazy_ord, nothing,
+                na, 0, q1, BinaryMinHeap{Tuple{Float64, Int}}(), 0,
+                0, nothing, BinaryMinHeap{Tuple{Float64, Int}}[]
+            )
+            if report.equivalence === :labelled && na > 0
+                _ = draw_permutation(noise, c_idx, na)
+            end
+        else
+            active_ag = Dict{Int, Float64}()
+            g_heaps = [BinaryMinHeap{Tuple{Float64, Int}}() for _ in eachindex(g_ids)]
+            for ag in 1:na
+                α = d_sus === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_SUS, d_sus, c_idx, 0, ag)
+                active_ag[ag] = α
+                for g_loc in eachindex(g_ids)
+                    e = draw_exp(noise, LANE_Q_IND, c_idx, g_loc - 1, ag)
+                    q = g_loc == 1 ? (α > 0.0 ? e / α : Inf) : e
+                    push!(g_heaps[g_loc], (q, ag))
+                end
+            end
+            pools[c_idx] = _DrivenClassPool(
+                c_idx, d_sp, :per_agent, d_sus,
+                na, 0, Inf, BinaryMinHeap{Tuple{Float64, Int}}(), 0,
+                na, active_ag, g_heaps
+            )
+        end
+    end
+
+    # Optional TransmissionTree tracking (allocated only when requested!)
+    tree = nothing
+    if save_transmission_tree
+        ok_lin, rx_donor_sp, why = _analyze_donor_linearity(report, groups)
+        if ok_lin
+            fenwick_pools = Dict{Int, _FenwickPool}()
+            for u_idx in sc.autonomous
+                fenwick_pools[u_idx] = _FenwickPool(max(16, u0[u_idx] + 16))
+            end
+            tree = _TreeTracker(
+                rx_donor_sp, String[], fenwick_pools, Dict{UInt64, Int}(),
+                Int[], Int[], Float64[], Float64[], Symbol[], Union{Symbol, Nothing}[], UInt64[]
+            )
+        else
+            @warn "TransmissionTree disabled (returning `nothing`): $why"
+        end
+    end
+
+    # 2. Initialize autonomous founders in event_heap (exact same entity IDs as SellkeFinalSize!)
+    event_heap = BinaryMinHeap{_AutoEvent}()
+    ev_seq = 0
+    founder_seq = 0
+    auto_init_order = (report.level === :final_size && report.level1 !== nothing) ?
+                      report.level1.autonomous : sc.autonomous
+    for u_idx in auto_init_order
+        spec = auto_exits_vec[u_idx]
+        for occ_idx in 1:u0[u_idx]
+            founder_seq += 1
+            eid = pack_entity_id(0, founder_seq)
+            d_inf = has_het_inf ? inf_dists[u_idx] : nothing
+            ι = d_inf === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_INF, d_inf, eid, u_idx, 1)
+            if d_inf !== nothing
+                u_eff[u_idx] += ι
+            end
+            if tree !== nothing && spec !== nothing && spec.policy !== :absorbing
+                nid = length(tree.t_node_ids) + 1
+                push!(tree.t_node_ids, nid)
+                push!(tree.t_infector, 0)
+                push!(tree.t_inf_time, t0)
+                push!(tree.t_rec_time, Inf)
+                push!(tree.t_comp, adapted.species_names[u_idx])
+                push!(tree.t_donor_comp, nothing)
+                push!(tree.t_eids, eid)
+                tree.node_of_eid[eid] = nid
+                _fenwick_insert!(tree.fenwick_pools[u_idx], nid, ι)
+            end
+            if spec !== nothing && spec.policy !== :absorbing
+                τ, u_next, rx_idx = sample_initial_autonomous_hop(
+                    noise, spec, initial_condition, adapted.species_names[u_idx], occ_idx, eid
+                )
+                if isfinite(τ)
+                    ev_seq += 1
+                    push!(event_heap, _AutoEvent(t0 + τ, ev_seq, eid, u_idx, _dest_to_int(u_next), rx_idx, 1, ι, t0))
+                end
+            end
+        end
+    end
+
+    # Optional canonical Level-1 B matrix for exact floating-point parity with SellkeFinalSize
+    use_l1_B = (report.level === :final_size && report.level1 !== nothing &&
+                exit_grouping === :role && nG == nD)
+    l1_arg = use_l1_B ? report.level1 : nothing
+
+    # Prepare saveat schedule
+    save_grid = if saveat === nothing
+        nothing
+    else
+        grid = sort!(Float64[Float64(x) for x in saveat])
+        filter!(x -> t0 <= x <= t_end, grid)
+        grid
+    end
+    save_cursor = 1
+
+    ts = Float64[]
+    us = Vector{Vector{Int}}()
+    if save_grid === nothing
+        push!(ts, t0)
+        push!(us, copy(u))
+    else
+        while save_cursor <= length(save_grid) && save_grid[save_cursor] <= t0
+            push!(ts, save_grid[save_cursor])
+            push!(us, copy(u))
+            save_cursor += 1
+        end
+    end
+
+    ev_times = save_events ? Float64[] : nothing
+    ev_rxs   = save_events ? Int[]     : nothing
+    rebase_every = alg.rebase_interval > 0 ? alg.rebase_interval : typemax(Int)
+    outcome_w = Vector{Float64}(undef, plan.max_outcomes)
+
+    res = _individual_inner_loop!(
+        plan.driven_h_eval, plan.entry_eval, tree, l1_arg,
+        adapted, sc, plan, auto_exits_vec, inf_dists, has_het_inf,
+        pools, event_heap, noise, u, u_eff, raw_sev, eff_sev,
+        Λ, total_Λ, group_h, h_buf, entry_rates, entry_residuals, entry_fire_idx,
+        outcome_w, ts, us, save_grid, save_cursor, save_events, ev_times, ev_rxs,
+        t0, t_end, ev_seq, maxevents, rebase_every
+    )
+
+    # Combine total accumulated pressure (rebased + residual)
+    final_Λ = Dict{Symbol, Float64}()
+    sps_names = adapted.species_names
+    for (g_id, grp) in enumerate(groups)
+        key = grp.group_local == 1 ? sps_names[grp.src_sp] :
+              Symbol(sps_names[grp.src_sp], :_g, grp.group_local)
+        final_Λ[key] = total_Λ[g_id] + Λ[g_id]
+    end
+    sev_dict = Dict{Symbol, Float64}(sps_names[u_idx] => raw_sev[u_idx] for u_idx in sc.autonomous)
+    ledger = save_events ? EventLedger(ev_times, ev_rxs) : nothing
+    tree_out = tree !== nothing ?
+        TransmissionTree(tree.t_node_ids, tree.t_infector, tree.t_inf_time, tree.t_rec_time,
+                         tree.t_comp, tree.t_donor_comp, tree.t_eids, tree.tree_notes) :
+        nothing
+
+    return (t = ts, u = us, retcode = res.retcode, events = ledger, n_events = res.n_events,
+            rebase_count = res.rebase_count, min_margin = res.min_margin,
+            severity = sev_dict, final_pressure = final_Λ,
+            transmission_tree = tree_out)
+end

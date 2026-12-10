@@ -1,0 +1,125 @@
+---
+title: "8. Continuous Hazards, Interventions, Renewal & PDMPs"
+subtitle: "Seasonal forcing, ScheduledIntervention, @infectivity kernels, ContinuousFlow, and five hazard inverters"
+engine: julia
+---
+
+## Continuous-Time Hazard Inversion (`SellkeHybrid` / `SellkeRenewal`)
+
+When hazards vary continuously between discrete jumps—due to seasonal forcing $\beta(t)$, age-of-infection renewal kernels $\beta(\tau)$, or coupled continuous ODE dynamics $dx_c/dt = F(x_c, x_d, t)$—finding the next infection time requires inverting the cumulative hazard equation:
+$$\int_{t_k}^{t} h_g(x_c(s), x_d, s)\,ds = \Delta \Lambda_g.$$
+
+`SellkeHybrid(inversion; continuous_flow, interventions)` provides **five exact inversion backends** sharing one unified API:
+
+| Inverter | Strengths & Contract |
+|---|---|
+| `CalendarTimeInversion()` | Default reference: augmented 5th-order DOPRI5 (or any `OrdinaryDiffEq` algorithm via `SellkeOrdinaryDiffEqExt`), safeguarded root refinement; handles zero-rate plateaus and `:coupled` replay. |
+| `AnalyticInversion(cum_h)` | Exact user-supplied closed-form cumulative hazard integral $\Lambda(t_1, t_2)$. |
+| `QuadratureInversion()` | Adaptive quadrature (`QuadGK.quadgk` via `SellkeQuadGKExt`) + bracketing root-finder; strictly $x_c$-free hazards. |
+| `CHVInversion(phantom_rate=...)` | Veltz (2015) Change-of-Variable ODE with mandatory horizon cutoff; `:counts`-law backend. |
+| `ThinningInversion(upper_bound)` | Lewis–Shedler rejection sampling with enforced candidate-point bound checking. |
+
+## Seasonal Forcing (`T11`): Comparing Inverters Pathwise
+
+Loading `QuadGK` activates `SellkeQuadGKExt` automatically. Under the same `SellkeNoise`, `CalendarTimeInversion`, `AnalyticInversion`, and `QuadratureInversion` produce the **same discrete trajectory** and matching event times:
+
+```{julia}
+using Catalyst
+using Distributions
+using QuadGK
+using Statistics
+using Sellke
+
+seasonal_sir = @reaction_network begin
+    β * (1 + ε * cos(ν * t)) / N, S + I --> 2I
+    γ, I --> R
+end
+
+β, ε, ν, γ, N = 0.5, 0.7, 0.8, 0.2, 50.0
+u0 = [:S => 45, :I => 5, :R => 0]
+p  = [:β => β, :ε => ε, :ν => ν, :γ => γ, :N => N]
+
+prob = SellkeProblem(seasonal_sir, u0, (0.0, 15.0), p; equivalence = :counts)
+
+cum_h = (u_vec, g_id, t1, t2) -> begin
+    i_cnt = u_vec[2]
+    i_cnt == 0 && return 0.0
+    (β * i_cnt / N) * ((t2 - t1) + (ε / ν) * (sin(ν * t2) - sin(ν * t1)))
+end
+
+tape = SellkeNoise(801, 1)
+s_cal  = solve(prob, SellkeHybrid(CalendarTimeInversion(abstol = 1e-10, reltol = 1e-8)); noise = tape, save_events = true)
+s_ana  = solve(prob, SellkeHybrid(AnalyticInversion(cum_h));                           noise = tape, save_events = true)
+s_quad = solve(prob, SellkeHybrid(QuadratureInversion(abstol = 1e-10, reltol = 1e-8)); noise = tape, save_events = true)
+s_chv  = solve(prob, SellkeHybrid(CHVInversion(phantom_rate = 0.2));                   noise = tape)
+s_thin = solve(prob, SellkeHybrid(ThinningInversion((xc, u, t1, t2) -> (β * (1 + ε) / N) * u[1] * u[2] + 1e-9)); noise = tape)
+
+@assert s_cal.u == s_ana.u == s_quad.u
+max_dt = maximum(abs.(s_cal.events.times .- s_ana.events.times))
+println("Pathwise CalendarTime == Analytic == Quadrature(QuadGK): max |Δt| = ", round(max_dt; sigdigits = 2))
+println("CHV null jumps: ", s_chv.hybrid_metadata.n_null_jumps, " | Thinning rejected jumps: ", s_thin.hybrid_metadata.n_null_jumps)
+```
+
+## Scheduled Interventions (`ScheduledIntervention`)
+
+Abrupt policy changes (lockdowns, school closures, reopening) can be scheduled at exact calendar times, preempting any pending driven infection event:
+
+```{julia}
+sir = @reaction_network begin
+    β / N, S + I --> 2I
+    γ, I --> R
+end
+
+prob_iv = SellkeProblem(sir, [:S => 190, :I => 10, :R => 0], (0.0, 40.0),
+                        [:β => 0.60, :γ => 0.20, :N => 200.0]; noise = SellkeNoise(802, 1))
+
+ivs = [
+    ScheduledIntervention(6.0,  :β => 0.12),   # Lockdown on day 6
+    ScheduledIntervention(22.0, :β => 0.45),   # Partial reopening on day 22
+]
+
+sol_base = solve(prob_iv, SellkeHybrid(CalendarTimeInversion()))
+sol_iv   = solve(prob_iv, SellkeHybrid(CalendarTimeInversion(); interventions = ivs))
+
+println("Final S without intervention : ", sol_base[:S][end])
+println("Final S with interventions   : ", sol_iv[:S][end],
+        " (interventions applied: ", sol_iv.hybrid_metadata.n_interventions, ")")
+```
+
+## Coupled Continuous–Discrete PDMPs (`ContinuousFlow`)
+
+`ContinuousFlow` couples any continuous ODE state $x_c(t)$ (e.g., an environmental pathogen concentration, waning antibody titer, or behavioural response) to discrete jumps without depending on `PiecewiseDeterministicMarkovProcesses.jl`:
+
+```{julia}
+cflow = ContinuousFlow(
+    [1.0],  # initial continuous state xc(0)
+    (dxc, xc, xd, t) -> (dxc[1] = 0.05 * xd[2] - 0.25 * xc[1]);
+    hazard_multiplier = (xc, xd, g_id, t) -> max(0.0, xc[1]),
+)
+
+prob_pdmp = SellkeProblem(sir, [:S => 60, :I => 5, :R => 0], (0.0, 15.0),
+                          [:β => 0.30, :γ => 0.20, :N => 65.0]; noise = SellkeNoise(803, 1))
+sol_pdmp = solve(prob_pdmp, SellkeHybrid(CalendarTimeInversion(); continuous_flow = cflow))
+println("PDMP final discrete state: S=$(sol_pdmp[:S][end]), I=$(sol_pdmp[:I][end]), R=$(sol_pdmp[:R][end])")
+println("PDMP continuous xc(t_end): ", round(sol_pdmp.hybrid_metadata.xc[end][1]; digits = 3))
+```
+
+## Kermack–McKendrick Age-of-Infection Renewal (`@infectivity`)
+
+Using `@infectivity` inside `@sellke_network`, each infected individual's infectiousness varies smoothly with their **age since infection** $\tau = t - T_j$ (e.g., peaked Gamma viral load shedding):
+
+```{julia}
+km_sir = @sellke_network begin
+    @parameters R0_k k_shape θ_scale N
+    @infectivity I(τ) = R0_k * pdf(Gamma(k_shape, θ_scale), τ)
+    1 / N, S + I --> 2I
+    ~ Dirac(20.0), I --> R
+end
+
+prob_km = SellkeProblem(km_sir, [:S => 95, :I => 5, :R => 0], (0.0, 25.0),
+                        [:R0_k => 2.4, :k_shape => 3.0, :θ_scale => 1.5, :N => 100.0];
+                        noise = SellkeNoise(804, 1))
+sol_km = solve(prob_km, SellkeAuto())
+println("Kermack–McKendrick renewal engine: ", typeof(sol_km.alg),
+        " | Final infected: ", 95 - sol_km[:S][end], "/95")
+```

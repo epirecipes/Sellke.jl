@@ -1,0 +1,22 @@
+project:
+  type: default
+  render:
+    - "[0-9][0-9]_*.qmd"
+
+engine: julia
+julia:
+  exeflags: ["--project=@."]
+
+format:
+  html:
+    toc: true
+    code-fold: false
+    embed-resources: true
+    theme: cosmo
+    html-math-method: katex
+    fig-width: 7
+    fig-height: 4
+
+execute:
+  echo: true
+  warning: false

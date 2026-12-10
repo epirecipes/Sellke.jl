@@ -1,0 +1,105 @@
+---
+title: "9. Structured Populations: Networks, Households & Space"
+subtitle: "Bootsma & van Boven (2026) indexed-heap SellkeNetwork, Graphs.jl, two-level Households, MultiLayer, and SpatialKernel"
+engine: julia
+---
+
+## Exact Event-Driven Network Sellke (`SellkeNetwork`)
+
+In structured populations, each susceptible individual $i$ experiences a **personalized** infection hazard $\lambda_i(t)$ determined by their currently infectious neighbours. `SellkeNetwork(contact)` implements the indexed `MutableBinaryMinHeap` algorithm of Bootsma & van Boven (2026), lazily advancing each node's accumulated pressure only when its local hazard changes—supporting **non-exponential infectious periods**, **SIRS re-entry**, and **`TransmissionTree`** recording!
+
+## Contact Networks via `Graphs.jl`
+
+Loading `Graphs.jl` activates `ext/SellkeGraphsExt.jl`, allowing `NetworkContact(g)` on any `Graphs.AbstractGraph`:
+
+```{julia}
+using Catalyst
+using Distributions
+using Graphs
+using Random
+using Statistics
+using Sellke
+
+net_seir = @sellke_network begin
+    @parameters β σ γ
+    β, S + I --> E + I
+    ~ Gamma(3.0, 1 / (3 * σ)), E --> I
+    ~ Weibull(2.0, 1 / γ), I --> R
+end
+
+N = 400
+g = Graphs.watts_strogatz(N, 8, 0.15; seed = 901)
+contact = NetworkContact(g)
+
+prob_net = SellkeProblem(net_seir, [:S => N - 3, :E => 0, :I => 3, :R => 0], (0.0, 120.0),
+                         [:β => 0.08, :σ => 0.3, :γ => 0.2]; noise = SellkeNoise(901, 1))
+sol_net = solve(prob_net, SellkeNetwork(contact; initial_infected = [1, 100, 200]);
+                save_transmission_tree = true)
+
+println("Watts–Strogatz network (N=$N, mean degree=8):")
+println("  Final infected : ", (N - 3) - sol_net[:S][end], " / ", N - 3)
+println("  Tree cases     : ", length(sol_net.transmission_tree))
+println("  Max offspring  : ", maximum(secondary_cases(sol_net.transmission_tree)))
+```
+
+## Two-Level `Households` (Ball–Mollison–Scalia-Tomba 1997)
+
+In two-level household mixing, individual $i$ in household $h$ has hazard
+$$\lambda_i(t) = \frac{\beta_{\text{global}}}{N} I_{\text{total}}(t) + \frac{\beta_{\text{local}}}{n_h} I_h(t).$$
+
+`SellkeNetwork(Households(...))` **never** expands global mixing into an $O(N^2)$ complete graph: it tracks a shared global cumulative hazard $\Lambda_G(t)$ alongside active-household local pressures in $O(H_{\text{active}})$ work, scaling effortlessly to thousands of households:
+
+```{julia}
+rn_hh = @sellke_network begin
+    @parameters β γ
+    β, S + I --> 2I
+    ~ Gamma(3.0, 1 / (3 * γ)), I --> R
+end
+
+H = 1_000
+sizes = fill(4, H)  # 1,000 households of size 4 (N = 4,000)
+hh = Households(sizes; β_global = 0.12, β_local = 0.80)
+
+prob_hh = SellkeProblem(rn_hh, [:S => 4H - 2, :I => 2, :R => 0], (0.0, 120.0),
+                        [:β => 1.0, :γ => 0.25]; noise = SellkeNoise(902, 1))
+sol_hh = solve(prob_hh, SellkeNetwork(hh; initial_infected = [1, 5]))
+
+println("Two-level Households (H=$H, N=$(4H)): final infected = ", (4H - 2) - sol_hh[:S][end])
+```
+
+## Overlapping `MultiLayer` Mixing (Households + Workplaces)
+
+`MultiLayer` composes arbitrary overlapping contact layers (e.g., households + workplaces + schools + global background):
+
+```{julia}
+N_ml = 120
+households_layer = [collect((4k - 3):(4k)) for k in 1:30]    # 30 households of 4
+workplaces_layer = [collect(k:10:N_ml) for k in 1:10]        # 10 workplaces of 12
+
+ml = MultiLayer(N_ml, [
+    (groups = households_layer, β = 0.70, freq_dep = true),
+    (groups = workplaces_layer, β = 0.35, freq_dep = true),
+]; β_global = 0.05)
+
+prob_ml = SellkeProblem(rn_hh, [:S => N_ml - 2, :I => 2, :R => 0], (0.0, 120.0),
+                        [:β => 1.0, :γ => 0.25]; noise = SellkeNoise(903, 1))
+sol_ml = solve(prob_ml, SellkeNetwork(ml; initial_infected = [1, 25]))
+println("MultiLayer (households + workplaces + global): final infected = ", (N_ml - 2) - sol_ml[:S][end], " / ", N_ml - 2)
+```
+
+## Continuous-Space `SpatialKernel` Epidemics
+
+`SpatialKernel(coords, kernel; cutoff)` builds a distance-weighted transmission kernel $w_{ji} = K(\|x_j - x_i\|)$ truncated beyond `cutoff`:
+
+```{julia}
+rng = Xoshiro(904)
+N_sp = 150
+coords = rand(rng, 2, N_sp)  # individuals on the unit square [0, 1]^2
+sk = SpatialKernel(coords, d -> exp(-d / 0.12); cutoff = 0.35)
+
+prob_sp = SellkeProblem(rn_hh, [:S => N_sp - 2, :I => 2, :R => 0], (0.0, 120.0),
+                        [:β => 0.08, :γ => 0.25]; noise = SellkeNoise(904, 1))
+sol_sp = solve(prob_sp, SellkeNetwork(sk; initial_infected = [1, 2]); save_transmission_tree = true)
+println("SpatialKernel epidemic (N=$N_sp): final infected = ", (N_sp - 2) - sol_sp[:S][end],
+        " | tree cases = ", length(sol_sp.transmission_tree))
+```

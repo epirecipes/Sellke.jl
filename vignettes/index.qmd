@@ -1,0 +1,30 @@
+---
+title: "Sellke.jl Vignettes"
+subtitle: "From Basic Stochastic SIR to Non-Markovian Coupling, Hybrid PDMPs, and Structured Populations"
+---
+
+Welcome to the **Sellke.jl** vignette series. Each vignette is an executable Quarto (`.qmd`) notebook using the Julia engine, arranged in order from foundational concepts to advanced inference, continuous-hazard hybrid models, and structured contact populations.
+
+## Learning Path
+
+| # | Vignette | Core Capabilities Covered |
+|---|---|---|
+| 1 | [The SIR Model & Sellke Basics](01_sir_basics.qmd) | `Catalyst.@reaction_network`, `SellkeProblem`, `SellkeAuto`, `final_size`, `SellkeIndividual`, `saveat`, `sol(t)`, symbolic indexing, `RecipesBase` |
+| 2 | [Structural Classification & Engine Selection](02_classification_and_engines.qmd) | `classify` / `analyze_sellke`, `CompilationReport`, Level-1 vs. Level-2 vs. `SellkeRTC`, equivalence contracts (`:counts`, `:labelled`, `:coupled`), `SellkeOrderStat` scaling |
+| 3 | [Non-Exponential Passage Times & `@sellke_network`](03_non_exponential_dsl.qmd) | `@sellke_network` (`~ Gamma`, `~ Weibull`, `~ LogNormal`, `~ Dirac`), `@branch` (`BranchingSojourn`) vs. `CompetingRisks`, zero-macro `[misc = (dwell = ...)]`, moment-and-routing-matched surrogates |
+| 4 | [Initial Conditions, Multi-Type Mixing & Heterogeneity](04_initial_conditions_and_heterogeneity.qmd) | `:fresh`, `GrowthAge(r)` (Euler–Lotka), `:equilibrium`, `InitialHistory`, `AgeDensity`, WAIFW multi-type models, individual `[susceptibility]` & `[infectivity]` |
+| 5 | [Waning Immunity, Demography & Environmental Shedding](05_waning_demography_and_shedding.qmd) | SIRS re-entry, births/deaths, saturating incidence, deterministic event-count rebasing, proved shed-species Level-1 extension (`allow_shed_species = true`) |
+| 6 | [Philox4x64 Coupling, Counterfactuals & Bayesian Inference](06_coupling_and_inference.qmd) | Keyed `SellkeNoise`, pathwise Level-1/Level-2 identity, monotone counterfactuals, `EnsembleProblem`, exact `beta_interval`, Rao–Blackwellised `rao_blackwell_posterior` |
+| 7 | [Transmission Trees, Phylogenies & Diagnostics](07_transmission_trees_and_diagnostics.qmd) | Cause-conditioned $O(\log I)$ Fenwick `TransmissionTree`, `secondary_cases`, dated `to_newick` & `Phylodynamics.jl` bridge, right-censored `sellke_residuals`, exact CTMC `loglikelihood_jump_path` |
+| 8 | [Continuous Hazards, Interventions, Renewal & PDMPs](08_continuous_hazards_and_pdmp.qmd) | Seasonal forcing, `ScheduledIntervention`, `@infectivity` kernels, `ContinuousFlow` PDMPs, `CalendarTimeInversion`, `AnalyticInversion`, `QuadratureInversion` (`QuadGK`), `CHVInversion`, `ThinningInversion` |
+| 9 | [Structured Populations: Networks, Households & Space](09_networks_and_households.qmd) | `SellkeNetwork`, `NetworkContact` (`Graphs.jl`), two-level `Households`, `MultiLayer`, `SpatialKernel`, network transmission trees |
+| 10 | [Experimental Research Modules](10_experimental_extensions.qmd) | `Sellke.Experimental`: rank-$R$ `LowRankMixing` geometric clocks and mean-field Dynamic Survival Analysis (`DSASpec`, `dsa_survival_curve`, `dsa_loglikelihood`) |
+| 11 | [Discrete-Time Sellke Simulation](11_discrete_time_sellke.qmd) | `SellkeDiscrete`, `reed_frost_rate`, `:exp_survival` & `:probability` Reed–Frost modes, continuous-vs-discrete coupling, discrete renewal, open demography, discrete networks & households |
+
+## Rendering Locally
+
+```bash
+cd vignettes
+julia --project=. -e 'using Pkg; Pkg.develop(path=".."); Pkg.instantiate()'
+quarto render
+```

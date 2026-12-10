@@ -1,0 +1,99 @@
+---
+title: "4. Initial Conditions, Multi-Type Mixing & Heterogeneity"
+subtitle: "Non-fresh outbreak initialization, WAIFW age classes, and individual-level susceptibility/infectivity"
+engine: julia
+---
+
+## Why Initial Ages Matter for Non-Exponential Models
+
+When simulating an **ongoing epidemic** with peaked or deterministic infectious periods (e.g., $\mathrm{Dirac}(\tau)$ or $\mathrm{Gamma}(5, \dots)$), starting a large cohort of $I_0$ initial infectives at age $0$ (`:fresh`) creates artificial cohort synchronization—all $I_0$ founders recover together.
+
+`Sellke.jl` supports five exact initial-condition policies (ADR-006), using tail-safe conditional residual sampling $\mathrm{invlogccdf}(D, \log \bar{F}_D(a) - E) - a$:
+
+| Policy | Meaning |
+|---|---|
+| `:fresh` (default) | All initial individuals enter at age $a = 0$ (brand-new introduction). |
+| `GrowthAge(r)` | Exponentially growing epidemic at rate $r > 0$: Euler–Lotka backward-recurrence age density $g_r(a) \propto e^{-ra}\bar{F}(a)$. |
+| `:equilibrium` | Stationary renewal age density ($r = 0$): $g_0(a) = \bar{F}(a)/\mathbb{E}[D]$. |
+| `InitialHistory(ages)` | Exact observed ages $a_1, \dots, a_{I_0}$ for each initial individual. |
+| `AgeDensity(source)` | Custom user-provided age distribution(s). |
+
+```{julia}
+using Catalyst
+using Distributions
+using Statistics
+using Sellke
+
+sir_dirac = @sellke_network begin
+    @parameters β τ N
+    β / N, S + I --> 2I
+    ~ Dirac(τ), I --> R
+end
+
+u0 = [:S => 180, :I => 20, :R => 0]
+p  = [:β => 0.35, :τ => 6.0, :N => 200.0]
+
+for (label, ic) in [
+    (":fresh (all age 0)",          :fresh),
+    (":equilibrium (Uniform[0,6])", :equilibrium),
+    ("GrowthAge(0.25)",             GrowthAge(0.25)),
+    ("InitialHistory (ages ≈ 4.5)", InitialHistory([:I => fill(4.5, 20)])),
+]
+    zs = [final_size(sir_dirac, u0, p;
+                     noise = SellkeNoise(401, r),
+                     initial_condition = ic).total_infected for r in 1:1_000]
+    println(rpad(label, 30), " => mean final size Z = ", round(mean(zs); digits = 1))
+end
+```
+
+Notice how `InitialHistory` (where founders have only $1.5$ days of infectiousness remaining) and `:equilibrium` (mean residual $3.0$ days) produce dramatically smaller epidemics than `:fresh` ($6.0$ days), while `GrowthAge(0.25)` tilts initial ages younger (closer to newly infected cases in a growing wave)!
+
+## Multi-Type Populations (WAIFW Mixing Matrices)
+
+Multi-type models (e.g., children $S_1, I_1$ and adults $S_2, I_2$ with asymmetric assortative contact matrix $B$) classify directly as **Level 1 (`:final_size`)** whenever transmission is linear in infectious counts and routing is rank-1 within each susceptible class:
+
+```{julia}
+two_age = @sellke_network begin
+    @parameters b11 b12 b21 b22 γ1 γ2 N1 N2
+    b11 / N1, S1 + I1 --> 2I1
+    b12 / N2, S1 + I2 --> I1 + I2
+    b21 / N1, S2 + I1 --> I2 + I1
+    b22 / N2, S2 + I2 --> 2I2
+    ~ Gamma(3.0, 1 / (3 * γ1)), I1 --> R1
+    ~ Gamma(2.0, 1 / (2 * γ2)), I2 --> R2
+end
+
+u0_2 = [:S1 => 95, :I1 => 5, :R1 => 0, :S2 => 100, :I2 => 0, :R2 => 0]
+p_2  = [:b11 => 0.55, :b12 => 0.12, :b21 => 0.15, :b22 => 0.30,
+        :γ1 => 0.25, :γ2 => 0.20, :N1 => 100.0, :N2 => 100.0]
+
+fs_2 = final_size(two_age, u0_2, p_2; noise = SellkeNoise(402, 1))
+println("Two-age final sizes: children Z1 = $(fs_2.final_size[:S1])/95, adults Z2 = $(fs_2.final_size[:S2])/100")
+println("Class pressures    : Λ1 = $(round(fs_2.total_pressure[:S1]; digits=3)), Λ2 = $(round(fs_2.total_pressure[:S2]; digits=3))")
+```
+
+## Individual-Level Susceptibility & Superspreading Heterogeneity
+
+Continuous individual heterogeneity ($\alpha_i$ susceptibility multiplier on $S$, $\iota_j$ infectivity multiplier on $I$) is declared directly on `@species` metadata in `@sellke_network`. Under `SellkeNoise`, Level-1 `final_size` and Level-2 `SellkeIndividual` remain **pathwise identical**:
+
+```{julia}
+het_sir = @sellke_network begin
+    @parameters β γ k_s k_i N
+    @species S(t) [susceptibility = Gamma(k_s, 1 / k_s)]
+    @species I(t) [infectivity = Gamma(k_i, 1 / k_i)]
+    @species R(t)
+    β / N, S + I --> 2I
+    ~ Gamma(3.0, 1 / (3 * γ)), I --> R
+end
+
+u0_het = [:S => 195, :I => 5, :R => 0]
+# Compare homogeneous (k_s = k_i = 100) vs. high-heterogeneity / superspreading (k_s = 0.5, k_i = 0.2)
+for (label, ks, ki) in [("Near-homogeneous (k=100)", 100.0, 100.0),
+                        ("Heterogeneous + superspreading (ks=0.5, ki=0.2)", 0.5, 0.2)]
+    p_het = [:β => 0.5, :γ => 0.2, :k_s => ks, :k_i => ki, :N => 200.0]
+    zs = [final_size(het_sir, u0_het, p_het; noise = SellkeNoise(403, r)).total_infected for r in 1:1_000]
+    println(rpad(label, 50), " => mean Z = $(round(mean(zs); digits=1)), P(Z>20) = $(round(count(>(20), zs)/1000; digits=3))")
+end
+```
+
+Susceptibility heterogeneity lowers the herd-immunity threshold (shifting the endemic/final size down), while superspreading infectivity ($k_i = 0.2$) increases extinction probability—both captured exactly without discretization!

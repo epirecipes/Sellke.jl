@@ -1,0 +1,152 @@
+---
+title: "11. Discrete-Time Sellke Simulation"
+subtitle: "Reed–Frost chain-binomial models, discrete renewal, open populations, networks, and continuous-time coupling"
+---
+
+## Overview
+
+The continuous-time Sellke construction has an **exact discrete-time analogue** implemented by `SellkeDiscrete`. At each discrete step $t_k = t_0 + k\,\Delta t$, cumulative infection pressure advances by the per-step log-escape hazard $\Delta\Lambda_k = -\ln q_k \ge 0$, and every susceptible $i$ whose threshold $Q_i \sim \mathrm{Exp}(1)$ falls in $(\Lambda_{k-1}, \Lambda_k]$ becomes infected synchronously at $t_{k+1}$.
+
+Unlike Euler–Maruyama or tau-leaping approximations, **populations can never go negative** under either parameterization:
+
+- `hazard_mode = :exp_survival` *(default)*: maps nonnegative Catalyst hazard rates $h(u, t)$ through the exact survival probability $p_{\text{step}} = 1 - \exp(-h(u, t)\,\Delta t) \in [0, 1)$ and converges pathwise to continuous-time `SellkeIndividual()` as $\Delta t \to 0$.
+- `hazard_mode = :probability`: interprets reaction parameters directly as per-contact or per-step probabilities $p \in [0, 1]$ (Reed–Frost escape probability $q_k = (1 - p)^{I_k}$), validating $p \in [0, 1]$ and handling deterministic $p = 1$ cleanly.
+
+## 1. Exact Reed–Frost Chain-Binomial & Pathwise `final_size` Identity
+
+With a 1-step infectious period (`~ Dirac(1.0)`), `SellkeDiscrete(; dt = 1.0, hazard_mode = :probability)` reproduces the exact Reed–Frost chain-binomial distribution—and matches both `hazard_mode = :exp_survival` (using `reed_frost_rate(p) = -log1p(-p)`) and time-free `final_size(prob)` **pathwise** on the same `SellkeNoise` tape:
+
+```{julia}
+using Sellke, Catalyst, Distributions, Statistics
+
+rf_prob_sys = @sellke_network begin
+    p_c, S + I --> 2I
+    ~ Dirac(1.0), I --> R
+end
+
+rf_rate_sys = @sellke_network begin
+    β, S + I --> 2I
+    ~ Dirac(1.0), I --> R
+end
+
+p_contact = 0.025
+S0, I0 = 98, 2
+prob_p = SellkeProblem(rf_prob_sys, [:S => S0, :I => I0, :R => 0], (0.0, 25.0),
+                       [:p_c => p_contact]; seed = 1109)
+prob_r = SellkeProblem(rf_rate_sys, [:S => S0, :I => I0, :R => 0], (0.0, 25.0),
+                       [:β => reed_frost_rate(p_contact)]; seed = 1109)
+
+sol_p = solve(prob_p, SellkeDiscrete(; dt = 1.0, hazard_mode = :probability))
+sol_r = solve(prob_r, SellkeDiscrete(; dt = 1.0, hazard_mode = :exp_survival))
+fs    = final_size(prob_r)
+
+@assert sol_p.u == sol_r.u
+@assert (S0 - sol_p[:S][end]) == fs.total_infected
+println("Reed–Frost final size (probability == exp_survival == final_size): Z = ", fs.total_infected)
+println("Generation trajectory I(t=0..10): ", sol_p[:I][1:11])
+```
+
+## 2. Continuous-vs-Discrete Coupling as $\Delta t \to 0$
+
+Because `SellkeDiscrete` shares the exact same `SellkeProblem` and `SellkeNoise` tape as `SellkeIndividual()`, you can couple continuous-time and discrete-time trajectories pathwise to quantify discretization error across step sizes $\Delta t$:
+
+```{julia}
+sir = @sellke_network begin
+    β / N, S + I --> 2I
+    ~ Gamma(3.0, 5.0 / 3.0), I --> R
+end
+
+prob_sir = SellkeProblem(sir, [:S => 190, :I => 10, :R => 0], (0.0, 50.0),
+                         [:β => 0.45, :N => 200.0]; seed = 1102)
+
+M = 200
+mean_cont = mean(190 - solve(prob_sir, SellkeIndividual(); replicate = r, saveat = [50.0])[:S][end] for r in 1:M)
+println("Continuous SellkeIndividual()       => mean Z = ", round(mean_cont; digits = 2))
+for dt in (2.0, 1.0, 0.25, 0.05)
+    m_d = mean(190 - solve(prob_sir, SellkeDiscrete(; dt = dt); replicate = r, saveat = [50.0])[:S][end] for r in 1:M)
+    println("Discrete   SellkeDiscrete(dt=", rpad(string(dt), 4), ") => mean Z = ", round(m_d; digits = 2))
+end
+```
+
+## 3. Discrete Renewal (`@infectivity`), Non-Parametric Dwells & Interventions
+
+Discrete-time Kermack–McKendrick renewal models (`@infectivity`), empirical discrete infectious periods (`DiscreteNonParametric`), and `ScheduledIntervention` all work seamlessly—including exact counterfactual coupling:
+
+```{julia}
+ren_sys = @sellke_network begin
+    β / N, S + I --> 2I
+    ~ DiscreteNonParametric([3.0, 4.0, 5.0, 6.0], [0.1, 0.4, 0.35, 0.15]), I --> R
+    @infectivity I(τ) = (τ / 2.0) * exp(1.0 - τ / 2.0)
+end
+
+prob_ren = SellkeProblem(ren_sys, [:S => 195, :I => 5, :R => 0], (0.0, 40.0),
+                         [:β => 0.45, :N => 200.0]; seed = 1103)
+
+iv = [ScheduledIntervention(6.0, :β => 0.12)]
+sol_base = solve(prob_ren, SellkeDiscrete(; dt = 1.0))
+sol_int  = solve(prob_ren, SellkeDiscrete(; dt = 1.0, interventions = iv))
+
+println("Discrete renewal final infected (no intervention): ", 195 - sol_base[:S][end])
+println("Discrete renewal final infected (day-6 lockdown) : ", 195 - sol_int[:S][end])
+```
+
+## 4. Open Populations (Births, Deaths & Competing Exits)
+
+In an open population with births (`0 --> S`), background mortality (`S --> 0`, `I --> 0`, `R --> 0`), and frequency-dependent transmission `β / (S + I + R)`, `SellkeDiscrete` uses hazard-offset newborn thresholds, within-step competing risks (`within_step = :substep` or `:ordered`), and periodic rebasing (`rebase_interval`)—strictly maintaining $u(t) \ge 0$ at every step:
+
+```{julia}
+open_sir = @sellke_network begin
+    μ * N0,          0 --> S
+    β / (S + I + R), S + I --> 2I
+    μ,               S --> 0
+    ~ Gamma(3.0, 5.0 / 3.0), I --> R
+    μ,               I --> 0
+    μ,               R --> 0
+end
+
+prob_open = SellkeProblem(open_sir, [:S => 150, :I => 15, :R => 35], (0.0, 150.0),
+                          [:β => 0.55, :μ => 0.015, :N0 => 200.0]; seed = 1104)
+
+sol_open = solve(prob_open, SellkeDiscrete(; dt = 1.0, within_step = :substep, rebase_interval = 200))
+@assert all(all(>=(0), st) for st in sol_open.u)
+println("Open SIR final state at t=150: S=", sol_open[:S][end],
+        ", I=", sol_open[:I][end], ", R=", sol_open[:R][end],
+        " (rebases=", sol_open.rebase_count, ")")
+```
+
+## 5. Discrete-Time Contact Networks, Households & Transmission Trees
+
+Pass any `AbstractContactStructure` (`NetworkContact`, `Households`, `MultiLayer`, `SpatialKernel`) directly via `SellkeDiscrete(; dt = ..., contact = ...)`. With `save_transmission_tree = true`, every child is guaranteed to have a strictly positive discrete generation time ($t_{\text{inf}}(\text{child}) > t_{\text{inf}}(\text{parent})$):
+
+```{julia}
+# Ring + shortcuts contact network (N = 100)
+N_net = 100
+out_nb = [[(mod1(i + d, N_net), 1.0) for d in (-2, -1, 1, 2)] for i in 1:N_net]
+net = NetworkContact(N_net, out_nb)
+
+net_sys = @sellke_network begin
+    p_c, S + I --> 2I
+    ~ Dirac(2.0), I --> R
+end
+
+prob_net = SellkeProblem(net_sys, [:S => 97, :I => 3, :R => 0], (0.0, 40.0),
+                         [:p_c => 0.22]; seed = 1105)
+sol_net = solve(prob_net, SellkeDiscrete(; dt = 1.0, hazard_mode = :probability, contact = net);
+                save_transmission_tree = true)
+
+tr = sol_net.transmission_tree
+min_gen = minimum(tr.infection_time[k] - tr.infection_time[tr.infector[k]]
+                  for k in eachindex(tr.node_ids) if tr.infector[k] > 0)
+println("Discrete network infected : ", 97 - sol_net[:S][end], " / 97 | min generation time = ", min_gen)
+
+# Two-level Households (H = 50 households of size 4)
+hh = Households(fill(4, 50); β_local = 0.75, β_global = 0.15)
+hh_sys = @sellke_network begin
+    β, S + I --> 2I
+    ~ Gamma(3.0, 4.0 / 3.0), I --> R
+end
+prob_hh = SellkeProblem(hh_sys, [:S => 196, :I => 4, :R => 0], (0.0, 50.0),
+                        [:β => 1.0]; seed = 1106)
+sol_hh = solve(prob_hh, SellkeDiscrete(; dt = 0.5, contact = hh))
+println("Discrete households final infected: ", 196 - sol_hh[:S][end], " / 196")
+```

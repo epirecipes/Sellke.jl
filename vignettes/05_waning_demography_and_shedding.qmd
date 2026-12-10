@@ -1,0 +1,83 @@
+---
+title: "5. Waning Immunity, Demography & Environmental Shedding"
+subtitle: "Level-2 endemic dynamics, event-count rebasing, and the proved shed-species Level-1 extension"
+engine: julia
+---
+
+## Beyond Closed-Epidemic Level 1: Endemic SIRS & Demography
+
+Once recovered individuals can re-enter the susceptible pool (SIRS, $R \to S$), or births/deaths replenish susceptibles ($\varnothing \to S$, $S \to \varnothing$), the epidemic is no longer monotone-closed and requires **Level-2 trajectory simulation** (`SellkeIndividual` or `SellkeOrderStat`).
+
+In long-running endemic simulations, cumulative hazard $\Lambda(t)$ grows without bound. `SellkeIndividual` prevents catastrophic floating-point cancellation by performing **deterministic event-count rebasing** (`rebase_interval`), shifting $\Lambda \leftarrow 0$ and subtracting $\Lambda$ from every waiting threshold every $K$ events.
+
+```{julia}
+using Catalyst
+using Distributions
+using Statistics
+using Sellke
+
+sirs = @sellke_network begin
+    @parameters β γ ω N
+    β / N, S + I --> 2I
+    ~ Gamma(3.0, 1 / (3 * γ)), I --> R
+    ~ Gamma(2.0, 1 / (2 * ω)), R --> S
+end
+
+u0 = [:S => 480, :I => 20, :R => 0]
+p  = [:β => 0.5, :γ => 0.2, :ω => 0.04, :N => 500.0]
+
+prob = SellkeProblem(sirs, u0, (0.0, 200.0), p; seed = 501)
+println("Classification level: ", prob.report.level, " | reasons: ", prob.report.reasons)
+
+sol = solve(prob, SellkeIndividual(rebase_interval = 1_000); saveat = 0.0:25.0:200.0)
+println("Events fired: ", sol.n_events, " | Rebase cycles: ", sol.rebase_count)
+println("Prevalence I(t) every 25 days: ", sol[:I])
+```
+
+## Nonlinear Incidence & Demography
+
+Models with **saturating incidence** $\beta I / (1 + \alpha I)$ or **treatment-capacity recovery** $\gamma K / (K + I)$ (where `classic = false` because $I$'s exit rate depends on $I$ itself) are handled seamlessly by `SellkeIndividual`:
+
+```{julia}
+rn_cap = @reaction_network begin
+    β / N, S + I --> 2I
+    γ * K / (K + I), I --> R
+end
+
+prob_cap = SellkeProblem(rn_cap, [:S => 180, :I => 20, :R => 0], (0.0, 100.0),
+                         [:β => 0.45, :γ => 0.35, :K => 25.0, :N => 200.0]; seed = 502)
+println("Treatment-capacity model: level = $(prob_cap.report.level), classic = $(prob_cap.report.classic)")
+sol_cap = solve(prob_cap, SellkeIndividual())
+println("Final susceptible count under saturating treatment capacity: S = ", sol_cap[:S][end])
+```
+
+## Proved Environmental Shed-Species Level-1 Extension
+
+Consider an environmentally transmitted pathogen (`T19`): infected hosts shed pathogen particles $W$ into the environment at rate $\rho$, particles decay at constant rate $\delta$, and susceptibles are infected at rate $\beta_W W / N$:
+
+$$I \xrightarrow{\rho} I + W, \qquad W \xrightarrow{\delta} \varnothing, \qquad S + W \xrightarrow{\beta_W / N} I + W, \qquad I \xrightarrow{\gamma} R.$$
+
+By default, `classify` conservatively assigns `:trajectory` because $W$ is created catalytically. Passing `allow_shed_species = true` invokes `Sellke.jl`'s **exact symbolic shed-species proof** (ADR-005 §4): each case with infectious duration $\tau_j$ and infectivity $\iota_j$ sheds $K_j \sim \mathrm{Poisson}(\rho \iota_j \tau_j)$ environmental particles whose total lifetime is $L_j \sim \mathrm{Gamma}(K_j, 1/\delta)$, recovering **exact finite-$N$ Level-1 `final_size`**!
+
+```{julia}
+rn_shed = @reaction_network begin
+    β_W / N, S + W --> I + W
+    ρ, I --> I + W
+    δ, W --> ∅
+    γ, I --> R
+end
+
+p_shed  = [:β_W => 0.35, :ρ => 0.6, :δ => 0.4, :γ => 0.25, :N => 40.0]
+u0_shed = [:S => 38, :I => 2, :W => 0, :R => 0]
+
+rep_base = classify(rn_shed, p_shed)
+rep_shed = classify(rn_shed, p_shed; allow_shed_species = true)
+println("Default classification          : ", rep_base.level)
+println("With allow_shed_species = true  : ", rep_shed.level)
+
+# Verify Level-1 compound-Poisson final size agrees with full SellkeRTC trajectories
+M = 1_500
+z_l1  = mean(final_size(rep_shed, [38, 2, 0, 0]; noise = SellkeNoise(503, r)).total_infected for r in 1:M)
+z_rtc = mean(38 - simulate_rtc(rep_base, [38, 2, 0, 0], (0.0, 300.0); seed = 504, replicate = r, saveat = [300.0]).u[end][1] for r in 1:M)
+println("Mean final size: Level-1 exact shed = $(round(z_l1; digits=2))  vs.  full SellkeRTC = $(round(z_rtc; digits=2))")
+```

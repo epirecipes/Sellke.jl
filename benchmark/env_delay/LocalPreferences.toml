@@ -1,0 +1,10 @@
+[OrdinaryDiffEq]
+PrecompileDefaultSpecialize = false
+PrecompileAutodiffDefault = false
+PrecompileDefault = false
+precompile_workload = false
+
+[ModelingToolkit]
+precompile_workload = false
+precompile_workloads = false
+precompile = false

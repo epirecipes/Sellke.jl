@@ -1,0 +1,524 @@
+# ===========================================================================
+# O(1)-Threshold-Memory Count-Law Trajectory Engine: SellkeOrderStat (ADR-002)
+# ===========================================================================
+
+"""
+    SellkeOrderStat(; rebase_interval::Int = 10_000)
+
+Specialized `:counts`-contract Sellke trajectory engine (ADR-002).
+Maintains `O(1)` threshold state per homogeneous driven compartment even at
+`N = 10^7` and even in the presence of species-independent competing exits
+(e.g., constant-rate vaccination `S --> V`, background mortality `S --> ∅`)
+or re-entry (SIRS / births).
+
+Strictly enforces `equivalence === :counts` (rejecting `:labelled` and `:coupled`
+contracts without silent downgrading) and homogeneous susceptibility on all
+driven compartments.
+"""
+struct SellkeOrderStat <: AbstractSellkeAlgorithm
+    rebase_interval::Int
+end
+
+SellkeOrderStat(; rebase_interval::Int = 10_000) = SellkeOrderStat(rebase_interval)
+
+function _order_stat_inner_loop!(
+    driven_h_eval::_CompiledHazards{FH},
+    entry_eval::_CompiledHazards{FE},
+    adapted::AdaptedSystem,
+    sc::StructuralClassification,
+    plan::_DrivenPlan,
+    auto_exits_vec::Vector{Union{Nothing, CompiledAutonomousExit}},
+    inf_dists::Vector{Union{Nothing, UnivariateDistribution}},
+    has_het_inf::Bool,
+    event_heap::BinaryMinHeap{_AutoEvent},
+    noise::SellkeNoise,
+    u::Vector{Int},
+    u_eff::Vector{Float64},
+    raw_sev::Vector{Float64},
+    eff_sev::Vector{Float64},
+    group_B::Vector{Float64},
+    group_fire_idx::Vector{Int},
+    group_h::Vector{Float64},
+    group_Λ::Vector{Float64},
+    h_buf::Vector{Float64},
+    entry_rates::Vector{Float64},
+    entry_residuals::Vector{Float64},
+    entry_fire_idx::Vector{Int},
+    outcome_w::Vector{Float64},
+    ts::Vector{Float64},
+    us::Vector{Vector{Int}},
+    save_grid::Union{Nothing, Vector{Float64}},
+    save_cursor::Int,
+    save_events::Bool,
+    ev_times::Union{Nothing, Vector{Float64}},
+    ev_rxs::Union{Nothing, Vector{Int}},
+    t::Float64,
+    t_end::Float64,
+    ev_seq::Int,
+    maxevents::Int
+) where {FH, FE}
+    n_sp = length(u)
+    groups = plan.groups
+    driven_rx_list = plan.driven_rx_list
+    grp_rx_pos = plan.grp_rx_pos
+    entry_rxs = plan.entry_rxs
+    is_auto = plan.is_auto
+    auto_list = sc.autonomous
+    nG = length(groups)
+    has_driven_rxs = !isempty(driven_rx_list)
+    has_entries = !isempty(entry_rxs)
+    reactions = adapted.reactions
+    const_tol = 1e-12
+
+    n_events = 0
+    retcode = SciMLBase.ReturnCode.Success
+    entry_agent_seq = 0
+
+    while t < t_end
+        if !has_het_inf
+            @inbounds for i in 1:n_sp
+                u_eff[i] = Float64(u[i])
+            end
+        else
+            @inbounds for i in 1:n_sp
+                if u[i] == 0
+                    u_eff[i] = 0.0
+                elseif inf_dists[i] === nothing
+                    u_eff[i] = Float64(u[i])
+                end
+            end
+        end
+
+        if has_driven_rxs
+            driven_h_eval.eval!(h_buf, u_eff, t)
+        end
+        @inbounds for g_id in 1:nG
+            grp = groups[g_id]
+            if u[grp.src_sp] == 0
+                group_h[g_id] = 0.0
+            else
+                acc = 0.0
+                rpos = grp_rx_pos[g_id]
+                for k in eachindex(rpos)
+                    hr = h_buf[rpos[k]]
+                    if !isfinite(hr) || hr < -const_tol
+                        error("Invalid per-capita hazard $hr for reaction #$(grp.rx_idxs[k]) at t=$t, u=$u.")
+                    end
+                    if hr > 0.0
+                        acc += hr
+                    end
+                end
+                group_h[g_id] = acc
+            end
+        end
+
+        if has_entries
+            entry_eval.eval!(entry_rates, u_eff, t)
+        end
+
+        dt_auto = isempty(event_heap) ? Inf : max(0.0, first(event_heap).time - t)
+
+        dt_drv = Inf
+        g_star = 0
+        @inbounds for g_id in 1:nG
+            na = u[groups[g_id].src_sp]
+            hg = group_h[g_id]
+            (na > 0 && hg > 0.0) || continue
+            dt_g = group_B[g_id] / (Float64(na) * hg)
+            if dt_g < dt_drv
+                dt_drv = dt_g
+                g_star = g_id
+            end
+        end
+
+        dt_ent = Inf
+        e_star = 0
+        if has_entries
+            @inbounds for k in eachindex(entry_rxs)
+                rk = entry_rates[k]
+                if !isfinite(rk) || rk < -const_tol
+                    error("Invalid entry rate $rk for reaction #$(entry_rxs[k]) at t=$t, u=$u.")
+                end
+                if rk > 0.0
+                    dt_k = entry_residuals[k] / rk
+                    if dt_k < dt_ent
+                        dt_ent = dt_k
+                        e_star = k
+                    end
+                end
+            end
+        end
+
+        dt_min = min(dt_auto, dt_drv, dt_ent)
+
+        if !isfinite(dt_min) || t + dt_min > t_end
+            if isfinite(t_end)
+                dt_rem = t_end - t
+                if dt_rem > 0.0
+                    @inbounds for g_id in 1:nG
+                        group_Λ[g_id] += group_h[g_id] * dt_rem
+                    end
+                    @inbounds for u_idx in auto_list
+                        raw_sev[u_idx] += Float64(u[u_idx]) * dt_rem
+                        eff_sev[u_idx] += u_eff[u_idx] * dt_rem
+                    end
+                end
+                if save_grid !== nothing
+                    while save_cursor <= length(save_grid)
+                        push!(ts, save_grid[save_cursor])
+                        push!(us, copy(u))
+                        save_cursor += 1
+                    end
+                elseif ts[end] < t_end
+                    push!(ts, t_end)
+                    push!(us, copy(u))
+                end
+                t = t_end
+            elseif save_grid !== nothing
+                while save_cursor <= length(save_grid)
+                    push!(ts, save_grid[save_cursor])
+                    push!(us, copy(u))
+                    save_cursor += 1
+                end
+            end
+            break
+        end
+
+        t_next = t + dt_min
+
+        if save_grid !== nothing
+            while save_cursor <= length(save_grid) && save_grid[save_cursor] < t_next
+                push!(ts, save_grid[save_cursor])
+                push!(us, copy(u))
+                save_cursor += 1
+            end
+        end
+
+        if dt_min > 0.0
+            @inbounds for g_id in 1:nG
+                hg = group_h[g_id]
+                if hg > 0.0
+                    group_Λ[g_id] += hg * dt_min
+                    na = u[groups[g_id].src_sp]
+                    if na > 0
+                        val = group_B[g_id] - Float64(na) * hg * dt_min
+                        group_B[g_id] = val < 0.0 ? 0.0 : val
+                    end
+                end
+            end
+            @inbounds for u_idx in auto_list
+                if u[u_idx] > 0
+                    raw_sev[u_idx] += Float64(u[u_idx]) * dt_min
+                    eff_sev[u_idx] += u_eff[u_idx] * dt_min
+                end
+            end
+            if has_entries
+                @inbounds for k in eachindex(entry_rxs)
+                    rk = entry_rates[k]
+                    if rk > 0.0
+                        val = entry_residuals[k] - rk * dt_min
+                        entry_residuals[k] = val < 0.0 ? 0.0 : val
+                    end
+                end
+            end
+        end
+
+        t = t_next
+        fired_rx = 0
+
+        if g_star != 0 && dt_drv <= dt_auto && dt_drv <= dt_ent
+            grp = groups[g_star]
+            rank_g = group_fire_idx[g_star]
+            group_fire_idx[g_star] += 1
+            group_B[g_star] = draw_exp(noise, LANE_Q_ORD, grp.class_idx, grp.group_local - 1, group_fire_idx[g_star])
+            eid = pack_entity_id(grp.class_idx + 100 * (grp.group_local - 1), rank_g)
+
+            n_out = length(grp.outcome_nets)
+            out_idx = 1
+            if n_out > 1
+                rpos = grp_rx_pos[g_star]
+                for oi in 1:n_out
+                    w = 0.0
+                    for local_ri in grp.outcome_rx_groups[oi]
+                        w += max(0.0, h_buf[rpos[local_ri]])
+                    end
+                    outcome_w[oi] = w
+                end
+                out_idx = draw_categorical(noise, @view(outcome_w[1:n_out]), eid, 1, 1)
+            end
+
+            fired_rx = grp.rx_idxs[grp.outcome_rx_groups[out_idx][1]]
+            net = grp.outcome_nets[out_idx]
+            dest = grp.outcome_dests[out_idx]
+            @inbounds for (si, dn) in net
+                u[si] += dn
+            end
+
+            if dest !== nothing && is_auto[dest]
+                spec = auto_exits_vec[dest]
+                if !has_het_inf
+                    ι = 1.0
+                else
+                    d_inf = inf_dists[dest]
+                    if d_inf === nothing
+                        ι = 1.0
+                    else
+                        ι = draw_from_dist(noise, LANE_HET_INF, d_inf, eid, dest, 1)
+                        u_eff[dest] += ι
+                    end
+                end
+                if spec !== nothing && spec.policy !== :absorbing
+                    τ, u_next, rx_next = _sample_autonomous_hop_int(noise, spec, eid, 1)
+                    if isfinite(τ)
+                        ev_seq += 1
+                        push!(event_heap, _AutoEvent(t + τ, ev_seq, eid, dest, u_next, rx_next, 1, ι, t))
+                    end
+                end
+            end
+
+        elseif dt_auto <= dt_ent && !isempty(event_heap)
+            ev = pop!(event_heap)
+            fired_rx = ev.rx_idx
+            rx = reactions[fired_rx]
+            @inbounds for (si, dn) in rx.net
+                u[si] += dn
+            end
+            if has_het_inf && inf_dists[ev.src_u] !== nothing
+                u_eff[ev.src_u] = u[ev.src_u] == 0 ? 0.0 : max(0.0, u_eff[ev.src_u] - ev.infectivity)
+            end
+            dest = ev.dest_v
+            if dest != 0 && is_auto[dest]
+                spec = auto_exits_vec[dest]
+                if !has_het_inf
+                    ι = 1.0
+                else
+                    d_inf = inf_dists[dest]
+                    if d_inf === nothing
+                        ι = 1.0
+                    else
+                        ι = draw_from_dist(noise, LANE_HET_INF, d_inf, ev.entity_id, dest, 1)
+                        u_eff[dest] += ι
+                    end
+                end
+                if spec !== nothing && spec.policy !== :absorbing
+                    next_hop = ev.hop_step + 1
+                    τ, u_next, rx_next = _sample_autonomous_hop_int(noise, spec, ev.entity_id, next_hop)
+                    if isfinite(τ)
+                        ev_seq += 1
+                        push!(event_heap, _AutoEvent(t + τ, ev_seq, ev.entity_id, dest, u_next, rx_next, next_hop, ι, t))
+                    end
+                end
+            end
+        else
+            r_idx = entry_rxs[e_star]
+            fired_rx = r_idx
+            rx = reactions[r_idx]
+            @inbounds for (si, dn) in rx.net
+                u[si] += dn
+            end
+            entry_fire_idx[e_star] += 1
+            entry_residuals[e_star] = draw_exp(noise, LANE_CHANNEL, r_idx, 0, entry_fire_idx[e_star])
+            dest = sc.reaction_dests[r_idx]
+            if dest !== nothing && is_auto[dest]
+                entry_agent_seq += 1
+                eid = pack_entity_id(20000, entry_agent_seq)
+                spec = auto_exits_vec[dest]
+                if !has_het_inf
+                    ι = 1.0
+                else
+                    d_inf = inf_dists[dest]
+                    if d_inf === nothing
+                        ι = 1.0
+                    else
+                        ι = draw_from_dist(noise, LANE_HET_INF, d_inf, eid, dest, 1)
+                        u_eff[dest] += ι
+                    end
+                end
+                if spec !== nothing && spec.policy !== :absorbing
+                    τ, u_next, rx_next = _sample_autonomous_hop_int(noise, spec, eid, 1)
+                    if isfinite(τ)
+                        ev_seq += 1
+                        push!(event_heap, _AutoEvent(t + τ, ev_seq, eid, dest, u_next, rx_next, 1, ι, t))
+                    end
+                end
+            end
+        end
+
+        n_events += 1
+        if save_events
+            push!(ev_times::Vector{Float64}, t)
+            push!(ev_rxs::Vector{Int}, fired_rx)
+        end
+        if save_grid === nothing
+            push!(ts, t)
+            push!(us, copy(u))
+        else
+            while save_cursor <= length(save_grid) && save_grid[save_cursor] <= t
+                push!(ts, save_grid[save_cursor])
+                push!(us, copy(u))
+                save_cursor += 1
+            end
+        end
+
+        if n_events >= maxevents
+            retcode = SciMLBase.ReturnCode.MaxIters
+            break
+        end
+    end
+
+    return (n_events = n_events, retcode = retcode)
+end
+
+function _simulate_order_stat(report::CompilationReport,
+                              u0::Vector{Int},
+                              tspan::Tuple{Float64, Float64},
+                              alg::SellkeOrderStat;
+                              noise::SellkeNoise,
+                              saveat = nothing,
+                              save_events::Bool = false,
+                              maxevents::Int = 10_000_000,
+                              initial_condition = :fresh,
+                              exit_grouping::Symbol = :role)
+    validate_initial_condition(initial_condition)
+    if report.equivalence !== :counts
+        throw(ArgumentError("SellkeOrderStat is strictly a `:counts`-contract optimization (ADR-002); got `equivalence = :$(report.equivalence)`. Use `SellkeIndividual()` for `:labelled` or `:coupled` contracts."))
+    end
+
+    sc = report.structural
+    adapted = sc.adapted
+
+    if !adapted.is_autonomous || any(rx -> rx.time_dependent, adapted.reactions)
+        throw(ArgumentError("SellkeOrderStat supports autonomous models only; time-dependent hazards require Milestone 3 (SellkeHybrid)."))
+    end
+    if report.level === :rtc || report.level === :unsupported
+        throw(ArgumentError("SellkeOrderStat requires a `:final_size` or `:trajectory` model; got `:$(report.level)`."))
+    end
+
+    sus_dists, inf_dists = _get_cached_het_dists(report)
+    has_het_inf = any(!isnothing, inf_dists)
+    plan = _get_cached_driven_plan(report, exit_grouping)
+    active_driven = plan.active_driven
+    groups = plan.groups
+    driven_rx_list = plan.driven_rx_list
+    entry_rxs = plan.entry_rxs
+
+    for d_sp in active_driven
+        if sus_dists[d_sp] !== nothing
+            throw(ArgumentError("SellkeOrderStat requires homogeneous susceptibility on driven compartment `$(adapted.species_names[d_sp])`; use `SellkeIndividual()` for heterogeneous susceptibility."))
+        end
+    end
+
+    t0, t_end = tspan
+    (isfinite(t0) && t_end >= t0) ||
+        throw(ArgumentError("Invalid tspan ($t0, $t_end): requires finite t0 and t_end >= t0."))
+
+    n_sp = length(adapted.species)
+    length(u0) == n_sp || throw(ArgumentError("u0 length mismatch."))
+    all(>=(0), u0) || throw(ArgumentError("Initial species counts must be non-negative integers."))
+
+    auto_exits_vec = _get_cached_auto_exits_vec(report)
+
+    h_buf = Vector{Float64}(undef, length(driven_rx_list))
+    entry_rates = Vector{Float64}(undef, length(entry_rxs))
+    entry_residuals = isempty(entry_rxs) ? Float64[] :
+        Float64[draw_exp(noise, LANE_CHANNEL, entry_rxs[k], 0, 1) for k in eachindex(entry_rxs)]
+    entry_fire_idx = isempty(entry_rxs) ? Int[] : ones(Int, length(entry_rxs))
+
+    nG = length(groups)
+    group_B = Float64[draw_exp(noise, LANE_Q_ORD, groups[g].class_idx, groups[g].group_local - 1, 1) for g in 1:nG]
+    group_fire_idx = ones(Int, nG)
+    group_h = zeros(Float64, nG)
+    group_Λ = zeros(Float64, nG)
+
+    u = copy(u0)
+    u_eff = Vector{Float64}(undef, n_sp)
+    @inbounds for i in 1:n_sp
+        u_eff[i] = Float64(u0[i])
+    end
+    if has_het_inf
+        for u_idx in sc.autonomous
+            if inf_dists[u_idx] !== nothing
+                u_eff[u_idx] = 0.0
+            end
+        end
+    end
+    raw_sev = zeros(Float64, n_sp)
+    eff_sev = zeros(Float64, n_sp)
+
+    # Initialize autonomous founders (supporting all ADR-006 initial conditions!)
+    event_heap = BinaryMinHeap{_AutoEvent}()
+    ev_seq = 0
+    founder_seq = 0
+    auto_init_order = (report.level === :final_size && report.level1 !== nothing) ?
+                      report.level1.autonomous : sc.autonomous
+    for u_idx in auto_init_order
+        spec = auto_exits_vec[u_idx]
+        for occ_idx in 1:u0[u_idx]
+            founder_seq += 1
+            eid = pack_entity_id(0, founder_seq)
+            d_inf = has_het_inf ? inf_dists[u_idx] : nothing
+            ι = d_inf === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_INF, d_inf, eid, u_idx, 1)
+            if d_inf !== nothing
+                u_eff[u_idx] += ι
+            end
+            if spec !== nothing && spec.policy !== :absorbing
+                τ, u_next, rx_idx = sample_initial_autonomous_hop(
+                    noise, spec, initial_condition, adapted.species_names[u_idx], occ_idx, eid
+                )
+                if isfinite(τ)
+                    ev_seq += 1
+                    push!(event_heap, _AutoEvent(t0 + τ, ev_seq, eid, u_idx, _dest_to_int(u_next), rx_idx, 1, ι, t0))
+                end
+            end
+        end
+    end
+
+    save_grid = if saveat === nothing
+        nothing
+    else
+        grid = sort!(Float64[Float64(x) for x in saveat])
+        filter!(x -> t0 <= x <= t_end, grid)
+        grid
+    end
+    save_cursor = 1
+
+    ts = Float64[]
+    us = Vector{Vector{Int}}()
+    if save_grid === nothing
+        push!(ts, t0)
+        push!(us, copy(u))
+    else
+        while save_cursor <= length(save_grid) && save_grid[save_cursor] <= t0
+            push!(ts, save_grid[save_cursor])
+            push!(us, copy(u))
+            save_cursor += 1
+        end
+    end
+
+    ev_times = save_events ? Float64[] : nothing
+    ev_rxs   = save_events ? Int[]     : nothing
+    outcome_w = Vector{Float64}(undef, plan.max_outcomes)
+
+    res = _order_stat_inner_loop!(
+        plan.driven_h_eval, plan.entry_eval,
+        adapted, sc, plan, auto_exits_vec, inf_dists, has_het_inf,
+        event_heap, noise, u, u_eff, raw_sev, eff_sev,
+        group_B, group_fire_idx, group_h, group_Λ,
+        h_buf, entry_rates, entry_residuals, entry_fire_idx,
+        outcome_w, ts, us, save_grid, save_cursor, save_events, ev_times, ev_rxs,
+        t0, t_end, ev_seq, maxevents
+    )
+
+    sps_names = adapted.species_names
+    final_Λ = Dict{Symbol, Float64}()
+    for (g_id, grp) in enumerate(groups)
+        key = grp.group_local == 1 ? sps_names[grp.src_sp] :
+              Symbol(sps_names[grp.src_sp], :_g, grp.group_local)
+        final_Λ[key] = group_Λ[g_id]
+    end
+    sev_dict = Dict{Symbol, Float64}(sps_names[u_idx] => raw_sev[u_idx] for u_idx in sc.autonomous)
+    ledger = save_events ? EventLedger(ev_times, ev_rxs) : nothing
+
+    return (t = ts, u = us, retcode = res.retcode, events = ledger, n_events = res.n_events,
+            rebase_count = 0, min_margin = Inf, severity = sev_dict, final_pressure = final_Λ)
+end

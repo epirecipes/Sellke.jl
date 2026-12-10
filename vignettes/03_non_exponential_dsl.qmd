@@ -1,0 +1,132 @@
+---
+title: "3. Non-Exponential Passage Times & `@sellke_network`"
+subtitle: "Gamma, Weibull, LogNormal, and Dirac dwells, `@branch` vs. `CompetingRisks`, and `[misc]` metadata"
+engine: julia
+---
+
+## Extending Catalyst.jl Without Breaking Compatibility
+
+Standard Markov compartmental models assume exponentially distributed residence times, which imply unrealistic memoryless infectious periods (mode at $0$, coefficient of variation $1$). The Sellke construction accommodates **arbitrary positive dwell-time distributions** without exploding the state space into Erlang sub-stages.
+
+`Sellke.jl` provides two ways to specify non-exponential passage times, both producing a genuine `Catalyst.ReactionSystem`:
+
+1. **`@sellke_network`:** A strict superset of `Catalyst.@reaction_network` supporting `~ Dist`, `@branch`, heterogeneity metadata, and `@infectivity` kernels.
+2. **Zero-macro `[misc = (dwell = ...)]`:** Standard Catalyst reaction metadata supporting `:exponential`, `:gamma`, `:weibull`, `:lognormal`, and `:fixed`.
+
+## Non-Exponential SEIR with `@sellke_network`
+
+```{julia}
+using Catalyst
+using Distributions
+using SpecialFunctions
+using Statistics
+using Sellke
+
+seir = @sellke_network begin
+    @parameters β σ k_E α_I λ_I N
+    β / N, S + I --> E + I
+    ~ Gamma(k_E, 1 / (k_E * σ)), E --> I
+    ~ Weibull(α_I, λ_I), I --> R
+end
+
+println("Is a Catalyst.ReactionSystem? ", seir isa Catalyst.ReactionSystem)
+println("Has Sellke metadata?          ", has_sellke_metadata(seir))
+
+u0 = [:S => 195, :E => 0, :I => 5, :R => 0]
+p  = [:β => 0.45, :σ => 0.25, :k_E => 3.0, :α_I => 2.5, :λ_I => 5.0, :N => 200.0]
+
+rep = classify(seir, p)
+println(rep)
+```
+
+Notice that `seir` is still **Level 1 (`:final_size`)**! Its lowered Catalyst rates form a **moment-and-routing-matched Markovian surrogate** ($q = 1 / \mathbb{E}[D]$), so downstream Catalyst tools (ODEs, `ReproductiveNumbers.jl`) get the exact mean sojourn and exact $R_0$:
+
+```{julia}
+cp = compile_propensities(rep.structural.adapted, p)
+rates = cp([100.0, 1.0, 1.0, 0.0], 0.0)
+mean_weibull = 5.0 * SpecialFunctions.gamma(1.0 + 1.0 / 2.5)
+println("E -> I surrogate rate : $(round(rates[2]; digits=4))  (exact 1/E[D_E] = 0.25)")
+println("I -> R surrogate rate : $(round(rates[3]; digits=4))  (exact 1/E[D_I] = $(round(1/mean_weibull; digits=4)))")
+```
+
+Let's verify how infectious-period variability changes the outbreak distribution (holding mean infectious period and $R_0 = 2.0$ fixed across Exponential, Gamma(3), and fixed/Dirac dwells):
+
+```{julia}
+sir_exp = @reaction_network begin
+    β / N, S + I --> 2I
+    γ, I --> R
+end
+
+sir_gam = @sellke_network begin
+    @parameters β γ N
+    β / N, S + I --> 2I
+    ~ Gamma(3.0, 1 / (3 * γ)), I --> R
+end
+
+sir_fix = @sellke_network begin
+    @parameters β γ N
+    β / N, S + I --> 2I
+    ~ Dirac(1 / γ), I --> R
+end
+
+u0_cmp = [:S => 99, :I => 1, :R => 0]
+p_cmp  = [:β => 0.4, :γ => 0.2, :N => 100.0]  # R0 = 2.0, E[T_I] = 5.0 for all three!
+
+for (label, rn) in [("Exponential (CV=1.00)", sir_exp),
+                    ("Gamma(3)    (CV=0.58)", sir_gam),
+                    ("Dirac       (CV=0.00)", sir_fix)]
+    zs = [final_size(rn, u0_cmp, p_cmp; noise = SellkeNoise(301, r)).total_infected for r in 1:2_000]
+    p_major = count(>(20), zs) / length(zs)
+    println(label, " => P(major outbreak > 20) = ", round(p_major; digits = 3),
+            ", mean Z = ", round(mean(zs); digits = 1))
+end
+```
+
+Less variable infectious periods dramatically reduce stochastic fade-out, raising $P(\text{major outbreak})$ even though $R_0 = 2.0$ is identical across all three models!
+
+## `@branch` (`BranchingSojourn`) vs. `CompetingRisks`
+
+When a compartment has **multiple exits** (e.g., hospitalization $I \to H$ vs. recovery $I \to R$, plus background death $I \to \varnothing$), non-exponential distributions force a modeling choice:
+
+- **`@branch` (`BranchingSojourn`):** Choose destination $k$ first with probability $p_k$, then draw the conditional dwell time $D_k$. Its lowered Catalyst surrogate uses $q_k = p_k / \sum_j p_j \mathbb{E}[D_j]$, preserving **both** exact routing probabilities and exact mean sojourn!
+- **`CompetingRisks`:** Draw independent clocks $D_1, D_2, \dots$ and fire the earliest exit ($\min_k D_k$).
+- **Composite:** A `@branch` block can compete simultaneously against an external exit such as background mortality `I --> ∅`.
+
+```{julia}
+hosp_model = @sellke_network begin
+    @parameters β p_H μ_H σ_H k_R γ_R μ_D N
+    β / N, S + I --> 2I
+    @branch I begin
+        p_H,     ~ LogNormal(μ_H, σ_H),          I --> H
+        1 - p_H, ~ Gamma(k_R, 1 / (k_R * γ_R)),  I --> R
+    end
+    ~ Exponential(1 / μ_D), I --> ∅
+end
+
+u0_h = [:S => 190, :I => 10, :H => 0, :R => 0]
+p_h  = [:β => 0.45, :p_H => 0.25, :μ_H => 1.4, :σ_H => 0.35,
+        :k_R => 4.0, :γ_R => 0.2, :μ_D => 0.02, :N => 200.0]
+
+prob_h = SellkeProblem(hosp_model, u0_h, (0.0, 120.0), p_h; noise = SellkeNoise(302, 1))
+sol_h  = solve(prob_h, SellkeIndividual())
+println("Composite @branch + death final counts: ",
+        "S=$(sol_h[:S][end]), H=$(sol_h[:H][end]), R=$(sol_h[:R][end]), ",
+        "deaths=$(200 - sum(sol_h.u[end]))")
+```
+
+## Zero-Macro `[misc = (dwell = ...)]` Tier
+
+If you prefer writing plain `Catalyst.@reaction_network` blocks, attach `(dwell = ...)` metadata directly to autonomous exit reactions (the reaction rate $r$ sets the mean $1/r$):
+
+```{julia}
+rn_misc = @reaction_network begin
+    β / N, S + I --> E + I
+    σ, E --> I, [misc = (dwell = :gamma, shape = 3.0)]
+    γ, I --> R, [misc = (dwell = :lognormal, cv = 0.4)]
+end
+
+prob_m = SellkeProblem(rn_misc, [:S => 195, :E => 0, :I => 5, :R => 0], (0.0, 120.0),
+                       [:β => 0.45, :σ => 0.3, :γ => 0.2, :N => 200.0]; seed = 303)
+sol_m = solve(prob_m, SellkeAuto())
+println("Zero-macro [misc] SEIR final R = ", sol_m[:R][end], " in ", sol_m.n_events, " events")
+```

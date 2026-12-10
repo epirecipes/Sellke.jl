@@ -1,0 +1,15 @@
+[deps]
+Catalyst = "479239e8-5488-4da2-87a7-35f2df7eef83"
+Distributions = "31c24e10-a181-5473-b8eb-7969acd0382f"
+Documenter = "e30172f5-a6a5-5a46-863b-614d45cd2de4"
+SciMLBase = "0bca4576-84f4-4d90-8ffe-ffa030f20462"
+Sellke = "38fe09fe-afb8-4765-9186-b126600ebd55"
+
+[sources]
+Sellke = {path = "/Users/sdwfrost/Projects/sellke"}
+
+[compat]
+Catalyst = "17"
+Distributions = "0.25"
+Documenter = "1"
+SciMLBase = "2, 3"

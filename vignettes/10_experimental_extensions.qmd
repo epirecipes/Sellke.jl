@@ -1,0 +1,85 @@
+---
+title: "10. Experimental Research Modules"
+subtitle: "Low-rank separable geometric clocks and Dynamic Survival Analysis (DSA) under Sellke.Experimental"
+engine: julia
+---
+
+## Namespace Isolation
+
+Research-grade extensions are intentionally isolated inside `Sellke.Experimental` so the core `Sellke` API remains lean and stable. Two modules are currently available:
+
+1. **`LowRankMixing` / `lowrank_final_size`:** Rank-$R$ separable geometric Sellke clocks where individual $i$'s hazard is an inner product $A_i(t) = \sum_{r=1}^R w_{ir} H_r(t)$ in $\mathbb{R}^R$.
+2. **`DSASpec` / `dsa_survival_curve` / `dsa_loglikelihood`:** KhudaBukhsh et al. (2020–2023) mean-field Dynamic Survival Analysis (DSA) linking the large-$N$ Sellke susceptible survival curve directly to an individual-level infection-time likelihood.
+
+## Rank-$R$ Separable Geometric Clocks (`LowRankMixing`)
+
+Consider a population of $N = 60$ individuals with latent $R = 2$ contact factors (e.g., geographic East/West or activity axes) encoded in non-negative susceptibility loadings $W_{\mathrm{sus}} \in \mathbb{R}_{\ge 0}^{N \times R}$ and infectivity loadings $W_{\mathrm{inf}} \in \mathbb{R}_{\ge 0}^{N \times R}$. Susceptible $i$ becomes infected as soon as the hyperplane condition $w_i^\top H \ge Q_i$ is crossed:
+
+```{julia}
+using Catalyst
+using Distributions
+using Statistics
+using Sellke
+
+const Exp = Sellke.Experimental
+
+N = 60
+W_sus = zeros(Float64, N, 2)
+W_inf = zeros(Float64, N, 2)
+for i in 1:N
+    # Smooth gradient from factor 1 to factor 2 across individuals 1..N
+    α = (i - 1) / (N - 1)
+    W_sus[i, 1] = 1.0 - α
+    W_sus[i, 2] = α
+    W_inf[i, 1] = (0.8 / N) * (1.0 - α)
+    W_inf[i, 2] = (0.8 / N) * α
+end
+
+lr = Exp.LowRankMixing(W_sus, W_inf)
+dwell = Gamma(3.0, 1.0 / (3.0 * 0.2))  # mean infectious period 5.0
+
+zs = [Exp.lowrank_final_size(lr, [1, N], dwell; noise = SellkeNoise(1001, r)).final_size for r in 1:500]
+println("Rank-2 LowRankMixing (N=$N, Gamma(3) dwell): mean final size = ", round(mean(zs); digits = 1))
+```
+
+## Mean-Field Dynamic Survival Analysis (`DSASpec`)
+
+In the large-population limit, the Sellke survival probability $S(t) = P(Q_i > \Lambda(t))$ solves the deterministic ODE
+$$\frac{dS}{dt} = -\beta S I, \qquad \frac{dI}{dt} = \beta S I - \gamma I, \qquad S(0) = 1,\; I(0) = \rho = \frac{I_0}{S_0}.$$
+
+Given a sample of observed infection times $0 < t_1 \le \dots \le t_k \le T_{\mathrm{obs}}$ from a large stochastic SIR epidemic, `dsa_loglikelihood` evaluates the conditional individual-level density likelihood
+$$\ell_{\mathrm{DSA}}(\beta, \gamma, \rho) = \sum_{i=1}^k \log\!\left(\frac{-\dot{S}(t_i)}{1 - S(T_{\mathrm{obs}})}\right):$$
+
+```{julia}
+sir = @reaction_network begin
+    β / N, S + I --> 2I
+    γ, I --> R
+end
+
+# Simulate a large-N SIR epidemic with known ground-truth parameters
+β_true, γ_true, ρ_true = 0.60, 0.20, 0.02
+N_big = 2_000
+I0 = round(Int, ρ_true * N_big)
+S0 = N_big - I0
+β_sir = β_true * N_big / S0  # match DSA scaling S(0)=1, I(0)=ρ
+
+prob = SellkeProblem(sir, [:S => S0, :I => I0, :R => 0], (0.0, 20.0),
+                     [:β => β_sir, :γ => γ_true, :N => Float64(N_big)];
+                     equivalence = :counts, noise = SellkeNoise(1002, 1))
+sol = solve(prob, SellkeOrderStat(); save_events = true)
+
+inf_times = [sol.events.times[k] for k in eachindex(sol.events.times)
+             if sol.events.reaction_ids[k] == 1 && 0.0 < sol.events.times[k] <= 20.0]
+
+# Profile the DSA log-likelihood across candidate β values
+β_grid = 0.40:0.05:0.80
+lls = [Exp.dsa_loglikelihood(Exp.DSASpec(b, γ_true, ρ_true), inf_times, 20.0) for b in β_grid]
+best_idx = argmax(lls)
+
+println("Observed infection times: ", length(inf_times))
+for (b, ll) in zip(β_grid, lls)
+    marker = b == β_grid[best_idx] ? "  <-- MLE" : ""
+    println("  β = $(rpad(b, 4)) => ℓ_DSA = $(round(ll; digits = 2))$marker")
+end
+println("True β = $β_true | DSA grid MLE = $(β_grid[best_idx])")
+```

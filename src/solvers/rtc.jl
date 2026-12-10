@@ -1,0 +1,400 @@
+# ===========================================================================
+# Reference Reaction-Level Random Time Change (SellkeRTC — ADR-002)
+# ===========================================================================
+
+"""
+    AbstractSellkeAlgorithm <: SciMLBase.AbstractSciMLAlgorithm
+
+Abstract supertype for all `Sellke.jl` solver algorithms (`SellkeAuto`,
+`SellkeFinalSize`, `SellkeIndividual`, `SellkeRTC`, etc.).
+"""
+abstract type AbstractSellkeAlgorithm <: SciMLBase.AbstractSciMLAlgorithm end
+
+"""
+    SellkeRTC()
+
+Reference reaction-level Random Time Change (Anderson MNRM) algorithm using
+residual exponential budgets `B_j = P_j - A_j` for the supported autonomous
+pure-jump Markov subset.
+"""
+struct SellkeRTC <: AbstractSellkeAlgorithm end
+
+"""
+    InjectedRTCTape(residuals::Vector{Vector{Float64}})
+
+Deterministic residual budget tape for exact hand-worked trace verification.
+`residuals[j][k]` supplies the `k`-th unit-exponential budget for reaction `j`.
+"""
+struct InjectedRTCTape
+    residuals::Vector{Vector{Float64}}
+end
+
+function _next_exp(tape::InjectedRTCTape, ch::Int, firing_idx::Int)
+    vec = tape.residuals[ch]
+    if firing_idx > length(vec)
+        error("InjectedRTCTape exhausted for channel $ch at draw #$firing_idx.")
+    end
+    val = vec[firing_idx]
+    val >= 0.0 || error("InjectedRTCTape residual must be non-negative; got $val.")
+    return val
+end
+
+"""
+    KeyedRTCStream(seed::UInt64, replicate::UInt64 = UInt64(1))
+
+Deterministic per-(channel, firing_index) unit-exponential generator using SplitMix64
+key mixing (zero dependence on Julia's process-dependent `hash`, thread assignment,
+`saveat`, or event ordering across channels). Replaced/extended by Philox4x64 in M2.
+"""
+struct KeyedRTCStream
+    seed::UInt64
+    replicate::UInt64
+end
+
+KeyedRTCStream(seed::Integer, replicate::Integer = 1) =
+    KeyedRTCStream(UInt64(seed), UInt64(replicate))
+
+@inline function _splitmix64(x::UInt64)
+    z = x + 0x9e3779b97f4a7c15
+    z = (z ⊻ (z >> 30)) * 0xbf58476d1ce4e5b9
+    z = (z ⊻ (z >> 27)) * 0x94d049bb133111eb
+    return z ⊻ (z >> 31)
+end
+
+@inline function _next_exp(stream::KeyedRTCStream, ch::Int, firing_idx::Int)
+    # Mix (seed, replicate, channel, firing_idx) cleanly without collision-prone truncation
+    h = _splitmix64(stream.seed)
+    h = _splitmix64(h ⊻ stream.replicate)
+    h = _splitmix64(h ⊻ UInt64(ch))
+    w = _splitmix64(h ⊻ UInt64(firing_idx))
+    u = uniform53(w)
+    return -log1p(-u)
+end
+
+@inline function _next_exp(rng::Random.AbstractRNG, ::Int, ::Int)
+    return Random.randexp(rng)
+end
+
+@inline function _next_exp(noise::SellkeNoise, ch::Int, firing_idx::Int)
+    return draw_exp(noise, LANE_CHANNEL, ch, 0, firing_idx)
+end
+
+"""
+    EventLedger
+
+Recorded jump event history `(times, reaction_ids)`.
+"""
+struct EventLedger
+    times::Vector{Float64}
+    reaction_ids::Vector{Int}
+end
+
+"""
+    RTCSolution
+
+Right-continuous trajectory solution returned by `simulate_rtc`.
+Supports species indexing (`sol[:S]`) and piecewise-constant evaluation (`sol(t)`).
+"""
+struct RTCSolution
+    t::Vector{Float64}
+    u::Vector{Vector{Int}}
+    species_names::Vector{Symbol}
+    retcode::Symbol
+    events::Union{Nothing, EventLedger}
+    final_residuals::Vector{Float64}
+    n_events::Int
+    report::CompilationReport
+end
+
+function Base.getindex(sol::RTCSolution, name::Symbol)
+    idx = findfirst(==(name), sol.species_names)
+    idx === nothing && throw(KeyError(name))
+    return [state[idx] for state in sol.u]
+end
+
+"""
+Right-continuous piecewise-constant interpolation `sol(t_query)`.
+"""
+function (sol::RTCSolution)(t_query::Real)
+    isempty(sol.t) && error("Empty RTCSolution.")
+    tq = Float64(t_query)
+    if tq < sol.t[1]
+        throw(DomainError(tq, "Query time $tq precedes simulation start $(sol.t[1])."))
+    end
+    idx = searchsortedlast(sol.t, tq)
+    return copy(sol.u[idx])
+end
+
+"""
+    simulate_rtc(rn::ReactionSystem, u0map, tspan, pmap;
+                 seed = 1,
+                 replicate = 1,
+                 tape = nothing,
+                 rng = nothing,
+                 saveat = nothing,
+                 save_events::Bool = false,
+                 maxevents::Int = 10_000_000,
+                 equivalence::Symbol = :counts) -> RTCSolution
+
+Exact reaction-level Random Time Change (Anderson MNRM) reference simulator on the
+supported autonomous pure-jump Markov subset (ADR-002).
+
+- Maintains residual exponential budgets `B_j = P_j - A_j` directly.
+- Disabled channels (`rate == 0`) retain their residuals without resampling.
+- `saveat` and `save_events` never perturb the random stream.
+- Hitting `maxevents` returns `retcode = :MaxIters` with the last valid state.
+"""
+function simulate_rtc(rn::ReactionSystem, u0map, tspan::Tuple{<:Real, <:Real}, pmap;
+                      seed::Integer = 1,
+                      replicate::Integer = 1,
+                      tape = nothing,
+                      rng::Union{Nothing, Random.AbstractRNG} = nothing,
+                      saveat = nothing,
+                      save_events::Bool = false,
+                      maxevents::Int = 10_000_000,
+                      equivalence::Symbol = :counts)
+    adapted = adapt_reaction_system(rn)
+    sc = classify_structure(adapted)
+    report = classify_params(sc, pmap; equivalence = equivalence)
+    return simulate_rtc(report, u0map, tspan;
+                        seed = seed, replicate = replicate, tape = tape, rng = rng,
+                        saveat = saveat, save_events = save_events, maxevents = maxevents)
+end
+
+function _rtc_inner_loop!(cp::CompiledPropensities{F},
+                          source::S,
+                          adapted::AdaptedSystem,
+                          u::Vector{Int},
+                          rates::Vector{Float64},
+                          residuals::Vector{Float64},
+                          firing_idx::Vector{Int},
+                          ts::Vector{Float64},
+                          us::Vector{Vector{Int}},
+                          save_grid::Union{Nothing, Vector{Float64}},
+                          save_cursor::Int,
+                          save_events::Bool,
+                          ev_times::Union{Nothing, Vector{Float64}},
+                          ev_rxs::Union{Nothing, Vector{Int}},
+                          t0::Float64,
+                          t_end::Float64,
+                          maxevents::Int) where {F, S}
+    n_rx = length(adapted.reactions)
+    t = t0
+    n_events = 0
+    retcode = :Success
+    const_tol = 1e-12
+    rxs = adapted.reactions
+
+    while t < t_end
+        cp.eval!(rates, u, t)
+
+        # Validate finite non-negative rates & find earliest firing channel
+        dt_min = Inf
+        j_star = 0
+        @inbounds for j in 1:n_rx
+            rj = rates[j]
+            if !isfinite(rj) || rj < -const_tol
+                error("Invalid propensity $rj for reaction #$(j) (`$(rxs[j].id)`) at t=$t, u=$u.")
+            end
+            if rj < 0.0
+                rj = 0.0
+                rates[j] = 0.0
+            end
+            if rj > 0.0
+                dt_j = residuals[j] / rj
+                if dt_j < dt_min
+                    dt_min = dt_j
+                    j_star = j
+                end
+            end
+        end
+
+        # Horizon or absorbing state reached
+        if j_star == 0 || t + dt_min > t_end
+            dt_rem = t_end - t
+            if dt_rem > 0.0
+                @inbounds for j in 1:n_rx
+                    rj = rates[j]
+                    if rj > 0.0
+                        residuals[j] -= rj * dt_rem
+                        if residuals[j] < 0.0
+                            residuals[j] >= -const_tol || error("Negative residual $(residuals[j]) at horizon for channel $j.")
+                            residuals[j] = 0.0
+                        end
+                    end
+                end
+            end
+            if save_grid !== nothing
+                while save_cursor <= length(save_grid)
+                    push!(ts, save_grid[save_cursor])
+                    push!(us, copy(u))
+                    save_cursor += 1
+                end
+            else
+                if ts[end] < t_end
+                    push!(ts, t_end)
+                    push!(us, copy(u))
+                end
+            end
+            t = t_end
+            break
+        end
+
+        t_next = t + dt_min
+
+        # Flush saveat points strictly before t_next (right-continuous state = pre-jump u)
+        if save_grid !== nothing
+            while save_cursor <= length(save_grid) && save_grid[save_cursor] < t_next
+                push!(ts, save_grid[save_cursor])
+                push!(us, copy(u))
+                save_cursor += 1
+            end
+        end
+
+        # Advance all residuals using PRE-event rates (disabled channels retain residuals)
+        @inbounds for j in 1:n_rx
+            rj = rates[j]
+            if rj > 0.0
+                residuals[j] -= rj * dt_min
+                if residuals[j] < 0.0
+                    residuals[j] >= -const_tol || error("Negative residual $(residuals[j]) for channel $j at t=$t_next.")
+                    residuals[j] = 0.0
+                end
+            end
+        end
+
+        t = t_next
+
+        # Validate substrate feasibility before atomic update
+        rx = @inbounds rxs[j_star]
+        @inbounds for (si, st) in rx.substrates
+            if u[si] < st
+                error("Feasibility violation: reaction #$(j_star) (`$(rx.id)`) fired with u[$si]=$(u[si]) < $st at t=$t.")
+            end
+        end
+
+        # Atomic net stoichiometry update
+        @inbounds for (si, dn) in rx.net
+            u[si] += dn
+        end
+
+        n_events += 1
+        if save_events
+            push!(ev_times::Vector{Float64}, t)
+            push!(ev_rxs::Vector{Int}, j_star)
+        end
+
+        # Draw fresh residual for fired channel only
+        @inbounds begin
+            firing_idx[j_star] += 1
+            residuals[j_star] = _next_exp(source, j_star, firing_idx[j_star])
+        end
+
+        # Record post-jump right-continuous state
+        if save_grid === nothing
+            push!(ts, t)
+            push!(us, copy(u))
+        else
+            while save_cursor <= length(save_grid) && save_grid[save_cursor] <= t
+                push!(ts, save_grid[save_cursor])
+                push!(us, copy(u))
+                save_cursor += 1
+            end
+        end
+
+        if n_events >= maxevents
+            retcode = :MaxIters
+            break
+        end
+    end
+
+    return retcode, n_events
+end
+
+function simulate_rtc(report::CompilationReport, u0map, tspan::Tuple{<:Real, <:Real};
+                      seed::Integer = 1,
+                      replicate::Integer = 1,
+                      tape = nothing,
+                      rng::Union{Nothing, Random.AbstractRNG} = nothing,
+                      saveat = nothing,
+                      save_events::Bool = false,
+                      maxevents::Int = 10_000_000)
+    adapted = report.structural.adapted
+    if _get_cached_has_nonexp(report)
+        throw(ArgumentError("SellkeRTC supports pure-jump Markov networks only and never silently runs non-exponential Sellke dwell metadata on a Markovian surrogate (ADR-002). Use SellkeIndividual() or SellkeFinalSize() instead."))
+    end
+    if !adapted.is_autonomous || any(rx -> rx.time_dependent, adapted.reactions)
+        throw(ArgumentError("SellkeRTC supports autonomous pure-jump Markov networks only; time-dependent hazards require Milestone 3."))
+    end
+    if report.level == :unsupported
+        throw(ArgumentError("Cannot simulate unsupported model under contract `:$(report.equivalence)`: $(join(report.reasons, "; "))"))
+    end
+
+    t0 = Float64(tspan[1])
+    t_end = Float64(tspan[2])
+    (isfinite(t0) && isfinite(t_end) && t_end >= t0) ||
+        throw(ArgumentError("Invalid tspan ($t0, $t_end): requires finite t_end >= t0."))
+
+    u = u0map isa AbstractVector{<:Integer} ? Int.(u0map) : resolve_u0(adapted, u0map)
+    length(u) == length(adapted.species) ||
+        throw(ArgumentError("u0 length $(length(u)) does not match $(length(adapted.species)) species."))
+    all(>=(0), u) || throw(ArgumentError("Initial species counts must be non-negative integers."))
+
+    # Check N != sum(u0) warning on closed models (ADR-001 / Pitfall #1)
+    if !isempty(adapted.conservation_laws)
+        n_idx = findfirst(==(:N), adapted.parameter_names)
+        if n_idx !== nothing
+            N_val = report.param_values[adapted.parameters[n_idx]]
+            if isapprox(N_val, round(N_val)) && round(Int, N_val) != sum(u)
+                @warn "Parameter `N` ($N_val) does not match sum(u0) ($(sum(u))) on a model with conservation laws."
+            end
+        end
+    end
+
+    cp = _get_cached_propensities(report)
+    n_rx = length(adapted.reactions)
+    rates = Vector{Float64}(undef, n_rx)
+    residuals = Vector{Float64}(undef, n_rx)
+    firing_idx = ones(Int, n_rx)
+
+    source = tape !== nothing ? tape :
+             rng  !== nothing ? rng  :
+             KeyedRTCStream(seed, replicate)
+
+    for j in 1:n_rx
+        residuals[j] = _next_exp(source, j, 1)
+    end
+
+    # Prepare saveat schedule (if requested)
+    save_grid = if saveat === nothing
+        nothing
+    else
+        grid = sort!(Float64[Float64(x) for x in saveat])
+        filter!(x -> t0 <= x <= t_end, grid)
+        grid
+    end
+    save_cursor = 1
+
+    ts = Float64[]
+    us = Vector{Vector{Int}}()
+    if save_grid === nothing
+        push!(ts, t0)
+        push!(us, copy(u))
+    else
+        while save_cursor <= length(save_grid) && save_grid[save_cursor] <= t0
+            push!(ts, save_grid[save_cursor])
+            push!(us, copy(u))
+            save_cursor += 1
+        end
+    end
+
+    ev_times = save_events ? Float64[] : nothing
+    ev_rxs   = save_events ? Int[]     : nothing
+
+    retcode, n_events = _rtc_inner_loop!(cp, source, adapted, u, rates, residuals, firing_idx,
+                                         ts, us, save_grid, save_cursor, save_events,
+                                         ev_times, ev_rxs, t0, t_end, maxevents)
+
+    ledger = save_events ? EventLedger(ev_times, ev_rxs) : nothing
+    return RTCSolution(ts, us, adapted.species_names, retcode, ledger, residuals, n_events, report)
+end

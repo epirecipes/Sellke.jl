@@ -1,0 +1,110 @@
+---
+title: "2. Structural Classification & Engine Selection"
+subtitle: "Understanding Level 1, Level 2, SellkeRTC, equivalence contracts, and O(1)-memory scaling"
+engine: julia
+---
+
+## How `Sellke.jl` Analyzes a Reaction Network
+
+Not every reaction network admits a time-free final-size Sellke representation. `Sellke.jl` uses a **two-pass symbolic classifier** (`classify` / `analyze_sellke`):
+
+- **Pass 1 (Structural):** Partitions species into *driven* compartments $D$ (exited via state-dependent hazards) and *autonomous* compartments $U$ (exited via independent sojourn clocks), then symbolically proves conditions `L1.0`–`L1.7` (linearity $\partial^2 h/\partial x_i \partial x_j \equiv 0$, rank-1 routing via $2 \times 2$ minors, Tarjan SCC finite-infectiousness, and conservation-law normalizers).
+- **Pass 2 (Parametric):** Substitutes numeric parameters, prunes zero-rate channels (remembering them so `remake` revalidates!), and selects the fastest mathematically valid engine while **never silently downgrading** the requested equivalence contract.
+
+```{julia}
+using Catalyst
+using Sellke
+
+# 1. Frequency-dependent SIR -> Level 1 (:final_size)
+rn_sir = @reaction_network begin
+    β / N, S + I --> 2I
+    γ, I --> R
+end
+rep_sir = analyze_sellke(rn_sir, [:β => 0.4, :γ => 0.2, :N => 100.0])
+println(rep_sir)
+```
+
+## Inspecting Models Across All Three Tiers
+
+Let's compare three distinct epidemiological models:
+
+1. **SIRS (`T10`)**: waning immunity $R \to S$ re-enters $D$, violating `L1.3` $\implies$ Level 2 (`:trajectory`).
+2. **Saturating incidence (`T12`)**: $\beta I / (1 + \alpha I)$ is nonlinear in $I$, violating `L1.4` $\implies$ Level 2 (`:trajectory`).
+3. **Dimerisation (`T18`)**: $2X \to Y$ consumes two individuals simultaneously $\implies$ `:rtc` under `:counts` (or `:unsupported` under `:labelled`).
+
+```{julia}
+rn_sirs = @reaction_network begin
+    β / N, S + I --> 2I
+    γ, I --> R
+    ω, R --> S
+end
+
+rn_sat = @reaction_network begin
+    β * I / (1 + α * I), S --> I
+    γ, I --> R
+end
+
+rn_dimer = @reaction_network begin
+    k, 2X --> Y
+end
+
+for (name, rn, pm) in [
+    ("SIR",        rn_sir,   [:β => 0.4, :γ => 0.2, :N => 100.0]),
+    ("SIRS",       rn_sirs,  [:β => 0.4, :γ => 0.2, :ω => 0.05, :N => 100.0]),
+    ("Saturating", rn_sat,   [:β => 0.04, :α => 0.1, :γ => 0.2]),
+    ("Dimer",      rn_dimer, [:k => 0.01]),
+]
+    r = classify(rn, pm; equivalence = :counts)
+    println(rpad(name, 12), " => level = :", rpad(string(r.level), 11),
+            " classic = ", r.classic,
+            isempty(r.reasons) ? "" : " | reasons = $(r.reasons)")
+end
+```
+
+## Explicit Equivalence Contracts (`:counts`, `:labelled`, `:coupled`)
+
+`Sellke.jl` separates three mathematical equivalence contracts and **refuses** to silently downgrade them:
+
+- `:counts` — exact marginal distribution of aggregate compartment counts. Enables $O(1)$-threshold-memory `SellkeOrderStat()` and `SellkeRTC()`.
+- `:labelled` — exact individual-level identities and genealogies (`SellkeIndividual()`, `SellkeNetwork()`).
+- `:coupled` — shared-noise pathwise coupling and exact Level-1/Level-2 replay (`SellkeFinalSize()`, `SellkeIndividual()`).
+
+```{julia}
+rep_dimer_counts   = classify(rn_dimer, [:k => 0.01]; equivalence = :counts)
+rep_dimer_labelled = classify(rn_dimer, [:k => 0.01]; equivalence = :labelled)
+println("Dimer under :counts   -> ", rep_dimer_counts.level)
+println("Dimer under :labelled -> ", rep_dimer_labelled.level, " (", rep_dimer_labelled.reasons, ")")
+```
+
+## Scaling to Millions: `SellkeFinalSize` & `SellkeOrderStat`
+
+For large subcritical or moderate outbreaks, `SellkeFinalSize` scales strictly as $O(Z)$ (independent of $N$), while `SellkeOrderStat` simulates full trajectories under `:counts` with $O(1)$ threshold memory—even at $N = 10^6$:
+
+```{julia}
+N_big = 1_000_000
+p_big = [:β => 0.15, :γ => 0.25, :N => Float64(N_big)]   # R0 = 0.6
+
+# O(Z) time-free final size at N = 1,000,000
+t0 = time_ns()
+zs = [final_size(rn_sir, [:S => N_big - 1, :I => 1, :R => 0], p_big;
+                 noise = SellkeNoise(7, r)).total_infected for r in 1:100]
+dt_ms = (time_ns() - t0) / 1e6
+println("100 final-size reps at N = 10^6 in $(round(dt_ms; digits=2)) ms (mean Z = $(sum(zs)/length(zs)))")
+
+# O(1)-threshold-memory trajectory with SellkeOrderStat at N = 1,000,000
+prob_big = SellkeProblem(rn_sir, [:S => N_big - 5, :I => 5, :R => 0], (0.0, 100.0), p_big;
+                         equivalence = :counts)
+sol_os = solve(prob_big, SellkeOrderStat(); noise = SellkeNoise(7, 1))
+println("SellkeOrderStat at N = 10^6 finished in $(sol_os.n_events) events; final S = $(sol_os[:S][end])")
+```
+
+## Reference Random Time-Change Engine (`SellkeRTC`)
+
+For general autonomous pure-jump Markov networks (such as `2X --> Y`), `SellkeRTC()` implements Anderson's Modified Next Reaction Method with direct residual exponential budgets $B_j = P_j - A_j$:
+
+```{julia}
+prob_dim = SellkeProblem(rn_dimer, [:X => 30, :Y => 0], (0.0, 20.0), [:k => 0.01];
+                         equivalence = :counts)
+sol_rtc = solve(prob_dim, SellkeRTC(); noise = SellkeNoise(11, 1))
+println("Dimerisation via SellkeRTC: final X = $(sol_rtc[:X][end]), Y = $(sol_rtc[:Y][end])")
+```

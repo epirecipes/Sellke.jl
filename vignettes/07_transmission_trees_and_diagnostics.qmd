@@ -1,0 +1,94 @@
+---
+title: "7. Transmission Trees, Phylogenies & Diagnostics"
+subtitle: "O(log I) Fenwick infector attribution, Newick / Phylodynamics export, right-censored Sellke residuals, and exact CTMC log-likelihoods"
+engine: julia
+---
+
+## Cause-Conditioned `TransmissionTree` Attribution
+
+Passing `save_transmission_tree = true` to `SellkeIndividual` (or `SellkeNetwork`) records the full individual transmission genealogy using a dynamic $O(\log I)$ Fenwick tree keyed on a dedicated Philox4x64 lane (`LANE_DONOR`). Because `LANE_DONOR` is completely isolated from threshold and dwell lanes, turning tree recording on or off leaves the epidemic trajectory **bit-for-bit invariant**.
+
+In heterogeneous infectivity models, donor sampling automatically performs **size-biased attribution** proportional to each active infective's weight $\iota_j$:
+
+```{julia}
+using Catalyst
+using Distributions
+using Statistics
+using Sellke
+
+het_sir = @sellke_network begin
+    @parameters β γ k_i N
+    @species S(t)
+    @species I(t) [infectivity = Gamma(k_i, 1 / k_i)]
+    @species R(t)
+    β / N, S + I --> 2I
+    ~ Gamma(3.0, 1 / (3 * γ)), I --> R
+end
+
+prob = SellkeProblem(het_sir, [:S => 75, :I => 2, :R => 0], (0.0, 120.0),
+                     [:β => 0.50, :γ => 0.20, :k_i => 0.4, :N => 77.0];
+                     noise = SellkeNoise(701, 2))
+
+sol_no_tree = solve(prob, SellkeIndividual(); save_transmission_tree = false)
+sol_tree    = solve(prob, SellkeIndividual(); save_transmission_tree = true)
+
+@assert sol_no_tree.t == sol_tree.t && sol_no_tree.u == sol_tree.u
+println("Bit-for-bit trajectory invariance with save_transmission_tree = true verified!")
+
+tree = sol_tree.transmission_tree
+offspring = secondary_cases(tree)
+println("Recorded cases in tree : ", length(tree))
+println("Max secondary cases    : ", maximum(offspring), " (superspreading k_i = 0.4)")
+println("Mean offspring         : ", round(mean(offspring); digits = 2))
+```
+
+## Dated Newick Export & `Phylodynamics.jl` Bridge
+
+`to_newick(tree)` serializes the transmission tree into a dated binary Newick phylogeny (internal splits at exact transmission times, tips at recovery or censoring times). When `Phylodynamics.jl` is loaded, `to_phylotree(tree)` converts directly to a `Phylodynamics.PhyloTree`:
+
+```{julia}
+nwk = to_newick(tree; prefix = "host_")
+println("Newick prefix (first 120 chars): ", first(nwk, min(120, length(nwk))), "...")
+```
+
+```julia
+# When Phylodynamics.jl is installed (ext/SellkePhylodynamicsExt.jl):
+using Phylodynamics
+ptree = to_phylotree(tree; prefix = "host_")
+```
+
+## Right-Censored `sellke_residuals` Goodness-of-Fit
+
+For any trajectory simulated without `saveat` coarsening, the implied Sellke infection thresholds $Q_i = \Lambda(T_i)$ of infected individuals and right-censored thresholds $\Lambda(t_{\mathrm{end}})$ of remaining susceptibles are i.i.d. $\mathrm{Exp}(1)$ right-censored at $\Lambda(t_{\mathrm{end}})$ under the true model.
+
+`sellke_residuals(sol)` computes:
+- Exact right-censored counting-process **martingale score** $M = N_{\mathrm{events}} - \sum_i Q_i$ (exact theoretical mean $0$!), and
+- **Kaplan–Meier survival calibration** $\sup_q |\hat{S}_{\mathrm{KM}}(q) - e^{-q}|$ avoiding the bias of naive uncensored KS tests:
+
+```{julia}
+sir = @reaction_network begin
+    β / N, S + I --> 2I
+    γ, I --> R
+end
+
+prob_sir = SellkeProblem(sir, [:S => 190, :I => 10, :R => 0], (0.0, 20.0),
+                         [:β => 0.45, :γ => 0.20, :N => 200.0]; noise = SellkeNoise(702, 1))
+sol_sir = solve(prob_sir, SellkeIndividual(); save_events = true)
+
+rr = sellke_residuals(sol_sir)
+println("Observed infections   : ", rr.n_events, " | Right-censored susceptibles: ", rr.n_censored)
+println("Martingale score      : ", round(rr.martingale_score; digits = 3), " (z = $(round(rr.z_score; digits = 2)))")
+println("KM max error vs Exp(1): ", round(rr.km_max_error; digits = 3))
+```
+
+## Exact CTMC Jump-Path Log-Likelihood
+
+For autonomous Markov trajectories (`save_events = true` or `net_jump = true`), `loglikelihood_jump_path` evaluates the exact continuous-time Markov chain path log-likelihood:
+$$\ell(\theta) = \sum_{k=1}^{K} \log a_{r_k}(u_{k-1}) - \sum_{k=0}^{K} \left(\sum_r a_r(u_k)\right) (t_{k+1} - t_k).$$
+
+```{julia}
+ll_exact = loglikelihood_jump_path(sol_sir)
+ll_net   = loglikelihood_jump_path(sol_sir; net_jump = true)
+@assert isapprox(ll_exact, ll_net; rtol = 1e-12)
+println("Exact CTMC jump-path log-likelihood: ", round(ll_exact; digits = 4))
+```
