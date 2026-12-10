@@ -68,14 +68,14 @@ struct SellkeNoise
 end
 
 SellkeNoise(seed::Integer = 1, replicate::Integer = 1) =
-    SellkeNoise(UInt64(seed), UInt64(replicate))
+    SellkeNoise(seed % UInt64, replicate % UInt64)
 
 """
     next_replicate(noise::SellkeNoise, rep::Integer) -> SellkeNoise
 
 Return a new `SellkeNoise` sharing `noise.seed` with replicate index `rep`.
 """
-next_replicate(noise::SellkeNoise, rep::Integer) = SellkeNoise(noise.seed, UInt64(rep))
+next_replicate(noise::SellkeNoise, rep::Integer) = SellkeNoise(noise.seed, rep % UInt64)
 
 """
     philox_word(noise::SellkeNoise, lane::UInt64, entity_id::UInt64,
@@ -142,7 +142,7 @@ near `U -> 1`), falling back cleanly to `quantile(d, U)` when needed (ADR-004).
 @inline function draw_dwell(noise::SellkeNoise, d::UnivariateDistribution,
                             entity_id::Integer, sub_id::Integer, step::Integer)::Float64
     if d isa Dirac
-        return Float64(d.value)
+        return _validate_nonneg_dwell(Float64(d.value), d)
     end
     w = philox_word(noise, LANE_DWELL, UInt64(entity_id), UInt64(sub_id), step)
     u = uniform53(w)
@@ -156,7 +156,7 @@ end
 @inline function draw_from_dist(noise::SellkeNoise, lane::UInt64, d::UnivariateDistribution,
                                 entity_id::Integer, sub_id::Integer, step::Integer)::Float64
     if d isa Dirac
-        return Float64(d.value)
+        return _validate_nonneg_dwell(Float64(d.value), d)
     end
     w = philox_word(noise, lane, UInt64(entity_id), UInt64(sub_id), step)
     u = uniform53(w)
@@ -167,34 +167,55 @@ end
     return _inv_dwell(d, e, u)
 end
 
-@inline _inv_dwell(d::Exponential{Float64}, e::Float64, ::Float64)::Float64 = d.θ * e
-@inline _inv_dwell(d::Dirac{Float64}, ::Float64, ::Float64)::Float64 = d.value
-
-@inline function _inv_dwell(d::Gamma{Float64}, e::Float64, u::Float64)::Float64
-    val = Float64(Distributions.invlogccdf(d, -e))
-    if isfinite(val) && val >= 0.0
+@inline function _validate_nonneg_dwell(val::Float64, d)::Float64
+    if val >= 0.0
         return val
+    elseif val >= -1e-12
+        return 0.0
+    else
+        throw(DomainError(val, "Distribution `$d` produced negative quantile $val; dwell/multiplier distributions must have non-negative support."))
     end
-    q = Float64(Distributions.quantile(d, u))
-    return q < 0.0 ? 0.0 : q
 end
 
-@inline function _inv_dwell(d::Weibull{Float64}, e::Float64, u::Float64)::Float64
+@inline _inv_dwell(d::Exponential{<:Real}, e::Float64, ::Float64)::Float64 = Float64(Distributions.scale(d)) * e
+@inline _inv_dwell(d::Dirac{<:Real}, ::Float64, ::Float64)::Float64 = _validate_nonneg_dwell(Float64(d.value), d)
+
+@inline function _inv_dwell(d::Gamma{<:Real}, e::Float64, u::Float64)::Float64
     val = Float64(Distributions.invlogccdf(d, -e))
     if isfinite(val) && val >= 0.0
         return val
     end
-    q = Float64(Distributions.quantile(d, u))
-    return q < 0.0 ? 0.0 : q
+    return _validate_nonneg_dwell(Float64(Distributions.quantile(d, u)), d)
 end
 
-@inline function _inv_dwell(d::LogNormal{Float64}, e::Float64, u::Float64)::Float64
+@inline function _inv_dwell(d::Erlang{<:Real}, e::Float64, u::Float64)::Float64
+    g = Gamma(Float64(Distributions.shape(d)), Float64(Distributions.scale(d)))
+    val = Float64(Distributions.invlogccdf(g, -e))
+    if isfinite(val) && val >= 0.0
+        return val
+    end
+    return _validate_nonneg_dwell(Float64(Distributions.quantile(d, u)), d)
+end
+
+@inline function _inv_dwell(d::Weibull{<:Real}, e::Float64, u::Float64)::Float64
     val = Float64(Distributions.invlogccdf(d, -e))
     if isfinite(val) && val >= 0.0
         return val
     end
-    q = Float64(Distributions.quantile(d, u))
-    return q < 0.0 ? 0.0 : q
+    return _validate_nonneg_dwell(Float64(Distributions.quantile(d, u)), d)
+end
+
+@inline function _inv_dwell(d::LogNormal{<:Real}, e::Float64, u::Float64)::Float64
+    val = Float64(Distributions.invlogccdf(d, -e))
+    if isfinite(val) && val >= 0.0
+        return val
+    end
+    return _validate_nonneg_dwell(Float64(Distributions.quantile(d, u)), d)
+end
+
+# Zero-try/catch fast path for discrete distributions (Poisson, Geometric, DiscreteNonParametric, etc.)
+@inline function _inv_dwell(d::DiscreteUnivariateDistribution, ::Float64, u::Float64)::Float64
+    return _validate_nonneg_dwell(Float64(Distributions.quantile(d, u)), d)
 end
 
 function _inv_dwell(d::UnivariateDistribution, e::Float64, u::Float64)::Float64
@@ -207,8 +228,7 @@ function _inv_dwell(d::UnivariateDistribution, e::Float64, u::Float64)::Float64
     catch
         # Fall back to quantile(d, u) for distributions without invlogccdf
     end
-    val = Float64(Distributions.quantile(d, u))
-    return val < 0.0 ? 0.0 : val
+    return _validate_nonneg_dwell(Float64(Distributions.quantile(d, u)), d)
 end
 
 # Zero-allocation concrete fast-path dispatcher for abstract UnivariateDistribution elements
@@ -217,12 +237,18 @@ end
     if d isa Exponential{Float64}
         return draw_dwell(noise, d, entity_id, sub_id, step)
     elseif d isa Dirac{Float64}
-        return d.value
+        return _validate_nonneg_dwell(d.value, d)
+    elseif d isa Dirac{Int}
+        return _validate_nonneg_dwell(Float64(d.value), d)
     elseif d isa Gamma{Float64}
+        return draw_dwell(noise, d, entity_id, sub_id, step)
+    elseif d isa Erlang{Float64}
         return draw_dwell(noise, d, entity_id, sub_id, step)
     elseif d isa Weibull{Float64}
         return draw_dwell(noise, d, entity_id, sub_id, step)
     elseif d isa LogNormal{Float64}
+        return draw_dwell(noise, d, entity_id, sub_id, step)
+    elseif d isa DiscreteUnivariateDistribution
         return draw_dwell(noise, d, entity_id, sub_id, step)
     else
         return draw_dwell(noise, d, entity_id, sub_id, step)
@@ -286,5 +312,9 @@ Deterministically pack `(class_id, rank_or_agent)` into a collision-free 64-bit
 `class_id = 0` is reserved for initial founders in autonomous compartments).
 """
 @inline function pack_entity_id(class_id::Integer, rank_or_agent::Integer)::UInt64
-    return (UInt64(class_id) << 48) | (UInt64(rank_or_agent) & 0x0000_ffff_ffff_ffff)
+    (0 <= class_id <= 0xffff) ||
+        throw(ArgumentError("pack_entity_id: class_id must lie in 0:65535; got $class_id."))
+    (0 <= rank_or_agent <= 0x0000_ffff_ffff_ffff) ||
+        throw(ArgumentError("pack_entity_id: rank_or_agent must lie in 0:(2^48 - 1); got $rank_or_agent."))
+    return (UInt64(class_id) << 48) | UInt64(rank_or_agent)
 end

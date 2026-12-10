@@ -26,7 +26,8 @@ function _to_pdmp_problem_impl(prob::Sellke.SellkeProblem;
                                approximate::Symbol = :none,
                                max_stages::Int = 50,
                                force_counts::Bool = false,
-                               phantom_rate::Float64 = 0.0)
+                               phantom_rate::Float64 = 0.0,
+                               upper_bound = nothing)
     (isfinite(phantom_rate) && phantom_rate >= 0.0) ||
         throw(ArgumentError("`phantom_rate` must be finite and >= 0; got $phantom_rate."))
 
@@ -42,6 +43,9 @@ function _to_pdmp_problem_impl(prob::Sellke.SellkeProblem;
     low = Sellke._lower_to_markov_system(prob; expand_erlang = expand_erlang,
                                          approximate = approximate,
                                          max_stages = max_stages, for_fluid = false)
+    if low.expanded && continuous_flow !== nothing && continuous_flow.jump_affect! !== nothing
+        throw(ArgumentError("Cannot combine `ContinuousFlow` with `jump_affect!` and `expand_erlang = true` because Erlang stage expansion renumbers reactions; use `SellkeHybrid(...)` directly."))
+    end
     prob_low = low.expanded ?
         Sellke.SellkeProblem(low.rn, low.u0_pairs, prob.tspan, low.p_pairs; equivalence = :counts) :
         prob
@@ -53,6 +57,9 @@ function _to_pdmp_problem_impl(prob::Sellke.SellkeProblem;
     n_rx = length(adapted.reactions)
     has_phantom = phantom_rate > 0.0
     n_ch = n_rx + (has_phantom ? 1 : 0)
+    is_exp = low.expanded
+    stage_to_orig = low.stage_to_orig
+    n_orig = low.n_orig
 
     nu = zeros(Int, n_ch, n_sp)
     for (r_idx, rx) in enumerate(adapted.reactions)
@@ -78,20 +85,31 @@ function _to_pdmp_problem_impl(prob::Sellke.SellkeProblem;
     function F!(dxc, xc, xd, parms, t)
         if continuous_flow === nothing
             fill!(dxc, 0.0)
+        elseif is_exp
+            xd_o = zeros(Float64, n_orig)
+            Sellke._project_expanded_state!(xd_o, xd, stage_to_orig)
+            continuous_flow.f!(dxc, xc, xd_o, t)
         else
             continuous_flow.f!(dxc, xc, xd, t)
         end
         return nothing
     end
 
-    rates_buf = Vector{Float64}(undef, n_rx)
     function R(rate, xc, xd, parms, t, issum::Bool)
-        cp(rates_buf, xd, t)
+        # Write directly into caller-provided `rate` slice: zero allocation & 100% thread-safe!
+        cp(@view(rate[1:n_rx]), xd, t)
+        xd_cf = if is_exp && (hm !== nothing || upper_bound !== nothing)
+            xd_o = zeros(Float64, n_orig)
+            Sellke._project_expanded_state!(xd_o, xd, stage_to_orig)
+            xd_o
+        else
+            xd
+        end
         tot = 0.0
         @inbounds for r in 1:n_rx
-            rv = max(0.0, rates_buf[r])
+            rv = max(0.0, rate[r])
             if hm !== nothing && rx_gid[r] > 0
-                rv *= Float64(hm(xc, xd, rx_gid[r], t))
+                rv *= Float64(hm(xc, xd_cf, rx_gid[r], t))
             end
             rate[r] = rv
             tot += rv
@@ -99,6 +117,10 @@ function _to_pdmp_problem_impl(prob::Sellke.SellkeProblem;
         if has_phantom
             rate[n_ch] = phantom_rate
             tot += phantom_rate
+        end
+        if upper_bound !== nothing
+            ub = Float64(upper_bound(xc, xd_cf, t)) + (has_phantom ? phantom_rate : 0.0)
+            return issum ? (tot, ub) : (0.0, ub)
         end
         return issum ? tot : 0.0
     end
@@ -119,9 +141,6 @@ function _to_pdmp_problem_impl(prob::Sellke.SellkeProblem;
         return PiecewiseDeterministicMarkovProcesses.PDMPProblem(F!, R, Delta!, n_ch, xc0, xd0, nothing, prob.tspan)
     end
 end
-
-Base.convert(::Type{PiecewiseDeterministicMarkovProcesses.PDMPProblem}, prob::Sellke.SellkeProblem) =
-    Sellke.to_pdmp_problem(prob)
 
 function __init__()
     Sellke._PDMP_BACKEND[] = _to_pdmp_problem_impl

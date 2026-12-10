@@ -91,12 +91,12 @@ println("Approximate targets for Gamma(3) SIR : ", [c.target for c in approximat
 
 ## 2. Exact Markov Conversion via `JumpProcesses.jl`
 
-When `JumpProcesses` is loaded, `SellkeJumpProcessesExt` provides `JumpProblem(prob, aggregator)`, `convert(JumpProblem, prob)`, `to_jump_problem(prob, aggregator)`, and direct `solve(prob, SortingDirect())` dispatch:
+When `JumpProcesses` is loaded, `SellkeJumpProcessesExt` provides `JumpProblem(prob, aggregator)`, `to_jump_problem(prob, aggregator)`, and direct `solve(prob, SortingDirect())` dispatch:
 
 ```{julia}
 # Convert once and solve many replicates with SSAStepper()
 jprob = JumpProblem(prob_markov, SortingDirect())
-@assert convert(JumpProblem, prob_markov) isa JumpProblem
+@assert to_jump_problem(prob_markov, SortingDirect()) isa JumpProblem
 
 # Direct ergonomic dispatch on SellkeProblem:
 sol_direct = solve(prob_markov, SortingDirect(); rng = Xoshiro(12))

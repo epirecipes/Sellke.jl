@@ -8,7 +8,6 @@ using RuntimeGeneratedFunctions
 using SciMLBase
 using Distributions
 using SpecialFunctions
-using SpecialFunctions: gamma
 using DataStructures
 using Roots
 using RecipesBase
@@ -37,7 +36,7 @@ include("diagnostics.jl")
 include("plotting.jl")
 include("experimental.jl")
 
-export SellkeMetadataKey, SellkeSystemMetadata, gamma,
+export SellkeMetadataKey, SellkeSystemMetadata,
        has_sellke_metadata, get_sellke_metadata, set_sellke_metadata, sellke_extend,
        AdapterError, AdaptedReaction, AdaptedSystem, CompiledPropensities,
        adapt_reaction_system, resolve_parameters, resolve_u0, compile_propensities,
@@ -67,7 +66,7 @@ export SellkeMetadataKey, SellkeSystemMetadata, gamma,
        ScheduledIntervention, ContinuousFlow, AbstractHazardInversion,
        CalendarTimeInversion, AnalyticInversion, CHVInversion, ThinningInversion,
        QuadratureInversion, SellkeHybrid, SellkeRenewal, HybridMetadata, to_pdmp_problem,
-       SellkeProblem, SellkeSolution, sellke_ensemble_prob_func,
+       SellkeProblem, SellkeSolution, sellke_ensemble_prob_func, explain,
        ConversionCandidate, ConversionReport,
        convertible_types, can_convert, exact_targets, approximate_targets,
        to_ode_problem, to_sde_problem, to_discrete_problem, to_jump_problem,

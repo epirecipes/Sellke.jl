@@ -72,10 +72,13 @@ mutable struct _ReportCache
     driven_plans::Dict{Symbol, Any}
     l1_inf_pos_vec::Any
     has_nonexp::Union{Nothing, Bool}
+    age_cdf_tables::Dict{Any, Any}
+    discrete_plans::Dict{Any, Any}
 end
 
 _ReportCache() = _ReportCache(ReentrantLock(), nothing, nothing, nothing, nothing, nothing,
-                              Dict{Symbol, Any}(), nothing, nothing)
+                              Dict{Symbol, Any}(), nothing, nothing,
+                              Dict{Any, Any}(), Dict{Any, Any}())
 
 """
     CompilationReport
@@ -117,45 +120,39 @@ end
 
 function _get_cached_propensities(report::CompilationReport)
     c = report.cache
-    val = c.propensities
-    val !== nothing && return val
     Base.@lock c.lock begin
-        c.propensities !== nothing && return c.propensities
-        adapted = report.structural.adapted
-        cp = compile_propensities(adapted, [p => v for (p, v) in report.param_values])
-        c.propensities = cp
-        return cp
+        if c.propensities === nothing
+            c.propensities = compile_propensities(report.structural.adapted, report.param_values)
+        end
+        return c.propensities
     end
 end
 
 function _get_cached_has_nonexp(report::CompilationReport)::Bool
     c = report.cache
-    v = c.has_nonexp
-    v !== nothing && return v
     Base.@lock c.lock begin
-        c.has_nonexp !== nothing && return c.has_nonexp::Bool
-        res = _has_nonexponential_metadata(report.structural.adapted)
-        c.has_nonexp = res
-        return res
+        if c.has_nonexp === nothing
+            c.has_nonexp = _has_nonexponential_metadata(report.structural.adapted)
+        end
+        return c.has_nonexp::Bool
     end
 end
 
 function _get_cached_l1_inf_pos(report::CompilationReport)::Vector{Int}
     c = report.cache
-    v = c.l1_inf_pos_vec
-    v !== nothing && return v::Vector{Int}
     Base.@lock c.lock begin
-        c.l1_inf_pos_vec !== nothing && return c.l1_inf_pos_vec::Vector{Int}
-        n_sp = length(report.structural.adapted.species)
-        vec = zeros(Int, n_sp)
-        l1 = report.level1
-        if l1 !== nothing
-            for (idx, sp) in enumerate(l1.infectious)
-                vec[sp] = idx
+        if c.l1_inf_pos_vec === nothing
+            n_sp = length(report.structural.adapted.species)
+            vec = zeros(Int, n_sp)
+            l1 = report.level1
+            if l1 !== nothing
+                for (idx, sp) in enumerate(l1.infectious)
+                    vec[sp] = idx
+                end
             end
+            c.l1_inf_pos_vec = vec
         end
-        c.l1_inf_pos_vec = vec
-        return vec
+        return c.l1_inf_pos_vec::Vector{Int}
     end
 end
 
@@ -189,37 +186,41 @@ end
 # Symbolic helpers (Symbolics v7 / SymbolicUtils v4 safe)
 # ---------------------------------------------------------------------------
 
-function _extract_const_float(expr)
-    v = Symbolics.unwrap(expr)
+function _eval_sym_const_tree(v)
     if v isa Number
         return Float64(v)
-    end
-    if Symbolics.SymbolicUtils.isconst(v)
+    elseif Symbolics.SymbolicUtils.isconst(v)
         c = Symbolics.SymbolicUtils.unwrap_const(v)
         return c isa Number ? Float64(c) : nothing
-    end
-    try
-        if isempty(Symbolics.get_variables(v))
-            ex = Symbolics.toexpr(v)
-            val = Base.invokelatest(eval, ex)
-            return val isa Number ? Float64(val) : nothing
+    elseif Symbolics.iscall(v)
+        op = Symbolics.operation(v)
+        raw_args = Symbolics.arguments(v)
+        vals = Vector{Any}(undef, length(raw_args))
+        for i in eachindex(raw_args)
+            ai = _eval_sym_const_tree(Symbolics.unwrap(raw_args[i]))
+            ai === nothing && return nothing
+            vals[i] = ai
         end
-        s = Symbolics.unwrap(Symbolics.simplify(Symbolics.expand(expr)))
-        if s isa Number
-            return Float64(s)
+        res = try
+            op(vals...)
+        catch
+            return nothing
         end
-        if Symbolics.SymbolicUtils.isconst(s)
-            c = Symbolics.SymbolicUtils.unwrap_const(s)
-            return c isa Number ? Float64(c) : nothing
-        end
-        if isempty(Symbolics.get_variables(s))
-            ex = Symbolics.toexpr(s)
-            val = Base.invokelatest(eval, ex)
-            return val isa Number ? Float64(val) : nothing
-        end
-    catch
+        return res isa Number ? Float64(res) : nothing
     end
     return nothing
+end
+
+function _extract_const_float(expr)
+    v = Symbolics.unwrap(expr)
+    val = _eval_sym_const_tree(v)
+    val !== nothing && return val
+    try
+        s = Symbolics.unwrap(Symbolics.simplify(Symbolics.expand(expr)))
+        return _eval_sym_const_tree(s)
+    catch
+        return nothing
+    end
 end
 
 function _depends_on_var(expr, var)
@@ -307,6 +308,13 @@ Operates strictly on `adapted.reactions[r].propensity_expr` (`jumpratelaw`) and
 function classify_structure(adapted::AdaptedSystem;
                             counter_species::AbstractVector{Symbol} = Symbol[],
                             declared_normalizers::AbstractVector{<:AbstractVector{<:Integer}} = Vector{Int}[])
+    return Base.@lock _SYMBOLICS_LOCK _classify_structure_impl(
+        adapted; counter_species = counter_species, declared_normalizers = declared_normalizers)
+end
+
+function _classify_structure_impl(adapted::AdaptedSystem;
+                                  counter_species::AbstractVector{Symbol} = Symbol[],
+                                  declared_normalizers::AbstractVector{<:AbstractVector{<:Integer}} = Vector{Int}[])
     reasons = String[]
     n_sp = length(adapted.species)
     n_rx = length(adapted.reactions)
@@ -423,9 +431,9 @@ function classify_structure(adapted::AdaptedSystem;
         vars = Symbolics.get_variables(h_exprs[r])
         for (si, sp) in enumerate(adapted.species)
             if any(v -> isequal(v, sp), vars)
-                # Exclude `src` itself unless it is a stoichiometric catalyst (e.g., 2S --> S + I)
+                # Exclude `src` ONLY when `lin_src[r]` proved ∂h_r/∂x_src ≡ 0 (no self-dependence in h_r)
                 is_self_cat = any(c -> c.first == src, adapted.reactions[r].catalysts)
-                if si != src || is_self_cat
+                if si != src || is_self_cat || !lin_src[r]
                     push!(external_drivers, si)
                 end
             end
@@ -475,45 +483,61 @@ function _check_l1_7_finite_infectiousness(rates::Matrix{Float64}, inf_local_ind
         end
     end
 
-    # Tarjan's SCC algorithm
+    # Iterative Tarjan's SCC algorithm (zero recursion stack overflow, no boxed counter)
     idx_counter = 0
     indices = fill(-1, nV)
     lowlink = fill(0, nV)
     onstack = falses(nV)
-    stack = Int[]
+    tarjan_stack = Int[]
     sccs = Vector{Vector{Int}}()
     comp_of = fill(0, nV)
+    call_stack = Tuple{Int, Int}[] # (node, next_adj_index)
 
-    function strongconnect(v)
+    for start_v in 1:nV
+        indices[start_v] != -1 && continue
         idx_counter += 1
-        indices[v] = idx_counter
-        lowlink[v] = idx_counter
-        push!(stack, v)
-        onstack[v] = true
-        for w in adj[v]
-            if indices[w] == -1
-                strongconnect(w)
-                lowlink[v] = min(lowlink[v], lowlink[w])
-            elseif onstack[w]
-                lowlink[v] = min(lowlink[v], indices[w])
-            end
-        end
-        if lowlink[v] == indices[v]
-            scc = Int[]
-            cid = length(sccs) + 1
-            while true
-                w = pop!(stack)
-                onstack[w] = false
-                comp_of[w] = cid
-                push!(scc, w)
-                w == v && break
-            end
-            push!(sccs, scc)
-        end
-    end
+        indices[start_v] = idx_counter
+        lowlink[start_v] = idx_counter
+        push!(tarjan_stack, start_v)
+        onstack[start_v] = true
+        push!(call_stack, (start_v, 1))
 
-    for v in 1:nV
-        indices[v] == -1 && strongconnect(v)
+        while !isempty(call_stack)
+            v, ai = call_stack[end]
+            neighbors = adj[v]
+            if ai <= length(neighbors)
+                call_stack[end] = (v, ai + 1)
+                w = neighbors[ai]
+                if indices[w] == -1
+                    idx_counter += 1
+                    indices[w] = idx_counter
+                    lowlink[w] = idx_counter
+                    push!(tarjan_stack, w)
+                    onstack[w] = true
+                    push!(call_stack, (w, 1))
+                elseif onstack[w]
+                    lowlink[v] = min(lowlink[v], indices[w])
+                end
+            else
+                pop!(call_stack)
+                if !isempty(call_stack)
+                    parent_v = call_stack[end][1]
+                    lowlink[parent_v] = min(lowlink[parent_v], lowlink[v])
+                end
+                if lowlink[v] == indices[v]
+                    scc = Int[]
+                    cid = length(sccs) + 1
+                    while true
+                        w = pop!(tarjan_stack)
+                        onstack[w] = false
+                        comp_of[w] = cid
+                        push!(scc, w)
+                        w == v && break
+                    end
+                    push!(sccs, scc)
+                end
+            end
+        end
     end
 
     # Identify closed SCCs (no outgoing edge to a different SCC)
@@ -530,7 +554,6 @@ function _check_l1_7_finite_infectiousness(rates::Matrix{Float64}, inf_local_ind
     end
 
     # Any infectious compartment in a closed SCC fails L1.7
-    inf_set = Set(inf_local_indices)
     bad = Int[]
     for c in inf_local_indices
         if is_closed[comp_of[c]]
@@ -542,20 +565,20 @@ end
 
 """
 Diagnostic numeric probe cross-checking linearity `a(x) == x_a * sum(κ_c * x_c)` on
-a small integer grid. Used strictly for rejection/diagnostics, never for certification.
+a small integer grid using the cached Pass-1 runtime-parameter propensity evaluator
+(zero per-call LLVM compilation). Used strictly for rejection/diagnostics, never for certification.
 """
-function _diagnostic_linearity_probe(prop_sub, sps::Vector{Any}, iv, src_idx::Int,
-                                     u_indices::Vector{Int}, kappas::Vector{Float64})
-    f = Symbolics.build_function(prop_sub, sps, iv; expression = Val(false))
-    n = length(sps)
-    x = zeros(Float64, n)
-    # Deterministic small integer probes including boundary and multi-species points
+function _diagnostic_linearity_probe(cp::CompiledPropensities, rx_idx::Int, n_sps::Int,
+                                     src_idx::Int, u_indices::Vector{Int}, kappas::Vector{Float64},
+                                     rates_buf::Vector{Float64})
+    x = zeros(Float64, n_sps)
     for step in 1:12
-        for j in 1:n
+        for j in 1:n_sps
             x[j] = Float64(mod(step * 7 + j * 13, 17))
         end
         x[src_idx] = Float64(mod(step * 3, 11) + 1)
-        got = Float64(f(x, 0.0))
+        cp(rates_buf, x, 0.0)
+        got = rates_buf[rx_idx]
         expected = x[src_idx] * sum(kappas[k] * x[u_indices[k]] for k in eachindex(u_indices); init = 0.0)
         if !isapprox(got, expected; atol = 1e-10, rtol = 1e-10)
             return false
@@ -577,6 +600,15 @@ function classify_params(sc::StructuralClassification, pmap;
                          equivalence::Symbol = :counts,
                          allow_assumed::Bool = false,
                          allow_shed_species::Bool = false)
+    return Base.@lock _SYMBOLICS_LOCK _classify_params_impl(
+        sc, pmap; equivalence = equivalence,
+        allow_assumed = allow_assumed, allow_shed_species = allow_shed_species)
+end
+
+function _classify_params_impl(sc::StructuralClassification, pmap;
+                               equivalence::Symbol = :counts,
+                               allow_assumed::Bool = false,
+                               allow_shed_species::Bool = false)
     if !(equivalence in (:counts, :labelled, :coupled))
         throw(ArgumentError("Invalid equivalence contract `:$equivalence`; expected `:counts`, `:labelled`, or `:coupled`."))
     end
@@ -652,7 +684,7 @@ function classify_params(sc::StructuralClassification, pmap;
         for (si, sp) in enumerate(sps)
             if any(v -> isequal(v, sp), vars)
                 is_self_cat = any(c -> c.first == src, adapted.reactions[r].catalysts)
-                if si != src || is_self_cat
+                if si != src || is_self_cat || !sc.linear_in_source[r]
                     push!(ext_drivers, si)
                 end
             end
@@ -801,8 +833,10 @@ function classify_params(sc::StructuralClassification, pmap;
         end
         lin_u_ok || continue
 
-        # Diagnostic probe cross-check (never certifies, only catches subtle symbolic failures)
-        if !_diagnostic_linearity_probe(sub_props[r], sps, adapted.iv, src, active_auto, kappas)
+        # Diagnostic probe cross-check (reuses cached Pass-1 runtime-parameter propensity RGF)
+        probe_cp = compile_propensities(adapted, pdict)
+        probe_buf = Vector{Float64}(undef, n_rx)
+        if !_diagnostic_linearity_probe(probe_cp, r, length(sps), src, active_auto, kappas, probe_buf)
             l1_ok = false
             push!(reasons, "L1.4: diagnostic linearity probe disagreed with symbolic coefficients for `$(rx.id)`.")
             continue
@@ -815,45 +849,38 @@ function classify_params(sc::StructuralClassification, pmap;
         end
     end
 
-    # L1.5: Exact 2×2 minor rank-1 check on K_a for each driven class a
+    # L1.5: Scale-free row-normalized rank-1 check on K_a for each driven class a
     B_full = zeros(Float64, nD, nU)
     P_mat  = zeros(Float64, nD, nU + 1)
     for a_local in 1:nD
         K = K_mats[a_local]
-        nz_rows = [i for i in 1:nU if any(>(0.0), @view K[i, :])]
-        nz_cols = [j for j in 1:(nU + 1) if any(>(0.0), @view K[:, j])]
-        if length(nz_rows) >= 2 && length(nz_cols) >= 2
-            rank1_ok = true
-            for ii in 1:(length(nz_rows) - 1), jj in (ii + 1):length(nz_rows)
-                r1, r2 = nz_rows[ii], nz_rows[jj]
-                for cc in 1:(length(nz_cols) - 1), dd in (cc + 1):length(nz_cols)
-                    c1, c2 = nz_cols[cc], nz_cols[dd]
-                    m1 = K[r1, c1] * K[r2, c2]
-                    m2 = K[r1, c2] * K[r2, c1]
-                    scale = max(abs(m1), abs(m2), 1.0)
-                    if abs(m1 - m2) > 1e-12 * scale
-                        rank1_ok = false
-                        break
-                    end
-                end
-                rank1_ok || break
-            end
-            if !rank1_ok
-                l1_ok = false
-                push!(reasons, "L1.5: destination matrix K for driven class `$(sp_names[active_driven[a_local]])` has rank > 1 (infection outcome depends on infector).")
-            end
-        end
-
-        # Extract β_{ac} = sum_d K[c, d] and p_{ad} = K[c, d] / β_{ac}
         for c in 1:nU
             B_full[a_local, c] = sum(@view K[c, :])
         end
+        nz_rows = [i for i in 1:nU if B_full[a_local, i] > 0.0]
         if !isempty(nz_rows)
-            ref_row = nz_rows[1]
-            row_sum = B_full[a_local, ref_row]
-            if row_sum > 0.0
-                for d in 1:(nU + 1)
-                    P_mat[a_local, d] = K[ref_row, d] / row_sum
+            # Pick highest-magnitude nonzero row as reference routing vector
+            ref_row = nz_rows[argmax([B_full[a_local, r] for r in nz_rows])]
+            ref_sum = B_full[a_local, ref_row]
+            for d in 1:(nU + 1)
+                P_mat[a_local, d] = K[ref_row, d] / ref_sum
+            end
+            if length(nz_rows) >= 2
+                rank1_ok = true
+                for r in nz_rows
+                    r == ref_row && continue
+                    rs = B_full[a_local, r]
+                    for d in 1:(nU + 1)
+                        if abs(K[r, d] / rs - P_mat[a_local, d]) > 1e-10
+                            rank1_ok = false
+                            break
+                        end
+                    end
+                    rank1_ok || break
+                end
+                if !rank1_ok
+                    l1_ok = false
+                    push!(reasons, "L1.5: destination matrix K for driven class `$(sp_names[active_driven[a_local]])` has rank > 1 (infection outcome depends on infector).")
                 end
             end
         end
@@ -910,6 +937,9 @@ function classify_params(sc::StructuralClassification, pmap;
         if any(<=(0.0), clear_rates)
             l1_ok = false
             push!(reasons, "L1.7: shed species requires strictly positive clearance rate δ > 0.")
+        elseif equivalence !== :counts
+            l1_ok = false
+            push!(reasons, "L1.1 (shedding): compound-Poisson shed-species final-size reduction preserves `:counts` law only (not `:$equivalence` pathwise coupling).")
         else
             shed_spec = SheddingSpec(shed_list, shed_rates, clear_rates)
         end

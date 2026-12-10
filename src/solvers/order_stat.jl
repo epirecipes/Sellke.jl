@@ -23,6 +23,7 @@ SellkeOrderStat(; rebase_interval::Int = 10_000) = SellkeOrderStat(rebase_interv
 
 function _order_stat_inner_loop!(
     driven_h_eval::_CompiledHazards{FH},
+    driven_het_base_eval::_CompiledHazards{FB},
     entry_eval::_CompiledHazards{FE},
     adapted::AdaptedSystem,
     sc::StructuralClassification,
@@ -33,6 +34,7 @@ function _order_stat_inner_loop!(
     event_heap::BinaryMinHeap{_AutoEvent},
     noise::SellkeNoise,
     u::Vector{Int},
+    u_counts::Vector{Float64},
     u_eff::Vector{Float64},
     raw_sev::Vector{Float64},
     eff_sev::Vector{Float64},
@@ -41,6 +43,7 @@ function _order_stat_inner_loop!(
     group_h::Vector{Float64},
     group_Λ::Vector{Float64},
     h_buf::Vector{Float64},
+    h_alt_buf::Vector{Float64},
     entry_rates::Vector{Float64},
     entry_residuals::Vector{Float64},
     entry_fire_idx::Vector{Int},
@@ -56,11 +59,12 @@ function _order_stat_inner_loop!(
     t_end::Float64,
     ev_seq::Int,
     maxevents::Int
-) where {FH, FE}
+) where {FH, FB, FE}
     n_sp = length(u)
     groups = plan.groups
     driven_rx_list = plan.driven_rx_list
     grp_rx_pos = plan.grp_rx_pos
+    het_rx_mode = plan.het_rx_mode
     entry_rxs = plan.entry_rxs
     is_auto = plan.is_auto
     auto_list = sc.autonomous
@@ -77,20 +81,30 @@ function _order_stat_inner_loop!(
     while t < t_end
         if !has_het_inf
             @inbounds for i in 1:n_sp
-                u_eff[i] = Float64(u[i])
+                fv = Float64(u[i])
+                u_counts[i] = fv
+                u_eff[i] = fv
             end
         else
             @inbounds for i in 1:n_sp
+                fv = Float64(u[i])
+                u_counts[i] = fv
                 if u[i] == 0
                     u_eff[i] = 0.0
                 elseif inf_dists[i] === nothing
-                    u_eff[i] = Float64(u[i])
+                    u_eff[i] = fv
                 end
             end
         end
 
         if has_driven_rxs
-            driven_h_eval.eval!(h_buf, u_eff, t)
+            if !has_het_inf
+                driven_h_eval.eval!(h_buf, u_counts, t)
+            else
+                _eval_driven_hazards_het!(h_buf, h_alt_buf, driven_h_eval,
+                                          driven_het_base_eval, het_rx_mode,
+                                          u_counts, u_eff, t)
+            end
         end
         @inbounds for g_id in 1:nG
             grp = groups[g_id]
@@ -113,7 +127,7 @@ function _order_stat_inner_loop!(
         end
 
         if has_entries
-            entry_eval.eval!(entry_rates, u_eff, t)
+            entry_eval.eval!(entry_rates, u_counts, t)
         end
 
         dt_auto = isempty(event_heap) ? Inf : max(0.0, first(event_heap).time - t)
@@ -231,7 +245,7 @@ function _order_stat_inner_loop!(
             rank_g = group_fire_idx[g_star]
             group_fire_idx[g_star] += 1
             group_B[g_star] = draw_exp(noise, LANE_Q_ORD, grp.class_idx, grp.group_local - 1, group_fire_idx[g_star])
-            eid = pack_entity_id(grp.class_idx + 100 * (grp.group_local - 1), rank_g)
+            eid = pack_entity_id(g_star, rank_g)
 
             n_out = length(grp.outcome_nets)
             out_idx = 1
@@ -360,7 +374,7 @@ function _order_stat_inner_loop!(
             end
         end
 
-        if n_events >= maxevents
+        if n_events >= maxevents && t < t_end
             retcode = SciMLBase.ReturnCode.MaxIters
             break
         end
@@ -379,13 +393,12 @@ function _simulate_order_stat(report::CompilationReport,
                               maxevents::Int = 10_000_000,
                               initial_condition = :fresh,
                               exit_grouping::Symbol = :role)
-    validate_initial_condition(initial_condition)
+    sc = report.structural
+    adapted = sc.adapted
+    validate_initial_history(initial_condition, adapted, u0)
     if report.equivalence !== :counts
         throw(ArgumentError("SellkeOrderStat is strictly a `:counts`-contract optimization (ADR-002); got `equivalence = :$(report.equivalence)`. Use `SellkeIndividual()` for `:labelled` or `:coupled` contracts."))
     end
-
-    sc = report.structural
-    adapted = sc.adapted
 
     if !adapted.is_autonomous || any(rx -> rx.time_dependent, adapted.reactions)
         throw(ArgumentError("SellkeOrderStat supports autonomous models only; time-dependent hazards require Milestone 3 (SellkeHybrid)."))
@@ -419,6 +432,8 @@ function _simulate_order_stat(report::CompilationReport,
     auto_exits_vec = _get_cached_auto_exits_vec(report)
 
     h_buf = Vector{Float64}(undef, length(driven_rx_list))
+    h_alt_buf = has_het_inf ? Vector{Float64}(undef, length(driven_rx_list)) : Float64[]
+    u_counts = Vector{Float64}(undef, n_sp)
     entry_rates = Vector{Float64}(undef, length(entry_rxs))
     entry_residuals = isempty(entry_rxs) ? Float64[] :
         Float64[draw_exp(noise, LANE_CHANNEL, entry_rxs[k], 0, 1) for k in eachindex(entry_rxs)]
@@ -500,11 +515,11 @@ function _simulate_order_stat(report::CompilationReport,
     outcome_w = Vector{Float64}(undef, plan.max_outcomes)
 
     res = _order_stat_inner_loop!(
-        plan.driven_h_eval, plan.entry_eval,
+        plan.driven_h_eval, plan.driven_het_base_eval, plan.entry_eval,
         adapted, sc, plan, auto_exits_vec, inf_dists, has_het_inf,
-        event_heap, noise, u, u_eff, raw_sev, eff_sev,
+        event_heap, noise, u, u_counts, u_eff, raw_sev, eff_sev,
         group_B, group_fire_idx, group_h, group_Λ,
-        h_buf, entry_rates, entry_residuals, entry_fire_idx,
+        h_buf, h_alt_buf, entry_rates, entry_residuals, entry_fire_idx,
         outcome_w, ts, us, save_grid, save_cursor, save_events, ev_times, ev_rxs,
         t0, t_end, ev_seq, maxevents
     )

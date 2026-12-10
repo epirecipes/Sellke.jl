@@ -3,6 +3,20 @@ module SellkeJumpProcessesExt
 using Sellke
 using JumpProcesses
 using SciMLBase
+using Random
+using Symbolics
+
+function _compile_scalar_propensity(ad::Sellke.AdaptedSystem, rx::Sellke.AdaptedReaction,
+                                    p_vec::Vector{Float64})
+    if isempty(ad.parameters)
+        fn = Symbolics.build_function(rx.propensity_expr, ad.species, ad.iv; expression = Val(false))
+        return (u, t) -> Float64(fn(u, t))
+    else
+        fn = Symbolics.build_function(rx.propensity_expr, ad.species, ad.parameters, ad.iv;
+                                      expression = Val(false))
+        return (u, t) -> Float64(fn(u, p_vec, t))
+    end
+end
 
 function _build_jump_problem(prob::Sellke.SellkeProblem,
                              aggregator::JumpProcesses.AbstractAggregatorAlgorithm;
@@ -33,16 +47,23 @@ function _build_jump_problem(prob::Sellke.SellkeProblem,
                                          kwargs...)
     end
 
+    if low.expanded && continuous_flow.jump_affect! !== nothing
+        throw(ArgumentError("Cannot combine `ContinuousFlow` with `jump_affect!` and `expand_erlang = true` because Erlang stage expansion renumbers reactions; use `SellkeHybrid(...)` directly."))
+    end
+
     # Coupled continuous ODE + VariableRateJump PDMP in SciML
     prob_low = low.expanded ?
         Sellke.SellkeProblem(low.rn, low.u0_pairs, prob.tspan, low.p_pairs; equivalence = :counts) :
         prob
     rep_low = prob_low.report
     ad_low = rep_low.structural.adapted
-    cp = Sellke._get_cached_propensities(rep_low)
+    p_vec = Float64[rep_low.param_values[p] for p in ad_low.parameters]
     n_sp = length(ad_low.species)
     n_rx = length(ad_low.reactions)
     n_xc = length(continuous_flow.u0)
+    is_exp = low.expanded
+    stage_to_orig = low.stage_to_orig
+    n_orig = low.n_orig
 
     rx_gid = zeros(Int, n_rx)
     if continuous_flow.hazard_multiplier !== nothing
@@ -63,25 +84,38 @@ function _build_jump_problem(prob::Sellke.SellkeProblem,
         xd = @view u[1:n_sp]
         xc = @view u[(n_sp + 1):(n_sp + n_xc)]
         dxc = @view du[(n_sp + 1):(n_sp + n_xc)]
-        cf_f!(dxc, xc, xd, t)
+        if is_exp
+            xd_o = zeros(Float64, n_orig)
+            Sellke._project_expanded_state!(xd_o, xd, stage_to_orig)
+            cf_f!(dxc, xc, xd_o, t)
+        else
+            cf_f!(dxc, xc, xd, t)
+        end
         return nothing
     end
     ode_prob = SciMLBase.ODEProblem(_pdmp_ode!, u0_full, prob.tspan)
 
     hm = continuous_flow.hazard_multiplier
     ja! = continuous_flow.jump_affect!
-    rates_buf = Vector{Float64}(undef, n_rx)
     vrjs = JumpProcesses.VariableRateJump[]
     for r_idx in 1:n_rx
-        net_r = ad_low.reactions[r_idx].net
+        rx_r = ad_low.reactions[r_idx]
+        net_r = rx_r.net
         gid_r = rx_gid[r_idx]
+        # Per-reaction scalar propensity: O(1) per jump AND 100% thread-safe (zero shared buffer!)
+        prop_r = _compile_scalar_propensity(ad_low, rx_r, p_vec)
         rate_fn = (u, p, t) -> begin
             xd = @view u[1:n_sp]
-            cp(rates_buf, xd, t)
-            rv = max(0.0, rates_buf[r_idx])
+            rv = max(0.0, prop_r(xd, t))
             if hm !== nothing && gid_r > 0
                 xc = @view u[(n_sp + 1):(n_sp + n_xc)]
-                rv *= Float64(hm(xc, xd, gid_r, t))
+                if is_exp
+                    xd_o = zeros(Float64, n_orig)
+                    Sellke._project_expanded_state!(xd_o, xd, stage_to_orig)
+                    rv *= Float64(hm(xc, xd_o, gid_r, t))
+                else
+                    rv *= Float64(hm(xc, xd, gid_r, t))
+                end
             end
             return rv
         end
@@ -128,9 +162,6 @@ function JumpProcesses.JumpProblem(prob::Sellke.SellkeProblem;
     return JumpProcesses.JumpProblem(prob, aggregator; kwargs...)
 end
 
-Base.convert(::Type{JumpProcesses.JumpProblem}, prob::Sellke.SellkeProblem) =
-    JumpProcesses.JumpProblem(prob)
-
 function _to_jump_problem_impl(prob::Sellke.SellkeProblem, aggregator = nothing; kwargs...)
     agg = aggregator === nothing ? JumpProcesses.SortingDirect() : aggregator
     return JumpProcesses.JumpProblem(prob, agg; kwargs...)
@@ -144,6 +175,8 @@ end
 
 Convert `prob` into a `JumpProcesses.JumpProblem` with aggregator `alg` and
 solve it using `stepper` (default `SSAStepper()` for autonomous pure-jump CTMCs).
+Forwards `prob.noise` deterministically into `JumpProblem`'s RNG unless `rng` is
+explicitly passed.
 """
 function SciMLBase.solve(prob::Sellke.SellkeProblem,
                          alg::JumpProcesses.AbstractAggregatorAlgorithm;
@@ -154,11 +187,13 @@ function SciMLBase.solve(prob::Sellke.SellkeProblem,
                          force_counts::Bool = false,
                          save_positions::Tuple{Bool, Bool} = (true, true),
                          stepper = JumpProcesses.SSAStepper(),
+                         rng = nothing,
                          kwargs...)
     tr = Sellke._analyze_conversion_traits(prob; continuous_flow = continuous_flow)
     if stepper isa JumpProcesses.SSAStepper && (tr.time_dependent || continuous_flow !== nothing)
         throw(ArgumentError("`SSAStepper()` cannot integrate time-varying `VariableRateJump`s or `ContinuousFlow`. Pass an ODE solver via `stepper = Tsit5()`, convert with `JumpProblem(prob, alg)`, or solve with `SellkeHybrid(...)`."))
     end
+    use_rng = rng === nothing ? Random.Xoshiro(prob.noise.seed ⊻ (prob.noise.replicate * 0x9e3779b97f4a7c15)) : rng
     jprob = JumpProcesses.JumpProblem(prob, alg;
                                       expand_erlang = expand_erlang,
                                       approximate = approximate,
@@ -166,7 +201,7 @@ function SciMLBase.solve(prob::Sellke.SellkeProblem,
                                       continuous_flow = continuous_flow,
                                       force_counts = force_counts,
                                       save_positions = save_positions)
-    return SciMLBase.solve(jprob, stepper; kwargs...)
+    return SciMLBase.solve(jprob, stepper; rng = use_rng, kwargs...)
 end
 
 function __init__()

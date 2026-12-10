@@ -44,19 +44,8 @@ function _fenwick_grow!(fp::_FenwickPool)
         fp.weights[i] = 0.0
         fp.slot_to_node[i] = 0
     end
-    # Rebuild Fenwick array in O(new_n)
+    # Exact O(new_n) Fenwick tree build
     new_tree = zeros(Float64, new_n)
-    @inbounds for i in 1:old_n
-        w = fp.weights[i]
-        w == 0.0 && continue
-        new_tree[i] += w
-        p = i + (i & -i)
-        if p <= new_n
-            new_tree[p] += new_tree[i]
-        end
-    end
-    # Proper O(N) rebuild: copy weights then propagate
-    fill!(new_tree, 0.0)
     @inbounds for i in 1:new_n
         new_tree[i] += fp.weights[i]
         p = i + (i & -i)
@@ -67,12 +56,25 @@ function _fenwick_grow!(fp::_FenwickPool)
     fp.tree = new_tree
 end
 
+function _fenwick_rebuild_total!(fp::_FenwickPool)::Float64
+    tot = 0.0
+    @inbounds for i in eachindex(fp.weights)
+        if fp.slot_to_node[i] != 0
+            tot += fp.weights[i]
+        end
+    end
+    fp.total = tot
+    return tot
+end
+
 function _fenwick_insert!(fp::_FenwickPool, node_id::Int, weight::Float64)
+    # Prevent duplicate node_id insertion
+    if haskey(fp.node_to_slot, node_id)
+        _fenwick_remove!(fp, node_id)
+    end
     slot = if !isempty(fp.free_slots)
         pop!(fp.free_slots)
     else
-        # Find next unused slot (use length(node_to_slot) + 1? No, track high-water mark cleanly)
-        # Since free_slots holds recycled slots below high-water, next slot is length(node_to_slot) + 1
         s = length(fp.node_to_slot) + 1
         while s > length(fp.tree)
             _fenwick_grow!(fp)
@@ -103,9 +105,14 @@ end
 Exact O(log n) weighted sampling from `_FenwickPool` given `u ∈ (0, 1)`.
 """
 function _fenwick_sample(fp::_FenwickPool, u::Float64)::Int
-    (isempty(fp.node_to_slot) || fp.total <= 0.0) && return 0
-    target = u * fp.total
+    isempty(fp.node_to_slot) && return 0
     n = length(fp.tree)
+    tree_tot = fp.tree[n] # exact Fenwick root sum (power-of-two capacity)
+    if tree_tot <= 0.0
+        tree_tot = _fenwick_rebuild_total!(fp)
+        tree_tot <= 0.0 && return 0
+    end
+    target = u * tree_tot
     idx = 0
     bit_mask = prevpow(2, n)
     acc = 0.0
@@ -118,20 +125,48 @@ function _fenwick_sample(fp::_FenwickPool, u::Float64)::Int
         bit_mask >>= 1
     end
     slot = min(idx + 1, n)
-    # Guard against tiny floating-point overshoot landing on an empty slot
-    if fp.slot_to_node[slot] == 0
-        # Scan backward for nearest occupied positive-weight slot
-        for s in slot:-1:1
-            if fp.slot_to_node[s] != 0 && fp.weights[s] > 0.0
-                return fp.slot_to_node[s]
+    # Guard against empty or zero-weight slots due to floating-point cancellation
+    if fp.slot_to_node[slot] == 0 || fp.weights[slot] <= 0.0
+        # Rebuild exact Fenwick tree and retry once with the same uniform
+        fill!(fp.tree, 0.0)
+        tot = 0.0
+        @inbounds for i in 1:n
+            w = fp.slot_to_node[i] != 0 ? fp.weights[i] : 0.0
+            tot += w
+            fp.tree[i] += w
+            p = i + (i & -i)
+            if p <= n
+                fp.tree[p] += fp.tree[i]
             end
         end
-        for s in (slot + 1):n
-            if fp.slot_to_node[s] != 0 && fp.weights[s] > 0.0
-                return fp.slot_to_node[s]
+        fp.total = tot
+        tot <= 0.0 && return 0
+        target2 = u * tot
+        idx = 0
+        bit_mask = prevpow(2, n)
+        acc = 0.0
+        @inbounds while bit_mask > 0
+            nxt = idx + bit_mask
+            if nxt <= n && acc + fp.tree[nxt] < target2
+                acc += fp.tree[nxt]
+                idx = nxt
             end
+            bit_mask >>= 1
         end
-        return 0
+        slot = min(idx + 1, n)
+        if fp.slot_to_node[slot] == 0 || fp.weights[slot] <= 0.0
+            for s in slot:-1:1
+                if fp.slot_to_node[s] != 0 && fp.weights[s] > 0.0
+                    return fp.slot_to_node[s]
+                end
+            end
+            for s in (slot + 1):n
+                if fp.slot_to_node[s] != 0 && fp.weights[s] > 0.0
+                    return fp.slot_to_node[s]
+                end
+            end
+            return 0
+        end
     end
     return fp.slot_to_node[slot]
 end
@@ -199,31 +234,64 @@ Assumptions documented for downstream phylodynamic interop (e.g., `Phylodynamics
 - Within-host coalescence is instantaneous at transmission (zero within-host branch lag).
 - Multiple founders are joined under a zero-branch-length root polytomy at `t_root`.
 """
-function _build_newick_host(u::Int, t_start::Float64, child_idx::Int,
-                            children::Vector{Vector{Int}},
-                            infection_time::Vector{Float64},
-                            tip_time::Vector{Float64},
-                            prefix::String)::String
-    cs = children[u]
-    if child_idx > length(cs)
-        bl = max(0.0, tip_time[u] - t_start)
-        return "$(prefix)$(u):$(round(bl; digits = 8))"
+function _escape_newick_label(label::String)::String
+    needs_quote = any(c -> c in (' ', '\t', '\n', ':', ',', ';', '(', ')', '[', ']', '\''), label)
+    needs_quote || return label
+    return "'" * replace(label, "'" => "''") * "'"
+end
+
+function _write_newick_bl!(io::IO, bl::Float64, digits::Union{Nothing, Int})
+    v = max(0.0, bl)
+    if digits === nothing
+        print(io, v)
+    else
+        print(io, round(v; digits = digits))
     end
-    c = cs[child_idx]
-    tc = max(t_start, infection_time[c])
-    bl_parent = max(0.0, tc - t_start)
-    left_str = _build_newick_host(c, tc, 1, children, infection_time, tip_time, prefix)
-    right_str = _build_newick_host(u, tc, child_idx + 1, children, infection_time, tip_time, prefix)
-    return "($(left_str),$(right_str)):$(round(bl_parent; digits = 8))"
+end
+
+# Iterative O(n) DFS Newick emitter (zero recursion stack overflow, zero O(n^2) string copies)
+function _write_newick_host!(io::IO, u0::Int, t_start0::Float64, child_idx0::Int,
+                             children::Vector{Vector{Int}},
+                             infection_time::Vector{Float64},
+                             tip_time::Vector{Float64},
+                             prefix::String,
+                             digits::Union{Nothing, Int})
+    # Stack frame: (stage, u, t_start, child_idx, bl_parent)
+    # stage 0 = enter node, stage 1 = emit "," then right branch, stage 2 = emit "):bl"
+    stack = Tuple{Int, Int, Float64, Int, Float64}[(0, u0, t_start0, child_idx0, 0.0)]
+    while !isempty(stack)
+        stage, u, t_start, cidx, bl_p = pop!(stack)
+        if stage == 0
+            cs = children[u]
+            if cidx > length(cs)
+                print(io, _escape_newick_label("$(prefix)$(u)"), ":")
+                _write_newick_bl!(io, tip_time[u] - t_start, digits)
+            else
+                c = cs[cidx]
+                tc = max(t_start, infection_time[c])
+                bl_parent = max(0.0, tc - t_start)
+                print(io, "(")
+                push!(stack, (2, u, tc, cidx, bl_parent))
+                push!(stack, (1, u, tc, cidx + 1, 0.0))
+                push!(stack, (0, c, tc, 1, 0.0))
+            end
+        elseif stage == 1
+            print(io, ",")
+            push!(stack, (0, u, t_start, cidx, 0.0))
+        else
+            print(io, "):")
+            _write_newick_bl!(io, bl_p, digits)
+        end
+    end
 end
 
 function to_newick(tree::TransmissionTree;
                    t_end::Union{Nothing, Real} = nothing,
-                   prefix::String = "case_")::String
+                   prefix::String = "case_",
+                   digits::Union{Nothing, Int} = nothing)::String
     n = length(tree.node_ids)
     n == 0 && return "();"
 
-    # Determine effective censoring horizon for still-active tips
     max_t = maximum(tree.infection_time)
     for rt in tree.recovery_time
         if isfinite(rt) && rt > max_t
@@ -248,25 +316,34 @@ function to_newick(tree::TransmissionTree;
         sort!(children[i], by = ch -> tree.infection_time[ch])
     end
 
+    io = IOBuffer()
     if length(roots) == 1
         r = roots[1]
         t_r = tree.infection_time[r]
         rcs = children[r]
         if isempty(rcs)
-            bl = max(0.0, tip_time[r] - t_r)
-            return "($(prefix)$(r):$(round(bl; digits = 8)));"
+            print(io, "(", _escape_newick_label("$(prefix)$(r)"), ":")
+            _write_newick_bl!(io, tip_time[r] - t_r, digits)
+            print(io, ");")
         else
             c0 = rcs[1]
             tc0 = max(t_r, tree.infection_time[c0])
-            left_s = _build_newick_host(c0, tc0, 1, children, tree.infection_time, tip_time, prefix)
-            right_s = _build_newick_host(r, tc0, 2, children, tree.infection_time, tip_time, prefix)
-            return "($(left_s),$(right_s));"
+            print(io, "(")
+            _write_newick_host!(io, c0, tc0, 1, children, tree.infection_time, tip_time, prefix, digits)
+            print(io, ",")
+            _write_newick_host!(io, r, tc0, 2, children, tree.infection_time, tip_time, prefix, digits)
+            print(io, ");")
         end
     else
         t_root = minimum(tree.infection_time[r] for r in roots)
-        parts = [_build_newick_host(r, t_root, 1, children, tree.infection_time, tip_time, prefix) for r in roots]
-        return "(" * join(parts, ",") * ");"
+        print(io, "(")
+        for (idx_r, r) in enumerate(roots)
+            idx_r > 1 && print(io, ",")
+            _write_newick_host!(io, r, t_root, 1, children, tree.infection_time, tip_time, prefix, digits)
+        end
+        print(io, ");")
     end
+    return String(take!(io))
 end
 
 const _PHYLOTREE_BACKEND = Ref{Any}(nothing)

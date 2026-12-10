@@ -52,7 +52,7 @@ struct KeyedRTCStream
 end
 
 KeyedRTCStream(seed::Integer, replicate::Integer = 1) =
-    KeyedRTCStream(UInt64(seed), UInt64(replicate))
+    KeyedRTCStream(seed % UInt64, replicate % UInt64)
 
 @inline function _splitmix64(x::UInt64)
     z = x + 0x9e3779b97f4a7c15
@@ -302,7 +302,7 @@ function _rtc_inner_loop!(cp::CompiledPropensities{F},
             end
         end
 
-        if n_events >= maxevents
+        if n_events >= maxevents && t < t_end
             retcode = :MaxIters
             break
         end

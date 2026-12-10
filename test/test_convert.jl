@@ -208,8 +208,9 @@ using Statistics
                              [:β => 0.4, :γ => 0.2, :N => 1000.0])
         oprob = ODEProblem(prob)
         @test oprob isa SciMLBase.ODEProblem
-        @test convert(ODEProblem, prob) isa SciMLBase.ODEProblem
         @test to_ode_problem(prob) isa SciMLBase.ODEProblem
+        # Implicit lossy Base.convert is intentionally omitted (use explicit ODEProblem(prob))
+        @test_throws MethodError convert(ODEProblem, prob)
 
         # Exact RHS check at t = 0: dS = -0.4*990*10/1000 = -3.96, dI = 3.96 - 2.0 = 1.96, dR = 2.0
         du = zeros(3)
@@ -288,8 +289,8 @@ using Statistics
         # SDEProblem (pure Markov & Erlang)
         sprob = SDEProblem(prob)
         @test sprob isa SciMLBase.SDEProblem
-        @test convert(SDEProblem, prob) isa SciMLBase.SDEProblem
         @test to_sde_problem(prob) isa SciMLBase.SDEProblem
+        @test_throws MethodError convert(SDEProblem, prob)
         @test size(sprob.noise_rate_prototype) == (3, 2)
         G = zeros(3, 2)
         sprob.g(G, [990.0, 10.0, 0.0], sprob.p, 0.0)
@@ -320,8 +321,8 @@ using Statistics
         jprob = JumpProblem(prob, SortingDirect())
         @test jprob isa JumpProcesses.JumpProblem
         @test JumpProblem(prob) isa JumpProcesses.JumpProblem
-        @test convert(JumpProblem, prob) isa JumpProcesses.JumpProblem
         @test to_jump_problem(prob, Direct()) isa JumpProcesses.JumpProblem
+        @test_throws MethodError convert(JumpProblem, prob)
 
         # Direct solve(prob, alg) dispatch
         jsol = solve(prob, SortingDirect(); rng = Xoshiro(42))
@@ -445,8 +446,8 @@ using Statistics
                                 [:p_inf => 0.25, :p_rec => 1.0])
         dprob_rf = DiscreteProblem(prob_rf; dt = 1.0, hazard_mode = :probability)
         @test dprob_rf isa SciMLBase.DiscreteProblem
-        @test convert(DiscreteProblem, prob_rf) isa SciMLBase.DiscreteProblem
         @test to_discrete_problem(prob_rf; dt = 1.0) isa SciMLBase.DiscreteProblem
+        @test_throws MethodError convert(DiscreteProblem, prob_rf)
 
         # Exact Reed-Frost final-size DP (S0 = 5, I0 = 1, p = 0.25)
         exact_pmf = zeros(Float64, 6) # z ∈ 0:5 newly infected

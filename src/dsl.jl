@@ -10,47 +10,55 @@
 # into a genuine Catalyst.ReactionSystem with moment-and-routing-matched
 # Markovian surrogate rates and typed SellkeSystemMetadata.
 
+const _SELLKE_DSL_TAG_COUNTER = Threads.Atomic{Int}(0)
+
+const _DSL_STD_DISTS = Set{Symbol}([
+    :Exponential, :Gamma, :Erlang, :Weibull, :LogNormal, :Uniform, :Dirac,
+    :InverseGaussian, :Beta, :Normal, :Poisson, :Binomial, :NegativeBinomial,
+    :Geometric, :DiscreteNonParametric, :Truncated, :Product, :MixtureModel,
+])
+
 const _DSL_NON_PARAMS = Set{Symbol}([
     :t, :∅, :nothing, :missing, :π, :pi, :ℯ, :Inf, :NaN,
     :+, :-, :*, :/, :^, :÷, :%, :sqrt, :exp, :log, :log10, :log2, :sin, :cos, :tan,
     :abs, :min, :max, :gamma, :lgamma, :beta, :erf, :erfc, :pdf, :cdf, :ccdf,
     :Exponential, :Gamma, :Erlang, :Weibull, :LogNormal, :Uniform, :Dirac,
     :InverseGaussian, :Beta, :Normal, :Poisson, :Binomial, :NegativeBinomial,
-    :Truncated, :Product, :MixtureModel, :Distributions, :SpecialFunctions, :Base, :Main
+    :Geometric, :DiscreteNonParametric,
+    :Truncated, :Product, :MixtureModel, :Distributions, :SpecialFunctions, :Base, :Main,
 ])
 
-function _collect_free_symbols!(out::Set{Symbol}, ex, bound::Set{Symbol})
+function _collect_free_symbols!(out::Set{Symbol}, ex, bound::Set{Symbol},
+                                declared_params::Set{Symbol} = Set{Symbol}())
     if ex isa Symbol
-        if !(ex in _DSL_NON_PARAMS) && !(ex in bound)
+        if !(ex in bound) && ((ex in declared_params) || !(ex in _DSL_NON_PARAMS))
             push!(out, ex)
         end
         return out
     elseif ex isa Expr
         head = ex.head
         if head === :call
-            # Skip function name (args[1]) — only inspect value arguments!
             for i in 2:length(ex.args)
                 a = ex.args[i]
                 if a isa Expr && a.head === :kw
-                    _collect_free_symbols!(out, a.args[2], bound)
+                    _collect_free_symbols!(out, a.args[2], bound, declared_params)
                 else
-                    _collect_free_symbols!(out, a, bound)
+                    _collect_free_symbols!(out, a, bound, declared_params)
                 end
             end
         elseif head === :.
-            # Module/property access like Distributions.Gamma -> do not harvest field name
             return out
         elseif head === :kw || head === :(=)
-            _collect_free_symbols!(out, ex.args[2], bound)
+            _collect_free_symbols!(out, ex.args[2], bound, declared_params)
         elseif head === :parameters
             for a in ex.args
-                _collect_free_symbols!(out, a, bound)
+                _collect_free_symbols!(out, a, bound, declared_params)
             end
         elseif head === :quote || head === :inert
             return out
         else
             for a in ex.args
-                _collect_free_symbols!(out, a, bound)
+                _collect_free_symbols!(out, a, bound, declared_params)
             end
         end
     end
@@ -106,8 +114,8 @@ function _symbolic_mean_expr(dist_ex)
     elseif base_name === :LogNormal && length(args) == 2
         return (:(exp($(args[1]) + 0.5 * ($(args[2]))^2)), true)
     elseif base_name === :Weibull && length(args) == 2
-        # Bare `gamma` symbol is escaped by Catalyst's AST walker and re-exported from Sellke
-        return (:($(args[2]) * gamma(1 + 1 / $(args[1]))), true)
+        # Hygienically bound via outer `let __sellke_gamma__ = SpecialFunctions.gamma` (no `export gamma`)
+        return (:($(args[2]) * __sellke_gamma__(1 + 1 / $(args[1]))), true)
     elseif base_name === :InverseGaussian && length(args) == 2
         return (args[1], true)
     elseif base_name === :Beta && length(args) == 2
@@ -139,28 +147,46 @@ function _parse_reaction_arrow(rx_ex)
 end
 
 function _is_reaction_arrow(ex)::Bool
-    return (ex isa Expr && ex.head === :(-->)) ||
-           (ex isa Expr && ex.head === :call && ex.args[1] in (:(-->), :⟶, :→, :(<-->), :⟷, :↔, :(<--), :⟵, :←))
+    return (ex isa Expr && (ex.head === :(-->) || ex.head === :(=>))) ||
+           (ex isa Expr && ex.head === :call && ex.args[1] in (:(-->), :⟶, :→, :(=>), :⇒, :(<-->), :⟷, :↔, :(<--), :⟵, :←))
+end
+
+function _unwrap_block_items(raw_args)
+    items = Any[]
+    for a in raw_args
+        a isa LineNumberNode && continue
+        if a isa Expr && a.head === :block
+            for ba in a.args
+                ba isa LineNumberNode && continue
+                push!(items, ba)
+            end
+        else
+            push!(items, a)
+        end
+    end
+    return items
+end
+
+function _extract_species_sym(a)
+    if a isa Symbol
+        return a
+    elseif a isa Expr && a.head === :(=)
+        return _extract_species_sym(a.args[1])
+    elseif a isa Expr && a.head === :call
+        return a.args[1] isa Symbol ? a.args[1] : nothing
+    elseif a isa Expr && a.head === :ref
+        return _extract_species_sym(a.args[1])
+    end
+    return nothing
 end
 
 function _collect_species_names_from_block!(sp_set::Set{Symbol}, stmts)
     for st in stmts
         st isa LineNumberNode && continue
         if st isa Expr && st.head === :macrocall && st.args[1] == Symbol("@species")
-            for a in st.args[3:end]
-                a isa LineNumberNode && continue
-                if a isa Symbol
-                    push!(sp_set, a)
-                elseif a isa Expr && a.head === :call
-                    push!(sp_set, a.args[1])
-                elseif a isa Expr && a.head === :ref
-                    h = a.args[1]
-                    if h isa Symbol
-                        push!(sp_set, h)
-                    elseif h isa Expr && h.head === :call
-                        push!(sp_set, h.args[1])
-                    end
-                end
+            for a in _unwrap_block_items(st.args[3:end])
+                s = _extract_species_sym(a)
+                s !== nothing && push!(sp_set, s)
             end
         end
     end
@@ -171,8 +197,7 @@ function _collect_declared_params!(p_set::Set{Symbol}, stmts)
     for st in stmts
         st isa LineNumberNode && continue
         if st isa Expr && st.head === :macrocall && st.args[1] == Symbol("@parameters")
-            for a in st.args[3:end]
-                a isa LineNumberNode && continue
+            for a in _unwrap_block_items(st.args[3:end])
                 if a isa Symbol
                     push!(p_set, a)
                 elseif a isa Expr && a.head === :(=)
@@ -191,10 +216,36 @@ function _collect_declared_params!(p_set::Set{Symbol}, stmts)
     return p_set
 end
 
+function _qualify_dist_calls(ex, bound_params::Set{Symbol})
+    if ex isa Expr
+        if ex.head === :call && ex.args[1] isa Symbol
+            fn = ex.args[1]
+            new_args = Any[_qualify_dist_calls(a, bound_params) for a in ex.args[2:end]]
+            if (fn in _DSL_STD_DISTS) && !(fn in bound_params)
+                return Expr(:call, GlobalRef(Distributions, fn), new_args...)
+            else
+                return Expr(:call, esc(fn), new_args...)
+            end
+        elseif ex.head === :kw
+            return Expr(:kw, ex.args[1], _qualify_dist_calls(ex.args[2], bound_params))
+        elseif ex.head === :. || ex.head === :quote
+            return esc(ex)
+        else
+            return Expr(ex.head, (_qualify_dist_calls(a, bound_params) for a in ex.args)...)
+        end
+    elseif ex isa Symbol
+        return esc(ex)
+    else
+        return ex
+    end
+end
+
 function _build_param_closure(expr, used_params::Vector{Symbol})
     pdict = gensym(:p_sym)
+    pset = Set(used_params)
+    qexpr = _qualify_dist_calls(expr, pset)
     bindings = [Expr(:(=), esc(s), :($pdict[$(QuoteNode(s))])) for s in used_params]
-    body = isempty(bindings) ? esc(expr) : Expr(:let, Expr(:block, bindings...), esc(expr))
+    body = isempty(bindings) ? qexpr : Expr(:let, Expr(:block, bindings...), qexpr)
     return Expr(:->, pdict, body)
 end
 
@@ -293,7 +344,26 @@ function _parse_sellke_block(block_ex::Expr)
                 a = raw_items[idx]
                 sp_head = nothing
                 meta_entries = Any[]
-                if a isa Expr && a.head === :ref
+                default_val_ex = nothing
+                if a isa Expr && a.head === :(=)
+                    lhs_s = a.args[1]
+                    rhs_s = a.args[2]
+                    if rhs_s isa Expr && rhs_s.head === :ref
+                        sp_head = lhs_s
+                        default_val_ex = rhs_s.args[1]
+                        append!(meta_entries, rhs_s.args[2:end])
+                        idx += 1
+                    elseif idx < length(raw_items) && raw_items[idx + 1] isa Expr && raw_items[idx + 1].head === :vect
+                        sp_head = lhs_s
+                        default_val_ex = rhs_s
+                        append!(meta_entries, raw_items[idx + 1].args)
+                        idx += 2
+                    else
+                        push!(all_species_items, a)
+                        idx += 1
+                        continue
+                    end
+                elseif a isa Expr && a.head === :ref
                     sp_head = a.args[1]
                     append!(meta_entries, a.args[2:end])
                     idx += 1
@@ -307,9 +377,8 @@ function _parse_sellke_block(block_ex::Expr)
                     continue
                 end
 
-                sp_sym = sp_head isa Symbol ? sp_head :
-                         (sp_head isa Expr && sp_head.head === :call ? sp_head.args[1] :
-                          error("@sellke_network: cannot parse species `$sp_head`."))
+                sp_sym = _extract_species_sym(sp_head)
+                sp_sym === nothing && error("@sellke_network: cannot parse species `$sp_head`.")
                 kept_meta = Any[]
                 sus_ex = nothing
                 inf_ex = nothing
@@ -333,8 +402,8 @@ function _parse_sellke_block(block_ex::Expr)
                 end
                 if sus_ex !== nothing || inf_ex !== nothing || is_cnt
                     sp_params = Set{Symbol}()
-                    sus_ex !== nothing && _collect_free_symbols!(sp_params, sus_ex, declared_species)
-                    inf_ex !== nothing && _collect_free_symbols!(sp_params, inf_ex, declared_species)
+                    sus_ex !== nothing && _collect_free_symbols!(sp_params, sus_ex, declared_species, declared_params)
+                    inf_ex !== nothing && _collect_free_symbols!(sp_params, inf_ex, declared_species, declared_params)
                     union!(harvested_params, sp_params)
                     sp_pvec = sort!(collect(sp_params))
                     sus_fn = sus_ex === nothing ? :nothing : _build_param_closure(sus_ex, sp_pvec)
@@ -347,10 +416,11 @@ function _parse_sellke_block(block_ex::Expr)
                             param_syms = $sp_pvec
                         )))
                 end
+                sp_emit = default_val_ex === nothing ? sp_head : Expr(:(=), sp_head, default_val_ex)
                 if isempty(kept_meta)
-                    push!(all_species_items, sp_head)
+                    push!(all_species_items, sp_emit)
                 else
-                    push!(all_species_items, Expr(:ref, sp_head, kept_meta...))
+                    push!(all_species_items, Expr(:ref, sp_emit, kept_meta...))
                 end
             end
             continue
@@ -369,7 +439,7 @@ function _parse_sellke_block(block_ex::Expr)
             rhs_ex = eq_ex.args[2]
             k_params = Set{Symbol}()
             bound_k = union(declared_species, Set([age_sym]))
-            _collect_free_symbols!(k_params, rhs_ex, bound_k)
+            _collect_free_symbols!(k_params, rhs_ex, bound_k, declared_params)
             union!(harvested_params, k_params)
             k_pvec = sort!(collect(k_params))
             pdict_sym = gensym(:p_sym)
@@ -419,7 +489,7 @@ function _parse_sellke_block(block_ex::Expr)
                 s_parsed === src_sym ||
                     error("@sellke_network: `@branch $src_sym` reaction source `$s_parsed` does not match `$src_sym`.")
 
-                rx_counter += 1
+                rx_counter = Threads.atomic_add!(_SELLKE_DSL_TAG_COUNTER, 1) + 1
                 tag = Symbol(:sellke_br_, src_sym, :_, rx_counter)
                 push!(b_tags, tag)
                 push!(b_dests, dest_parsed)
@@ -432,13 +502,15 @@ function _parse_sellke_block(block_ex::Expr)
                 else
                     m_ex, known = _symbolic_mean_expr(d_ex)
                     if !known
-                        push!(note_strings, "Unknown distribution mean for `$d_ex` in `@branch $src_sym`; using fallback mean 1.0 in Markovian surrogate.")
+                        msg = "Unknown distribution mean for `$d_ex` in `@branch $src_sym`; using fallback mean 1.0 in Markovian surrogate. Pass `(~ $d_ex, mean_rate = r)` to override."
+                        @warn msg
+                        push!(note_strings, msg)
                     end
                     push!(b_mean_exprs, m_ex)
                 end
 
-                _collect_free_symbols!(b_params, w_ex, declared_species)
-                _collect_free_symbols!(b_params, d_ex, declared_species)
+                _collect_free_symbols!(b_params, w_ex, declared_species, declared_params)
+                _collect_free_symbols!(b_params, d_ex, declared_species, declared_params)
             end
 
             isempty(b_tags) && error("@sellke_network: `@branch $src_sym` block cannot be empty.")
@@ -490,12 +562,12 @@ function _parse_sellke_block(block_ex::Expr)
             if is_tilde
                 src_sym, dest_sym = _parse_reaction_arrow(rx_ex)
                 src_sym === nothing && error("@sellke_network: `~ Dist` cannot be placed on a zero-source immigration reaction `$rx_ex`.")
-                rx_counter += 1
+                rx_counter = Threads.atomic_add!(_SELLKE_DSL_TAG_COUNTER, 1) + 1
                 tag = Symbol(:sellke_rx_, rx_counter)
 
                 r_params = Set{Symbol}()
-                _collect_free_symbols!(r_params, dist_ex, declared_species)
-                mr_ex !== nothing && _collect_free_symbols!(r_params, mr_ex, declared_species)
+                _collect_free_symbols!(r_params, dist_ex, declared_species, declared_params)
+                mr_ex !== nothing && _collect_free_symbols!(r_params, mr_ex, declared_species, declared_params)
                 union!(harvested_params, r_params)
                 r_pvec = sort!(collect(r_params))
 
@@ -504,7 +576,9 @@ function _parse_sellke_block(block_ex::Expr)
                 else
                     m_ex, known = _symbolic_mean_expr(dist_ex)
                     if !known
-                        push!(note_strings, "Unknown distribution mean for `$dist_ex` on `$src_sym --> $(dest_sym === nothing ? :∅ : dest_sym)`; using fallback rate 1.0 in Markovian surrogate.")
+                        msg = "Unknown distribution mean for `$dist_ex` on `$src_sym --> $(dest_sym === nothing ? :∅ : dest_sym)`; using fallback rate 1.0 in Markovian surrogate. Pass `(~ $dist_ex, mean_rate = r)` to override."
+                        @warn msg
+                        push!(note_strings, msg)
                         1.0
                     else
                         :(1 / ($m_ex))
@@ -524,7 +598,7 @@ function _parse_sellke_block(block_ex::Expr)
                     )))
                 continue
             elseif role !== nothing
-                rx_counter += 1
+                rx_counter = Threads.atomic_add!(_SELLKE_DSL_TAG_COUNTER, 1) + 1
                 tag = Symbol(:sellke_role_rx_, rx_counter)
                 new_meta = _merge_misc_bracket(meta_ex, tag, role)
                 push!(catalyst_stmts, Expr(:tuple, rate_ex, rx_ex, new_meta))
@@ -569,14 +643,15 @@ macro sellke_network(ex)
     parsed = _parse_sellke_block(ex)
     rn_sym = gensym(:sellke_rn)
     cat_call = Expr(:macrocall, GlobalRef(Catalyst, Symbol("@reaction_network")), __source__, parsed.lowered_block)
+    wrapped_cat = Expr(:let, Expr(:(=), esc(:__sellke_gamma__), GlobalRef(SpecialFunctions, :gamma)), esc(cat_call))
     if isempty(parsed.rx_spec_exprs) && isempty(parsed.sp_spec_exprs) && isempty(parsed.notes)
-        return esc(cat_call)
+        return wrapped_cat
     end
     rx_dict_ex = :(Dict{Symbol, Any}($(parsed.rx_spec_exprs...)))
     sp_dict_ex = :(Dict{Symbol, Any}($(parsed.sp_spec_exprs...)))
     notes_ex = parsed.notes
     return quote
-        $rn_sym = $(esc(cat_call))
+        $rn_sym = $wrapped_cat
         $(GlobalRef(Sellke, :set_sellke_metadata))(
             $rn_sym,
             $(GlobalRef(Sellke, :SellkeSystemMetadata))($rx_dict_ex, $sp_dict_ex, $notes_ex)
@@ -588,14 +663,15 @@ macro sellke_network(name, ex)
     parsed = _parse_sellke_block(ex)
     rn_sym = gensym(:sellke_rn)
     cat_call = Expr(:macrocall, GlobalRef(Catalyst, Symbol("@reaction_network")), __source__, name, parsed.lowered_block)
+    wrapped_cat = Expr(:let, Expr(:(=), esc(:__sellke_gamma__), GlobalRef(SpecialFunctions, :gamma)), esc(cat_call))
     if isempty(parsed.rx_spec_exprs) && isempty(parsed.sp_spec_exprs) && isempty(parsed.notes)
-        return esc(cat_call)
+        return wrapped_cat
     end
     rx_dict_ex = :(Dict{Symbol, Any}($(parsed.rx_spec_exprs...)))
     sp_dict_ex = :(Dict{Symbol, Any}($(parsed.sp_spec_exprs...)))
     notes_ex = parsed.notes
     return quote
-        $rn_sym = $(esc(cat_call))
+        $rn_sym = $wrapped_cat
         $(GlobalRef(Sellke, :set_sellke_metadata))(
             $rn_sym,
             $(GlobalRef(Sellke, :SellkeSystemMetadata))($rx_dict_ex, $sp_dict_ex, $notes_ex)

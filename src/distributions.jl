@@ -169,6 +169,31 @@ Impossible ages where `P(D > a_j) == 0` raise a `DomainError`.
 """
 struct InitialHistory <: AbstractInitialCondition
     ages::Dict{Symbol, Vector{Float64}}
+    function InitialHistory(ages::Dict{Symbol, Vector{Float64}})
+        clean = Dict{Symbol, Vector{Float64}}()
+        for (k, v) in ages
+            fv = Float64.(v)
+            all(a -> isfinite(a) && a >= 0.0, fv) ||
+                throw(ArgumentError("InitialHistory ages for `$k` must be finite and >= 0."))
+            clean[k] = fv
+        end
+        return new(clean)
+    end
+end
+
+function validate_initial_history(ic, adapted::AdaptedSystem, u0::AbstractVector{Int})
+    validate_initial_condition(ic)
+    ic isa InitialHistory || return nothing
+    sp_map = Dict(nm => i for (i, nm) in enumerate(adapted.species_names))
+    for (k, ages_vec) in ic.ages
+        si = get(sp_map, k, nothing)
+        si === nothing &&
+            throw(ArgumentError("InitialHistory specifies unknown compartment `$k` (available: $(adapted.species_names))."))
+        if length(ages_vec) != u0[si]
+            throw(ArgumentError("InitialHistory for `$k` provided $(length(ages_vec)) age(s), but u0[$k] = $(u0[si])."))
+        end
+    end
+    return nothing
 end
 
 function InitialHistory(pairs::AbstractVector{<:Pair{Symbol, <:AbstractVector{<:Real}}})
@@ -225,9 +250,6 @@ end
 
 # Self-contained 32-point Gauss-Legendre nodes/weights on [0, 1] (zero extra deps)
 function _gl_nodes_weights(n::Int)
-    # Golub-Welsch symmetric tridiagonal eigendecomposition on [-1, 1], mapped to [0, 1]
-    beta = [k / sqrt(4.0 * k^2 - 1.0) for k in 1:(n - 1)]
-    # Power/QR via simple Newton on Legendre polynomials (no LinearAlgebra runtime dep in src/)
     nodes = Vector{Float64}(undef, n)
     weights = Vector{Float64}(undef, n)
     m = div(n + 1, 2)
@@ -332,7 +354,8 @@ function surrogate_rates_competing(dists::AbstractVector{<:UnivariateDistributio
         probs[first_d] = max(0.0, rem_surv)
     else
         # All continuous on [0, ∞): substitute t = s * u / (1 - u)
-        s = minimum(max(1e-6, Float64(mean(d))) for d in dists)
+        finite_means = [Float64(mean(d)) for d in dists if isfinite(Float64(mean(d))) && Float64(mean(d)) > 0.0]
+        s = isempty(finite_means) ? 1.0 : minimum(max(1e-6, m) for m in finite_means)
         mean_min = _quad_01(u -> begin
             u >= 1.0 - 1e-14 && return 0.0
             om = 1.0 - u
@@ -502,7 +525,7 @@ function sample_conditional_residual(noise::SellkeNoise, d::UnivariateDistributi
         return draw_from_dist(noise, lane, d, entity_id, sub_id, step)
     end
     lc_a = Float64(Distributions.logccdf(d, age))
-    if !isfinite(lc_a) || Distributions.ccdf(d, age) <= 0.0
+    if !isfinite(lc_a)
         throw(DomainError(age, "Impossible initial age $age for distribution $d: P(D > a) = 0."))
     end
     e = draw_exp(noise, lane, entity_id, sub_id, step)
@@ -514,10 +537,125 @@ function sample_conditional_residual(noise::SellkeNoise, d::UnivariateDistributi
         end
     catch
     end
-    # Fallback via survival probability inversion
+    # Tail-safe fallback via log-survival / complementary survival inversion
+    if target_lc < -36.0
+        lo_t = age
+        hi_t = max(age + 1.0, age * 2.0 + 1.0)
+        for _ in 1:60
+            Float64(Distributions.logccdf(d, hi_t)) <= target_lc && break
+            hi_t *= 2.0
+        end
+        if isfinite(hi_t) && Float64(Distributions.logccdf(d, hi_t)) <= target_lc
+            val = Roots.find_zero(x -> Float64(Distributions.logccdf(d, x)) - target_lc,
+                                  (lo_t, hi_t), Roots.Bisection(); xatol = 1e-12, xrtol = 1e-12)
+            return max(0.0, val - age)
+        end
+    end
     s_target = exp(target_lc)
-    val = Float64(Distributions.quantile(d, clamp(1.0 - s_target, 0.0, 1.0 - 1e-16)))
+    val = Float64(Distributions.quantile(d, clamp(1.0 - s_target, 0.0, prevfloat(1.0))))
     return max(0.0, val - age)
+end
+
+struct _AgeDensityTable{F}
+    integrand_u::F
+    t_cap::Float64
+    scale_hint::Float64
+    n_panels::Int
+    panel_mass::Vector{Float64}
+    cum::Vector{Float64}
+    total_mass::Float64
+end
+
+const _AGE_TABLE_CACHE_LOCK = ReentrantLock()
+const _AGE_TABLE_CACHE = Dict{Any, _AgeDensityTable}()
+
+function _build_age_density_table(density_fn::Function, t_cap::Float64, scale_hint::Float64)::_AgeDensityTable
+    n_panels = 32
+    h = 1.0 / n_panels
+    panel_mass = Vector{Float64}(undef, n_panels)
+    cum = Vector{Float64}(undef, n_panels + 1)
+    cum[1] = 0.0
+    s_eff = max(1e-6, scale_hint)
+
+    integrand_u = if isfinite(t_cap)
+        u -> t_cap * density_fn(t_cap * u)
+    else
+        u -> begin
+            u >= 1.0 - 1e-13 && return 0.0
+            om = 1.0 - u
+            t = s_eff * u / om
+            density_fn(t) * s_eff / (om * om)
+        end
+    end
+
+    for p in 1:n_panels
+        a_p = (p - 1) * h
+        acc = 0.0
+        @inbounds for i in eachindex(_GL32_NODES)
+            x = a_p + h * _GL32_NODES[i]
+            acc += _GL32_WEIGHTS[i] * integrand_u(x)
+        end
+        m_p = max(0.0, acc * h)
+        panel_mass[p] = m_p
+        cum[p + 1] = cum[p] + m_p
+    end
+
+    total_mass = cum[end]
+    (isfinite(total_mass) && total_mass > 0.0) ||
+        throw(ArgumentError("Initial age density has zero or non-finite normalizing integral ($total_mass)."))
+    return _AgeDensityTable(integrand_u, t_cap, s_eff, n_panels, panel_mass, cum, total_mass)
+end
+
+function _sample_from_age_table(noise::SellkeNoise, tbl::_AgeDensityTable,
+                                entity_id::UInt64, sub_id::Integer)::Float64
+    u_target = draw_uniform(noise, LANE_INIT, entity_id, sub_id, 1)
+    h = 1.0 / tbl.n_panels
+    target_mass = u_target * tbl.total_mass
+    p_idx = clamp(searchsortedlast(tbl.cum, target_mass), 1, tbl.n_panels)
+    rem_mass = target_mass - tbl.cum[p_idx]
+    a_lo = (p_idx - 1) * h
+    a_hi = p_idx * h
+    integrand_u = tbl.integrand_u
+
+    function sub_cdf(u_val::Float64)
+        span = u_val - a_lo
+        span <= 0.0 && return -rem_mass
+        acc = 0.0
+        @inbounds for i in eachindex(_GL32_NODES)
+            x = a_lo + span * _GL32_NODES[i]
+            acc += _GL32_WEIGHTS[i] * integrand_u(x)
+        end
+        return acc * span - rem_mass
+    end
+
+    u_star = if rem_mass <= 0.0
+        a_lo
+    elseif rem_mass >= tbl.panel_mass[p_idx]
+        a_hi
+    else
+        Roots.find_zero(sub_cdf, (a_lo, a_hi), Roots.Bisection(); xatol = 1e-13, xrtol = 1e-13)
+    end
+
+    if isfinite(tbl.t_cap)
+        age = tbl.t_cap * u_star
+        return age >= tbl.t_cap ? prevfloat(tbl.t_cap) : age
+    else
+        return tbl.scale_hint * u_star / max(1e-13, 1.0 - u_star)
+    end
+end
+
+function _get_cached_age_table(key, builder::Function)::_AgeDensityTable
+    Base.@lock _AGE_TABLE_CACHE_LOCK begin
+        tbl = get(_AGE_TABLE_CACHE, key, nothing)
+        if tbl === nothing
+            if length(_AGE_TABLE_CACHE) > 256
+                empty!(_AGE_TABLE_CACHE)
+            end
+            tbl = builder()
+            _AGE_TABLE_CACHE[key] = tbl
+        end
+        return tbl
+    end
 end
 
 function _dist_upper_cap(d::UnivariateDistribution)::Float64
@@ -543,87 +681,30 @@ CDF inversion via `Roots.find_zero`.
 """
 function _sample_age_from_density(noise::SellkeNoise, density_fn::Function,
                                   t_cap::Float64, scale_hint::Float64,
-                                  entity_id::UInt64, sub_id::Integer)::Float64
-    u_target = draw_uniform(noise, LANE_INIT, entity_id, sub_id, 1)
-
-    # Map u ∈ [0, 1] -> a ∈ [0, t_cap] (linear if finite cap, rational s*u/(1-u) if infinite)
-    n_panels = 32
-    h = 1.0 / n_panels
-    panel_mass = Vector{Float64}(undef, n_panels)
-    cum = Vector{Float64}(undef, n_panels + 1)
-    cum[1] = 0.0
-
-    integrand_u = if isfinite(t_cap)
-        u -> t_cap * density_fn(t_cap * u)
+                                  entity_id::UInt64, sub_id::Integer;
+                                  cache_key = nothing)::Float64
+    tbl = if cache_key !== nothing
+        _get_cached_age_table(cache_key, () -> _build_age_density_table(density_fn, t_cap, scale_hint))
     else
-        s = max(1e-6, scale_hint)
-        u -> begin
-            u >= 1.0 - 1e-13 && return 0.0
-            om = 1.0 - u
-            t = s * u / om
-            density_fn(t) * s / (om * om)
-        end
+        _build_age_density_table(density_fn, t_cap, scale_hint)
     end
-
-    for p in 1:n_panels
-        a_p = (p - 1) * h
-        acc = 0.0
-        @inbounds for i in eachindex(_GL32_NODES)
-            x = a_p + h * _GL32_NODES[i]
-            acc += _GL32_WEIGHTS[i] * integrand_u(x)
-        end
-        m_p = max(0.0, acc * h)
-        panel_mass[p] = m_p
-        cum[p + 1] = cum[p] + m_p
-    end
-
-    total_mass = cum[end]
-    (isfinite(total_mass) && total_mass > 0.0) ||
-        throw(ArgumentError("Initial age density has zero or non-finite normalizing integral ($total_mass)."))
-
-    target_mass = u_target * total_mass
-    # Locate panel containing target_mass
-    p_idx = clamp(searchsortedlast(cum, target_mass), 1, n_panels)
-    rem_mass = target_mass - cum[p_idx]
-    a_lo = (p_idx - 1) * h
-    a_hi = p_idx * h
-
-    # Sub-panel CDF integral from a_lo to u_val
-    function sub_cdf(u_val::Float64)
-        span = u_val - a_lo
-        span <= 0.0 && return -rem_mass
-        acc = 0.0
-        @inbounds for i in eachindex(_GL32_NODES)
-            x = a_lo + span * _GL32_NODES[i]
-            acc += _GL32_WEIGHTS[i] * integrand_u(x)
-        end
-        return acc * span - rem_mass
-    end
-
-    u_star = if rem_mass <= 0.0
-        a_lo
-    elseif rem_mass >= panel_mass[p_idx]
-        a_hi
-    else
-        Roots.find_zero(sub_cdf, (a_lo, a_hi), Roots.Bisection(); xatol = 1e-13, xrtol = 1e-13)
-    end
-
-    return isfinite(t_cap) ? (t_cap * u_star) : (max(1e-6, scale_hint) * u_star / max(1e-13, 1.0 - u_star))
+    return _sample_from_age_table(noise, tbl, entity_id, sub_id)
 end
 
 function _sample_euler_lotka_single(noise::SellkeNoise, d::UnivariateDistribution, r::Float64,
                                     entity_id::UInt64, sub_id::Integer)::Float64
     if d isa Exponential
-        rate_eff = r + 1.0 / Float64(scale(d))
+        rate_eff = r + 1.0 / Float64(Distributions.scale(d))
         return draw_exp(noise, LANE_INIT, entity_id, sub_id, 1) / rate_eff
     elseif d isa Dirac
         tau = Float64(d.value)
         u = draw_uniform(noise, LANE_INIT, entity_id, sub_id, 1)
-        if r == 0.0
-            return u * tau
+        age = if r == 0.0
+            u * tau
         else
-            return -log1p(-u * (-expm1(-r * tau))) / r
+            -log1p(-u * (-expm1(-r * tau))) / r
         end
+        return age >= tau ? prevfloat(tau) : age
     else
         if r == 0.0
             m = Float64(mean(d))
@@ -633,7 +714,8 @@ function _sample_euler_lotka_single(noise::SellkeNoise, d::UnivariateDistributio
         t_cap = _dist_upper_cap(d)
         s_hint = r > 0.0 ? min(_dist_scale_hint(d), 1.0 / r) : _dist_scale_hint(d)
         return _sample_age_from_density(noise, a -> exp(-r * a) * Float64(Distributions.ccdf(d, a)),
-                                        t_cap, s_hint, entity_id, sub_id)
+                                        t_cap, s_hint, entity_id, sub_id;
+                                        cache_key = (:el_single, d, r))
     end
 end
 
@@ -724,11 +806,12 @@ compartment `comp_name` under policy `ic` (`:fresh`, `:equilibrium`, `GrowthAge(
 `AgeDensity(f)`, or `InitialHistory(ages)`) per ADR-006.
 Shared verbatim between `SellkeFinalSize` and `SellkeIndividual`.
 """
-function sample_initial_autonomous_hop(noise::SellkeNoise, spec::CompiledAutonomousExit,
-                                       ic, comp_name::Symbol, occ_idx::Int,
-                                       entity_id::UInt64)
+function _sample_initial_autonomous_hop_with_age(noise::SellkeNoise, spec::CompiledAutonomousExit,
+                                                 ic, comp_name::Symbol, occ_idx::Int,
+                                                 entity_id::UInt64)
     if ic === :fresh || spec.policy === :absorbing || spec.policy === :markov
-        return sample_autonomous_hop(noise, spec, entity_id, 1)
+        τ, dest, rx = sample_autonomous_hop(noise, spec, entity_id, 1)
+        return (τ, dest, rx, 0.0)
     elseif ic isa InitialHistory
         ages_vec = get(ic.ages, comp_name, nothing)
         age = if ages_vec === nothing
@@ -738,12 +821,12 @@ function sample_initial_autonomous_hop(noise::SellkeNoise, spec::CompiledAutonom
                 throw(ArgumentError("InitialHistory for `$comp_name` provided $(length(ages_vec)) ages, but compartment has at least $occ_idx initial occupants."))
             ages_vec[occ_idx]
         end
-        return _sample_given_age(noise, spec, age, entity_id)
+        τ, dest, rx = _sample_given_age(noise, spec, age, entity_id)
+        return (τ, dest, rx, age)
     elseif ic === :equilibrium || ic isa GrowthAge
         r = ic === :equilibrium ? 0.0 : ic.r
         pol = spec.policy
         if pol === :competing
-            # Draw age a from ∝ exp(-r*a) * ∏_k S_k(a), then independent conditional residuals!
             if length(spec.dists) == 1
                 a = _sample_euler_lotka_single(noise, spec.dists[1], r, entity_id, 0)
             else
@@ -759,19 +842,19 @@ function sample_initial_autonomous_hop(noise::SellkeNoise, spec::CompiledAutonom
                     end
                     p
                 end
-                a = _sample_age_from_density(noise, surv_prod, t_cap, s_hint, entity_id, 0)
+                a = _sample_age_from_density(noise, surv_prod, t_cap, s_hint, entity_id, 0;
+                                             cache_key = (:el_comp, Tuple(spec.dists), r))
             end
-            return _sample_given_age(noise, spec, a, entity_id)
+            τ, dest, rx = _sample_given_age(noise, spec, a, entity_id)
+            return (τ, dest, rx, a)
         elseif pol === :branching
-            # ADR-006: branch weights ∝ p_k * ∫ exp(-r*a) S_k(a) da (at r=0: p_k * E[D_k])
             w = [spec.branch_probs[k] * _integrate_exp_surv(spec.branch_dists[k], r)
                  for k in eachindex(spec.branch_dists)]
             k = draw_categorical(noise, w, entity_id, 0, 1)
             a = _sample_euler_lotka_single(noise, spec.branch_dists[k], r, entity_id, k)
             τ = sample_conditional_residual(noise, spec.branch_dists[k], a, LANE_DWELL, entity_id, 0, 1)
-            return (τ, spec.branch_dest_idxs[k], spec.branch_rx_idxs[k])
+            return (τ, spec.branch_dest_idxs[k], spec.branch_rx_idxs[k], a)
         elseif pol === :composite
-            # ADR-006: draw age a from ∝ exp(-r*a) * S_ext(a) * ∑_k p_k S_k(a), then given-age law
             cap_ext = minimum(_dist_upper_cap(d) for d in spec.ext_dists)
             cap_int = maximum(_dist_upper_cap(d) for d in spec.branch_dists)
             t_cap = min(cap_ext, cap_int)
@@ -792,21 +875,41 @@ function sample_initial_autonomous_hop(noise::SellkeNoise, spec::CompiledAutonom
                 end
                 exp(-r * a) * s_ext * s_int
             end
-            a = _sample_age_from_density(noise, surv_comp, t_cap, s_hint, entity_id, 0)
-            return _sample_given_age(noise, spec, a, entity_id)
+            a = _sample_age_from_density(noise, surv_comp, t_cap, s_hint, entity_id, 0;
+                                         cache_key = (:el_composite, Tuple(spec.ext_dists), Tuple(spec.branch_dists), Tuple(spec.branch_probs), r))
+            τ, dest, rx = _sample_given_age(noise, spec, a, entity_id)
+            return (τ, dest, rx, a)
         else
-            return sample_autonomous_hop(noise, spec, entity_id, 1)
+            τ, dest, rx = sample_autonomous_hop(noise, spec, entity_id, 1)
+            return (τ, dest, rx, 0.0)
         end
     elseif ic isa AgeDensity
         a = if ic.source isa UnivariateDistribution
-            draw_from_dist(noise, LANE_INIT, ic.source, entity_id, 0, 1)
+            d_age = isfinite(ic.max_age) ? Distributions.truncated(ic.source, 0.0, ic.max_age) : ic.source
+            draw_from_dist(noise, LANE_INIT, d_age, entity_id, 0, 1)
         else
-            _sample_age_from_density(noise, x -> Float64(ic.source(x)), ic.max_age, 1.0, entity_id, 0)
+            s_hint = if !isempty(spec.dists)
+                minimum(_dist_scale_hint(d) for d in spec.dists)
+            elseif !isempty(spec.branch_dists)
+                minimum(_dist_scale_hint(d) for d in spec.branch_dists)
+            else
+                1.0
+            end
+            _sample_age_from_density(noise, x -> Float64(ic.source(x)), ic.max_age, s_hint, entity_id, 0;
+                                     cache_key = (:age_fn, ic.source, ic.max_age, s_hint))
         end
-        return _sample_given_age(noise, spec, a, entity_id)
+        τ, dest, rx = _sample_given_age(noise, spec, a, entity_id)
+        return (τ, dest, rx, a)
     else
         throw(ArgumentError("Unsupported initial condition `$ic`."))
     end
+end
+
+function sample_initial_autonomous_hop(noise::SellkeNoise, spec::CompiledAutonomousExit,
+                                       ic, comp_name::Symbol, occ_idx::Int,
+                                       entity_id::UInt64)
+    τ, dest, rx, _ = _sample_initial_autonomous_hop_with_age(noise, spec, ic, comp_name, occ_idx, entity_id)
+    return (τ, dest, rx)
 end
 
 # ---------------------------------------------------------------------------
@@ -954,10 +1057,11 @@ function compile_autonomous_exits(report::CompilationReport)::Dict{Int, Compiled
         src_sym = sps_names[src]
         dest_idx = sc.reaction_dests[r_idx]
         dest_sym = dest_idx === nothing ? nothing : sps_names[dest_idx]
+        misc_spec = _extract_misc_dwell_spec(rx.misc)
         if (tag !== nothing && haskey(passage_by_tag, tag)) ||
            haskey(branch_by_source, src_sym) ||
            haskey(passage_by_rx_pair, (src_sym, dest_sym)) ||
-           (_extract_misc_dwell_spec(rx.misc) !== nothing && _extract_misc_dwell_spec(rx.misc).dwell !== :exponential)
+           (misc_spec !== nothing && misc_spec.dwell !== :exponential)
             throw(ArgumentError("Non-exponential passage-time specification (`~ Dist`, `@branch`, or `[misc = (dwell = ...)]`) is only valid on autonomous compartments, not driven compartment `$src_sym`."))
         end
     end
@@ -1240,23 +1344,39 @@ function with_sellke(rn::ReactionSystem;
         end
     end
 
+    rn_sp_names = Set{Symbol}(_species_symbol(s) for s in Catalyst.species(rn))
+
     if exits !== nothing
         for (k, val) in exits
             if k isa Pair
                 src = Symbol(k.first)
                 dst = k.second === nothing ? nothing : Symbol(k.second)
+                (src in rn_sp_names) ||
+                    throw(ArgumentError("`with_sellke`: unknown source species `$src` (available: $(sort!(collect(rn_sp_names))))."))
+                (dst === nothing || dst in rn_sp_names) ||
+                    throw(ArgumentError("`with_sellke`: unknown destination species `$dst` (available: $(sort!(collect(rn_sp_names))))."))
                 if src in existing_compartments
                     throw(ArgumentError("Conflicting multi-tier Sellke specification for compartment `$src`: compartment already has `$(existing_policy[src])` metadata attached. Remove duplicate tier specification (ADR-001)."))
                 end
                 tag = Symbol(:prog_, src, :_to_, dst === nothing ? :sink : dst)
-                ps = val isa PassageSpec ? val :
-                     val isa UnivariateDistribution ? PassageSpec(val; rx_tag = tag, source = src, dest = dst) :
-                     PassageSpec(val; rx_tag = tag, source = src, dest = dst)
+                ps = if val isa PassageSpec
+                    PassageSpec(val.rx_tag === :direct ? tag : val.rx_tag,
+                                val.source === :_ ? src : val.source,
+                                val.dest === nothing ? dst : val.dest,
+                                val.dist_fn, val.param_syms, val.explicit_mean_rate, val.label)
+                elseif val isa UnivariateDistribution
+                    PassageSpec(val; rx_tag = tag, source = src, dest = dst)
+                else
+                    PassageSpec(val; rx_tag = tag, source = src, dest = dst)
+                end
                 if haskey(rx_specs, tag)
                     throw(ArgumentError("Duplicate exit specification for `$src --> $dst`."))
                 end
                 rx_specs[tag] = ps
             elseif k isa Symbol && val isa PassageSpec
+                if val.source !== :_ && !(val.source in rn_sp_names)
+                    throw(ArgumentError("`with_sellke`: unknown source species `$(val.source)`."))
+                end
                 if val.source in existing_compartments
                     throw(ArgumentError("Conflicting multi-tier Sellke specification for compartment `$(val.source)` (ADR-001)."))
                 end
@@ -1269,6 +1389,8 @@ function with_sellke(rn::ReactionSystem;
 
     blist = branches isa BranchSpec ? [branches] : collect(BranchSpec, branches)
     for b in blist
+        (b.source in rn_sp_names) ||
+            throw(ArgumentError("`with_sellke`: unknown `@branch` source species `$(b.source)`."))
         if b.source in existing_compartments
             throw(ArgumentError("Conflicting multi-tier Sellke specification for compartment `$(b.source)`: compartment already has `$(existing_policy[b.source])` metadata attached (ADR-001)."))
         end
@@ -1282,6 +1404,8 @@ function with_sellke(rn::ReactionSystem;
     if species !== nothing
         for (sp, spec) in species
             sp_sym = Symbol(sp)
+            (sp_sym in rn_sp_names) ||
+                throw(ArgumentError("`with_sellke`: unknown species `$sp_sym` (available: $(sort!(collect(rn_sp_names))))."))
             if haskey(sp_specs, sp_sym)
                 throw(ArgumentError("Conflicting multi-tier species Sellke metadata for `$sp_sym` (ADR-001)."))
             end

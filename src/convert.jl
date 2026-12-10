@@ -579,8 +579,11 @@ function _analyze_conversion_traits(prob::SellkeProblem;
     non_fresh_or_eq_ic_on_nonexp = has_nonexp && has_nonexp_init_occ && (ic !== :fresh && ic !== :equilibrium)
 
     # Check if any reaction consumes an expanded compartment as a non-autonomous (:general_rtc) reaction
+    # OR produces dn >= 2 copies simultaneously into a :multi_branch_chains compartment
     expanded_sp_set = Set(u for (u, pl) in plans if pl.mode !== :unchanged)
+    multi_br_sp_set = Set(u for (u, pl) in plans if pl.mode === :multi_branch_chains)
     general_consumes_expanded = false
+    multi_prod_into_branch = false
     for (r_idx, rx) in enumerate(ad.reactions)
         if sc.reaction_kinds[r_idx] === :general_rtc
             for (si, dn) in rx.net
@@ -589,12 +592,23 @@ function _analyze_conversion_traits(prob::SellkeProblem;
                 end
             end
         end
+        for (si, dn) in rx.net
+            if dn >= 2 && (si in multi_br_sp_set)
+                multi_prod_into_branch = true
+            end
+        end
     end
     if general_consumes_expanded
         erlang_st = false
         erlang_fl = false
         push!(erlang_reasons_st, "A general multi-body reaction consumes a non-exponential compartment.")
         push!(erlang_reasons_fl, "A general multi-body reaction consumes a non-exponential compartment.")
+    end
+    if multi_prod_into_branch
+        erlang_st = false
+        erlang_fl = false
+        push!(erlang_reasons_st, "A reaction produces >= 2 simultaneous copies into a multi-branch `@branch` compartment.")
+        push!(erlang_reasons_fl, "A reaction produces >= 2 simultaneous copies into a multi-branch `@branch` compartment.")
     end
 
     return (
@@ -942,6 +956,8 @@ function _lower_to_markov_system(prob::SellkeProblem;
             species = copy(ad.species),
             species_names = copy(ad.species_names),
             stage_map = Dict{Symbol, Vector{Symbol}}(),
+            stage_to_orig = collect(1:n_sp),
+            n_orig = n_sp,
             expanded = false,
         )
     end
@@ -966,6 +982,7 @@ function _lower_to_markov_system(prob::SellkeProblem;
     #   - `sum_expr[i]`        : symbolic sum of all stage species for `i`
     new_sps = Any[]
     new_sp_names = Symbol[]
+    stage_to_orig = Int[]
     u0_new = for_fluid ? Float64[] : Int[]
     stage_syms = Vector{Vector{Any}}(undef, n_sp)
     stage_names = Vector{Vector{Symbol}}(undef, n_sp)
@@ -982,6 +999,7 @@ function _lower_to_markov_system(prob::SellkeProblem;
             sp = ad.species[i]
             push!(new_sps, sp)
             push!(new_sp_names, sname)
+            push!(stage_to_orig, i)
             push!(u0_new, for_fluid ? Float64(prob.u0[i]) : prob.u0[i])
             stage_syms[i] = Any[sp]
             stage_names[i] = Symbol[sname]
@@ -993,6 +1011,7 @@ function _lower_to_markov_system(prob::SellkeProblem;
                 sp = ad.species[i]
                 push!(new_sps, sp)
                 push!(new_sp_names, sname)
+                push!(stage_to_orig, i)
                 push!(u0_new, for_fluid ? Float64(prob.u0[i]) : prob.u0[i])
                 stage_syms[i] = Any[sp]
                 stage_names[i] = Symbol[sname]
@@ -1001,15 +1020,23 @@ function _lower_to_markov_system(prob::SellkeProblem;
             else
                 syms = Any[]
                 nms = Symbol[]
+                # Exact stationary stage weights with competing exponential exit rate μ_ext:
+                # w_j ∝ (r / (r + μ_ext))^(j - 1) (reduces to uniform 1/k when μ_ext == 0)
+                μ_ext = isempty(pl.exp_exit_rates) ? 0.0 : sum(pl.exp_exit_rates)
+                r_st = pl.stage_rate
+                ρ = (r_st + μ_ext) > 0.0 ? (r_st / (r_st + μ_ext)) : 1.0
+                eq_w = Float64[ρ^(j - 1) for j in 1:k]
+                eq_w ./= sum(eq_w)
                 for j in 1:k
                     nm, sp = _make_fresh_species(Symbol(sname, :_, j), used_names, t_iv)
                     push!(new_sps, sp)
                     push!(new_sp_names, nm)
+                    push!(stage_to_orig, i)
                     push!(syms, sp)
                     push!(nms, nm)
                     if for_fluid
                         if ic === :equilibrium
-                            push!(u0_new, Float64(prob.u0[i]) / k)
+                            push!(u0_new, Float64(prob.u0[i]) * eq_w[j])
                         else
                             push!(u0_new, j == 1 ? Float64(prob.u0[i]) : 0.0)
                         end
@@ -1027,20 +1054,33 @@ function _lower_to_markov_system(prob::SellkeProblem;
             syms = Any[]
             nms = Symbol[]
             ebr = Tuple{Float64, Any}[]
-            # Equilibrium weights proportional to p_b * (k_b / rate_b) split uniformly across k_b stages
-            eq_tot = sum(br.prob * (br.k / br.rate) for br in pl.branches)
+            μ_ext = isempty(pl.exp_exit_rates) ? 0.0 : sum(pl.exp_exit_rates)
+            # Exact stationary stage weights per branch b and stage j:
+            # w_{b, j} ∝ (p_b / (r_b + μ_ext)) * (r_b / (r_b + μ_ext))^(j - 1)
+            branch_stage_ws = Vector{Vector{Float64}}(undef, length(pl.branches))
+            eq_tot = 0.0
+            for (b_idx, br) in enumerate(pl.branches)
+                denom_b = br.rate + μ_ext
+                ρ_b = denom_b > 0.0 ? (br.rate / denom_b) : 1.0
+                base_b = denom_b > 0.0 ? (br.prob / denom_b) : 0.0
+                ws_b = Float64[base_b * (ρ_b^(j - 1)) for j in 1:br.k]
+                branch_stage_ws[b_idx] = ws_b
+                eq_tot += sum(ws_b)
+            end
             for (b_idx, br) in enumerate(pl.branches)
                 b_syms = Any[]
+                ws_b = branch_stage_ws[b_idx]
                 for j in 1:br.k
                     nm, sp = _make_fresh_species(Symbol(sname, :_b, b_idx, :_, j), used_names, t_iv)
                     push!(new_sps, sp)
                     push!(new_sp_names, nm)
+                    push!(stage_to_orig, i)
                     push!(syms, sp)
                     push!(nms, nm)
                     push!(b_syms, sp)
                     if for_fluid
                         if ic === :equilibrium && eq_tot > 0.0
-                            push!(u0_new, Float64(prob.u0[i]) * (br.prob / br.rate) / eq_tot)
+                            push!(u0_new, Float64(prob.u0[i]) * ws_b[j] / eq_tot)
                         else
                             push!(u0_new, j == 1 ? Float64(prob.u0[i]) * br.prob : 0.0)
                         end
@@ -1111,7 +1151,12 @@ function _lower_to_markov_system(prob::SellkeProblem;
 
         # Products whose entry has multiple branches (or expanded single entry)
         net_pos_species = [(si, dn) for (si, dn) in rx.net if dn > 0]
-        # Can only split multi-branch products if net gain is 1 per produced multi-branch species
+        # Reject dn >= 2 simultaneous production into multi-branch compartments (cannot split independently)
+        for (si, dn) in net_pos_species
+            if length(entry_branches[si]) > 1 && dn > 1
+                throw(ArgumentError("Cannot lower reaction `$(rx.id)` producing $dn simultaneous units into multi-branch `@branch` compartment `$(ad.species_names[si])`; use `SellkeIndividual()` or `approximate = :markov_surrogate`."))
+            end
+        end
         multi_br_prods = [si for (si, dn) in net_pos_species if length(entry_branches[si]) > 1 && dn == 1]
 
         if can_split_massaction && all(si -> length(entry_branches[si]) == 1 || (si in multi_br_prods), [si for (si, _) in net_pos_species])
@@ -1287,8 +1332,19 @@ function _lower_to_markov_system(prob::SellkeProblem;
         species = new_sps,
         species_names = new_sp_names,
         stage_map = stage_map,
+        stage_to_orig = stage_to_orig,
+        n_orig = n_sp,
         expanded = true,
     )
+end
+
+@inline function _project_expanded_state!(xd_orig::Vector{Float64}, xd_exp::AbstractVector,
+                                          stage_to_orig::Vector{Int})
+    fill!(xd_orig, 0.0)
+    @inbounds for i in eachindex(stage_to_orig)
+        xd_orig[stage_to_orig[i]] += Float64(xd_exp[i])
+    end
+    return xd_orig
 end
 
 # ---------------------------------------------------------------------------
@@ -1340,6 +1396,9 @@ function SciMLBase.ODEProblem(prob::SellkeProblem;
     end
 
     # Coupled mean-field ODE combining reaction drift with ContinuousFlow
+    if low.expanded && continuous_flow.jump_affect! !== nothing
+        throw(ArgumentError("Cannot combine `ContinuousFlow` with `jump_affect!` and `expand_erlang = true` because Erlang stage expansion renumbers reactions; use `SellkeHybrid(...)` directly."))
+    end
     prob_low = low.expanded ? SellkeProblem(low.rn, low.u0_pairs, prob.tspan, low.p_pairs) : prob
     rep_low = prob_low.report
     ad_low = rep_low.structural.adapted
@@ -1347,6 +1406,9 @@ function SciMLBase.ODEProblem(prob::SellkeProblem;
     n_sp = length(ad_low.species)
     n_rx = length(ad_low.reactions)
     n_xc = length(continuous_flow.u0)
+    is_exp = low.expanded
+    stage_to_orig = low.stage_to_orig
+    n_orig = low.n_orig
 
     # Precompute stoichiometry and driven group IDs for hazard_multiplier
     nets = [rx.net for rx in ad_low.reactions]
@@ -1360,7 +1422,6 @@ function SciMLBase.ODEProblem(prob::SellkeProblem;
         end
     end
 
-    rates_buf = Vector{Float64}(undef, n_rx)
     u0_full = vcat(Float64.(low.u0_vec), copy(continuous_flow.u0))
     hm = continuous_flow.hazard_multiplier
     cf_f! = continuous_flow.f!
@@ -1370,18 +1431,26 @@ function SciMLBase.ODEProblem(prob::SellkeProblem;
         xc = @view u[(n_sp + 1):(n_sp + n_xc)]
         dxd = @view du[1:n_sp]
         dxc = @view du[(n_sp + 1):(n_sp + n_xc)]
-        fill!(dxd, 0.0)
-        cp(rates_buf, xd, t)
+        fill!(dxd, zero(eltype(du)))
+        rates_local = Vector{eltype(u)}(undef, n_rx)
+        cp(rates_local, xd, t)
+        xd_cf = if is_exp
+            xd_o = zeros(Float64, n_orig)
+            _project_expanded_state!(xd_o, xd, stage_to_orig)
+            xd_o
+        else
+            xd
+        end
         @inbounds for r in 1:n_rx
-            rate_r = rates_buf[r]
+            rate_r = rates_local[r]
             if hm !== nothing && rx_gid[r] > 0
-                rate_r *= Float64(hm(xc, xd, rx_gid[r], t))
+                rate_r *= Float64(hm(xc, xd_cf, rx_gid[r], t))
             end
             for (si, dn) in nets[r]
                 dxd[si] += dn * rate_r
             end
         end
-        cf_f!(dxc, xc, xd, t)
+        cf_f!(dxc, xc, xd_cf, t)
         return nothing
     end
 
@@ -1394,8 +1463,6 @@ end
 Functional alias for `ODEProblem(prob; kwargs...)`.
 """
 to_ode_problem(prob::SellkeProblem; kwargs...) = SciMLBase.ODEProblem(prob; kwargs...)
-
-Base.convert(::Type{SciMLBase.ODEProblem}, prob::SellkeProblem) = SciMLBase.ODEProblem(prob)
 
 """
     SciMLBase.SDEProblem(prob::SellkeProblem;
@@ -1436,8 +1503,6 @@ end
 Functional alias for `SDEProblem(prob; kwargs...)`.
 """
 to_sde_problem(prob::SellkeProblem; kwargs...) = SciMLBase.SDEProblem(prob; kwargs...)
-
-Base.convert(::Type{SciMLBase.SDEProblem}, prob::SellkeProblem) = SciMLBase.SDEProblem(prob)
 
 # ---------------------------------------------------------------------------
 # Core Converter: O(1)-in-N Chain-Binomial DiscreteProblem & SellkeChainBinomial
@@ -1518,6 +1583,35 @@ function _build_all_discrete_prob_info(ad::AdaptedSystem, sc::StructuralClassifi
     return infos
 end
 
+# Fast zero-allocation sequential conditional Binomial sampler (replaces Multinomial allocations)
+@inline function _sample_multinomial_seq!(counts::Vector{Int}, rxs::Vector{Int},
+                                          h_buf::Vector{Float64}, H_tot::Float64,
+                                          m_tot::Int, nr::Int, rng::Random.AbstractRNG)
+    rem = m_tot
+    h_rem = H_tot
+    @inbounds for k in 1:(nr - 1)
+        rem == 0 && break
+        hk = h_buf[k]
+        if hk <= 0.0
+            continue
+        end
+        if hk >= h_rem
+            counts[rxs[k]] = rem
+            rem = 0
+            break
+        end
+        pk = clamp(hk / h_rem, 0.0, 1.0)
+        mk = pk == 0.0 ? 0 : (pk == 1.0 ? rem : rand(rng, Binomial(rem, pk)))
+        counts[rxs[k]] = mk
+        rem -= mk
+        h_rem -= hk
+    end
+    if rem > 0
+        @inbounds counts[rxs[nr]] = rem
+    end
+    return nothing
+end
+
 function _chain_binomial_step!(u_next::AbstractVector{Int}, u::AbstractVector{Int},
                                cb::_ChainBinomialParams, t::Real)
     n_sp = cb.n_sp
@@ -1548,35 +1642,18 @@ function _chain_binomial_step!(u_next::AbstractVector{Int}, u::AbstractVector{In
                 H_tot += hr
             end
             H_tot <= 0.0 && continue
-            p_tot = -expm1(-H_tot * dt)
-            p_tot = clamp(p_tot, 0.0, 1.0)
+            p_tot = clamp(-expm1(-H_tot * dt), 0.0, 1.0)
             m_tot = p_tot == 0.0 ? 0 : (p_tot == 1.0 ? us : rand(rng, Binomial(us, p_tot)))
             m_tot == 0 && continue
             if nr == 1
                 counts[rxs[1]] = m_tot
             else
-                inv_H = 1.0 / H_tot
-                p_view = @view cb.p_buf[1:nr]
-                s_p = 0.0
-                for k in 1:nr
-                    pk = cb.h_buf[k] * inv_H
-                    p_view[k] = pk
-                    s_p += pk
-                end
-                # Guard against floating-point sum drift in Multinomial
-                if s_p != 1.0
-                    p_view ./= s_p
-                end
-                m_view = @view cb.m_buf[1:nr]
-                rand!(rng, Multinomial(m_tot, p_view), m_view)
-                for k in 1:nr
-                    counts[rxs[k]] = m_view[k]
-                end
+                _sample_multinomial_seq!(counts, rxs, cb.h_buf, H_tot, m_tot, nr, rng)
             end
         else
             # hazard_mode === :probability (exact Reed-Frost / survival-linked probabilities)
             Λ_tot = 0.0
-            inf_k = 0
+            n_inf = 0
             inv_us = 1.0 / us
             for k in 1:nr
                 r_idx = rxs[k]
@@ -1592,14 +1669,31 @@ function _chain_binomial_step!(u_next::AbstractVector{Int}, u::AbstractVector{In
                         throw(DomainError(p_val, "DiscreteProblem(hazard_mode=:probability): per-capita probability must lie in [0, 1]; got $p_val."))
                     reed_frost_rate(p_val)
                 end
-                if isinf(lam) && inf_k == 0
-                    inf_k = k
+                if isinf(lam)
+                    n_inf += 1
                 end
                 cb.h_buf[k] = lam
                 Λ_tot += lam
             end
-            if inf_k > 0
-                counts[rxs[inf_k]] = us
+            if n_inf > 0
+                # Certainty (p == 1) competing exits strictly dominate finite exits;
+                # split `us` uniformly across all certainty exits via sequential Binomials.
+                rem = us
+                inf_rem = n_inf
+                for k in 1:nr
+                    rem == 0 && break
+                    isinf(cb.h_buf[k]) || continue
+                    if inf_rem == 1
+                        counts[rxs[k]] = rem
+                        rem = 0
+                        break
+                    else
+                        mk = rand(rng, Binomial(rem, 1.0 / Float64(inf_rem)))
+                        counts[rxs[k]] = mk
+                        rem -= mk
+                        inf_rem -= 1
+                    end
+                end
                 continue
             end
             Λ_tot <= 0.0 && continue
@@ -1609,22 +1703,7 @@ function _chain_binomial_step!(u_next::AbstractVector{Int}, u::AbstractVector{In
             if nr == 1
                 counts[rxs[1]] = m_tot
             else
-                inv_L = 1.0 / Λ_tot
-                p_view = @view cb.p_buf[1:nr]
-                s_p = 0.0
-                for k in 1:nr
-                    pk = cb.h_buf[k] * inv_L
-                    p_view[k] = pk
-                    s_p += pk
-                end
-                if s_p != 1.0
-                    p_view ./= s_p
-                end
-                m_view = @view cb.m_buf[1:nr]
-                rand!(rng, Multinomial(m_tot, p_view), m_view)
-                for k in 1:nr
-                    counts[rxs[k]] = m_view[k]
-                end
+                _sample_multinomial_seq!(counts, rxs, cb.h_buf, Λ_tot, m_tot, nr, rng)
             end
         end
     end
@@ -1649,6 +1728,57 @@ function _chain_binomial_step!(u_next::AbstractVector{Int}, u::AbstractVector{In
         end
     end
     return u_next
+end
+
+function _get_cached_discrete_template(prob::SellkeProblem, hm::Symbol, expand_erlang::Bool,
+                                       approximate::Symbol, max_stages::Int)
+    key = (hm, expand_erlang, approximate, max_stages)
+    c = prob.report.cache
+    Base.@lock c.lock begin
+        tpl = get(c.discrete_plans, key, nothing)
+        if tpl !== nothing
+            return tpl
+        end
+        low = _lower_to_markov_system(prob; expand_erlang = expand_erlang,
+                                      approximate = approximate,
+                                      max_stages = max_stages, for_fluid = false)
+        prob_low = low.expanded ?
+            SellkeProblem(low.rn, low.u0_pairs, prob.tspan, low.p_pairs; equivalence = :counts) :
+            prob
+        rep_low = prob_low.report
+        sc_low = rep_low.structural
+        ad_low = sc_low.adapted
+        cp = _get_cached_propensities(rep_low)
+        n_sp = length(ad_low.species)
+        n_rx = length(ad_low.reactions)
+        out_rxs = [Int[] for _ in 1:n_sp]
+        entry_rxs = Int[]
+        nets = [rx.net for rx in ad_low.reactions]
+        for (r_idx, rx) in enumerate(ad_low.reactions)
+            src = 0
+            for (si, dn) in rx.net
+                if dn < 0
+                    src = si
+                    break
+                end
+            end
+            if src == 0
+                push!(entry_rxs, r_idx)
+            else
+                push!(out_rxs[src], r_idx)
+            end
+        end
+        prob_info = hm === :probability ?
+            _build_all_discrete_prob_info(ad_low, sc_low, rep_low.param_values) :
+            _DiscreteProbRxInfo[]
+        max_out = max(1, maximum(length, out_rxs))
+        tpl = (cp = cp, n_sp = n_sp, n_rx = n_rx, out_rxs = out_rxs, entry_rxs = entry_rxs,
+               nets = nets, prob_info = prob_info, max_out = max_out,
+               species_names = copy(ad_low.species_names), expanded = low.expanded,
+               u0_low = copy(low.u0_vec))
+        c.discrete_plans[key] = tpl
+        return tpl
+    end
 end
 
 """
@@ -1700,58 +1830,31 @@ function SciMLBase.DiscreteProblem(prob::SellkeProblem;
                                 allow_continuous_flow = false,
                                 require_single_substrate = true)
 
-    low = _lower_to_markov_system(prob; expand_erlang = expand_erlang,
-                                  approximate = approximate,
-                                  max_stages = max_stages, for_fluid = false)
-    prob_low = low.expanded ?
-        SellkeProblem(low.rn, low.u0_pairs, prob.tspan, low.p_pairs; equivalence = :counts) :
-        prob
-
-    rep_low = prob_low.report
-    sc_low = rep_low.structural
-    ad_low = sc_low.adapted
-    cp = _get_cached_propensities(rep_low)
-    n_sp = length(ad_low.species)
-    n_rx = length(ad_low.reactions)
-
-    out_rxs = [Int[] for _ in 1:n_sp]
-    entry_rxs = Int[]
-    nets = [rx.net for rx in ad_low.reactions]
-    for (r_idx, rx) in enumerate(ad_low.reactions)
-        src = 0
-        for (si, dn) in rx.net
-            if dn < 0
-                src = si
-                break
-            end
-        end
-        if src == 0
-            push!(entry_rxs, r_idx)
-        else
-            push!(out_rxs[src], r_idx)
-        end
+    # Note: if u0 changed via remake on an Erlang-expanded model, recompute u0_vec cleanly
+    tpl = _get_cached_discrete_template(prob, hm, expand_erlang, approximate, max_stages)
+    u0_vec = if !tpl.expanded
+        copy(prob.u0)
+    else
+        low_u0 = _lower_to_markov_system(prob; expand_erlang = expand_erlang,
+                                         approximate = approximate,
+                                         max_stages = max_stages, for_fluid = false)
+        copy(low_u0.u0_vec)
     end
-
-    prob_info = hm === :probability ?
-        _build_all_discrete_prob_info(ad_low, sc_low, rep_low.param_values) :
-        _DiscreteProbRxInfo[]
-
-    max_out = max(1, maximum(length, out_rxs))
     use_rng = rng === nothing ? Random.Xoshiro(prob.noise.seed ⊻ (prob.noise.replicate * 0x9e3779b97f4a7c15)) : rng
 
     cb = _ChainBinomialParams(
-        cp, n_sp, n_rx, dtf, hm,
-        out_rxs, entry_rxs, nets, prob_info,
-        Vector{Float64}(undef, n_rx),
-        Vector{Float64}(undef, max_out),
-        Vector{Float64}(undef, max_out),
-        Vector{Int}(undef, max_out),
-        Vector{Int}(undef, n_rx),
-        copy(ad_low.species_names),
+        tpl.cp, tpl.n_sp, tpl.n_rx, dtf, hm,
+        tpl.out_rxs, tpl.entry_rxs, tpl.nets, tpl.prob_info,
+        Vector{Float64}(undef, tpl.n_rx),
+        Vector{Float64}(undef, tpl.max_out),
+        Vector{Float64}(undef, tpl.max_out),
+        Vector{Int}(undef, tpl.max_out),
+        Vector{Int}(undef, tpl.n_rx),
+        tpl.species_names,
         use_rng,
     )
 
-    return SciMLBase.DiscreteProblem(_chain_binomial_step!, copy(low.u0_vec), prob.tspan, cb; kwargs...)
+    return SciMLBase.DiscreteProblem(_chain_binomial_step!, u0_vec, prob.tspan, cb; kwargs...)
 end
 
 """
@@ -1760,8 +1863,6 @@ end
 Functional alias for `DiscreteProblem(prob; kwargs...)`.
 """
 to_discrete_problem(prob::SellkeProblem; kwargs...) = SciMLBase.DiscreteProblem(prob; kwargs...)
-
-Base.convert(::Type{SciMLBase.DiscreteProblem}, prob::SellkeProblem) = SciMLBase.DiscreteProblem(prob)
 
 """
     SellkeChainBinomial(; dt = nothing, hazard_mode = :exp_survival,
@@ -1813,20 +1914,14 @@ function SciMLBase.solve(dprob::SciMLBase.DiscreteProblem, alg::SellkeChainBinom
     (isfinite(dt_use) && dt_use > 0.0) ||
         throw(ArgumentError("SellkeChainBinomial requires finite dt > 0; got $dt_use."))
 
-    # Use independent RNG if supplied (avoid mutating shared dprob.p.rng when user passes rng)
-    p_run = if rng !== nothing && p isa _ChainBinomialParams
+    # ALWAYS allocate per-solve scratch buffers & independent RNG for 100% thread safety!
+    p_run = if p isa _ChainBinomialParams
+        run_rng = rng !== nothing ? rng : copy(p.rng)
         _ChainBinomialParams(
             p.cp, p.n_sp, p.n_rx, dt_use, p.hazard_mode,
             p.out_rxs, p.entry_rxs, p.nets, p.prob_info,
             similar(p.rates_buf), similar(p.h_buf), similar(p.p_buf),
-            similar(p.m_buf), similar(p.rx_counts), p.species_names, rng,
-        )
-    elseif p isa _ChainBinomialParams && dt_use != p.dt
-        _ChainBinomialParams(
-            p.cp, p.n_sp, p.n_rx, dt_use, p.hazard_mode,
-            p.out_rxs, p.entry_rxs, p.nets, p.prob_info,
-            similar(p.rates_buf), similar(p.h_buf), similar(p.p_buf),
-            similar(p.m_buf), similar(p.rx_counts), p.species_names, p.rng,
+            similar(p.m_buf), similar(p.rx_counts), p.species_names, run_rng,
         )
     else
         p
@@ -1834,7 +1929,12 @@ function SciMLBase.solve(dprob::SciMLBase.DiscreteProblem, alg::SellkeChainBinom
 
     t0 = Float64(dprob.tspan[1])
     t1 = Float64(dprob.tspan[2])
-    n_steps = max(0, floor(Int, (t1 - t0) / dt_use + 1e-12))
+    (isfinite(t0) && isfinite(t1) && t1 >= t0) ||
+        throw(ArgumentError("SellkeChainBinomial requires finite tspan `(t0, t1)` with `t1 >= t0`."))
+    n_full = max(0, floor(Int, (t1 - t0) / dt_use + 1e-12))
+    rem_dt = t1 - (t0 + n_full * dt_use)
+    has_partial = rem_dt > 1e-12
+    total_steps = n_full + (has_partial ? 1 : 0)
 
     u_cur = copy(dprob.u0)
     u_next = similar(u_cur)
@@ -1853,8 +1953,8 @@ function SciMLBase.solve(dprob::SciMLBase.DiscreteProblem, alg::SellkeChainBinom
     next_save_idx = 1
 
     if save_all
-        sizehint!(ts, n_steps + 1)
-        sizehint!(us, n_steps + 1)
+        sizehint!(ts, total_steps + 1)
+        sizehint!(us, total_steps + 1)
         push!(ts, t0)
         push!(us, copy(u_cur))
     else
@@ -1866,12 +1966,23 @@ function SciMLBase.solve(dprob::SciMLBase.DiscreteProblem, alg::SellkeChainBinom
     end
 
     t_cur = t0
-    for step in 1:n_steps
-        t_next = min(t1, t0 + step * dt_use)
-        if SciMLBase.isinplace(dprob)
-            f_step(u_next, u_cur, p_run, t_cur)
+    for step in 1:total_steps
+        is_last_partial = (step > n_full)
+        t_next = is_last_partial ? t1 : min(t1, t0 + step * dt_use)
+        p_step = if is_last_partial && p_run isa _ChainBinomialParams
+            _ChainBinomialParams(
+                p_run.cp, p_run.n_sp, p_run.n_rx, t_next - t_cur, p_run.hazard_mode,
+                p_run.out_rxs, p_run.entry_rxs, p_run.nets, p_run.prob_info,
+                p_run.rates_buf, p_run.h_buf, p_run.p_buf, p_run.m_buf, p_run.rx_counts,
+                p_run.species_names, p_run.rng,
+            )
         else
-            u_next = f_step(u_cur, p_run, t_cur)
+            p_run
+        end
+        if SciMLBase.isinplace(dprob)
+            f_step(u_next, u_cur, p_step, t_cur)
+        else
+            u_next = f_step(u_cur, p_step, t_cur)
         end
         if save_all
             push!(ts, t_next)
@@ -1924,8 +2035,7 @@ end
 Convert a `SellkeProblem` into a `JumpProcesses.JumpProblem` (specialized by
 `ext/SellkeJumpProcessesExt.jl` when `JumpProcesses.jl` is loaded).
 
-When `JumpProcesses` is loaded, `JumpProblem(prob, aggregator; ...)` and
-`convert(JumpProblem, prob)` are also available directly.
+When `JumpProcesses` is loaded, `JumpProblem(prob, aggregator; ...)` is also available directly.
 """
 function to_jump_problem(prob::SellkeProblem, aggregator = nothing; kwargs...)
     fn = _JUMP_BACKEND[]
@@ -1933,4 +2043,47 @@ function to_jump_problem(prob::SellkeProblem, aggregator = nothing; kwargs...)
         return fn(prob, aggregator; kwargs...)
     end
     throw(ArgumentError("`to_jump_problem` requires `JumpProcesses.jl` to be loaded (`using JumpProcesses`)."))
+end
+
+"""
+    explain(prob::SellkeProblem; io::IO = stdout)
+
+Print a human-readable diagnostic explaining how `Sellke.jl` classified `prob`:
+its compilation level, driven vs. autonomous compartments, default `SellkeAuto()`
+solver choice, any downgrade reasons, and exact/approximate external problem conversions.
+"""
+function explain(prob::SellkeProblem; io::IO = stdout)
+    rep = prob.report
+    sc = rep.structural
+    ad = sc.adapted
+    sps = ad.species_names
+
+    println(io, "SellkeProblem diagnostic summary")
+    println(io, "  Classification level : :", rep.level, " (equivalence = :", prob.equivalence, ")")
+    println(io, "  Driven compartments  : ", isempty(sc.driven) ? "(none)" : join(string.(sps[sc.driven]), ", "))
+    println(io, "  Autonomous compart.  : ", isempty(sc.autonomous) ? "(none)" : join(string.(sps[sc.autonomous]), ", "))
+    if !isempty(sc.counter_indices)
+        println(io, "  Counter species      : ", join(string.(sps[sc.counter_indices]), ", "))
+    end
+    if rep.level !== :unsupported
+        auto_alg = _select_auto_alg(rep)
+        println(io, "  SellkeAuto() engine  : ", typeof(auto_alg))
+    else
+        println(io, "  SellkeAuto() engine  : (unsupported)")
+    end
+    if !isempty(rep.reasons)
+        println(io, "  Diagnostic reasons   :")
+        for r in rep.reasons
+            println(io, "    - ", r)
+        end
+    end
+    creport = convertible_types(prob; include_unsupported = false)
+    if !isempty(creport.candidates)
+        println(io, "  Convertible targets  :")
+        for c in creport.candidates
+            opt = c.requires_option === nothing ? "" : " [$(c.requires_option)]"
+            println(io, "    - ", c.target, " (", c.status, ")", opt)
+        end
+    end
+    return nothing
 end

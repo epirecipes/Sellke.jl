@@ -56,6 +56,8 @@ function lowrank_final_size(lr::LowRankMixing,
                             dwell_dist::UnivariateDistribution;
                             noise::SellkeNoise = SellkeNoise(1, 1))
     N, R = lr.N, lr.R
+    allunique(initial_infected) ||
+        throw(ArgumentError("`initial_infected` contains duplicate indices."))
     infected = falses(N)
     Q = [draw_exp(noise, LANE_Q_IND, 1, 0, i) for i in 1:N]
     H = zeros(Float64, R)
@@ -131,43 +133,49 @@ limiting Sellke survival ODE:
 """
 function dsa_survival_curve(spec::DSASpec, t_grid::AbstractVector{<:Real};
                             dt_max::Float64 = 1e-3)
+    (isfinite(dt_max) && dt_max > 0.0) ||
+        throw(ArgumentError("dt_max must be finite and > 0; got $dt_max."))
     ts = Float64.(t_grid)
-    issorted(ts) && !isempty(ts) && ts[1] >= 0.0 ||
-        throw(ArgumentError("t_grid must be non-empty, sorted, and >= 0."))
+    (!isempty(ts) && all(isfinite, ts) && issorted(ts) && ts[1] >= 0.0) ||
+        throw(ArgumentError("t_grid must be non-empty, finite, sorted, and >= 0."))
 
     β, γ = spec.β, spec.γ
     S = 1.0
     I = spec.ρ
+    H = 0.0
     t = 0.0
 
     S_out = Vector{Float64}(undef, length(ts))
     I_out = Vector{Float64}(undef, length(ts))
+    H_out = Vector{Float64}(undef, length(ts))
     f_out = Vector{Float64}(undef, length(ts))
 
-    @inline function rk4_step(s, i, h)
-        k1s = -β * s * i;                       k1i = β * s * i - γ * i
+    @inline function rk4_step(s, i, h_cum, h)
+        k1s = -β * s * i;                       k1i = β * s * i - γ * i;            k1h = β * i
         s2 = s + 0.5 * h * k1s;                 i2 = i + 0.5 * h * k1i
-        k2s = -β * s2 * i2;                     k2i = β * s2 * i2 - γ * i2
+        k2s = -β * s2 * i2;                     k2i = β * s2 * i2 - γ * i2;         k2h = β * i2
         s3 = s + 0.5 * h * k2s;                 i3 = i + 0.5 * h * k2i
-        k3s = -β * s3 * i3;                     k3i = β * s3 * i3 - γ * i3
+        k3s = -β * s3 * i3;                     k3i = β * s3 * i3 - γ * i3;         k3h = β * i3
         s4 = s + h * k3s;                       i4 = i + h * k3i
-        k4s = -β * s4 * i4;                     k4i = β * s4 * i4 - γ * i4
+        k4s = -β * s4 * i4;                     k4i = β * s4 * i4 - γ * i4;         k4h = β * i4
         return (max(0.0, s + (h / 6.0) * (k1s + 2k2s + 2k3s + k4s)),
-                max(0.0, i + (h / 6.0) * (k1i + 2k2i + 2k3i + k4i)))
+                max(0.0, i + (h / 6.0) * (k1i + 2k2i + 2k3i + k4i)),
+                max(0.0, h_cum + (h / 6.0) * (k1h + 2k2h + 2k3h + k4h)))
     end
 
     for (idx, t_target) in enumerate(ts)
         while t < t_target
             h = min(dt_max, t_target - t)
-            S, I = rk4_step(S, I, h)
+            S, I, H = rk4_step(S, I, H, h)
             t += h
         end
         S_out[idx] = S
         I_out[idx] = I
+        H_out[idx] = H
         f_out[idx] = β * S * I
     end
 
-    return (t = ts, S = S_out, I = I_out, infection_density = f_out)
+    return (t = ts, S = S_out, I = I_out, cum_hazard = H_out, infection_density = f_out)
 end
 
 """
@@ -181,12 +189,15 @@ function dsa_loglikelihood(spec::DSASpec,
                            infection_times::AbstractVector{<:Real},
                            T_obs::Real)::Float64
     T = Float64(T_obs)
+    (isfinite(T) && T > 0.0) ||
+        throw(ArgumentError("T_obs must be finite and > 0; got $T_obs."))
     times = sort(Float64.(infection_times))
-    all(t -> 0.0 < t <= T, times) ||
-        throw(ArgumentError("All infection times must satisfy 0 < t_i <= T_obs."))
+    all(t -> isfinite(t) && 0.0 < t <= T, times) ||
+        throw(ArgumentError("All infection times must be finite and satisfy 0 < t_i <= T_obs."))
     grid = isempty(times) ? Float64[T] : vcat(times, Float64[T])
     res = dsa_survival_curve(spec, grid)
-    τ_T = 1.0 - res.S[end]
+    # Use -expm1(-H(T)) to avoid catastrophic cancellation in 1 - S(T) at small T
+    τ_T = -expm1(-res.cum_hazard[end])
     τ_T > 0.0 || return -Inf
     ll = 0.0
     for i in eachindex(times)

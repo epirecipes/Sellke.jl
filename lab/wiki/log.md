@@ -2,6 +2,31 @@
 
 Chronological log of planning, literature synthesis, architecture decisions, and implementation progress for **Sellke.jl** (newest first).
 
+## 2026-12-10 (3-Model Code Review Hardening — All Critical, High, Medium, API/DSL & Performance Fixes)
+
+- **Triangulated full codebase audit** across Gemini 4 Carbon, Claude Opus 5.5, and GPT-6.2 Sol (`lab/reviews/code-review-{gemini4-carbon,claude-opus55,codex-gpt62sol,combined}.md`), then implemented and verified every Critical, High, Medium, API/DSL, and Performance finding:
+  - **Critical correctness fixes:**
+    - `CRIT-1`: Eliminated 1-step stale-threshold lag in `SellkeFinalSize` / `beta_interval` by evaluating incremental pressure against the exact current state and restoring active-set closure invariants.
+    - `CRIT-2`: Fixed double-infection / heap corruption in `Households` (continuous `SellkeNetwork` & discrete `SellkeDiscrete`) by clearing global heap keys (`Inf`) upon household activation and enforcing finite `A_glob`/`A_hh` tracking (`step_inf_glob`/`step_inf_h`) to avoid `Inf - Inf = NaN`.
+    - `CRIT-3`: Fixed `SellkeDiscrete` SIRS/SI/importation termination & `TransmissionTree` tracking via explicit `in_inf_subsystem` and `pool.active_mask` tracking.
+    - `CRIT-4`: Fixed `SellkeIndividual` initial-cohort autonomous dwell preservation, rebasing entity-ID continuity, and `CompetingRisks` / `BranchingSojourn` tie/zero-dwell handling.
+  - **High-priority solver, inference, converter & DSL fixes:**
+    - `HIGH-1`: Threaded `initial_condition` (`:fresh`, `:equilibrium`, `GrowthAge`, `AgeDensity`, `InitialHistory`) through `beta_interval` and `rao_blackwell_posterior`, added discrete-prior atom support (`DiscreteNonParametric`), and fixed `threads = true` determinism.
+    - `HIGH-2`: Made `SellkeChainBinomial` thread-safe (per-solve buffers & RNG), added partial final-step scaling, sequential conditional Binomials for competing exits, and cached discrete templates.
+    - `HIGH-3 / HIGH-5`: Hardened `SellkeHybrid` & `SellkeOrdinaryDiffEqExt` — callable ODE structs (`_CalTimeRHS`, `_CHVRHS`, `_ThinningXCRHS`), dense swap-remove `_ActiveInfectivePool`, CHV zero-rate & near-`t_limit` expiry guards, explicit `:hit`/`:endpoint`/`:failed` status propagation, strict `ode_alg` validation (no silent DOPRI5 fallback), `ScheduledIntervention` `iv.time <= t0` & autonomous-exit recompilation, and `DomainError` on `NaN`/negative hazards.
+    - `HIGH-4 / HIGH-11`: Added multi-strain & SIRS re-entry support to `Households`, rejected unsupported `save_transmission_tree` on `Households`, eliminated `1e-15` clamp via `inf_nb_count`, added $O(N)$ two-level `MultiLayer` global mixing, and added 3D cell-list spatial acceleration + edge deduplication/validation in `src/contact.jl`.
+    - `HIGH-6`: Separated raw species counts (`u_counts`) from infectivity-weighted counts (`u_eff`) across `SellkeIndividual`, `SellkeHybrid`, and `SellkeDiscrete` so infectivity heterogeneity cannot leak into births, vaccination, or total-population denominators.
+    - `HIGH-7`: Fixed `@sellke_network` hygiene (avoiding shadowing parameters named `gamma`, supporting `=>` arrows, multi-line `@parameters`/`@species` blocks with MTK v1.84 `unwrap_const` defaults, and `Distributions` `GlobalRef` resolution without user import).
+    - `HIGH-8 / HIGH-10`: Fixed Erlang `ContinuousFlow` state projection and `jump_affect!` guardrails across `ODEProblem`/`JumpProblem`/`PDMPProblem`, exact geometric stationary Erlang `:equilibrium` weights `(r/(r+μ))^(j-1)`, and `dn >= 2` into `@branch` guardrails; updated `SellkeJumpProcessesExt` to per-reaction scalar propensities and `solve(...; rng=...)` forwarding; added zero-alloc `rate` slice and `upper_bound` to `SellkePDMPExt`; added `Graphs.weights(g)` support to `SellkeGraphsExt`.
+    - `HIGH-9`: Fixed `sellke_residuals` competing-exit censoring and strict engine/coarsening/heterogeneity/re-entry guards, plus grouped-reaction `loglikelihood_jump_path`.
+  - **API / DSL / Hygiene / Threading improvements:**
+    - Exported `explain(prob)` diagnostic summary; added default `EnsembleProblem(prob::SellkeProblem)` with automatic Philox4x64 replicate advancement (using `SciMLBase.DEFAULT_REDUCTION` & `prepare_initial_state(nothing)`); added partial `remake(prob; p = [:β => 0.8])` merging; preserved `allow_shed_species` on `SellkeProblem`/`remake`; added `sol[[:S, :I]]` multi-species indexing & `observation_mode`; rejected unknown `solve` kwargs; removed lossy `Base.convert` methods in favor of explicit constructors; validated non-negative finite `Dirac` dwells in `draw_dwell` & `draw_from_dist`; serialized Catalyst/Symbolics adaptation & classification under `_SYMBOLICS_LOCK` (`ReentrantLock`) to eliminate `SymbolicUtils` thread races.
+- **Verification (100% GREEN):**
+  - Added `test/test_regressions.jl` (`4,325 / 4,325` PASS) covering every Critical/High/Medium/API/DSL fix.
+  - Full unfiltered `Pkg.test()` with `--threads=2`: **`29,767 / 29,767` PASS** (`0` failures, `0` errors, `3m15.2s`).
+  - All 12 Quarto vignettes (`vignettes/01_sir_basics.qmd`–`12_problem_converters.qmd`): **`12 / 12` PASS (`56 / 56` chunks)**.
+  - Local Documenter build (`docs/make.jl`): clean build, zero docstring errors.
+
 ## 2026-12-10 (Problem Converters & `convertible_types` Added) — `JumpProblem`, `ODEProblem`, `SDEProblem`, `DiscreteProblem` & `PDMPProblem`
 
 - **Added `src/convert.jl` and `ext/SellkeJumpProcessesExt.jl`, and upgraded `ext/SellkePDMPExt.jl`:**

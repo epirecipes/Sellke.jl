@@ -36,17 +36,28 @@ struct NetworkContact <: AbstractContactStructure
 end
 
 function NetworkContact(N::Int, out_neighbors::Vector{Vector{Tuple{Int, Float64}}})
+    N >= 1 || throw(ArgumentError("NetworkContact requires N >= 1; got N=$N."))
     length(out_neighbors) == N ||
         throw(ArgumentError("out_neighbors length $(length(out_neighbors)) != N=$N."))
+    out_copy = [Tuple{Int, Float64}[] for _ in 1:N]
     in_nb = [Tuple{Int, Float64}[] for _ in 1:N]
+    seen = Set{Int}()
     for j in 1:N
+        empty!(seen)
         for (i, w) in out_neighbors[j]
-            (1 <= i <= N && isfinite(w) && w >= 0.0) ||
-                throw(ArgumentError("Invalid edge ($j -> $i, w=$w) for N=$N."))
-            w > 0.0 && push!(in_nb[i], (j, w))
+            (1 <= i <= N && i != j && isfinite(w) && w >= 0.0) ||
+                throw(ArgumentError("Invalid edge ($j -> $i, w=$w) for N=$N (self-loops, negative, or non-finite weights are disallowed)."))
+            if i in seen
+                throw(ArgumentError("Duplicate directed edge ($j -> $i) in NetworkContact."))
+            end
+            push!(seen, i)
+            if w > 0.0
+                push!(out_copy[j], (i, w))
+                push!(in_nb[i], (j, w))
+            end
         end
     end
-    return NetworkContact(N, out_neighbors, in_nb)
+    return NetworkContact(N, out_copy, in_nb)
 end
 
 """
@@ -58,10 +69,17 @@ the transmission weight from infectious node `j` to susceptible node `i`.
 function NetworkContact(A::AbstractMatrix{<:Real})
     N, M = size(A)
     N == M || throw(ArgumentError("Adjacency matrix must be square; got ($N, $M)."))
+    N >= 1 || throw(ArgumentError("Adjacency matrix must be non-empty."))
     out_nb = [Tuple{Int, Float64}[] for _ in 1:N]
-    for j in 1:N, i in 1:N
-        i == j && continue
+    # Iterate column-major for cache locality; validate all entries before skipping zeros
+    for i in 1:N, j in 1:N
         w = Float64(A[j, i])
+        (isfinite(w) && w >= 0.0) ||
+            throw(ArgumentError("Invalid adjacency weight A[$j, $i] = $w (must be finite and >= 0)."))
+        if i == j
+            w == 0.0 || throw(ArgumentError("Non-zero self-loop A[$j, $j] = $w is disallowed in NetworkContact."))
+            continue
+        end
         if w > 0.0
             push!(out_nb[j], (i, w))
         end
@@ -75,15 +93,28 @@ end
 Construct a `NetworkContact` from an edge list `[(u, v), ...]` or `[(u, v, w), ...]`.
 """
 function NetworkContact(N::Int, edges::AbstractVector{<:Tuple}; directed::Bool = false)
+    N >= 1 || throw(ArgumentError("NetworkContact requires N >= 1; got N=$N."))
     out_nb = [Tuple{Int, Float64}[] for _ in 1:N]
+    seen = Set{Tuple{Int, Int}}()
     for e in edges
         u = Int(e[1])
         v = Int(e[2])
         w = length(e) >= 3 ? Float64(e[3]) : 1.0
-        u == v && continue
-        push!(out_nb[u], (v, w))
-        if !directed
-            push!(out_nb[v], (u, w))
+        (1 <= u <= N && 1 <= v <= N) ||
+            throw(ArgumentError("Edge ($u, $v) out of range 1:$N."))
+        u != v || throw(ArgumentError("Self-loop edge ($u, $u) is disallowed in NetworkContact."))
+        (isfinite(w) && w >= 0.0) ||
+            throw(ArgumentError("Invalid edge weight $w for edge ($u, $v)."))
+        key = directed ? (u, v) : (u < v ? (u, v) : (v, u))
+        if key in seen
+            throw(ArgumentError("Duplicate edge ($u, $v) in NetworkContact edge list."))
+        end
+        push!(seen, key)
+        if w > 0.0
+            push!(out_nb[u], (v, w))
+            if !directed
+                push!(out_nb[v], (u, w))
+            end
         end
     end
     return NetworkContact(N, out_nb)
@@ -132,8 +163,8 @@ function Households(sizes::AbstractVector{<:Integer};
         throw(ArgumentError("Households requires non-empty positive household sizes."))
     bg = Float64(β_global)
     bl = Float64(β_local)
-    (bg >= 0.0 && bl >= 0.0) ||
-        throw(ArgumentError("Household transmission rates β_global, β_local must be >= 0."))
+    (isfinite(bg) && bg >= 0.0 && isfinite(bl) && bl >= 0.0) ||
+        throw(ArgumentError("Household transmission rates β_global, β_local must be finite and >= 0."))
     N = sum(sz)
     hh_of = Vector{Int}(undef, N)
     members = Vector{Vector{Int}}(undef, length(sz))
@@ -166,16 +197,17 @@ end
 function MultiLayer(N::Int, raw_layers; β_global::Real = 0.0)
     N >= 1 || throw(ArgumentError("MultiLayer requires N >= 1."))
     bg = Float64(β_global)
-    bg >= 0.0 || throw(ArgumentError("β_global must be >= 0."))
+    (isfinite(bg) && bg >= 0.0) || throw(ArgumentError("β_global must be finite and >= 0."))
     layers = NamedTuple{(:groups, :β, :freq_dep), Tuple{Vector{Vector{Int}}, Float64, Bool}}[]
     node_groups = [Tuple{Int, Int}[] for _ in 1:N]
     for (l_idx, raw) in enumerate(raw_layers)
         grps = [Int.(g) for g in raw.groups]
         β_l = Float64(raw.β)
         fd_l = Bool(get(raw, :freq_dep, true))
-        β_l >= 0.0 || throw(ArgumentError("Layer β must be >= 0."))
+        (isfinite(β_l) && β_l >= 0.0) || throw(ArgumentError("Layer β must be finite and >= 0."))
         push!(layers, (groups = grps, β = β_l, freq_dep = fd_l))
         for (g_idx, g) in enumerate(grps)
+            allunique(g) || throw(ArgumentError("Duplicate node in MultiLayer layer $l_idx group $g_idx."))
             for node in g
                 (1 <= node <= N) || throw(ArgumentError("Node $node out of range 1:$N."))
                 push!(node_groups[node], (l_idx, g_idx))
@@ -205,27 +237,76 @@ function SpatialKernel(coords::AbstractMatrix{<:Real}, kernel::Function;
     C = Float64.(coords)
     d, N = size(C)
     N >= 1 || throw(ArgumentError("SpatialKernel requires at least 1 individual."))
+    all(isfinite, C) || throw(ArgumentError("SpatialKernel coordinates must be finite."))
     cut = Float64(cutoff)
+    (!isnan(cut) && cut >= 0.0) || throw(ArgumentError("SpatialKernel cutoff must be >= 0 (or Inf); got $cutoff."))
+    cut2 = cut * cut
     out_nb = [Tuple{Int, Float64}[] for _ in 1:N]
-    for j in 1:N
-        row_sum = 0.0
-        for i in 1:N
-            i == j && continue
-            dist2 = 0.0
-            @inbounds for dim in 1:d
-                diff = C[dim, j] - C[dim, i]
-                dist2 += diff * diff
+
+    if isfinite(cut) && cut > 0.0 && d <= 3 && N > 64
+        # Spatial grid cell-list acceleration: O(N * k_local) instead of O(N^2)
+        inv_c = 1.0 / cut
+        cells = Dict{Tuple{Int, Int, Int}, Vector{Int}}()
+        node_cell = Vector{Tuple{Int, Int, Int}}(undef, N)
+        @inbounds for i in 1:N
+            cx = floor(Int, C[1, i] * inv_c)
+            cy = d >= 2 ? floor(Int, C[2, i] * inv_c) : 0
+            cz = d >= 3 ? floor(Int, C[3, i] * inv_c) : 0
+            key = (cx, cy, cz)
+            node_cell[i] = key
+            push!(get!(cells, key, Int[]), i)
+        end
+        dy_rng = d >= 2 ? (-1:1) : (0:0)
+        dz_rng = d >= 3 ? (-1:1) : (0:0)
+        for j in 1:N
+            cx, cy, cz = node_cell[j]
+            row_sum = 0.0
+            for dx in -1:1, dy in dy_rng, dz in dz_rng
+                bucket = get(cells, (cx + dx, cy + dy, cz + dz), nothing)
+                bucket === nothing && continue
+                for i in bucket
+                    i == j && continue
+                    dist2 = 0.0
+                    @inbounds for dim in 1:d
+                        diff = C[dim, j] - C[dim, i]
+                        dist2 += diff * diff
+                    end
+                    dist2 <= cut2 || continue
+                    w = Float64(kernel(sqrt(dist2)))
+                    (isfinite(w) && w >= 0.0) ||
+                        throw(ArgumentError("SpatialKernel returned invalid weight $w at distance $(sqrt(dist2))."))
+                    if w > 0.0
+                        push!(out_nb[j], (i, w))
+                        row_sum += w
+                    end
+                end
             end
-            dist = sqrt(dist2)
-            dist <= cut || continue
-            w = Float64(kernel(dist))
-            if w > 0.0
-                push!(out_nb[j], (i, w))
-                row_sum += w
+            if normalize && row_sum > 0.0
+                out_nb[j] = [(i, w / row_sum) for (i, w) in out_nb[j]]
             end
         end
-        if normalize && row_sum > 0.0
-            out_nb[j] = [(i, w / row_sum) for (i, w) in out_nb[j]]
+    else
+        for j in 1:N
+            row_sum = 0.0
+            for i in 1:N
+                i == j && continue
+                dist2 = 0.0
+                @inbounds for dim in 1:d
+                    diff = C[dim, j] - C[dim, i]
+                    dist2 += diff * diff
+                end
+                dist2 <= cut2 || continue
+                w = Float64(kernel(sqrt(dist2)))
+                (isfinite(w) && w >= 0.0) ||
+                    throw(ArgumentError("SpatialKernel returned invalid weight $w at distance $(sqrt(dist2))."))
+                if w > 0.0
+                    push!(out_nb[j], (i, w))
+                    row_sum += w
+                end
+            end
+            if normalize && row_sum > 0.0
+                out_nb[j] = [(i, w / row_sum) for (i, w) in out_nb[j]]
+            end
         end
     end
     return SpatialKernel(C, kernel, cut, NetworkContact(N, out_nb))

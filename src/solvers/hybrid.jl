@@ -130,13 +130,18 @@ M3b Lewis–Shedler thinning (rejection) inverter refreshing upper bound
 Fails immediately with `DomainError` if an evaluated candidate point violates
 `λ(t_cand) > λ_bar` (ADR-007).
 """
-struct ThinningInversion{B} <: AbstractHazardInversion
+struct ThinningInversion{B, A} <: AbstractHazardInversion
     upper_bound::B
     window::Float64
-    function ThinningInversion(upper_bound; window::Real = Inf)
+    ode_alg::A
+    abstol::Float64
+    reltol::Float64
+    function ThinningInversion(upper_bound; window::Real = Inf,
+                               ode_alg = nothing,
+                               abstol::Float64 = 1e-9, reltol::Float64 = 1e-7)
         w = Float64(window)
         w > 0.0 || throw(ArgumentError("ThinningInversion window must be > 0; got $window."))
-        return new{typeof(upper_bound)}(upper_bound, w)
+        return new{typeof(upper_bound), typeof(ode_alg)}(upper_bound, w, ode_alg, abstol, reltol)
     end
 end
 
@@ -231,13 +236,19 @@ function _sellke_quadrature(f::Function, a::Float64, b::Float64;
     return adapt(a, b, whole, 10)
 end
 
-# Extension hook for OrdinaryDiffEq ODE integration (nil default falls back to built-in DOPRI5)
+# Extension hook for OrdinaryDiffEq ODE integration (nothing uses built-in DOPRI5)
 _default_ode_alg(::Any) = nothing
 
-function _integrate_ode_step(rhs!::Function, y0::Vector{Float64}, t0::Float64, t1::Float64,
-                             ode_alg, abstol::Float64, reltol::Float64;
+function _integrate_ode_step(rhs!, y0::Vector{Float64}, t0::Float64, t1::Float64,
+                             ::Nothing, abstol::Float64, reltol::Float64;
                              stop_cond = nothing)
     return _dopri5_integrate(rhs!, y0, t0, t1, abstol, reltol; stop_cond = stop_cond)
+end
+
+function _integrate_ode_step(rhs!, y0::Vector{Float64}, t0::Float64, t1::Float64,
+                             ode_alg, abstol::Float64, reltol::Float64;
+                             stop_cond = nothing)
+    throw(ArgumentError("Unsupported `ode_alg` of type `$(typeof(ode_alg))`. Pass `ode_alg = nothing` for the built-in DOPRI5 integrator, or load `OrdinaryDiffEq` (`using OrdinaryDiffEq`) to use SciML ODE algorithms."))
 end
 
 # ---------------------------------------------------------------------------
@@ -332,7 +343,7 @@ function _dopri5_integrate!(ws::_DOPRI5Workspace, rhs!::FR, y0::Vector{Float64},
     y = ws.y
     copyto!(y, 1, y0, 1, n)
     t = t0
-    t1 <= t0 && return (t = t0, y = y, hit = false)
+    t1 <= t0 && return (t = t0, y = y, hit = false, status = :endpoint)
 
     k1 = ws.k1
     k2 = ws.k2
@@ -363,12 +374,25 @@ function _dopri5_integrate!(ws::_DOPRI5Workspace, rhs!::FR, y0::Vector{Float64},
 
         # Embedded 4th-order error estimate
         err_norm = 0.0
+        finite_ok = true
         @inbounds for i in 1:n
+            yi = ynew[i]
+            if !isfinite(yi)
+                finite_ok = false
+                break
+            end
             e = h * ((71/57600) * k1[i] - (71/16695) * k3[i] + (71/1920) * k4[i] -
                      (17253/339200) * k5[i] + (22/525) * k6[i] - (1/40) * k7[i])
-            sc = abstol + reltol * max(abs(y[i]), abs(ynew[i]))
+            sc = abstol + reltol * max(abs(y[i]), abs(yi))
             r = e / sc
             err_norm += r * r
+        end
+        if !finite_ok || !isfinite(err_norm)
+            if h <= 1e-14 * max(1.0, abs(t))
+                return (t = t, y = y, hit = false, status = :failed)
+            end
+            h *= 0.25
+            continue
         end
         err_norm = sqrt(err_norm * inv_n)
 
@@ -377,17 +401,20 @@ function _dopri5_integrate!(ws::_DOPRI5Workspace, rhs!::FR, y0::Vector{Float64},
             if FS !== Nothing
                 g0 = stop_cond(y, t)
                 g1 = stop_cond(ynew, t + h)
+                if isnan(g0) || isnan(g1)
+                    return (t = t, y = y, hit = false, status = :failed)
+                end
                 if g0 <= 0.0 && g1 >= 0.0
                     if g0 == 0.0
-                        return (t = t, y = y, hit = true)
+                        return (t = t, y = y, hit = true, status = :hit)
                     elseif g1 == 0.0
                         copyto!(y, 1, ynew, 1, n)
-                        return (t = t + h, y = y, hit = true)
+                        return (t = t + h, y = y, hit = true, status = :hit)
                     end
                     # Initial guess via zero-allocation cubic Hermite bisection on θ ∈ [0, 1]
                     hlo = 0.0
                     hhi = 1.0
-                    @inbounds for _ in 1:34
+                    @inbounds for _ in 1:20
                         θm = 0.5 * (hlo + hhi)
                         om = 1.0 - θm
                         om2 = om * om
@@ -407,17 +434,17 @@ function _dopri5_integrate!(ws::_DOPRI5Workspace, rhs!::FR, y0::Vector{Float64},
                     end
                     θ_cur = clamp(0.5 * (hlo + hhi), 1e-12, 1.0 - 1e-12)
                     # Safeguarded secant/bisection refinement using 5th-order DOPRI5 substeps
-                    # so root localization matches the requested abstol/reltol even on large steps h.
+                    # respecting abstol cleanly without a 1.0 floor.
                     lo, hi = 0.0, 1.0
                     glo, ghi = g0, g1
-                    tol_g = max(abstol, reltol * max(1.0, abs(g1 - g0)))
-                    tol_t = max(1e-13, 1e-12 * max(1.0, abs(t)))
-                    for _ in 1:30
+                    tol_g = abstol + reltol * abs(g1 - g0)
+                    tol_t = max(1e-14, 1e-13 * max(1.0, abs(t)))
+                    for _ in 1:35
                         _dopri5_trial_step!(yinterp, k2, k3, k4, k5, k6, k7, ytmp, rhs!, y, k1, t, θ_cur * h)
                         gm = stop_cond(yinterp, t + θ_cur * h)
                         if abs(gm) <= tol_g || (hi - lo) * h <= tol_t
                             copyto!(y, 1, yinterp, 1, n)
-                            return (t = t + θ_cur * h, y = y, hit = true)
+                            return (t = t + θ_cur * h, y = y, hit = true, status = :hit)
                         end
                         if gm < 0.0
                             lo, glo = θ_cur, gm
@@ -434,7 +461,7 @@ function _dopri5_integrate!(ws::_DOPRI5Workspace, rhs!::FR, y0::Vector{Float64},
                     end
                     _dopri5_trial_step!(yinterp, k2, k3, k4, k5, k6, k7, ytmp, rhs!, y, k1, t, θ_cur * h)
                     copyto!(y, 1, yinterp, 1, n)
-                    return (t = t + θ_cur * h, y = y, hit = true)
+                    return (t = t + θ_cur * h, y = y, hit = true, status = :hit)
                 end
             end
 
@@ -449,10 +476,13 @@ function _dopri5_integrate!(ws::_DOPRI5Workspace, rhs!::FR, y0::Vector{Float64},
         end
     end
 
-    return (t = t, y = y, hit = false)
+    if t < t1 - 1e-12 * max(1.0, abs(t1))
+        return (t = t, y = y, hit = false, status = :failed)
+    end
+    return (t = t, y = y, hit = false, status = :endpoint)
 end
 
-function _dopri5_integrate(rhs!::Function, y0::Vector{Float64}, t0::Float64, t1::Float64,
+function _dopri5_integrate(rhs!, y0::Vector{Float64}, t0::Float64, t1::Float64,
                            abstol::Float64, reltol::Float64;
                            stop_cond = nothing)
     ws = _DOPRI5Workspace(length(y0))
@@ -490,11 +520,6 @@ end
 
 function _get_cached_infectivity_kernels(report::CompilationReport)::Union{Nothing, Dict{Int, Any}}
     c = report.cache
-    v = c.infectivity_kernels
-    if v !== nothing
-        d = v::Dict{Int, Any}
-        return isempty(d) ? nothing : d
-    end
     Base.@lock c.lock begin
         if c.infectivity_kernels === nothing
             c.infectivity_kernels = _compile_infectivity_kernels(report.structural.adapted, report.param_values)
@@ -516,6 +541,133 @@ mutable struct _ActiveInfective
     infectivity_mult::Float64
 end
 
+# Dense swap-remove Structure-of-Arrays pool for zero-hashing ODE RHS iteration
+struct _ActiveInfectivePool
+    eids::Vector{UInt64}
+    comp_idx::Vector{Int}
+    enter_time::Vector{Float64}
+    initial_age::Vector{Float64}
+    inf_mult::Vector{Float64}
+    pos::Dict{UInt64, Int}
+end
+
+_ActiveInfectivePool() = _ActiveInfectivePool(UInt64[], Int[], Float64[], Float64[], Float64[], Dict{UInt64, Int}())
+
+@inline function _add_active_infective!(pool::_ActiveInfectivePool, eid::UInt64, comp::Int,
+                                        enter_t::Float64, init_age::Float64, mult::Float64)
+    idx = get(pool.pos, eid, 0)
+    if idx > 0
+        @inbounds begin
+            pool.comp_idx[idx] = comp
+            pool.enter_time[idx] = enter_t
+            pool.initial_age[idx] = init_age
+            pool.inf_mult[idx] = mult
+        end
+    else
+        push!(pool.eids, eid)
+        push!(pool.comp_idx, comp)
+        push!(pool.enter_time, enter_t)
+        push!(pool.initial_age, init_age)
+        push!(pool.inf_mult, mult)
+        pool.pos[eid] = length(pool.eids)
+    end
+    return nothing
+end
+
+@inline function _remove_active_infective!(pool::_ActiveInfectivePool, eid::UInt64)
+    idx = get(pool.pos, eid, 0)
+    idx == 0 && return nothing
+    last_idx = length(pool.eids)
+    if idx != last_idx
+        @inbounds begin
+            last_eid = pool.eids[last_idx]
+            pool.eids[idx] = last_eid
+            pool.comp_idx[idx] = pool.comp_idx[last_idx]
+            pool.enter_time[idx] = pool.enter_time[last_idx]
+            pool.initial_age[idx] = pool.initial_age[last_idx]
+            pool.inf_mult[idx] = pool.inf_mult[last_idx]
+            pool.pos[last_eid] = idx
+        end
+    end
+    pop!(pool.eids)
+    pop!(pool.comp_idx)
+    pop!(pool.enter_time)
+    pop!(pool.initial_age)
+    pop!(pool.inf_mult)
+    delete!(pool.pos, eid)
+    return nothing
+end
+
+function _kernels_to_vec(kernels::Union{Nothing, Dict{Int, Any}}, n_sp::Int)
+    kernels === nothing && return nothing
+    kv = Vector{Any}(nothing, n_sp)
+    for (sp, fn) in kernels
+        kv[sp] = fn
+    end
+    return kv
+end
+
+@inline function _update_kernel_u_eff!(u_counts::Vector{Float64}, u_eff::Vector{Float64}, u::Vector{Int},
+                                       inf_dists::Vector{Union{Nothing, UnivariateDistribution}},
+                                       has_het_inf::Bool,
+                                       ::Nothing, ::Nothing, ::Float64)
+    if !has_het_inf
+        @inbounds for i in eachindex(u)
+            fv = Float64(u[i])
+            u_counts[i] = fv
+            u_eff[i] = fv
+        end
+    else
+        @inbounds for i in eachindex(u)
+            fv = Float64(u[i])
+            u_counts[i] = fv
+            if u[i] == 0
+                u_eff[i] = 0.0
+            elseif inf_dists[i] === nothing
+                u_eff[i] = fv
+            end
+        end
+    end
+    return nothing
+end
+
+function _update_kernel_u_eff!(u_counts::Vector{Float64}, u_eff::Vector{Float64}, u::Vector{Int},
+                               inf_dists::Vector{Union{Nothing, UnivariateDistribution}},
+                               has_het_inf::Bool,
+                               kernel_vec::Vector{Any},
+                               active_pool::_ActiveInfectivePool, t::Float64)
+    @inbounds for i in eachindex(u)
+        fv = Float64(u[i])
+        u_counts[i] = fv
+        if kernel_vec[i] !== nothing
+            u_eff[i] = 0.0
+        elseif u[i] == 0
+            u_eff[i] = 0.0
+        elseif !has_het_inf || inf_dists[i] === nothing
+            u_eff[i] = fv
+        end
+    end
+    e_comp = active_pool.comp_idx
+    e_ent = active_pool.enter_time
+    e_age = active_pool.initial_age
+    e_mul = active_pool.inf_mult
+    @inbounds for i in eachindex(e_comp)
+        ci = e_comp[i]
+        kfn = kernel_vec[ci]
+        kfn === nothing && continue
+        age = (t - e_ent[i]) + e_age[i]
+        age < 0.0 && (age = 0.0)
+        val = Float64(kfn(age))
+        (!isfinite(val) || val < -1e-12) &&
+            throw(DomainError(val, "Invalid infectivity kernel value $val at age=$age for species #$ci."))
+        if val > 0.0
+            u_eff[ci] += e_mul[i] * val
+        end
+    end
+    return nothing
+end
+
+# Legacy 7-arg signature kept for discrete.jl until Phase 5 updates it
 @inline function _update_kernel_u_eff!(u_eff::Vector{Float64}, u::Vector{Int},
                                        inf_dists::Vector{Union{Nothing, UnivariateDistribution}},
                                        has_het_inf::Bool,
@@ -567,10 +719,12 @@ end
 # ---------------------------------------------------------------------------
 
 @inline function _eval_hybrid_hazards!(
-    gh::Vector{Float64}, er::Vector{Float64}, h_buf::Vector{Float64},
-    u_eff::Vector{Float64}, u::Vector{Int},
+    gh::Vector{Float64}, er::Vector{Float64}, h_buf::Vector{Float64}, h_alt_buf::Vector{Float64},
+    u_counts::Vector{Float64}, u_eff::Vector{Float64}, u::Vector{Int},
     xc_cur::AbstractVector{Float64}, t_cur::Float64,
     driven_h_eval::_CompiledHazards{FH},
+    driven_het_base_eval::_CompiledHazards{FB},
+    het_rx_mode::Vector{Int},
     entry_eval::_CompiledHazards{FE},
     cflow::CF,
     groups::Vector{_DrivenExitGroup},
@@ -579,12 +733,22 @@ end
     has_entries::Bool,
     inf_dists::Vector{Union{Nothing, UnivariateDistribution}},
     has_het_inf::Bool,
-    kernels::K,
-    active_inf_map::AM
-) where {FH, FE, CF, K, AM}
-    _update_kernel_u_eff!(u_eff, u, inf_dists, has_het_inf, kernels, active_inf_map, t_cur)
+    kernel_vec::K,
+    active_inf_pool::AM
+) where {FH, FB, FE, CF, K, AM}
+    _update_kernel_u_eff!(u_counts, u_eff, u, inf_dists, has_het_inf, kernel_vec, active_inf_pool, t_cur)
+    const_tol = 1e-12
     if has_driven_rxs
-        driven_h_eval.eval!(h_buf, u_eff, t_cur)
+        if !has_het_inf && K === Nothing
+            driven_h_eval.eval!(h_buf, u_counts, t_cur)
+        elseif has_het_inf && K === Nothing
+            _eval_driven_hazards_het!(h_buf, h_alt_buf, driven_h_eval,
+                                      driven_het_base_eval, het_rx_mode,
+                                      u_counts, u_eff, t_cur)
+        else
+            # K !== Nothing: infectivity kernels modulate u_eff on kernel species
+            driven_h_eval.eval!(h_buf, u_eff, t_cur)
+        end
     end
     nG = length(groups)
     @inbounds for g_id in 1:nG
@@ -596,27 +760,181 @@ end
             rpos = grp_rx_pos[g_id]
             for k in eachindex(rpos)
                 hr = h_buf[rpos[k]]
+                if !isfinite(hr) || hr < -const_tol
+                    throw(DomainError(hr, "Invalid per-capita hazard $hr for reaction #$(grp.rx_idxs[k]) at t=$t_cur, u=$u."))
+                end
                 if hr > 0.0
                     acc += hr
                 end
             end
             if CF !== Nothing && cflow.hazard_multiplier !== nothing
                 m = Float64(cflow.hazard_multiplier(xc_cur, u, g_id, t_cur))
+                if !isfinite(m) || m < -const_tol
+                    throw(DomainError(m, "Invalid ContinuousFlow hazard_multiplier $m for group $g_id at t=$t_cur."))
+                end
                 acc *= m > 0.0 ? m : 0.0
             end
             gh[g_id] = acc
         end
     end
     if has_entries
-        entry_eval.eval!(er, u_eff, t_cur)
+        entry_eval.eval!(er, u_counts, t_cur)
         @inbounds for k in eachindex(er)
-            if er[k] < 0.0
+            ek = er[k]
+            if !isfinite(ek) || ek < -const_tol
+                throw(DomainError(ek, "Invalid entry rate $ek for entry channel #$k at t=$t_cur, u=$u."))
+            end
+            if ek < 0.0
                 er[k] = 0.0
             end
         end
     end
     return nothing
 end
+
+# Concrete callable ODE RHS & event-stop structs (zero closure boxing per step!)
+struct _CalTimeRHS{FH, FB, FE, CF, K, AM}
+    n_xc::Int
+    nG::Int
+    nE::Int
+    dxc_buf::Vector{Float64}
+    gh_tmp::Vector{Float64}
+    er_tmp::Vector{Float64}
+    h_buf::Vector{Float64}
+    h_alt_buf::Vector{Float64}
+    u_counts::Vector{Float64}
+    u_eff::Vector{Float64}
+    u::Vector{Int}
+    driven_h_eval::_CompiledHazards{FH}
+    driven_het_base_eval::_CompiledHazards{FB}
+    het_rx_mode::Vector{Int}
+    entry_eval::_CompiledHazards{FE}
+    cflow::CF
+    groups::Vector{_DrivenExitGroup}
+    grp_rx_pos::Vector{Vector{Int}}
+    has_driven_rxs::Bool
+    has_entries::Bool
+    inf_dists::Vector{Union{Nothing, UnivariateDistribution}}
+    has_het_inf::Bool
+    kernel_vec::K
+    active_inf_pool::AM
+end
+
+function (f::_CalTimeRHS{FH, FB, FE, CF, K, AM})(dy::Vector{Float64}, y::Vector{Float64}, tau::Float64) where {FH, FB, FE, CF, K, AM}
+    n_xc = f.n_xc
+    if CF !== Nothing && n_xc > 0
+        f.cflow.f!(f.dxc_buf, @view(y[1:n_xc]), f.u, tau)
+        @inbounds for i in 1:n_xc
+            dy[i] = f.dxc_buf[i]
+        end
+    end
+    _eval_hybrid_hazards!(f.gh_tmp, f.er_tmp, f.h_buf, f.h_alt_buf, f.u_counts, f.u_eff, f.u,
+                          @view(y[1:n_xc]), tau,
+                          f.driven_h_eval, f.driven_het_base_eval, f.het_rx_mode, f.entry_eval,
+                          f.cflow, f.groups, f.grp_rx_pos, f.has_driven_rxs, f.has_entries,
+                          f.inf_dists, f.has_het_inf, f.kernel_vec, f.active_inf_pool)
+    nG = f.nG
+    @inbounds for g in 1:nG
+        dy[n_xc + g] = f.gh_tmp[g]
+    end
+    @inbounds for e in 1:f.nE
+        dy[n_xc + nG + e] = f.er_tmp[e]
+    end
+    return nothing
+end
+
+struct _CalTimeStop
+    n_xc::Int
+    nG::Int
+    nE::Int
+    rem_Q::Vector{Float64}
+    rem_E::Vector{Float64}
+end
+
+@inline function (s::_CalTimeStop)(y::Vector{Float64}, ::Float64)::Float64
+    n_xc = s.n_xc
+    nG = s.nG
+    m = -Inf
+    @inbounds for g in 1:nG
+        rq = s.rem_Q[g]
+        if isfinite(rq)
+            v = y[n_xc + g] - rq
+            if v > m
+                m = v
+            end
+        end
+    end
+    @inbounds for e in 1:s.nE
+        v = y[n_xc + nG + e] - s.rem_E[e]
+        if v > m
+            m = v
+        end
+    end
+    return m
+end
+
+struct _CHVRHS{FH, FB, FE, CF, K, AM}
+    n_xc::Int
+    pr_eff::Float64
+    ε_floor::Float64
+    dxc_buf::Vector{Float64}
+    gh_tmp::Vector{Float64}
+    er_tmp::Vector{Float64}
+    h_buf::Vector{Float64}
+    h_alt_buf::Vector{Float64}
+    u_counts::Vector{Float64}
+    u_eff::Vector{Float64}
+    u::Vector{Int}
+    driven_h_eval::_CompiledHazards{FH}
+    driven_het_base_eval::_CompiledHazards{FB}
+    het_rx_mode::Vector{Int}
+    entry_eval::_CompiledHazards{FE}
+    cflow::CF
+    groups::Vector{_DrivenExitGroup}
+    grp_rx_pos::Vector{Vector{Int}}
+    has_driven_rxs::Bool
+    has_entries::Bool
+    inf_dists::Vector{Union{Nothing, UnivariateDistribution}}
+    has_het_inf::Bool
+    kernel_vec::K
+    active_inf_pool::AM
+end
+
+function (f::_CHVRHS{FH, FB, FE, CF, K, AM})(dy::Vector{Float64}, y::Vector{Float64}, ::Float64) where {FH, FB, FE, CF, K, AM}
+    t_cal = y[1]
+    n_xc = f.n_xc
+    xc_v = @view(y[2:(1 + n_xc)])
+    _eval_hybrid_hazards!(f.gh_tmp, f.er_tmp, f.h_buf, f.h_alt_buf, f.u_counts, f.u_eff, f.u,
+                          xc_v, t_cal,
+                          f.driven_h_eval, f.driven_het_base_eval, f.het_rx_mode, f.entry_eval,
+                          f.cflow, f.groups, f.grp_rx_pos, f.has_driven_rxs, f.has_entries,
+                          f.inf_dists, f.has_het_inf, f.kernel_vec, f.active_inf_pool)
+    λ_tot = _total_hybrid_rate(f.u, f.groups, f.gh_tmp, f.er_tmp, f.pr_eff)
+    λ_safe = λ_tot > f.ε_floor ? λ_tot : f.ε_floor
+    inv_λ = 1.0 / λ_safe
+    dy[1] = inv_λ
+    if CF !== Nothing && n_xc > 0
+        f.cflow.f!(f.dxc_buf, xc_v, f.u, t_cal)
+        @inbounds for i in 1:n_xc
+            dy[1 + i] = f.dxc_buf[i] * inv_λ
+        end
+    end
+    return nothing
+end
+
+struct _CHVStop
+    t_limit::Float64
+end
+
+@inline (s::_CHVStop)(y::Vector{Float64}, ::Float64)::Float64 = y[1] - s.t_limit
+
+struct _ThinningXCRHS{CF}
+    cflow::CF
+    u::Vector{Int}
+end
+
+@inline (f::_ThinningXCRHS)(dy::Vector{Float64}, y::Vector{Float64}, tau::Float64) =
+    (f.cflow.f!(dy, y, f.u, tau); nothing)
 
 @inline function _total_hybrid_rate(u::Vector{Int}, groups::Vector{_DrivenExitGroup},
                                     gh::Vector{Float64}, er::Vector{Float64}, pr::Float64)::Float64
@@ -646,9 +964,13 @@ function _step_calendar_time!(
     gh_tmp::Vector{Float64},
     er_tmp::Vector{Float64},
     h_buf::Vector{Float64},
+    h_alt_buf::Vector{Float64},
+    u_counts::Vector{Float64},
     u_eff::Vector{Float64},
     u::Vector{Int},
     driven_h_eval::_CompiledHazards{FH},
+    driven_het_base_eval::_CompiledHazards{FB},
+    het_rx_mode::Vector{Int},
     entry_eval::_CompiledHazards{FE},
     cflow::CF,
     groups::Vector{_DrivenExitGroup},
@@ -657,9 +979,9 @@ function _step_calendar_time!(
     has_entries::Bool,
     inf_dists::Vector{Union{Nothing, UnivariateDistribution}},
     has_het_inf::Bool,
-    kernels::K,
-    active_inf_map::AM
-) where {A, FH, FE, CF, K, AM}
+    kernel_vec::K,
+    active_inf_pool::AM
+) where {A, FH, FB, FE, CF, K, AM}
     n_xc = length(xc)
     nG = length(groups)
     nE = length(entry_residuals)
@@ -679,50 +1001,21 @@ function _step_calendar_time!(
         y0[i] = 0.0
     end
 
-    aug_rhs! = (dy, y, tau) -> begin
-        if CF !== Nothing && n_xc > 0
-            cflow.f!(dxc_buf, @view(y[1:n_xc]), u, tau)
-            @inbounds for i in 1:n_xc
-                dy[i] = dxc_buf[i]
-            end
-        end
-        _eval_hybrid_hazards!(gh_tmp, er_tmp, h_buf, u_eff, u, @view(y[1:n_xc]), tau,
-                              driven_h_eval, entry_eval, cflow, groups, grp_rx_pos,
-                              has_driven_rxs, has_entries, inf_dists, has_het_inf,
-                              kernels, active_inf_map)
-        @inbounds for g in 1:nG
-            dy[n_xc + g] = gh_tmp[g]
-        end
-        @inbounds for e in 1:nE
-            dy[n_xc + nG + e] = er_tmp[e]
-        end
-        return nothing
-    end
-
-    stop_fn = (y, tau) -> begin
-        m = -Inf
-        @inbounds for g in 1:nG
-            rq = rem_Q[g]
-            if isfinite(rq)
-                v = y[n_xc + g] - rq
-                if v > m
-                    m = v
-                end
-            end
-        end
-        @inbounds for e in 1:nE
-            v = y[n_xc + nG + e] - rem_E[e]
-            if v > m
-                m = v
-            end
-        end
-        return m
-    end
+    aug_rhs! = _CalTimeRHS(
+        n_xc, nG, nE, dxc_buf, gh_tmp, er_tmp, h_buf, h_alt_buf, u_counts, u_eff, u,
+        driven_h_eval, driven_het_base_eval, het_rx_mode, entry_eval,
+        cflow, groups, grp_rx_pos, has_driven_rxs, has_entries,
+        inf_dists, has_het_inf, kernel_vec, active_inf_pool
+    )
+    stop_fn = _CalTimeStop(n_xc, nG, nE, rem_Q, rem_E)
 
     res_ode = _integrate_ode_step!(ws, aug_rhs!, y0, t, t_limit, inv_alg.ode_alg,
                                    inv_alg.abstol, inv_alg.reltol; stop_cond = stop_fn)
     t_cross = res_ode.t
     y_end = res_ode.y
+    if res_ode.status === :failed
+        return (t_cross = t_cross, event_kind = :failed, g_star = 0, e_star = 0)
+    end
     if n_xc > 0
         @inbounds for i in 1:n_xc
             xc[i] = y_end[i]
@@ -781,35 +1074,48 @@ function _step_chv!(
     gh_tmp::Vector{Float64},
     er_tmp::Vector{Float64},
     h_buf::Vector{Float64},
+    h_alt_buf::Vector{Float64},
+    u_counts::Vector{Float64},
     u_eff::Vector{Float64},
     u::Vector{Int},
     driven_h_eval::_CompiledHazards{FH},
+    driven_het_base_eval::_CompiledHazards{FB},
+    het_rx_mode::Vector{Int},
     entry_eval::_CompiledHazards{FE},
     cflow::CF,
     groups::Vector{_DrivenExitGroup},
     grp_rx_pos::Vector{Vector{Int}},
     has_driven_rxs::Bool,
     has_entries::Bool,
+    has_time_dep::Bool,
     inf_dists::Vector{Union{Nothing, UnivariateDistribution}},
     has_het_inf::Bool,
-    kernels::K,
-    active_inf_map::AM
-) where {A, FH, FE, CF, K, AM}
+    kernel_vec::K,
+    active_inf_pool::AM
+) where {A, FH, FB, FE, CF, K, AM}
     n_xc = length(xc)
     nG = length(groups)
     nE = length(er_tmp)
     pr = inv_alg.phantom_rate
 
-    _eval_hybrid_hazards!(gh_tmp, er_tmp, h_buf, u_eff, u, xc, t,
-                          driven_h_eval, entry_eval, cflow, groups, grp_rx_pos,
-                          has_driven_rxs, has_entries, inf_dists, has_het_inf,
-                          kernels, active_inf_map)
+    _eval_hybrid_hazards!(gh_tmp, er_tmp, h_buf, h_alt_buf, u_counts, u_eff, u, xc, t,
+                          driven_h_eval, driven_het_base_eval, het_rx_mode, entry_eval,
+                          cflow, groups, grp_rx_pos, has_driven_rxs, has_entries,
+                          inf_dists, has_het_inf, kernel_vec, active_inf_pool)
     λ0 = _total_hybrid_rate(u, groups, gh_tmp, er_tmp, pr)
 
-    if λ0 <= 0.0 && pr == 0.0 && CF === Nothing
+    # Zero-rate fast path ONLY when hazard is provably time-invariant zero on [t, t_limit]
+    if λ0 <= 0.0 && pr == 0.0 && CF === Nothing && !has_time_dep && K === Nothing
         return (t_cross = t_limit, event_kind = :limit, g_star = 0, e_star = 0,
                 chv_budget = chv_budget, chv_budget_seq = chv_budget_seq,
                 null_draw_seq = null_draw_seq)
+    end
+
+    # Exact dynamic phantom-rate regularization whenever λ0 ≈ 0 on time-varying/kernel/PDMP hazard
+    # (exact by Poisson thinning / Veltz CHV theorem; prevents 1/0 singularity at λ(t0) = 0)
+    pr_eff = pr
+    if pr_eff == 0.0 && (has_time_dep || K !== Nothing || CF !== Nothing) && λ0 <= 1e-12
+        pr_eff = max(1e-2, 1.0 / max(1.0, t_limit - t))
     end
 
     y0[1] = t
@@ -818,35 +1124,30 @@ function _step_chv!(
             y0[1 + i] = xc[i]
         end
     end
-    ε_floor = pr > 0.0 ? 0.0 : 1e-14
+    ε_floor = pr_eff > 0.0 ? 0.0 : 1e-14
 
-    chv_rhs! = (dy, y, s_var) -> begin
-        t_cal = y[1]
-        xc_v = @view(y[2:(1 + n_xc)])
-        _eval_hybrid_hazards!(gh_tmp, er_tmp, h_buf, u_eff, u, xc_v, t_cal,
-                              driven_h_eval, entry_eval, cflow, groups, grp_rx_pos,
-                              has_driven_rxs, has_entries, inf_dists, has_het_inf,
-                              kernels, active_inf_map)
-        λ_tot = _total_hybrid_rate(u, groups, gh_tmp, er_tmp, pr)
-        λ_safe = λ_tot > ε_floor ? λ_tot : ε_floor
-        inv_λ = 1.0 / λ_safe
-        dy[1] = inv_λ
-        if CF !== Nothing && n_xc > 0
-            cflow.f!(dxc_buf, xc_v, u, t_cal)
-            @inbounds for i in 1:n_xc
-                dy[1 + i] = dxc_buf[i] * inv_λ
-            end
-        end
-        return nothing
-    end
-
-    chv_stop = (y, s_var) -> y[1] - t_limit
+    chv_rhs! = _CHVRHS(
+        n_xc, pr_eff, ε_floor, dxc_buf, gh_tmp, er_tmp, h_buf, h_alt_buf, u_counts, u_eff, u,
+        driven_h_eval, driven_het_base_eval, het_rx_mode, entry_eval,
+        cflow, groups, grp_rx_pos, has_driven_rxs, has_entries,
+        inf_dists, has_het_inf, kernel_vec, active_inf_pool
+    )
+    chv_stop = _CHVStop(t_limit)
 
     res_chv = _integrate_ode_step!(ws, chv_rhs!, y0, 0.0, chv_budget, inv_alg.ode_alg,
                                    inv_alg.abstol, inv_alg.reltol; stop_cond = chv_stop)
     y_end = res_chv.y
-    if res_chv.hit || y_end[1] >= t_limit - 1e-13
+    if res_chv.status === :failed
+        return (t_cross = clamp(y_end[1], t, t_limit), event_kind = :failed, g_star = 0, e_star = 0,
+                chv_budget = chv_budget, chv_budget_seq = chv_budget_seq,
+                null_draw_seq = null_draw_seq)
+    end
+    if res_chv.status === :hit || y_end[1] > t_limit
         chv_budget_new = max(0.0, chv_budget - res_chv.t)
+        if chv_budget_new == 0.0
+            chv_budget_seq += 1
+            chv_budget_new = draw_exp(noise, LANE_CHANNEL, 900_001, 0, chv_budget_seq)
+        end
         if n_xc > 0
             @inbounds for i in 1:n_xc
                 xc[i] = y_end[1 + i]
@@ -856,7 +1157,7 @@ function _step_chv!(
                 chv_budget = chv_budget_new, chv_budget_seq = chv_budget_seq,
                 null_draw_seq = null_draw_seq)
     else
-        t_cross = y_end[1]
+        t_cross = min(y_end[1], t_limit)
         if n_xc > 0
             @inbounds for i in 1:n_xc
                 xc[i] = y_end[1 + i]
@@ -865,11 +1166,11 @@ function _step_chv!(
         chv_budget_seq += 1
         chv_budget_new = draw_exp(noise, LANE_CHANNEL, 900_001, 0, chv_budget_seq)
 
-        _eval_hybrid_hazards!(gh_tmp, er_tmp, h_buf, u_eff, u, xc, t_cross,
-                              driven_h_eval, entry_eval, cflow, groups, grp_rx_pos,
-                              has_driven_rxs, has_entries, inf_dists, has_het_inf,
-                              kernels, active_inf_map)
-        λ_tot = _total_hybrid_rate(u, groups, gh_tmp, er_tmp, pr)
+        _eval_hybrid_hazards!(gh_tmp, er_tmp, h_buf, h_alt_buf, u_counts, u_eff, u, xc, t_cross,
+                              driven_h_eval, driven_het_base_eval, het_rx_mode, entry_eval,
+                              cflow, groups, grp_rx_pos, has_driven_rxs, has_entries,
+                              inf_dists, has_het_inf, kernel_vec, active_inf_pool)
+        λ_tot = _total_hybrid_rate(u, groups, gh_tmp, er_tmp, pr_eff)
         event_kind = :null
         g_star = 0
         e_star = 0
@@ -904,7 +1205,7 @@ function _step_chv!(
 end
 
 function _step_thinning!(
-    inv_alg::ThinningInversion{B},
+    inv_alg::ThinningInversion{B, A},
     ws_xc::Union{Nothing, _DOPRI5Workspace},
     xc::Vector{Float64},
     t::Float64,
@@ -915,9 +1216,13 @@ function _step_thinning!(
     gh_tmp::Vector{Float64},
     er_tmp::Vector{Float64},
     h_buf::Vector{Float64},
+    h_alt_buf::Vector{Float64},
+    u_counts::Vector{Float64},
     u_eff::Vector{Float64},
     u::Vector{Int},
     driven_h_eval::_CompiledHazards{FH},
+    driven_het_base_eval::_CompiledHazards{FB},
+    het_rx_mode::Vector{Int},
     entry_eval::_CompiledHazards{FE},
     cflow::CF,
     groups::Vector{_DrivenExitGroup},
@@ -926,14 +1231,14 @@ function _step_thinning!(
     has_entries::Bool,
     inf_dists::Vector{Union{Nothing, UnivariateDistribution}},
     has_het_inf::Bool,
-    kernels::K,
-    active_inf_map::AM
-) where {B, FH, FE, CF, K, AM}
+    kernel_vec::K,
+    active_inf_pool::AM
+) where {B, A, FH, FB, FE, CF, K, AM}
     n_xc = length(xc)
     nG = length(groups)
     nE = length(er_tmp)
     t_win_start = t
-    xc_rhs! = (CF !== Nothing && n_xc > 0) ? ((dy, y, tau) -> cflow.f!(dy, y, u, tau)) : nothing
+    xc_rhs! = (CF !== Nothing && n_xc > 0) ? _ThinningXCRHS(cflow, u) : nothing
 
     while t_win_start < t_limit
         t_win_end = min(t_limit, t_win_start + inv_alg.window)
@@ -941,9 +1246,39 @@ function _step_thinning!(
         (isfinite(λ_bar) && λ_bar >= 0.0) ||
             throw(DomainError(λ_bar, "ThinningInversion upper_bound must be finite and >= 0."))
         if λ_bar == 0.0
+            # Verify true hazard is indeed zero before skipping window (catches buggy zero upper_bound)
+            _eval_hybrid_hazards!(gh_tmp, er_tmp, h_buf, h_alt_buf, u_counts, u_eff, u, xc, t_win_start,
+                                  driven_h_eval, driven_het_base_eval, het_rx_mode, entry_eval,
+                                  cflow, groups, grp_rx_pos, has_driven_rxs, has_entries,
+                                  inf_dists, has_het_inf, kernel_vec, active_inf_pool)
+            λ_chk0 = _total_hybrid_rate(u, groups, gh_tmp, er_tmp, 0.0)
+            if λ_chk0 > 1e-12
+                throw(DomainError(λ_chk0, "ThinningInversion bound violation at window start t=$t_win_start: true hazard λ=$λ_chk0 > upper bound λ_bar=0.0."))
+            end
             if CF !== Nothing && n_xc > 0
-                res_xc = _dopri5_integrate!(ws_xc::_DOPRI5Workspace, xc_rhs!, xc, t_win_start, t_win_end, 1e-9, 1e-7)
+                res_xc = _integrate_ode_step!(ws_xc::_DOPRI5Workspace, xc_rhs!, xc, t_win_start, t_win_end,
+                                              inv_alg.ode_alg, inv_alg.abstol, inv_alg.reltol)
+                res_xc.status === :failed && return (t_cross = res_xc.t, event_kind = :failed, g_star = 0, e_star = 0,
+                                                     null_draw_seq = null_draw_seq, n_null_jumps = n_null_jumps)
                 copyto!(xc, res_xc.y)
+            else
+                t_mid = 0.5 * (t_win_start + t_win_end)
+                _eval_hybrid_hazards!(gh_tmp, er_tmp, h_buf, h_alt_buf, u_counts, u_eff, u, xc, t_mid,
+                                      driven_h_eval, driven_het_base_eval, het_rx_mode, entry_eval,
+                                      cflow, groups, grp_rx_pos, has_driven_rxs, has_entries,
+                                      inf_dists, has_het_inf, kernel_vec, active_inf_pool)
+                λ_chkm = _total_hybrid_rate(u, groups, gh_tmp, er_tmp, 0.0)
+                if λ_chkm > 1e-12
+                    throw(DomainError(λ_chkm, "ThinningInversion bound violation at window midpoint t=$t_mid: true hazard λ=$λ_chkm > upper bound λ_bar=0.0."))
+                end
+            end
+            _eval_hybrid_hazards!(gh_tmp, er_tmp, h_buf, h_alt_buf, u_counts, u_eff, u, xc, t_win_end,
+                                  driven_h_eval, driven_het_base_eval, het_rx_mode, entry_eval,
+                                  cflow, groups, grp_rx_pos, has_driven_rxs, has_entries,
+                                  inf_dists, has_het_inf, kernel_vec, active_inf_pool)
+            λ_chk1 = _total_hybrid_rate(u, groups, gh_tmp, er_tmp, 0.0)
+            if λ_chk1 > 1e-12
+                throw(DomainError(λ_chk1, "ThinningInversion bound violation at window end t=$t_win_end: true hazard λ=$λ_chk1 > upper bound λ_bar=0.0."))
             end
             t_win_start = t_win_end
             continue
@@ -953,20 +1288,26 @@ function _step_thinning!(
         t_cand = t_win_start + dt_cand
         if t_cand > t_win_end
             if CF !== Nothing && n_xc > 0
-                res_xc = _dopri5_integrate!(ws_xc::_DOPRI5Workspace, xc_rhs!, xc, t_win_start, t_win_end, 1e-9, 1e-7)
+                res_xc = _integrate_ode_step!(ws_xc::_DOPRI5Workspace, xc_rhs!, xc, t_win_start, t_win_end,
+                                              inv_alg.ode_alg, inv_alg.abstol, inv_alg.reltol)
+                res_xc.status === :failed && return (t_cross = res_xc.t, event_kind = :failed, g_star = 0, e_star = 0,
+                                                     null_draw_seq = null_draw_seq, n_null_jumps = n_null_jumps)
                 copyto!(xc, res_xc.y)
             end
             t_win_start = t_win_end
             continue
         end
         if CF !== Nothing && n_xc > 0
-            res_xc = _dopri5_integrate!(ws_xc::_DOPRI5Workspace, xc_rhs!, xc, t_win_start, t_cand, 1e-9, 1e-7)
+            res_xc = _integrate_ode_step!(ws_xc::_DOPRI5Workspace, xc_rhs!, xc, t_win_start, t_cand,
+                                          inv_alg.ode_alg, inv_alg.abstol, inv_alg.reltol)
+            res_xc.status === :failed && return (t_cross = res_xc.t, event_kind = :failed, g_star = 0, e_star = 0,
+                                                 null_draw_seq = null_draw_seq, n_null_jumps = n_null_jumps)
             copyto!(xc, res_xc.y)
         end
-        _eval_hybrid_hazards!(gh_tmp, er_tmp, h_buf, u_eff, u, xc, t_cand,
-                              driven_h_eval, entry_eval, cflow, groups, grp_rx_pos,
-                              has_driven_rxs, has_entries, inf_dists, has_het_inf,
-                              kernels, active_inf_map)
+        _eval_hybrid_hazards!(gh_tmp, er_tmp, h_buf, h_alt_buf, u_counts, u_eff, u, xc, t_cand,
+                              driven_h_eval, driven_het_base_eval, het_rx_mode, entry_eval,
+                              cflow, groups, grp_rx_pos, has_driven_rxs, has_entries,
+                              inf_dists, has_het_inf, kernel_vec, active_inf_pool)
         λ_true = _total_hybrid_rate(u, groups, gh_tmp, er_tmp, 0.0)
         if λ_true > λ_bar * (1.0 + 1e-12)
             throw(DomainError(λ_true, "ThinningInversion bound violation detected at candidate t=$t_cand: true hazard λ=$λ_true > upper bound λ_bar=$λ_bar (ADR-007)."))
@@ -1025,20 +1366,24 @@ function _hybrid_inner_loop!(
     inv_alg::IA,
     cflow::CF,
     driven_h_eval::_CompiledHazards{FH},
+    driven_het_base_eval::_CompiledHazards{FB},
     entry_eval::_CompiledHazards{FE},
-    kernels::K,
-    active_inf_map::AM,
+    kernel_vec::K,
+    active_inf_pool::AM,
     adapted::AdaptedSystem,
     sc::StructuralClassification,
     plan::_DrivenPlan,
     auto_exits_vec::Vector{Union{Nothing, CompiledAutonomousExit}},
     inf_dists::Vector{Union{Nothing, UnivariateDistribution}},
     has_het_inf::Bool,
+    has_time_dep::Bool,
     pools::Vector{_DrivenClassPool},
     event_heap::BinaryMinHeap{_AutoEvent},
     noise::SellkeNoise,
     u::Vector{Int},
+    u_counts::Vector{Float64},
     u_eff::Vector{Float64},
+    raw_sev::Vector{Float64},
     xc::Vector{Float64},
     xc_ts::Vector{Float64},
     xc_vals::Vector{Vector{Float64}},
@@ -1049,6 +1394,7 @@ function _hybrid_inner_loop!(
     gh_tmp::Vector{Float64},
     er_tmp::Vector{Float64},
     h_buf::Vector{Float64},
+    h_alt_buf::Vector{Float64},
     outcome_w::Vector{Float64},
     ws_ode::Union{Nothing, _DOPRI5Workspace},
     y0_buf::Vector{Float64},
@@ -1065,13 +1411,15 @@ function _hybrid_inner_loop!(
     t_end::Float64,
     maxevents::Int,
     st::_HybridLoopCounters
-)::Bool where {IA <: AbstractHazardInversion, CF, FH, FE, K, AM}
+)::Bool where {IA <: AbstractHazardInversion, CF, FH, FB, FE, K, AM}
     groups = plan.groups
     groups_by_class = plan.groups_by_class
     driven_to_class_vec = plan.driven_to_class_vec
     grp_rx_pos = plan.grp_rx_pos
+    het_rx_mode = plan.het_rx_mode
     entry_rxs = plan.entry_rxs
     is_auto = plan.is_auto
+    auto_list = sc.autonomous
     reactions = adapted.reactions
     n_xc = length(xc)
     nG = length(groups)
@@ -1096,10 +1444,10 @@ function _hybrid_inner_loop!(
                 step_r = _step_calendar_time!(
                     inv_alg, ws_ode::_DOPRI5Workspace, y0_buf, rem_Q, rem_E, dxc_buf,
                     xc, Λ, entry_residuals, pools, t, t_limit,
-                    gh_tmp, er_tmp, h_buf, u_eff, u,
-                    driven_h_eval, entry_eval, cflow, groups, grp_rx_pos,
-                    has_driven_rxs, has_entries, inf_dists, has_het_inf,
-                    kernels, active_inf_map
+                    gh_tmp, er_tmp, h_buf, h_alt_buf, u_counts, u_eff, u,
+                    driven_h_eval, driven_het_base_eval, het_rx_mode, entry_eval,
+                    cflow, groups, grp_rx_pos, has_driven_rxs, has_entries,
+                    inf_dists, has_het_inf, kernel_vec, active_inf_pool
                 )
                 t_cross = step_r.t_cross
                 event_kind = step_r.event_kind
@@ -1141,7 +1489,7 @@ function _hybrid_inner_loop!(
             elseif IA <: QuadratureInversion
                 bps = Float64[bp for bp in inv_alg.breakpoints if t < bp < t_limit]
                 best_t = t_limit
-                quad_group = (g::Int, a::Float64, b::Float64) -> begin
+                quad_seg = (g::Int, a::Float64, b::Float64) -> begin
                     b <= a && return 0.0
                     pts = Float64[a]
                     for bp in bps
@@ -1153,27 +1501,48 @@ function _hybrid_inner_loop!(
                     acc = 0.0
                     for pi in 1:(length(pts) - 1)
                         acc += _sellke_quadrature(s -> begin
-                            _eval_hybrid_hazards!(gh_tmp, er_tmp, h_buf, u_eff, u, xc, s,
-                                                  driven_h_eval, entry_eval, cflow, groups, grp_rx_pos,
-                                                  has_driven_rxs, has_entries, inf_dists, has_het_inf,
-                                                  kernels, active_inf_map)
+                            _eval_hybrid_hazards!(gh_tmp, er_tmp, h_buf, h_alt_buf, u_counts, u_eff, u, xc, s,
+                                                  driven_h_eval, driven_het_base_eval, het_rx_mode, entry_eval,
+                                                  cflow, groups, grp_rx_pos, has_driven_rxs, has_entries,
+                                                  inf_dists, has_het_inf, kernel_vec, active_inf_pool)
                             gh_tmp[g]
                         end, pts[pi], pts[pi + 1]; abstol = inv_alg.abstol, reltol = inv_alg.reltol)
                     end
                     return acc
                 end
+                best_inc = 0.0
                 for g in 1:nG
                     u[groups[g].src_sp] > 0 || continue
                     q_next = _peek_group_threshold(pools[groups[g].class_idx], groups[g].group_local)
                     isfinite(q_next) || continue
                     Δ = max(0.0, q_next - Λ[g])
-                    tot_inc = quad_group(g, t, best_t)
+                    tot_inc = quad_seg(g, t, best_t)
                     if tot_inc >= Δ
-                        tg = Roots.find_zero(s -> quad_group(g, t, s) - Δ,
-                                             (t, best_t), Roots.Bisection();
-                                             xatol = inv_alg.abstol, xrtol = inv_alg.reltol)
+                        # Incremental bracketed bisection: integrate ONLY [lo, mid] each step!
+                        lo, hi = t, best_t
+                        acc_lo = 0.0
+                        acc_hi = tot_inc
+                        atol_t = inv_alg.abstol
+                        rtol_t = inv_alg.reltol
+                        for _ in 1:80
+                            if hi - lo <= max(atol_t, rtol_t * max(abs(lo), abs(hi)))
+                                break
+                            end
+                            mid = 0.5 * (lo + hi)
+                            inc_left = quad_seg(g, lo, mid)
+                            val_mid = acc_lo + inc_left
+                            if val_mid >= Δ
+                                hi = mid
+                                acc_hi = val_mid
+                            else
+                                lo = mid
+                                acc_lo = val_mid
+                            end
+                        end
+                        tg = 0.5 * (lo + hi)
                         if tg <= best_t
                             best_t = tg
+                            best_inc = 0.5 * (acc_lo + acc_hi)
                             event_kind = :driven
                             g_star = g
                         end
@@ -1182,7 +1551,11 @@ function _hybrid_inner_loop!(
                 t_cross = best_t
                 for g in 1:nG
                     if u[groups[g].src_sp] > 0
-                        Λ[g] += quad_group(g, t, t_cross)
+                        if g == g_star && event_kind === :driven
+                            Λ[g] += best_inc
+                        else
+                            Λ[g] += quad_seg(g, t, t_cross)
+                        end
                     end
                 end
 
@@ -1190,10 +1563,10 @@ function _hybrid_inner_loop!(
                 step_r = _step_chv!(
                     inv_alg, ws_ode::_DOPRI5Workspace, y0_buf, dxc_buf,
                     xc, t, t_limit, st.chv_budget, st.chv_budget_seq, st.null_draw_seq, noise,
-                    gh_tmp, er_tmp, h_buf, u_eff, u,
-                    driven_h_eval, entry_eval, cflow, groups, grp_rx_pos,
-                    has_driven_rxs, has_entries, inf_dists, has_het_inf,
-                    kernels, active_inf_map
+                    gh_tmp, er_tmp, h_buf, h_alt_buf, u_counts, u_eff, u,
+                    driven_h_eval, driven_het_base_eval, het_rx_mode, entry_eval,
+                    cflow, groups, grp_rx_pos, has_driven_rxs, has_entries, has_time_dep,
+                    inf_dists, has_het_inf, kernel_vec, active_inf_pool
                 )
                 t_cross = step_r.t_cross
                 event_kind = step_r.event_kind
@@ -1207,10 +1580,10 @@ function _hybrid_inner_loop!(
                 step_r = _step_thinning!(
                     inv_alg, ws_ode, xc, t, t_limit,
                     st.null_draw_seq, st.n_null_jumps, noise,
-                    gh_tmp, er_tmp, h_buf, u_eff, u,
-                    driven_h_eval, entry_eval, cflow, groups, grp_rx_pos,
-                    has_driven_rxs, has_entries, inf_dists, has_het_inf,
-                    kernels, active_inf_map
+                    gh_tmp, er_tmp, h_buf, h_alt_buf, u_counts, u_eff, u,
+                    driven_h_eval, driven_het_base_eval, het_rx_mode, entry_eval,
+                    cflow, groups, grp_rx_pos, has_driven_rxs, has_entries,
+                    inf_dists, has_het_inf, kernel_vec, active_inf_pool
                 )
                 t_cross = step_r.t_cross
                 event_kind = step_r.event_kind
@@ -1220,6 +1593,22 @@ function _hybrid_inner_loop!(
                 st.n_null_jumps = step_r.n_null_jumps
             else
                 error("Unsupported hazard inversion backend `$(typeof(inv_alg))`.")
+            end
+        end
+
+        if event_kind === :failed
+            st.t = t_cross
+            st.retcode = SciMLBase.ReturnCode.Failure
+            return false
+        end
+
+        # Accumulate exact autonomous severity over constant-u interval [t, t_cross]
+        dt_span = t_cross - t
+        if dt_span > 0.0
+            @inbounds for u_idx in auto_list
+                if u[u_idx] > 0
+                    raw_sev[u_idx] += Float64(u[u_idx]) * dt_span
+                end
             end
         end
 
@@ -1234,10 +1623,6 @@ function _hybrid_inner_loop!(
 
         st.t = t_cross
         t = t_cross
-        if n_xc > 0
-            push!(xc_ts, t)
-            push!(xc_vals, copy(xc))
-        end
 
         if event_kind === :null
             st.n_null_jumps += 1
@@ -1252,7 +1637,7 @@ function _hybrid_inner_loop!(
             eid = if is_aggregate_inverter
                 rk = agg_rank[g_star]
                 agg_rank[g_star] += 1
-                pack_entity_id(grp.class_idx, rk)
+                pack_entity_id(g_star, rk)
             else
                 _, e_pop = _pop_group_individual!(pools[grp.class_idx], grp.group_local, noise)
                 e_pop
@@ -1261,10 +1646,10 @@ function _hybrid_inner_loop!(
             n_out = length(grp.outcome_nets)
             out_idx = 1
             if n_out > 1
-                _eval_hybrid_hazards!(gh_tmp, er_tmp, h_buf, u_eff, u, xc, t,
-                                      driven_h_eval, entry_eval, cflow, groups, grp_rx_pos,
-                                      has_driven_rxs, has_entries, inf_dists, has_het_inf,
-                                      kernels, active_inf_map)
+                _eval_hybrid_hazards!(gh_tmp, er_tmp, h_buf, h_alt_buf, u_counts, u_eff, u, xc, t,
+                                      driven_h_eval, driven_het_base_eval, het_rx_mode, entry_eval,
+                                      cflow, groups, grp_rx_pos, has_driven_rxs, has_entries,
+                                      inf_dists, has_het_inf, kernel_vec, active_inf_pool)
                 rpos = grp_rx_pos[g_star]
                 for oi in 1:n_out
                     w = 0.0
@@ -1289,7 +1674,7 @@ function _hybrid_inner_loop!(
             if dest !== nothing
                 if is_auto[dest]
                     spec = auto_exits_vec[dest]
-                    has_k_dest = has_kernels && haskey(kernels, dest)
+                    has_k_dest = has_kernels && kernel_vec[dest] !== nothing
                     if !has_het_inf
                         ι = 1.0
                     else
@@ -1304,7 +1689,7 @@ function _hybrid_inner_loop!(
                         end
                     end
                     if has_k_dest
-                        active_inf_map[eid] = _ActiveInfective(eid, dest, t, 0.0, ι)
+                        _add_active_infective!(active_inf_pool, eid, dest, t, 0.0, ι)
                     end
                     if spec !== nothing && spec.policy !== :absorbing
                         τ, u_next, rx_next = _sample_autonomous_hop_int(noise, spec, eid, 1)
@@ -1345,7 +1730,7 @@ function _hybrid_inner_loop!(
                     st.entry_agent_seq += 1
                     eid = pack_entity_id(20000, st.entry_agent_seq)
                     spec = auto_exits_vec[dest]
-                    has_k_dest = has_kernels && haskey(kernels, dest)
+                    has_k_dest = has_kernels && kernel_vec[dest] !== nothing
                     if !has_het_inf
                         ι = 1.0
                     else
@@ -1360,7 +1745,7 @@ function _hybrid_inner_loop!(
                         end
                     end
                     if has_k_dest
-                        active_inf_map[eid] = _ActiveInfective(eid, dest, t, 0.0, ι)
+                        _add_active_infective!(active_inf_pool, eid, dest, t, 0.0, ι)
                     end
                     if spec !== nothing && spec.policy !== :absorbing
                         τ, u_next, rx_next = _sample_autonomous_hop_int(noise, spec, eid, 1)
@@ -1375,7 +1760,11 @@ function _hybrid_inner_loop!(
         else
             # event_kind === :limit -> scheduled intervention, autonomous event, or t_end
             if st.iv_cursor <= length(ivs) && t >= ivs[st.iv_cursor].time - 1e-13 && ivs[st.iv_cursor].time <= t_auto
-                return true  # pause for ScheduledIntervention parameter recompilation
+                if n_xc > 0
+                    push!(xc_ts, t)
+                    push!(xc_vals, copy(xc))
+                end
+                return true  # pause for ScheduledIntervention parameter update
             elseif !isempty(event_heap) && t >= first(event_heap).time - 1e-13 && first(event_heap).time <= t_end
                 ev = pop!(event_heap)
                 fired_rx = ev.rx_idx
@@ -1384,11 +1773,11 @@ function _hybrid_inner_loop!(
                     u[si] += dn
                 end
                 state_changed = true
-                if has_het_inf && inf_dists[ev.src_u] !== nothing && !(has_kernels && haskey(kernels, ev.src_u))
+                if has_het_inf && inf_dists[ev.src_u] !== nothing && !(has_kernels && kernel_vec[ev.src_u] !== nothing)
                     u_eff[ev.src_u] = u[ev.src_u] == 0 ? 0.0 : max(0.0, u_eff[ev.src_u] - ev.infectivity)
                 end
                 if has_kernels
-                    delete!(active_inf_map, ev.entity_id)
+                    _remove_active_infective!(active_inf_pool, ev.entity_id)
                 end
                 if CF !== Nothing && cflow.jump_affect! !== nothing
                     cflow.jump_affect!(xc, u, fired_rx, t)
@@ -1397,7 +1786,7 @@ function _hybrid_inner_loop!(
                 if dest != 0
                     if is_auto[dest]
                         spec = auto_exits_vec[dest]
-                        has_k_dest = has_kernels && haskey(kernels, dest)
+                        has_k_dest = has_kernels && kernel_vec[dest] !== nothing
                         if !has_het_inf
                             ι = 1.0
                         else
@@ -1412,7 +1801,7 @@ function _hybrid_inner_loop!(
                             end
                         end
                         if has_k_dest
-                            active_inf_map[ev.entity_id] = _ActiveInfective(ev.entity_id, dest, t, 0.0, ι)
+                            _add_active_infective!(active_inf_pool, ev.entity_id, dest, t, 0.0, ι)
                         end
                         if spec !== nothing && spec.policy !== :absorbing
                             next_hop = ev.hop_step + 1
@@ -1430,6 +1819,10 @@ function _hybrid_inner_loop!(
                     end
                 end
             else
+                if n_xc > 0 && (isempty(xc_ts) || xc_ts[end] < t)
+                    push!(xc_ts, t)
+                    push!(xc_vals, copy(xc))
+                end
                 if save_grid !== nothing
                     while st.save_cursor <= length(save_grid)
                         push!(ts, save_grid[st.save_cursor])
@@ -1446,6 +1839,10 @@ function _hybrid_inner_loop!(
 
         if state_changed
             st.n_events += 1
+            if n_xc > 0
+                push!(xc_ts, t)
+                push!(xc_vals, copy(xc))
+            end
             if save_events
                 push!(ev_times::Vector{Float64}, t)
                 push!(ev_rxs::Vector{Int}, fired_rx)
@@ -1460,7 +1857,7 @@ function _hybrid_inner_loop!(
                     st.save_cursor += 1
                 end
             end
-            if st.n_events >= maxevents
+            if st.n_events >= maxevents && t < t_end
                 st.retcode = SciMLBase.ReturnCode.MaxIters
                 return false
             end
@@ -1480,16 +1877,23 @@ function _simulate_hybrid(report::CompilationReport,
                           maxevents::Int = 10_000_000,
                           initial_condition = :fresh,
                           exit_grouping::Symbol = :role)
-    validate_initial_condition(initial_condition)
     inv_alg = alg.inversion
     cflow = alg.continuous_flow
 
+    sc = report.structural
+    adapted = sc.adapted
+    validate_initial_history(initial_condition, adapted, u0)
+
     # Strict contract & structural guards (ADR-007)
-    if inv_alg isa CHVInversion && report.equivalence === :coupled
-        throw(ArgumentError("CHVInversion is a count-law backend and does not satisfy `equivalence = :coupled` (ADR-007). Use `CalendarTimeInversion()` or `AnalyticInversion()` for coupled replay."))
+    is_aggregate_inverter = (inv_alg isa CHVInversion) || (inv_alg isa ThinningInversion)
+    if is_aggregate_inverter && report.equivalence === :coupled
+        throw(ArgumentError("$(nameof(typeof(inv_alg))) is a count-law backend and does not satisfy `equivalence = :coupled` (ADR-007). Use `CalendarTimeInversion()` or `AnalyticInversion()` for coupled replay."))
     end
     if inv_alg isa QuadratureInversion && cflow !== nothing
         throw(ArgumentError("QuadratureInversion is restricted strictly to `xc`-free hazards (ADR-007); cannot be combined with a `ContinuousFlow`. Use `CalendarTimeInversion()` or `CHVInversion()`."))
+    end
+    if inv_alg isa AnalyticInversion && cflow !== nothing
+        throw(ArgumentError("AnalyticInversion does not integrate a `ContinuousFlow`; use `CalendarTimeInversion()`, `CHVInversion()`, or `ThinningInversion()`."))
     end
     if report.level === :rtc || report.level === :unsupported
         throw(ArgumentError("SellkeHybrid requires a `:final_size` or `:trajectory` model; got `:$(report.level)`."))
@@ -1499,26 +1903,61 @@ function _simulate_hybrid(report::CompilationReport,
     (isfinite(t0) && isfinite(t_end) && t_end >= t0) ||
         throw(ArgumentError("SellkeHybrid requires finite tspan `(t0, t_end)` with `t_end >= t0` (mandatory horizon cutoff per ADR-007)."))
 
-    sc = report.structural
-    adapted = sc.adapted
     n_sp = length(adapted.species)
     length(u0) == n_sp || throw(ArgumentError("u0 length mismatch."))
+    all(>=(0), u0) || throw(ArgumentError("Initial species counts must be non-negative integers."))
 
-    auto_exits_vec = _get_cached_auto_exits_vec(report)
-    sus_dists, inf_dists = _get_cached_het_dists(report)
+    # Partition interventions: apply iv.time <= t0 BEFORE initial compilation
+    ivs_init = isempty(alg.interventions) ? ScheduledIntervention[] :
+               ScheduledIntervention[iv for iv in alg.interventions if iv.time <= t0]
+    ivs = isempty(alg.interventions) ? ScheduledIntervention[] :
+          ScheduledIntervention[iv for iv in alg.interventions if t0 < iv.time <= t_end]
+    n_ivs_applied = length(ivs_init)
+
+    active_report = report
+    cur_pvals = nothing
+    if !isempty(ivs_init)
+        cur_pvals = copy(report.param_values)
+        for iv in ivs_init
+            for (psym, pval) in iv.updates
+                p_idx = findfirst(==(psym), adapted.parameter_names)
+                p_idx === nothing && throw(ArgumentError("ScheduledIntervention parameter `:$psym` not found in system."))
+                cur_pvals[adapted.parameters[p_idx]] = pval
+            end
+        end
+        active_report = classify_params(sc, cur_pvals; equivalence = report.equivalence)
+    end
+
+    auto_exits_vec = _get_cached_auto_exits_vec(active_report)
+    sus_dists, inf_dists = _get_cached_het_dists(active_report)
     has_het_inf = any(!isnothing, inf_dists)
-    kernels = _get_cached_infectivity_kernels(report)
-    plan = _get_cached_driven_plan(report, exit_grouping)
+    kernels = _get_cached_infectivity_kernels(active_report)
+    kernel_vec = _kernels_to_vec(kernels, n_sp)
+    plan = _get_cached_driven_plan(active_report, exit_grouping)
 
     active_driven = plan.active_driven
     groups = plan.groups
     groups_by_class = plan.groups_by_class
     driven_rx_list = plan.driven_rx_list
     entry_rxs = plan.entry_rxs
+    has_time_dep = !adapted.is_autonomous || any(rx -> rx.time_dependent, adapted.reactions)
+
+    if !isempty(entry_rxs) && (inv_alg isa AnalyticInversion || inv_alg isa QuadratureInversion)
+        throw(ArgumentError("$(nameof(typeof(inv_alg))) does not support spontaneous entry channels (`∅ --> X`); use `CalendarTimeInversion()`, `CHVInversion()`, or `ThinningInversion()`."))
+    end
+    if is_aggregate_inverter
+        for d_sp in active_driven
+            if sus_dists[d_sp] !== nothing
+                throw(ArgumentError("$(nameof(typeof(inv_alg))) requires homogeneous susceptibility on driven compartment `$(adapted.species_names[d_sp])`; use `CalendarTimeInversion()`, `AnalyticInversion()`, or `QuadratureInversion()` for `[susceptibility = ...]` heterogeneity."))
+            end
+        end
+    end
 
     driven_h_eval = plan.driven_h_eval
+    driven_het_base_eval = plan.driven_het_base_eval
     entry_eval = plan.entry_eval
     h_buf = Vector{Float64}(undef, length(driven_rx_list))
+    h_alt_buf = has_het_inf ? Vector{Float64}(undef, length(driven_rx_list)) : Float64[]
 
     # Continuous state xc (empty vector if xc-free)
     n_xc = cflow === nothing ? 0 : length(cflow.u0)
@@ -1526,22 +1965,25 @@ function _simulate_hybrid(report::CompilationReport,
     xc_ts = Float64[t0]
     xc_vals = Vector{Float64}[copy(xc)]
 
-    # Discrete state u & effective infectivity u_eff
+    # Discrete state u, raw counts u_counts, effective infectivity u_eff, and severity
     u = copy(u0)
+    u_counts = Vector{Float64}(undef, n_sp)
     u_eff = Vector{Float64}(undef, n_sp)
+    raw_sev = zeros(Float64, n_sp)
     @inbounds for i in 1:n_sp
-        u_eff[i] = Float64(u0[i])
+        fv = Float64(u0[i])
+        u_counts[i] = fv
+        u_eff[i] = fv
     end
-    if has_het_inf || kernels !== nothing
+    if has_het_inf || kernel_vec !== nothing
         for u_idx in sc.autonomous
-            if inf_dists[u_idx] !== nothing || (kernels !== nothing && haskey(kernels, u_idx))
+            if inf_dists[u_idx] !== nothing || (kernel_vec !== nothing && kernel_vec[u_idx] !== nothing)
                 u_eff[u_idx] = 0.0
             end
         end
     end
-    active_inf_map = kernels === nothing ? nothing : Dict{UInt64, _ActiveInfective}()
+    active_inf_pool = kernel_vec === nothing ? nothing : _ActiveInfectivePool()
 
-    is_aggregate_inverter = (inv_alg isa CHVInversion) || (inv_alg isa ThinningInversion)
     nD = length(active_driven)
     nG = length(groups)
     nE = length(entry_rxs)
@@ -1554,50 +1996,18 @@ function _simulate_hybrid(report::CompilationReport,
     pools = if is_aggregate_inverter
         _DrivenClassPool[]
     else
-        ps = Vector{_DrivenClassPool}(undef, nD)
-        for c_idx in 1:nD
-            d_sp = active_driven[c_idx]
-            g_ids = groups_by_class[c_idx]
-            na = u0[d_sp]
-            d_sus = sus_dists[d_sp]
-            if length(g_ids) == 1 && d_sus === nothing
-                q1 = na > 0 ? draw_exp(noise, LANE_Q_ORD, c_idx, 0, 1) / Float64(na) : Inf
-                ps[c_idx] = _DrivenClassPool(
-                    c_idx, d_sp, :lazy_ord, nothing,
-                    na, 0, q1, BinaryMinHeap{Tuple{Float64, Int}}(), 0,
-                    0, nothing, BinaryMinHeap{Tuple{Float64, Int}}[]
-                )
-            else
-                active_ag = Dict{Int, Float64}()
-                g_heaps = [BinaryMinHeap{Tuple{Float64, Int}}() for _ in eachindex(g_ids)]
-                for ag in 1:na
-                    α = d_sus === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_SUS, d_sus, c_idx, 0, ag)
-                    active_ag[ag] = α
-                    for g_loc in eachindex(g_ids)
-                        e = draw_exp(noise, LANE_Q_IND, c_idx, g_loc - 1, ag)
-                        q = g_loc == 1 ? (α > 0.0 ? e / α : Inf) : e
-                        push!(g_heaps[g_loc], (q, ag))
-                    end
-                end
-                ps[c_idx] = _DrivenClassPool(
-                    c_idx, d_sp, :per_agent, d_sus,
-                    na, 0, Inf, BinaryMinHeap{Tuple{Float64, Int}}(), 0,
-                    na, active_ag, g_heaps
-                )
-            end
-        end
-        ps
+        _init_driven_pools(active_driven, groups, groups_by_class, u0, sus_dists, noise, report.equivalence)
     end
 
-    # Initialize autonomous founders
+    # Initialize autonomous founders (preserving sampled initial age for @infectivity kernels!)
     event_heap = BinaryMinHeap{_AutoEvent}()
     ev_seq = 0
     founder_seq = 0
-    auto_init_order = (report.level === :final_size && report.level1 !== nothing) ?
-                      report.level1.autonomous : sc.autonomous
+    auto_init_order = (active_report.level === :final_size && active_report.level1 !== nothing) ?
+                      active_report.level1.autonomous : sc.autonomous
     for u_idx in auto_init_order
         spec = auto_exits_vec[u_idx]
-        has_k = kernels !== nothing && haskey(kernels, u_idx)
+        has_k = kernel_vec !== nothing && kernel_vec[u_idx] !== nothing
         for occ_idx in 1:u0[u_idx]
             founder_seq += 1
             eid = pack_entity_id(0, founder_seq)
@@ -1606,21 +2016,22 @@ function _simulate_hybrid(report::CompilationReport,
             if d_inf !== nothing && !has_k
                 u_eff[u_idx] += ι
             end
-            if has_k
-                init_age = (initial_condition isa InitialHistory &&
-                            haskey(initial_condition.ages, adapted.species_names[u_idx]) &&
-                            occ_idx <= length(initial_condition.ages[adapted.species_names[u_idx]])) ?
-                           initial_condition.ages[adapted.species_names[u_idx]][occ_idx] : 0.0
-                active_inf_map[eid] = _ActiveInfective(eid, u_idx, t0, init_age, ι)
-            end
+            sampled_age = 0.0
             if spec !== nothing && spec.policy !== :absorbing
-                τ, u_next, rx_idx = sample_initial_autonomous_hop(
+                τ, u_next, rx_idx, sampled_age = _sample_initial_autonomous_hop_with_age(
                     noise, spec, initial_condition, adapted.species_names[u_idx], occ_idx, eid
                 )
                 if isfinite(τ)
                     ev_seq += 1
                     push!(event_heap, _AutoEvent(t0 + τ, ev_seq, eid, u_idx, _dest_to_int(u_next), rx_idx, 1, ι, t0))
                 end
+            elseif initial_condition isa InitialHistory &&
+                   haskey(initial_condition.ages, adapted.species_names[u_idx]) &&
+                   occ_idx <= length(initial_condition.ages[adapted.species_names[u_idx]])
+                sampled_age = initial_condition.ages[adapted.species_names[u_idx]][occ_idx]
+            end
+            if has_k
+                _add_active_infective!(active_inf_pool, eid, u_idx, t0, sampled_age, ι)
             end
         end
     end
@@ -1651,10 +2062,6 @@ function _simulate_hybrid(report::CompilationReport,
     ev_times = save_events ? Float64[] : nothing
     ev_rxs   = save_events ? Int[]     : nothing
 
-    ivs = isempty(alg.interventions) ? ScheduledIntervention[] :
-          ScheduledIntervention[iv for iv in alg.interventions if t0 < iv.time <= t_end]
-    n_ivs_applied = 0
-
     agg_rank = is_aggregate_inverter ? ones(Int, nG) : Int[]
     gh_tmp = zeros(Float64, nG)
     er_tmp = zeros(Float64, nE)
@@ -1680,29 +2087,31 @@ function _simulate_hybrid(report::CompilationReport,
     st = _HybridLoopCounters(t0, ev_seq, save_cursor, 1, 0, 0, 0, 0,
                              chv_budget, 1, SciMLBase.ReturnCode.Success)
 
-    cur_pvals = nothing
     driven_h_exprs = nothing
     entry_p_exprs = nothing
+    entry_key = isempty(entry_rxs) ? nothing : Int[-r for r in entry_rxs]
 
     while true
         paused_iv = _hybrid_inner_loop!(
-            inv_alg, cflow, driven_h_eval, entry_eval, kernels, active_inf_map,
-            adapted, sc, plan, auto_exits_vec, inf_dists, has_het_inf,
-            pools, event_heap, noise, u, u_eff, xc, xc_ts, xc_vals,
+            inv_alg, cflow, driven_h_eval, driven_het_base_eval, entry_eval, kernel_vec, active_inf_pool,
+            adapted, sc, plan, auto_exits_vec, inf_dists, has_het_inf, has_time_dep,
+            pools, event_heap, noise, u, u_counts, u_eff, raw_sev, xc, xc_ts, xc_vals,
             Λ, entry_residuals, entry_fire_idx, agg_rank,
-            gh_tmp, er_tmp, h_buf, outcome_w,
+            gh_tmp, er_tmp, h_buf, h_alt_buf, outcome_w,
             ws_ode, y0_buf, rem_Q, rem_E, dxc_buf,
             ts, us, save_grid, save_events, ev_times, ev_rxs,
             ivs, t_end, maxevents, st
         )
         paused_iv || break
 
-        # Apply ScheduledIntervention and recompile local hazard evaluators without touching report.cache
+        # Apply ScheduledIntervention and update runtime-parameter evaluators & autonomous exits
         iv = ivs[st.iv_cursor]
         st.iv_cursor += 1
         n_ivs_applied += 1
         if cur_pvals === nothing
-            cur_pvals = copy(report.param_values)
+            cur_pvals = copy(active_report.param_values)
+        end
+        if driven_h_exprs === nothing
             driven_h_exprs = Any[sc.per_capita_hazards[r] for r in driven_rx_list]
             entry_p_exprs = Any[adapted.reactions[r].propensity_expr for r in entry_rxs]
         end
@@ -1711,12 +2120,22 @@ function _simulate_hybrid(report::CompilationReport,
             p_idx === nothing && throw(ArgumentError("ScheduledIntervention parameter `:$psym` not found in system."))
             cur_pvals[adapted.parameters[p_idx]] = pval
         end
-        driven_h_eval = _compile_hazard_functions(adapted, driven_h_exprs, cur_pvals)
-        entry_eval = _compile_hazard_functions(adapted, entry_p_exprs, cur_pvals)
+        # Cache-backed runtime-parameter RGF rebind (zero LLVM recompilation!)
+        driven_h_eval = _compile_hazard_functions(adapted, driven_h_exprs, cur_pvals; cache_key = driven_rx_list)
+        entry_eval = _compile_hazard_functions(adapted, entry_p_exprs, cur_pvals; cache_key = entry_key)
+        # Also recompile autonomous exits & infectivity kernels with updated parameters
+        iv_rep = classify_params(sc, cur_pvals; equivalence = report.equivalence)
+        auto_exits_vec = _get_cached_auto_exits_vec(iv_rep)
+        if has_het_inf
+            iv_plan = _get_cached_driven_plan(iv_rep, exit_grouping)
+            driven_het_base_eval = iv_plan.driven_het_base_eval
+        else
+            driven_het_base_eval = driven_h_eval
+        end
         k_new = _compile_infectivity_kernels(adapted, cur_pvals)
-        kernels = isempty(k_new) ? nothing : k_new
-        if kernels !== nothing && active_inf_map === nothing
-            active_inf_map = Dict{UInt64, _ActiveInfective}()
+        kernel_vec = isempty(k_new) ? nothing : _kernels_to_vec(k_new, n_sp)
+        if kernel_vec !== nothing && active_inf_pool === nothing
+            active_inf_pool = _ActiveInfectivePool()
         end
     end
 
@@ -1748,10 +2167,11 @@ function _simulate_hybrid(report::CompilationReport,
               Symbol(sps_names[grp.src_sp], :_g, grp.group_local)
         final_Λ[key] = Λ[g_id]
     end
+    sev_dict = Dict{Symbol, Float64}(sps_names[u_idx] => raw_sev[u_idx] for u_idx in sc.autonomous)
     ledger = save_events ? EventLedger(ev_times, ev_rxs) : nothing
 
     return (t = ts, u = us, retcode = st.retcode, events = ledger, n_events = st.n_events,
             rebase_count = 0, min_margin = Inf,
-            severity = Dict{Symbol, Float64}(), final_pressure = final_Λ,
+            severity = sev_dict, final_pressure = final_Λ,
             hybrid_metadata = hmeta)
 end

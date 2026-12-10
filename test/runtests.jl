@@ -17,6 +17,7 @@ const ALL_TEST_FILES = [
     "test_discrete.jl",
     "test_convert.jl",
     "test_experimental.jl",
+    "test_regressions.jl",
 ]
 
 selected = isempty(ARGS) ? ALL_TEST_FILES : ARGS

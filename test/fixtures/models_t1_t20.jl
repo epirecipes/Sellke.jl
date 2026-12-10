@@ -211,7 +211,7 @@ function build_t1_t20_fixtures()
         :trajectory, true, ["L1.1/L1.4"],
     ))
 
-    # T14: Births and deaths with dynamic frequency dependence -> L2, classic=true
+    # T14: Births and deaths with dynamic frequency dependence -> L2, classic=false (h_S = β*I/(S+I+R) depends on S ∈ D)
     push!(fixtures, ModelFixture(
         :T14, "Births and deaths with frequency dependence",
         (@reaction_network begin
@@ -224,7 +224,7 @@ function build_t1_t20_fixtures()
         end),
         [:β => 0.4, :γ => 0.2, :μ => 0.01],
         [:S => 90, :I => 10, :R => 0],
-        :trajectory, true, ["L1.1"],
+        :trajectory, false, ["L1.1"],
     ))
 
     # T15: Two strains with strain-specific latent compartments -> L2 (L1.5 rank 2)

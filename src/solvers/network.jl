@@ -47,6 +47,16 @@ function _extract_network_infection_params(report::CompilationReport)
     sps = adapted.species
     subs_map = Dict{Any, Any}(p => v for (p, v) in report.param_values)
 
+    if !adapted.is_autonomous || any(rx -> rx.time_dependent, adapted.reactions)
+        throw(ArgumentError("SellkeNetwork supports autonomous models only (no explicit time-dependent hazards)."))
+    end
+    if any(r -> sc.reaction_kinds[r] === :entry, report.active_reactions)
+        throw(ArgumentError("SellkeNetwork does not support open-population spontaneous entry channels (`∅ --> X`); use `SellkeIndividual()` or `SellkeDiscrete()` for well-mixed open populations."))
+    end
+    if _get_cached_infectivity_kernels(report) !== nothing
+        throw(ArgumentError("SellkeNetwork does not support `@infectivity` age-of-infection renewal kernels; use `SellkeHybrid()` or `SellkeDiscrete()`."))
+    end
+
     active_driven = [d for d in sc.driven if any(r -> sc.reaction_sources[r] == d, report.active_reactions)]
     length(active_driven) == 1 ||
         throw(ArgumentError("SellkeNetwork currently requires a single susceptible (driven) compartment; got $(adapted.species_names[active_driven])."))
@@ -126,6 +136,8 @@ function _select_initial_infected_nodes(N::Int, u0::Vector{Int}, s_sp::Int,
     if !isempty(explicit)
         length(explicit) == n_non_s ||
             throw(ArgumentError("`initial_infected` length ($(length(explicit))) must match total initial non-susceptible count ($n_non_s)."))
+        allunique(explicit) ||
+            throw(ArgumentError("`initial_infected` contains duplicate node indices."))
         for (k, node) in enumerate(explicit)
             (1 <= node <= N) || throw(ArgumentError("Node $node in initial_infected out of 1:$N."))
             node_comp[node] = non_s[k]
@@ -139,8 +151,46 @@ function _select_initial_infected_nodes(N::Int, u0::Vector{Int}, s_sp::Int,
     return node_comp
 end
 
+function _compute_network_inf_subsystem(sc::StructuralClassification,
+                                        auto_exits_vec::Vector{Union{Nothing, CompiledAutonomousExit}},
+                                        κ_by_comp::Dict{Int, Float64})::BitVector
+    n_sp = length(sc.adapted.species)
+    in_sub = falses(n_sp)
+    queue = Int[]
+    for (sp, v) in κ_by_comp
+        if v > 0.0 && !in_sub[sp]
+            in_sub[sp] = true
+            push!(queue, sp)
+        end
+    end
+    rev_adj = [Int[] for _ in 1:n_sp]
+    for u_idx in sc.autonomous
+        spec = auto_exits_vec[u_idx]
+        spec === nothing && continue
+        for r_idx in spec.rx_idxs
+            d = sc.reaction_dests[r_idx]
+            if d !== nothing && d != u_idx
+                push!(rev_adj[d], u_idx)
+            end
+        end
+    end
+    head = 1
+    while head <= length(queue)
+        cur = queue[head]
+        head += 1
+        for prev in rev_adj[cur]
+            if !in_sub[prev]
+                in_sub[prev] = true
+                push!(queue, prev)
+            end
+        end
+    end
+    return in_sub
+end
+
 # ---------------------------------------------------------------------------
 # Engine A: Bootsma & van Boven (2026) Indexed Min-Heap on NetworkContact / SpatialKernel
+# Also supports optional O(N) two-level global mixing (`β_global > 0`) for MultiLayer!
 # ---------------------------------------------------------------------------
 
 function _simulate_network_graph(report::CompilationReport,
@@ -153,10 +203,11 @@ function _simulate_network_graph(report::CompilationReport,
                                  save_events::Bool = false,
                                  save_transmission_tree::Bool = false,
                                  maxevents::Int = 10_000_000,
-                                 initial_condition = :fresh)
-    validate_initial_condition(initial_condition)
+                                 initial_condition = :fresh,
+                                 β_global::Float64 = 0.0)
     sc = report.structural
     adapted = sc.adapted
+    validate_initial_history(initial_condition, adapted, u0)
     sps = adapted.species_names
     N = net.N
     t0, t_end = tspan
@@ -171,16 +222,79 @@ function _simulate_network_graph(report::CompilationReport,
     auto_exits_vec = _get_cached_auto_exits_vec(report)
     sus_dists, inf_dists = _get_cached_het_dists(report)
     node_comp = _select_initial_infected_nodes(N, u0, s_sp, sc.autonomous, explicit_init)
+    in_inf_sub = _compute_network_inf_subsystem(sc, auto_exits_vec, nparams.κ_by_comp)
+
+    has_global = β_global > 0.0
+    bg_per_N = β_global / Float64(N)
 
     # Structure-of-Arrays per-node state (Bootsma & van Boven 2026)
     Q = Vector{Float64}(undef, N)
-    A = zeros(Float64, N)
+    A = zeros(Float64, N)              # local accumulated hazard (plus global when !has_global)
     t_last = fill(t0, N)
     λ_in = zeros(Float64, N)
+    inf_nb_count = zeros(Int, N)       # exact count of active infectious in-neighbors (eliminates 1e-15 clamp!)
     node_ι = ones(Float64, N)
+    node_eid = Vector{UInt64}(undef, N)
     reentry_count = zeros(Int, N)
+
+    # For !has_global: single indexed heap of projected crossing times t_proj[i]
+    # For has_global: inactive local nodes (inf_nb_count[i] == 0) sit in `heap` keyed by Q[i] - A[i];
+    # active local nodes (inf_nb_count[i] > 0) sit in dense swap-remove `active_local_nodes`!
     heap = DataStructures.MutableBinaryMinHeap{Float64}()
     handles = Vector{Int}(undef, N)
+    active_local_nodes = Int[]
+    active_local_pos = zeros(Int, N)
+
+    @inline function _add_active_local!(i::Int)
+        if active_local_pos[i] == 0
+            push!(active_local_nodes, i)
+            active_local_pos[i] = length(active_local_nodes)
+            update!(heap, handles[i], Inf)
+        end
+    end
+
+    @inline function _rem_active_local!(i::Int)
+        pos = active_local_pos[i]
+        if pos > 0
+            last_node = active_local_nodes[end]
+            if pos != length(active_local_nodes)
+                active_local_nodes[pos] = last_node
+                active_local_pos[last_node] = pos
+            end
+            pop!(active_local_nodes)
+            active_local_pos[i] = 0
+        end
+    end
+
+    # Global infectious node tracking (used only when has_global)
+    A_glob = 0.0
+    I_glob_tot = 0.0
+    inf_nodes = Int[]
+    inf_node_pos = zeros(Int, N)
+    inf_node_w = zeros(Float64, N)
+
+    @inline function _set_glob_inf!(j::Int, w_new::Float64)
+        has_global || return
+        w_old = inf_node_w[j]
+        inf_node_w[j] = w_new
+        I_glob_tot = max(0.0, I_glob_tot - w_old + w_new)
+        pos = inf_node_pos[j]
+        if w_new > 0.0 && pos == 0
+            push!(inf_nodes, j)
+            inf_node_pos[j] = length(inf_nodes)
+        elseif w_new <= 0.0 && pos > 0
+            last_j = inf_nodes[end]
+            if pos != length(inf_nodes)
+                inf_nodes[pos] = last_j
+                inf_node_pos[last_j] = pos
+            end
+            pop!(inf_nodes)
+            inf_node_pos[j] = 0
+        end
+        if isempty(inf_nodes)
+            I_glob_tot = 0.0
+        end
+    end
 
     d_sus = sus_dists[s_sp]
     for i in 1:N
@@ -188,6 +302,7 @@ function _simulate_network_graph(report::CompilationReport,
         e = draw_exp(noise, LANE_Q_IND, 1, 0, i)
         Q[i] = α > 0.0 ? e / α : Inf
         handles[i] = push!(heap, Inf)
+        node_eid[i] = pack_entity_id(0, i)
     end
 
     # TransmissionTree state (exact neighbor-weighted donor attribution!)
@@ -208,19 +323,22 @@ function _simulate_network_graph(report::CompilationReport,
         c = node_comp[j]
         c == s_sp && continue
         eid = pack_entity_id(0, j)
+        node_eid[j] = eid
         d_inf = inf_dists[c]
         ι = d_inf === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_INF, d_inf, eid, c, 1)
         node_ι[j] = ι
         κ_c = κ_vec[c]
         if κ_c > 0.0
+            _set_glob_inf!(j, κ_c * ι)
             for (i, w) in net.out_neighbors[j]
                 if node_comp[i] == s_sp
                     λ_in[i] += κ_c * w * ι
+                    inf_nb_count[i] += 1
                 end
             end
         end
         spec = auto_exits_vec[c]
-        if save_transmission_tree && spec !== nothing && spec.policy !== :absorbing
+        if save_transmission_tree && in_inf_sub[c]
             nid = length(t_node_ids) + 1
             push!(t_node_ids, nid)
             push!(t_infector, 0)
@@ -242,28 +360,70 @@ function _simulate_network_graph(report::CompilationReport,
         end
     end
 
-    # Populate initial projected crossing times in indexed heap
-    for i in 1:N
-        if node_comp[i] == s_sp && λ_in[i] > 0.0 && isfinite(Q[i])
-            update!(heap, handles[i], t0 + Q[i] / λ_in[i])
+    # Populate initial heap / active_local_nodes
+    if !has_global
+        for i in 1:N
+            if node_comp[i] == s_sp && λ_in[i] > 0.0 && isfinite(Q[i])
+                update!(heap, handles[i], t0 + Q[i] / λ_in[i])
+            end
+        end
+    else
+        for i in 1:N
+            if node_comp[i] == s_sp && isfinite(Q[i])
+                if inf_nb_count[i] > 0 && λ_in[i] > 0.0
+                    _add_active_local!(i)
+                else
+                    update!(heap, handles[i], Q[i])
+                end
+            end
         end
     end
 
+    @inline function _recompute_λ_in(i::Int)::Float64
+        s = 0.0
+        @inbounds for (nb, w) in net.in_neighbors[i]
+            c_nb = node_comp[nb]
+            if c_nb > 0
+                κ_nb = κ_vec[c_nb]
+                if κ_nb > 0.0
+                    s += κ_nb * w * node_ι[nb]
+                end
+            end
+        end
+        return s
+    end
+
     # Helper: update all susceptible neighbors of node `j` when its infectious output changes by `Δrate`
-    @inline function update_neighbors!(j::Int, Δrate::Float64, t_now::Float64)
-        Δrate == 0.0 && return
+    @inline function update_neighbors!(j::Int, Δrate::Float64, Δcnt::Int, t_now::Float64)
+        (Δrate == 0.0 && Δcnt == 0) && return
         for (i, w) in net.out_neighbors[j]
             node_comp[i] == s_sp || continue
-            # Catch up cumulative hazard A[i] to t_now
-            dt_i = t_now - t_last[i]
-            if dt_i > 0.0 && λ_in[i] > 0.0
-                A[i] += λ_in[i] * dt_i
+            if !has_global
+                dt_i = t_now - t_last[i]
+                if dt_i > 0.0 && λ_in[i] > 0.0
+                    A[i] += λ_in[i] * dt_i
+                end
+                t_last[i] = t_now
             end
-            t_last[i] = t_now
-            λ_new = λ_in[i] + Δrate * w
-            λ_in[i] = λ_new <= 1e-15 ? 0.0 : λ_new
-            t_proj = (λ_in[i] > 0.0 && isfinite(Q[i])) ? (t_now + max(0.0, Q[i] - A[i]) / λ_in[i]) : Inf
-            update!(heap, handles[i], t_proj)
+            inf_nb_count[i] += Δcnt
+            if inf_nb_count[i] <= 0
+                inf_nb_count[i] = 0
+                λ_in[i] = 0.0
+            else
+                λ_new = λ_in[i] + Δrate * w
+                λ_in[i] = λ_new > 0.0 ? λ_new : _recompute_λ_in(i)
+            end
+            if !has_global
+                t_proj = (λ_in[i] > 0.0 && isfinite(Q[i])) ? (t_now + max(0.0, Q[i] - A[i]) / λ_in[i]) : Inf
+                update!(heap, handles[i], t_proj)
+            else
+                if inf_nb_count[i] > 0 && λ_in[i] > 0.0
+                    _add_active_local!(i)
+                else
+                    _rem_active_local!(i)
+                    update!(heap, handles[i], isfinite(Q[i]) ? (Q[i] - A[i]) : Inf)
+                end
+            end
         end
     end
 
@@ -299,8 +459,34 @@ function _simulate_network_graph(report::CompilationReport,
 
     while t < t_end
         t_auto = isempty(event_heap) ? Inf : first(event_heap).time
-        t_inf, i_star = top_with_handle(heap)
-        # Note: handle == node index `1..N` because handles were pushed in order 1..N!
+        λ_glob = has_global ? bg_per_N * I_glob_tot : 0.0
+
+        t_inf = Inf
+        i_star = 0
+        if !has_global
+            t_inf, i_star = top_with_handle(heap)
+        else
+            # 1. Earliest crossing among inactive-local susceptibles in O(1)
+            if λ_glob > 0.0
+                q_top, i_top = top_with_handle(heap)
+                if isfinite(q_top)
+                    t_inf = t + max(0.0, q_top - A_glob) / λ_glob
+                    i_star = i_top
+                end
+            end
+            # 2. Earliest crossing among active-local susceptibles in O(|active_local_nodes|)
+            @inbounds for idx_l in eachindex(active_local_nodes)
+                i_l = active_local_nodes[idx_l]
+                λ_i = λ_glob + λ_in[i_l]
+                if λ_i > 0.0 && isfinite(Q[i_l])
+                    t_l = t + max(0.0, Q[i_l] - A_glob - A[i_l]) / λ_i
+                    if t_l < t_inf
+                        t_inf = t_l
+                        i_star = i_l
+                    end
+                end
+            end
+        end
         t_next = min(t_auto, t_inf)
 
         if !isfinite(t_next) || t_next > t_end
@@ -333,40 +519,72 @@ function _simulate_network_graph(report::CompilationReport,
             end
         end
 
+        if has_global
+            dt_step = t_next - t
+            if dt_step > 0.0
+                if λ_glob > 0.0
+                    A_glob += λ_glob * dt_step
+                end
+                @inbounds for idx_l in eachindex(active_local_nodes)
+                    i_l = active_local_nodes[idx_l]
+                    A[i_l] += λ_in[i_l] * dt_step
+                end
+            end
+        end
+
         t = t_next
         fired_rx = 0
 
-        if t_inf <= t_auto
+        if t_inf <= t_auto && i_star > 0
             # Node `i_star` becomes infected!
             update!(heap, handles[i_star], Inf)
+            has_global && _rem_active_local!(i_star)
             λ_in[i_star] = 0.0
+            inf_nb_count[i_star] = 0
 
-            # Pick infectious neighbor j and specific reaction proportionally to κ_{c_j} * w_{ji} * ι_j
-            tot_w = 0.0
+            # Pick infectious donor j and specific reaction proportionally to local + global hazard
+            tot_local = 0.0
             @inbounds for (j, w) in net.in_neighbors[i_star]
                 c_j = node_comp[j]
                 κ_j = c_j > 0 ? κ_vec[c_j] : 0.0
                 if κ_j > 0.0
-                    tot_w += κ_j * w * node_ι[j]
+                    tot_local += κ_j * w * node_ι[j]
                 end
             end
-            u_pick = draw_uniform(noise, LANE_DONOR, n_events + 1, 0, 1) * tot_w
-            acc = 0.0
+            tot_w = tot_local + λ_glob
             donor_j = 0
             donor_c = 0
-            @inbounds for (j, w) in net.in_neighbors[i_star]
-                c_j = node_comp[j]
-                κ_j = c_j > 0 ? κ_vec[c_j] : 0.0
-                κ_j > 0.0 || continue
-                acc += κ_j * w * node_ι[j]
-                if u_pick <= acc
-                    donor_j = j
-                    donor_c = c_j
-                    break
+            if tot_w > 0.0
+                u_pick = draw_uniform(noise, LANE_DONOR, n_events + 1, 0, 1) * tot_w
+                if u_pick <= tot_local
+                    acc = 0.0
+                    @inbounds for (j, w) in net.in_neighbors[i_star]
+                        c_j = node_comp[j]
+                        κ_j = c_j > 0 ? κ_vec[c_j] : 0.0
+                        κ_j > 0.0 || continue
+                        acc += κ_j * w * node_ι[j]
+                        if u_pick <= acc
+                            donor_j = j
+                            donor_c = c_j
+                            break
+                        end
+                    end
+                elseif has_global && !isempty(inf_nodes)
+                    u_g = (u_pick - tot_local) / bg_per_N
+                    acc_g = 0.0
+                    @inbounds for idx_g in eachindex(inf_nodes)
+                        j_g = inf_nodes[idx_g]
+                        acc_g += inf_node_w[j_g]
+                        if u_g <= acc_g
+                            donor_j = j_g
+                            donor_c = node_comp[j_g]
+                            break
+                        end
+                    end
                 end
             end
             if donor_j == 0
-                # Floating-point safety: take last active infectious neighbor
+                # Floating-point safety fallback
                 @inbounds for (j, w) in net.in_neighbors[i_star]
                     c_j = node_comp[j]
                     if c_j > 0 && κ_vec[c_j] > 0.0
@@ -374,15 +592,21 @@ function _simulate_network_graph(report::CompilationReport,
                         donor_c = c_j
                     end
                 end
+                if donor_j == 0 && has_global && !isempty(inf_nodes)
+                    donor_j = inf_nodes[end]
+                    donor_c = node_comp[donor_j]
+                end
             end
+            donor_c > 0 || error("Internal SellkeNetwork error: zero total hazard on infecting node $i_star at t=$t.")
 
             # Choose specific reaction/destination for donor compartment `donor_c`
             cands = rx_for_comp[donor_c]
+            eid = pack_entity_id(1 + reentry_count[i_star], i_star)
             chosen_rx, _, dest = if length(cands) == 1
                 cands[1]
             else
                 ws = [c[2] for c in cands]
-                idx_c = draw_categorical(noise, ws, pack_entity_id(1, i_star), 1, 1)
+                idx_c = draw_categorical(noise, ws, eid, 1, 1)
                 cands[idx_c]
             end
 
@@ -393,16 +617,17 @@ function _simulate_network_graph(report::CompilationReport,
 
             if dest !== nothing && is_auto[dest]
                 node_comp[i_star] = dest
-                eid = pack_entity_id(1 + reentry_count[i_star], i_star)
+                node_eid[i_star] = eid
                 d_inf = inf_dists[dest]
                 ι_new = d_inf === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_INF, d_inf, eid, dest, 1)
                 node_ι[i_star] = ι_new
                 κ_new = κ_vec[dest]
                 if κ_new > 0.0
-                    update_neighbors!(i_star, κ_new * ι_new, t)
+                    _set_glob_inf!(i_star, κ_new * ι_new)
+                    update_neighbors!(i_star, κ_new * ι_new, 1, t)
                 end
                 spec = auto_exits_vec[dest]
-                if save_transmission_tree && spec !== nothing && spec.policy !== :absorbing
+                if save_transmission_tree && in_inf_sub[dest]
                     nid = length(t_node_ids) + 1
                     push!(t_node_ids, nid)
                     push!(t_infector, donor_j > 0 ? active_tree_nid[donor_j] : 0)
@@ -434,18 +659,25 @@ function _simulate_network_graph(report::CompilationReport,
 
             κ_old = κ_vec[ev.src_u]
             old_out = κ_old * ev.infectivity
+            was_inf = κ_old > 0.0
             dest = ev.dest_v
 
             if dest == 0
                 node_comp[j] = 0
-                old_out > 0.0 && update_neighbors!(j, -old_out, t)
+                if was_inf
+                    _set_glob_inf!(j, 0.0)
+                    update_neighbors!(j, -old_out, -1, t)
+                end
                 if save_transmission_tree && active_tree_nid[j] > 0
                     t_rec_time[active_tree_nid[j]] = t
                     active_tree_nid[j] = 0
                 end
             elseif dest == s_sp
                 # Re-entry into S (SIRS on network!)
-                old_out > 0.0 && update_neighbors!(j, -old_out, t)
+                if was_inf
+                    _set_glob_inf!(j, 0.0)
+                    update_neighbors!(j, -old_out, -1, t)
+                end
                 if save_transmission_tree && active_tree_nid[j] > 0
                     t_rec_time[active_tree_nid[j]] = t
                     active_tree_nid[j] = 0
@@ -454,34 +686,52 @@ function _simulate_network_graph(report::CompilationReport,
                 reentry_count[j] += 1
                 α = d_sus === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_SUS, d_sus, 1, reentry_count[j], j)
                 e = draw_exp(noise, LANE_REENTRY, 1, reentry_count[j], j)
-                Q[j] = α > 0.0 ? e / α : Inf
+                q_fresh = α > 0.0 ? e / α : Inf
+                Q[j] = has_global ? (A_glob + q_fresh) : q_fresh
                 A[j] = 0.0
                 t_last[j] = t
-                # Recompute incoming neighbor hazard on node j
+                # Recompute incoming neighbor hazard & active infectious neighbor count on node j
                 λ_j = 0.0
+                cnt_j = 0
                 @inbounds for (nb, w) in net.in_neighbors[j]
                     c_nb = node_comp[nb]
                     κ_nb = c_nb > 0 ? κ_vec[c_nb] : 0.0
                     if κ_nb > 0.0
                         λ_j += κ_nb * w * node_ι[nb]
+                        cnt_j += 1
                     end
                 end
                 λ_in[j] = λ_j
-                update!(heap, handles[j], (λ_j > 0.0 && isfinite(Q[j])) ? (t + Q[j] / λ_j) : Inf)
+                inf_nb_count[j] = cnt_j
+                if !has_global
+                    update!(heap, handles[j], (λ_j > 0.0 && isfinite(Q[j])) ? (t + Q[j] / λ_j) : Inf)
+                else
+                    if cnt_j > 0 && λ_j > 0.0 && isfinite(Q[j])
+                        _add_active_local!(j)
+                    else
+                        _rem_active_local!(j)
+                        update!(heap, handles[j], isfinite(Q[j]) ? Q[j] : Inf)
+                    end
+                end
             else
                 # Autonomous move src_u -> dest ∈ U
                 node_comp[j] = dest
-                eid = pack_entity_id(reentry_count[j] == 0 ? 1 : 1 + reentry_count[j], j)
+                eid = node_eid[j]
                 d_inf = inf_dists[dest]
                 ι_new = d_inf === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_INF, d_inf, eid, dest, 1)
                 node_ι[j] = ι_new
                 κ_new = κ_vec[dest]
                 new_out = κ_new * ι_new
+                now_inf = κ_new > 0.0
                 Δout = new_out - old_out
-                Δout != 0.0 && update_neighbors!(j, Δout, t)
+                Δcnt = (now_inf ? 1 : 0) - (was_inf ? 1 : 0)
+                if was_inf || now_inf
+                    _set_glob_inf!(j, new_out)
+                    update_neighbors!(j, Δout, Δcnt, t)
+                end
 
                 spec = auto_exits_vec[dest]
-                if save_transmission_tree && active_tree_nid[j] > 0 && (spec === nothing || spec.policy === :absorbing)
+                if save_transmission_tree && active_tree_nid[j] > 0 && !in_inf_sub[dest]
                     t_rec_time[active_tree_nid[j]] = t
                     active_tree_nid[j] = 0
                 end
@@ -511,7 +761,7 @@ function _simulate_network_graph(report::CompilationReport,
                 save_cursor += 1
             end
         end
-        if n_events >= maxevents
+        if n_events >= maxevents && t < t_end
             retcode = SciMLBase.ReturnCode.MaxIters
             break
         end
@@ -545,13 +795,18 @@ function _simulate_households(report::CompilationReport,
                               save_transmission_tree::Bool = false,
                               maxevents::Int = 10_000_000,
                               initial_condition = :fresh)
-    validate_initial_condition(initial_condition)
+    save_transmission_tree &&
+        throw(ArgumentError("`save_transmission_tree = true` is not supported on two-level `Households` in `SellkeNetwork`; use `NetworkContact` or `MultiLayer`."))
     sc = report.structural
     adapted = sc.adapted
+    validate_initial_history(initial_condition, adapted, u0)
     sps = adapted.species_names
+    n_sp = length(sps)
     N = hh.N
     H = length(hh.sizes)
     t0, t_end = tspan
+    (isfinite(t0) && t_end >= t0) ||
+        throw(ArgumentError("Invalid tspan ($t0, $t_end)."))
 
     nparams = _get_cached_network_params(report)
     s_sp = nparams.s_sp
@@ -562,32 +817,39 @@ function _simulate_households(report::CompilationReport,
     sus_dists, inf_dists = _get_cached_het_dists(report)
     node_comp = _select_initial_infected_nodes(N, u0, s_sp, sc.autonomous, explicit_init)
 
-    # Normalize relative infectiousness across autonomous infectious compartments (max = 1.0)
+    # Sorted deterministic infectious compartment list & relative infectivity weights
+    inf_comps = sort!(collect(keys(rx_for_comp)))
+    n_inf_c = length(inf_comps)
+    comp_to_inf_idx = zeros(Int, n_sp)
+    for (ci, c_sp) in enumerate(inf_comps)
+        comp_to_inf_idx[c_sp] = ci
+    end
     max_κ = isempty(κ_by_comp) ? 1.0 : maximum(values(κ_by_comp))
-    rel_κ = Dict{Int, Float64}(c => (max_κ > 0.0 ? v / max_κ : 0.0) for (c, v) in κ_by_comp)
+    rel_κ_vec = zeros(Float64, n_sp)
+    for (c, v) in κ_by_comp
+        rel_κ_vec[c] = max_κ > 0.0 ? v / max_κ : 0.0
+    end
 
-    # Per-node Sellke thresholds Q[i] and accumulated pressure A_node[i]
+    # Per-node Sellke thresholds Q[i], entity IDs, and re-entry counts
     Q = Vector{Float64}(undef, N)
+    node_eid = Vector{UInt64}(undef, N)
+    reentry_count = zeros(Int, N)
     d_sus = sus_dists[s_sp]
     for i in 1:N
         α = d_sus === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_SUS, d_sus, 1, 0, i)
         e = draw_exp(noise, LANE_Q_IND, 1, 0, i)
         Q[i] = α > 0.0 ? e / α : Inf
+        node_eid[i] = pack_entity_id(0, i)
     end
 
-    # Two-level state:
-    # Global pressure A_glob, instantaneous λ_glob = (β_global / N) * I_eff_tot
-    # Per-household pressure A_hh[h], instantaneous λ_hh[h] = (β_local / denom_h) * I_eff_hh[h]
-    # Because every member of household h shares the EXACT SAME cumulative hazard A_glob + A_hh[h],
-    # within each household h, susceptibles infect strictly in ascending order of Q[i]!
-    # Inactive households (I_eff_hh[h] == 0) experience ONLY A_glob, so their next susceptible
-    # sits in a single `global_heap` keyed by `(Q[i] - A_hh[h])` -> O(1) update on global hazard shifts!
-    # Active households (I_eff_hh[h] > 0) sit in `active_hhs::Set{Int}`!
-    hh_denom = [hh.freq_dep_local ? Float64(hh.sizes[h]) : 1.0 for h in 1:H]
+    hh_denom = Float64[hh.freq_dep_local ? Float64(hh.sizes[h]) : 1.0 for h in 1:H]
     A_glob = 0.0
     I_eff_tot = 0.0
+    I_eff_tot_by_c = zeros(Float64, n_inf_c)
     A_hh = zeros(Float64, H)
     I_eff_hh = zeros(Float64, H)
+    I_eff_hh_by_c = zeros(Float64, n_inf_c, H)
+    inf_cnt_hh = zeros(Int, H)
     hh_susc_lists = [Int[] for _ in 1:H]
     hh_cursor = ones(Int, H)
 
@@ -595,6 +857,73 @@ function _simulate_households(report::CompilationReport,
         s_list = [i for i in hh.members[h] if node_comp[i] == s_sp]
         sort!(s_list, by = i -> Q[i])
         hh_susc_lists[h] = s_list
+    end
+
+    # Dense swap-remove active households list (O(1) add/remove, contiguous scan)
+    active_hhs_vec = Int[]
+    active_hh_pos = zeros(Int, H)
+
+    # Inactive households' next susceptible sits in `global_heap` with key = Q_next - A_hh[h]
+    global_heap = DataStructures.MutableBinaryMinHeap{Float64}()
+    hh_handles = Vector{Int}(undef, H)
+    for h in 1:H
+        hh_handles[h] = push!(global_heap, Inf)
+    end
+
+    @inline function sync_inactive_key!(h::Int)
+        if active_hh_pos[h] == 0 && hh_cursor[h] <= length(hh_susc_lists[h])
+            i_next = hh_susc_lists[h][hh_cursor[h]]
+            q_i = Q[i_next]
+            update!(global_heap, hh_handles[h], isfinite(q_i) ? (q_i - A_hh[h]) : Inf)
+        else
+            update!(global_heap, hh_handles[h], Inf)
+        end
+    end
+
+    @inline function _activate_hh!(h::Int)
+        if active_hh_pos[h] == 0
+            push!(active_hhs_vec, h)
+            active_hh_pos[h] = length(active_hhs_vec)
+            update!(global_heap, hh_handles[h], Inf)
+        end
+    end
+
+    @inline function _deactivate_hh!(h::Int)
+        pos = active_hh_pos[h]
+        if pos > 0
+            last_h = active_hhs_vec[end]
+            if pos != length(active_hhs_vec)
+                active_hhs_vec[pos] = last_h
+                active_hh_pos[last_h] = pos
+            end
+            pop!(active_hhs_vec)
+            active_hh_pos[h] = 0
+        end
+        sync_inactive_key!(h)
+    end
+
+    @inline function _insert_hh_reentrant!(h::Int, j::Int)
+        list = hh_susc_lists[h]
+        cur = hh_cursor[h]
+        if cur > 64
+            deleteat!(list, 1:(cur - 1))
+            hh_cursor[h] = 1
+            cur = 1
+        end
+        qj = Q[j]
+        # Binary search insertion in sorted active slice list[cur:end]
+        lo = cur
+        hi = length(list) + 1
+        while lo < hi
+            mid = (lo + hi) >>> 1
+            if Q[list[mid]] <= qj
+                lo = mid + 1
+            else
+                hi = mid
+            end
+        end
+        insert!(list, lo, j)
+        sync_inactive_key!(h)
     end
 
     # Initialize founders
@@ -606,14 +935,21 @@ function _simulate_households(report::CompilationReport,
         c = node_comp[j]
         c == s_sp && continue
         eid = pack_entity_id(0, j)
+        node_eid[j] = eid
         d_inf = inf_dists[c]
         ι = d_inf === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_INF, d_inf, eid, c, 1)
         node_ι[j] = ι
-        rk = get(rel_κ, c, 0.0)
+        rk = rel_κ_vec[c]
         if rk > 0.0
             h = hh.household_of[j]
-            I_eff_hh[h] += rk * ι
-            I_eff_tot += rk * ι
+            ci = comp_to_inf_idx[c]
+            w_add = rk * ι
+            I_eff_hh_by_c[ci, h] += w_add
+            I_eff_tot_by_c[ci] += w_add
+            I_eff_hh[h] += w_add
+            I_eff_tot += w_add
+            inf_cnt_hh[h] += 1
+            _activate_hh!(h)
         end
         spec = auto_exits_vec[c]
         if spec !== nothing && spec.policy !== :absorbing
@@ -627,22 +963,46 @@ function _simulate_households(report::CompilationReport,
         end
     end
 
-    active_hhs = Set{Int}([h for h in 1:H if I_eff_hh[h] > 0.0])
-    # Inactive households' next susceptible sits in `global_heap` with key = Q_next - A_hh[h]
-    global_heap = DataStructures.MutableBinaryMinHeap{Float64}()
-    hh_handles = Vector{Int}(undef, H)
     for h in 1:H
-        key = (!(h in active_hhs) && hh_cursor[h] <= length(hh_susc_lists[h])) ?
-              Q[hh_susc_lists[h][hh_cursor[h]]] : Inf
-        hh_handles[h] = push!(global_heap, key)
+        sync_inactive_key!(h)
     end
 
-    @inline function sync_inactive_key!(h::Int)
-        if !(h in active_hhs) && hh_cursor[h] <= length(hh_susc_lists[h])
-            i_next = hh_susc_lists[h][hh_cursor[h]]
-            update!(global_heap, hh_handles[h], Q[i_next] - A_hh[h])
+    comp_w_buf = Vector{Float64}(undef, max(1, n_inf_c))
+    @inline function _pick_hh_infection_rx(h::Int, eid::UInt64, ev_num::Int)
+        c_chosen = if n_inf_c == 1
+            inf_comps[1]
         else
-            update!(global_heap, hh_handles[h], Inf)
+            bg_N = hh.β_global / Float64(N)
+            bl_h = hh.β_local / hh_denom[h]
+            tot_w = 0.0
+            @inbounds for ci in 1:n_inf_c
+                w = bg_N * I_eff_tot_by_c[ci] + bl_h * I_eff_hh_by_c[ci, h]
+                comp_w_buf[ci] = w > 0.0 ? w : 0.0
+                tot_w += comp_w_buf[ci]
+            end
+            if tot_w > 0.0
+                u_p = draw_uniform(noise, LANE_DONOR, ev_num, 0, 1) * tot_w
+                acc = 0.0
+                picked_ci = n_inf_c
+                @inbounds for ci in 1:n_inf_c
+                    acc += comp_w_buf[ci]
+                    if u_p <= acc && comp_w_buf[ci] > 0.0
+                        picked_ci = ci
+                        break
+                    end
+                end
+                inf_comps[picked_ci]
+            else
+                inf_comps[1]
+            end
+        end
+        cands = rx_for_comp[c_chosen]
+        if length(cands) == 1
+            return cands[1]
+        else
+            ws = Float64[c[2] for c in cands]
+            idx_c = draw_categorical(noise, ws, eid, 1, 1)
+            return cands[idx_c]
         end
     end
 
@@ -694,12 +1054,16 @@ function _simulate_households(report::CompilationReport,
         # 2. Earliest crossing among currently active households in O(|active_hhs|)!
         dt_act = Inf
         h_act = 0
-        for h in active_hhs
-            hh_cursor[h] <= length(hh_susc_lists[h]) || continue
+        @inbounds for idx_a in eachindex(active_hhs_vec)
+            h = active_hhs_vec[idx_a]
+            cur_h = hh_cursor[h]
+            cur_h <= length(hh_susc_lists[h]) || continue
             λ_h = λ_glob + (hh.β_local / hh_denom[h]) * I_eff_hh[h]
             λ_h > 0.0 || continue
-            i_next = hh_susc_lists[h][hh_cursor[h]]
-            dt_h = max(0.0, (Q[i_next] - A_glob - A_hh[h]) / λ_h)
+            i_next = hh_susc_lists[h][cur_h]
+            q_next = Q[i_next]
+            isfinite(q_next) || continue
+            dt_h = max(0.0, (q_next - A_glob - A_hh[h]) / λ_h)
             if dt_h < dt_act
                 dt_act = dt_h
                 h_act = h
@@ -744,7 +1108,8 @@ function _simulate_households(report::CompilationReport,
             if λ_glob > 0.0
                 A_glob += λ_glob * dt_min
             end
-            for h in active_hhs
+            @inbounds for idx_a in eachindex(active_hhs_vec)
+                h = active_hhs_vec[idx_a]
                 A_hh[h] += (hh.β_local / hh_denom[h]) * I_eff_hh[h] * dt_min
             end
         end
@@ -752,30 +1117,34 @@ function _simulate_households(report::CompilationReport,
         t = t_next
         fired_rx = 0
 
-        if dt_inact <= dt_auto && dt_inact <= dt_act && h_inact > 0
-            # Global infection into previously-inactive household h_inact
-            h = h_inact
+        if (dt_inact <= dt_auto && dt_inact <= dt_act && h_inact > 0) ||
+           (dt_act <= dt_auto && h_act > 0)
+            is_inact = (dt_inact <= dt_act && h_inact > 0)
+            h = is_inact ? h_inact : h_act
             i_star = hh_susc_lists[h][hh_cursor[h]]
             hh_cursor[h] += 1
 
-            # Pick first active infectious compartment's reaction (single infectious type or proportional)
-            c_ref = first(keys(rx_for_comp))
-            cands = rx_for_comp[c_ref]
-            fired_rx, _, dest = cands[1]
-            for (si, dn) in adapted.reactions[fired_rx].net
+            eid = pack_entity_id(1 + reentry_count[i_star], i_star)
+            fired_rx, _, dest = _pick_hh_infection_rx(h, eid, n_events + 1)
+            @inbounds for (si, dn) in adapted.reactions[fired_rx].net
                 u[si] += dn
             end
             if dest !== nothing && is_auto[dest]
                 node_comp[i_star] = dest
-                eid = pack_entity_id(1, i_star)
+                node_eid[i_star] = eid
                 d_inf = inf_dists[dest]
                 ι_new = d_inf === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_INF, d_inf, eid, dest, 1)
                 node_ι[i_star] = ι_new
-                rk = get(rel_κ, dest, 0.0)
+                rk = rel_κ_vec[dest]
                 if rk > 0.0
-                    I_eff_hh[h] += rk * ι_new
-                    I_eff_tot += rk * ι_new
-                    push!(active_hhs, h)
+                    ci = comp_to_inf_idx[dest]
+                    w_add = rk * ι_new
+                    I_eff_hh_by_c[ci, h] += w_add
+                    I_eff_tot_by_c[ci] += w_add
+                    I_eff_hh[h] += w_add
+                    I_eff_tot += w_add
+                    inf_cnt_hh[h] += 1
+                    _activate_hh!(h)
                 end
                 spec = auto_exits_vec[dest]
                 if spec !== nothing && spec.policy !== :absorbing
@@ -785,40 +1154,10 @@ function _simulate_households(report::CompilationReport,
                         push!(event_heap, _NetAutoEvent(t + τ, ev_seq, i_star, dest, u_next, rx_next, 1, ι_new))
                     end
                 end
+            else
+                node_comp[i_star] = 0
             end
-            sync_inactive_key!(h)
-
-        elseif dt_act <= dt_auto && h_act > 0
-            # Infection inside active household h_act
-            h = h_act
-            i_star = hh_susc_lists[h][hh_cursor[h]]
-            hh_cursor[h] += 1
-            c_ref = first(keys(rx_for_comp))
-            cands = rx_for_comp[c_ref]
-            fired_rx, _, dest = cands[1]
-            for (si, dn) in adapted.reactions[fired_rx].net
-                u[si] += dn
-            end
-            if dest !== nothing && is_auto[dest]
-                node_comp[i_star] = dest
-                eid = pack_entity_id(1, i_star)
-                d_inf = inf_dists[dest]
-                ι_new = d_inf === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_INF, d_inf, eid, dest, 1)
-                node_ι[i_star] = ι_new
-                rk = get(rel_κ, dest, 0.0)
-                if rk > 0.0
-                    I_eff_hh[h] += rk * ι_new
-                    I_eff_tot += rk * ι_new
-                end
-                spec = auto_exits_vec[dest]
-                if spec !== nothing && spec.policy !== :absorbing
-                    τ, u_next, rx_next = _sample_autonomous_hop_int(noise, spec, eid, 1)
-                    if isfinite(τ)
-                        ev_seq += 1
-                        push!(event_heap, _NetAutoEvent(t + τ, ev_seq, i_star, dest, u_next, rx_next, 1, ι_new))
-                    end
-                end
-            end
+            is_inact && sync_inactive_key!(h)
 
         else
             # Autonomous event for node ev.node
@@ -826,26 +1165,36 @@ function _simulate_households(report::CompilationReport,
             j = ev.node
             h = hh.household_of[j]
             fired_rx = ev.rx_idx
-            for (si, dn) in adapted.reactions[fired_rx].net
+            @inbounds for (si, dn) in adapted.reactions[fired_rx].net
                 u[si] += dn
             end
-            rk_old = get(rel_κ, ev.src_u, 0.0)
+            rk_old = rel_κ_vec[ev.src_u]
             if rk_old > 0.0
-                I_eff_hh[h] = max(0.0, I_eff_hh[h] - rk_old * ev.infectivity)
-                I_eff_tot = max(0.0, I_eff_tot - rk_old * ev.infectivity)
+                ci_old = comp_to_inf_idx[ev.src_u]
+                w_sub = rk_old * ev.infectivity
+                I_eff_hh_by_c[ci_old, h] = max(0.0, I_eff_hh_by_c[ci_old, h] - w_sub)
+                I_eff_tot_by_c[ci_old] = max(0.0, I_eff_tot_by_c[ci_old] - w_sub)
+                I_eff_hh[h] = max(0.0, I_eff_hh[h] - w_sub)
+                I_eff_tot = max(0.0, I_eff_tot - w_sub)
+                inf_cnt_hh[h] -= 1
             end
             dest = ev.dest_v
             if dest != 0 && is_auto[dest]
                 node_comp[j] = dest
-                eid = pack_entity_id(1, j)
+                eid = node_eid[j]
                 d_inf = inf_dists[dest]
                 ι_new = d_inf === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_INF, d_inf, eid, dest, 1)
                 node_ι[j] = ι_new
-                rk_new = get(rel_κ, dest, 0.0)
+                rk_new = rel_κ_vec[dest]
                 if rk_new > 0.0
-                    I_eff_hh[h] += rk_new * ι_new
-                    I_eff_tot += rk_new * ι_new
-                    push!(active_hhs, h)
+                    ci_new = comp_to_inf_idx[dest]
+                    w_add = rk_new * ι_new
+                    I_eff_hh_by_c[ci_new, h] += w_add
+                    I_eff_tot_by_c[ci_new] += w_add
+                    I_eff_hh[h] += w_add
+                    I_eff_tot += w_add
+                    inf_cnt_hh[h] += 1
+                    _activate_hh!(h)
                 end
                 spec = auto_exits_vec[dest]
                 if spec !== nothing && spec.policy !== :absorbing
@@ -856,16 +1205,28 @@ function _simulate_households(report::CompilationReport,
                         push!(event_heap, _NetAutoEvent(t + τ, ev_seq, j, dest, u_next, rx_next, next_hop, ι_new))
                     end
                 end
+            elseif dest == s_sp
+                # SIRS re-entry into susceptible pool of household h!
+                node_comp[j] = s_sp
+                reentry_count[j] += 1
+                α = d_sus === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_SUS, d_sus, 1, reentry_count[j], j)
+                e = draw_exp(noise, LANE_REENTRY, 1, reentry_count[j], j)
+                Q[j] = α > 0.0 ? (A_glob + A_hh[h] + e / α) : Inf
+                _insert_hh_reentrant!(h, j)
             else
                 node_comp[j] = 0
             end
-            if I_eff_hh[h] <= 1e-15
+            if inf_cnt_hh[h] <= 0
+                inf_cnt_hh[h] = 0
                 I_eff_hh[h] = 0.0
-                delete!(active_hhs, h)
-                sync_inactive_key!(h)
+                @inbounds for ci in 1:n_inf_c
+                    I_eff_hh_by_c[ci, h] = 0.0
+                end
+                _deactivate_hh!(h)
             end
-            if isempty(active_hhs)
+            if isempty(active_hhs_vec)
                 I_eff_tot = 0.0
+                fill!(I_eff_tot_by_c, 0.0)
             end
         end
 
@@ -884,7 +1245,7 @@ function _simulate_households(report::CompilationReport,
                 save_cursor += 1
             end
         end
-        if n_events >= maxevents
+        if n_events >= maxevents && t < t_end
             retcode = SciMLBase.ReturnCode.MaxIters
             break
         end
@@ -898,10 +1259,10 @@ function _simulate_households(report::CompilationReport,
 end
 
 # ---------------------------------------------------------------------------
-# MultiLayer lowering helper (combines local group layers into NetworkContact + global)
+# MultiLayer lowering helper (sparse local graph; global mixing handled in O(N)!)
 # ---------------------------------------------------------------------------
 
-function _multilayer_to_network(ml::MultiLayer)::NetworkContact
+function _multilayer_to_network(ml::MultiLayer; include_global::Bool = false)::NetworkContact
     N = ml.N
     w_maps = [Dict{Int, Float64}() for _ in 1:N]
     for layer in ml.layers
@@ -916,7 +1277,7 @@ function _multilayer_to_network(ml::MultiLayer)::NetworkContact
             end
         end
     end
-    if ml.β_global > 0.0
+    if include_global && ml.β_global > 0.0
         wg = ml.β_global / Float64(N)
         for j in 1:N, i in 1:N
             i == j && continue
@@ -954,11 +1315,12 @@ function _simulate_network(report::CompilationReport,
                                     save_transmission_tree = save_transmission_tree,
                                     maxevents = maxevents, initial_condition = initial_condition)
     elseif c isa MultiLayer
-        net = _multilayer_to_network(c)
+        net = _multilayer_to_network(c; include_global = false)
         return _simulate_network_graph(report, u0, tspan, net, alg.initial_infected;
                                        noise = noise, saveat = saveat, save_events = save_events,
                                        save_transmission_tree = save_transmission_tree,
-                                       maxevents = maxevents, initial_condition = initial_condition)
+                                       maxevents = maxevents, initial_condition = initial_condition,
+                                       β_global = c.β_global)
     else
         throw(ArgumentError("Unsupported contact structure `$(typeof(c))` for SellkeNetwork."))
     end

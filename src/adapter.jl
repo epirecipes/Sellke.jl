@@ -38,6 +38,15 @@ struct AdaptedReaction
     misc::Any
 end
 
+mutable struct _AdaptedRGFCache
+    lock::ReentrantLock
+    prop_rgf!::Any
+    has_params::Bool
+    hazard_rgfs::Dict{Vector{Int}, Any}
+end
+
+_AdaptedRGFCache() = _AdaptedRGFCache(ReentrantLock(), nothing, true, Dict{Vector{Int}, Any}())
+
 """
     AdaptedSystem
 
@@ -56,13 +65,38 @@ struct AdaptedSystem
     conservation_laws::Matrix{Int}
     is_autonomous::Bool
     system_metadata::Union{Nothing, SellkeSystemMetadata}
+    _rgf_cache::_AdaptedRGFCache
 end
+
+AdaptedSystem(system, iv, species, species_names, parameters, parameter_names,
+              combinatoric_ratelaws, reactions, conservation_laws, is_autonomous,
+              system_metadata) =
+    AdaptedSystem(system, iv, species, species_names, parameters, parameter_names,
+                  combinatoric_ratelaws, reactions, conservation_laws, is_autonomous,
+                  system_metadata, _AdaptedRGFCache())
 
 """
     CompiledPropensities{F}
 
-Immutable, parameter-bound stochastic propensity evaluator compiled from an `AdaptedSystem`.
+Parameter-bound stochastic propensity evaluator backed by a single Pass-1
+runtime-parameter `RuntimeGeneratedFunction` (zero LLVM recompilation across
+`remake` and parameter sweeps).
 """
+struct _ParamBoundPropEval{F}
+    rgf!::F
+    p_vec::Vector{Float64}
+    has_params::Bool
+end
+
+@inline function (e::_ParamBoundPropEval)(out::AbstractVector{<:Real}, u::AbstractVector{<:Real}, t::Real)
+    if e.has_params
+        e.rgf!(out, u, e.p_vec, t)
+    else
+        e.rgf!(out, u, t)
+    end
+    return out
+end
+
 struct CompiledPropensities{F}
     adapted::AdaptedSystem
     param_values::Dict{Any, Float64}
@@ -168,7 +202,13 @@ Performs:
 
 Throws `AdapterError` with all collected reasons if any check fails.
 """
+const _SYMBOLICS_LOCK = ReentrantLock()
+
 function adapt_reaction_system(rn::ReactionSystem)
+    return Base.@lock _SYMBOLICS_LOCK _adapt_reaction_system_impl(rn)
+end
+
+function _adapt_reaction_system_impl(rn::ReactionSystem)
     reasons = String[]
 
     # Preserve system-level metadata before flatten if present
@@ -198,7 +238,7 @@ function adapt_reaction_system(rn::ReactionSystem)
     if !isempty(ModelingToolkitBase.brownians(flat))
         push!(reasons, "L1.0: Brownian noise variables are not supported by the pure-jump adapter.")
     end
-    if !isempty(getfield(flat, :poissonians))
+    if hasfield(typeof(flat), :poissonians) && !isempty(getfield(flat, :poissonians))
         push!(reasons, "L1.0: Poissonian noise variables are not supported by the pure-jump adapter.")
     end
 
@@ -358,6 +398,35 @@ function adapt_reaction_system(rn::ReactionSystem)
     )
 end
 
+function _unwrap_numeric_default(v)
+    v isa Real && return v
+    u = Symbolics.unwrap(v)
+    u isa Real && return u
+    if isdefined(Symbolics, :SymbolicUtils) &&
+       isdefined(Symbolics.SymbolicUtils, :isconst) &&
+       Symbolics.SymbolicUtils.isconst(u)
+        c = Symbolics.SymbolicUtils.unwrap_const(u)
+        c isa Real && return c
+    end
+    return nothing
+end
+
+function _system_defaults_dict(sys)
+    if isdefined(ModelingToolkitBase, :initial_conditions)
+        try
+            return ModelingToolkitBase.initial_conditions(sys)
+        catch
+        end
+    end
+    if isdefined(ModelingToolkitBase, :defaults)
+        try
+            return ModelingToolkitBase.defaults(sys)
+        catch
+        end
+    end
+    return Dict{Any, Any}()
+end
+
 """
     resolve_parameters(adapted::AdaptedSystem, pmap) -> Dict{Any, Float64}
 
@@ -372,7 +441,6 @@ function resolve_parameters(adapted::AdaptedSystem, pmap)
         if !(v isa Real) || !isfinite(Float64(v))
             throw(AdapterError(["Parameter `$k` must be a finite real number; got `$v`."]))
         end
-        # Match unwrapped BasicSymbolic key in adapted.parameters
         matched = false
         for p in adapted.parameters
             if isequal(Symbolics.unwrap(k), Symbolics.unwrap(p))
@@ -383,6 +451,23 @@ function resolve_parameters(adapted::AdaptedSystem, pmap)
         end
         if !matched
             throw(AdapterError(["Unknown parameter `$k` supplied to `resolve_parameters`."]))
+        end
+    end
+    # Fill omitted parameters from ModelingToolkit/Catalyst defaults when available
+    if length(pdict) < length(adapted.parameters)
+        defs = _system_defaults_dict(adapted.system)
+        for p in adapted.parameters
+            haskey(pdict, p) && continue
+            for (dk, dv) in defs
+                if isequal(Symbolics.unwrap(dk), Symbolics.unwrap(p))
+                    dv_num = _unwrap_numeric_default(dv)
+                    val = dv_num === nothing ? nothing : Float64(dv_num)
+                    if val !== nothing && isfinite(val)
+                        pdict[p] = val
+                    end
+                    break
+                end
+            end
         end
     end
     missing_ps = [p for p in adapted.parameters if !haskey(pdict, p)]
@@ -396,13 +481,14 @@ end
     resolve_u0(adapted::AdaptedSystem, u0map) -> Vector{Int}
 
 Resolves initial species counts to an integer vector aligned with `adapted.species`,
-validating non-negativity and integer values.
+validating non-negativity and exact integer values (accepting integral floats such as
+`99.0` and falling back to Catalyst defaults for omitted species).
 """
 function resolve_u0(adapted::AdaptedSystem, u0map)
     vmap = Catalyst.symmap_to_varmap(adapted.system, u0map)
     udict = Dict{Int, Int}()
     for (k, v) in vmap
-        if !(v isa Integer) || v < 0
+        if !(v isa Real) || !isfinite(Float64(v)) || !isinteger(v) || v < 0
             throw(AdapterError(["Initial count for `$k` must be a non-negative integer; got `$v`."]))
         end
         si = _find_species_index(Symbolics.unwrap(k), adapted.species)
@@ -411,6 +497,21 @@ function resolve_u0(adapted::AdaptedSystem, u0map)
         end
         udict[si] = Int(v)
     end
+    if length(udict) < length(adapted.species)
+        defs = _system_defaults_dict(adapted.system)
+        for (i, sp) in enumerate(adapted.species)
+            haskey(udict, i) && continue
+            for (dk, dv) in defs
+                if isequal(Symbolics.unwrap(dk), Symbolics.unwrap(sp))
+                    dv_num = _unwrap_numeric_default(dv)
+                    if dv_num !== nothing && isfinite(Float64(dv_num)) && isinteger(dv_num) && dv_num >= 0
+                        udict[i] = Int(dv_num)
+                    end
+                    break
+                end
+            end
+        end
+    end
     missing_sp = [adapted.species[i] for i in eachindex(adapted.species) if !haskey(udict, i)]
     if !isempty(missing_sp)
         throw(AdapterError(["Missing initial condition(s) for species: $(join(string.(missing_sp), ", "))."]))
@@ -418,21 +519,39 @@ function resolve_u0(adapted::AdaptedSystem, u0map)
     return [udict[i] for i in eachindex(adapted.species)]
 end
 
+function _get_param_propensity_rgf(adapted::AdaptedSystem)
+    c = adapted._rgf_cache
+    Base.@lock c.lock begin
+        if c.prop_rgf! !== nothing
+            return (c.prop_rgf!, c.has_params)
+        end
+        Base.@lock _SYMBOLICS_LOCK begin
+            prop_exprs = Any[rx.propensity_expr for rx in adapted.reactions]
+            if isempty(adapted.parameters)
+                _, eval! = Symbolics.build_function(prop_exprs, adapted.species, adapted.iv;
+                                                    expression = Val(false))
+                c.prop_rgf! = eval!
+                c.has_params = false
+            else
+                _, eval! = Symbolics.build_function(prop_exprs, adapted.species, adapted.parameters,
+                                                    adapted.iv; expression = Val(false))
+                c.prop_rgf! = eval!
+                c.has_params = true
+            end
+        end
+        return (c.prop_rgf!, c.has_params)
+    end
+end
+
 """
     compile_propensities(adapted::AdaptedSystem, pmap) -> CompiledPropensities
 
-Substitutes bound parameter values into every `AdaptedReaction.propensity_expr` and
-compiles an in-place numeric propensity evaluator `eval!(out, u, t)`.
+Binds parameter values to the cached Pass-1 runtime-parameter propensity evaluator
+`eval!(out, u, t)` without recompiling `RuntimeGeneratedFunction`s across parameter sets.
 """
 function compile_propensities(adapted::AdaptedSystem, pmap)
-    pdict = resolve_parameters(adapted, pmap)
-    sub_exprs = [Symbolics.substitute(rx.propensity_expr, pdict) for rx in adapted.reactions]
-    # Build in-place RuntimeGeneratedFunction: (out, u, t) -> nothing
-    _, eval! = Symbolics.build_function(
-        sub_exprs,
-        adapted.species,
-        adapted.iv;
-        expression = Val(false),
-    )
-    return CompiledPropensities(adapted, pdict, eval!)
+    pdict = pmap isa Dict{Any, Float64} ? pmap : resolve_parameters(adapted, pmap)
+    rgf!, has_params = _get_param_propensity_rgf(adapted)
+    p_vec = Float64[pdict[p] for p in adapted.parameters]
+    return CompiledPropensities(adapted, pdict, _ParamBoundPropEval(rgf!, p_vec, has_params))
 end
