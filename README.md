@@ -22,7 +22,7 @@ Stochastic epidemic simulation, exact coupling, and likelihood-free inference in
 
 ## Vignettes (Quarto + Julia)
 
-Progressive executable Quarto vignettes (`vignettes/01_sir_basics.qmd` through `vignettes/11_discrete_time_sellke.qmd`) walk from basic SIR modeling to non-exponential DSLs, coupling & Rao–Blackwellised inference, transmission trees, continuous-hazard PDMPs/CHV, structured networks/households, experimental extensions, and discrete-time Sellke simulation. To render locally:
+Progressive executable Quarto vignettes (`vignettes/01_sir_basics.qmd` through `vignettes/12_problem_converters.qmd`) walk from basic SIR modeling to non-exponential DSLs, coupling & Rao–Blackwellised inference, transmission trees, continuous-hazard PDMPs/CHV, structured networks/households, experimental extensions, discrete-time Sellke simulation, and problem converters (`JumpProblem`, `ODEProblem`, `SDEProblem`, `DiscreteProblem`, `PDMPProblem`). To render locally:
 
 ```bash
 cd vignettes

@@ -1,0 +1,339 @@
+---
+title: "12. Problem Converters & Ecosystem Interoperability"
+subtitle: "Inspecting convertible targets with `convertible_types`, exact Erlang expansion, `JumpProcesses.jl`, `ODEProblem`/`SDEProblem`, and O(1)-in-N chain-binomial `DiscreteProblem`"
+---
+
+## Overview
+
+The Sellke construction shines when you need **non-exponential passage times** (`Weibull`, `LogNormal`, `Dirac`), **exact Philox4x64 pathwise coupling**, **time-free $O(Z)$ final sizes**, **individual heterogeneity**, **age-of-infection `@infectivity` kernels**, **sparse contact networks / households**, or **transmission trees**.
+
+However, in several important regimes an alternative SciML representation can be faster:
+
+| Regime | Faster Target | Exactness |
+| :--- | :--- | :--- |
+| Well-mixed Markov CTMC full trajectories | `JumpProcesses.JumpProblem` (`SortingDirect`, `Direct`, `RSSA`) | **Exact** (`:counts` law) |
+| Integer-shape `Gamma(k, θ)` / `Erlang(k, θ)` dwells ($k \lesssim 8$) | `JumpProblem` (`expand_erlang = true`) | **Exact** linear-chain expansion |
+| Large-$N$ discrete-time well-mixed Markov / Reed–Frost ($N \sim 10^5\text{--}10^8$) | `SciMLBase.DiscreteProblem` + `SellkeChainBinomial()` | **Exact** match to `SellkeDiscrete` ($O(1)$ in $N$) |
+| Very large $N$ deterministic / diffusion limit | `ODEProblem` / `SDEProblem` | **Approximate** (mean-field / Langevin) |
+| Coupled continuous ODE + Markov jumps | `JumpProblem(prob; continuous_flow)` or `to_pdmp_problem` | **Exact** (`:counts` PDMP law) |
+
+`Sellke.jl` provides **`convertible_types(prob)`** to inspect which conversions are mathematically valid for any `SellkeProblem`, along with strict guardrails so Sellke-only features are never silently dropped.
+
+## 1. Inspecting Eligibility with `convertible_types`
+
+`convertible_types(prob)` returns a `ConversionReport` summarizing every target (`JumpProblem`, `DiscreteProblem`, `PDMPProblem`, `ODEProblem`, `SDEProblem`), its exactness status (`:exact`, `:exact_erlang`, `:approximate`, `:unsupported`), package availability, required options, and any blocking reasons or caveats.
+
+```{julia}
+using Sellke, Catalyst, Distributions, JumpProcesses, Random, SciMLBase, Statistics
+
+# 1a. Pure Markov SIR
+sir = @reaction_network begin
+    β / N, S + I --> 2I
+    γ, I --> R
+end
+u0_sir = [:S => 195, :I => 5, :R => 0]
+p_sir  = [:β => 0.4, :γ => 0.2, :N => 200.0]
+prob_markov = SellkeProblem(sir, u0_sir, (0.0, 80.0), p_sir)
+
+rep_markov = convertible_types(prob_markov)
+println(rep_markov)
+```
+
+Now compare how `convertible_types` classifies an integer-shape `Gamma(3)` model (exact Erlang-expandable), a `Weibull` model (not exact-Erlang, but explicitly approximable), and a model with an `@infectivity` renewal kernel (Sellke-only):
+
+```{julia}
+# 1b. Integer-shape Gamma(3) SIR -> :exact_erlang
+gamma3_sir = @sellke_network begin
+    @parameters β γ N
+    β / N, S + I --> 2I
+    ~ Gamma(3, 1 / (3 * γ)), I --> R
+end
+prob_g3 = SellkeProblem(gamma3_sir, u0_sir, (0.0, 80.0), p_sir)
+println("--- Gamma(3) SIR ---")
+println(convertible_types(prob_g3))
+
+# 1c. Weibull(2.5, 5.0) SIR -> exact targets unsupported; fluid targets approximable
+weibull_sir = @sellke_network begin
+    @parameters β N
+    β / N, S + I --> 2I
+    ~ Weibull(2.5, 5.0), I --> R
+end
+prob_wb = SellkeProblem(weibull_sir, u0_sir, (0.0, 80.0), [:β => 0.4, :N => 200.0])
+println("--- Weibull SIR ---")
+println(convertible_types(prob_wb))
+
+# 1d. @infectivity renewal kernel -> requires SellkeHybrid / SellkeRenewal / SellkeDiscrete
+renewal_sir = @sellke_network begin
+    @parameters β N
+    @infectivity I(τ) = τ * exp(-0.5 * τ)
+    β / N, S + I --> 2I
+    ~ Gamma(3, 2.0), I --> R
+end
+prob_ren = SellkeProblem(renewal_sir, u0_sir, (0.0, 80.0), [:β => 0.4, :N => 200.0])
+println("--- @infectivity Renewal SIR ---")
+println(convertible_types(prob_ren))
+```
+
+You can also query eligibility programmatically with `can_convert`, `exact_targets`, `approximate_targets`, and `in` / indexing by type or symbol:
+
+```{julia}
+rep_g3 = convertible_types(prob_g3)
+@assert can_convert(prob_g3, JumpProblem; allow_approximate = false)
+@assert !can_convert(prob_g3, ODEProblem; allow_approximate = false)
+@assert can_convert(prob_g3, ODEProblem; allow_approximate = true)
+@assert !can_convert(prob_wb, JumpProblem; allow_approximate = false)
+@assert rep_g3[JumpProblem].status === :exact_erlang
+@assert rep_g3[JumpProblem].requires_option == "expand_erlang = true"
+
+println("Exact targets for Gamma(3) SIR       : ", [c.target for c in exact_targets(rep_g3)])
+println("Approximate targets for Gamma(3) SIR : ", [c.target for c in approximate_targets(rep_g3)])
+```
+
+## 2. Exact Markov Conversion via `JumpProcesses.jl`
+
+When `JumpProcesses` is loaded, `SellkeJumpProcessesExt` provides `JumpProblem(prob, aggregator)`, `convert(JumpProblem, prob)`, `to_jump_problem(prob, aggregator)`, and direct `solve(prob, SortingDirect())` dispatch:
+
+```{julia}
+# Convert once and solve many replicates with SSAStepper()
+jprob = JumpProblem(prob_markov, SortingDirect())
+@assert convert(JumpProblem, prob_markov) isa JumpProblem
+
+# Direct ergonomic dispatch on SellkeProblem:
+sol_direct = solve(prob_markov, SortingDirect(); rng = Xoshiro(12))
+println("Single JumpProblem solve: retcode = ", sol_direct.retcode,
+        ", final state = ", sol_direct.u[end])
+
+# Statistical parity check against SellkeFinalSize (M = 1,000 replicates)
+M = 1_000
+rng = Xoshiro(1201)
+z_jp = [195 - solve(jprob, SSAStepper(); rng = rng).u[end][1] for _ in 1:M]
+z_sk = [final_size(prob_markov; seed = 1201, replicate = r).total_infected for r in 1:M]
+
+println("Markov SIR mean newly infected (M=$M): JumpProblem = ", round(mean(z_jp); digits = 2),
+        ", SellkeFinalSize = ", round(mean(z_sk); digits = 2))
+@assert abs(mean(z_jp) - mean(z_sk)) < 5.0
+```
+
+### When to Convert vs. Stay in Sellke
+
+At $N = 2,000$, `JumpProblem` is faster for full Markov CTMC trajectories, whereas time-free `final_size(prob)` is faster when you only need final outbreak size:
+
+```{julia}
+N_bench = 2_000
+prob_big = SellkeProblem(sir, [:S => N_bench - 10, :I => 10, :R => 0], (0.0, 80.0),
+                         [:β => 0.4, :γ => 0.2, :N => Float64(N_bench)])
+jprob_big = JumpProblem(prob_big, SortingDirect(); save_positions = (false, false))
+
+# Warm up
+solve(jprob_big, SSAStepper(); rng = Xoshiro(1))
+solve(prob_big, SellkeOrderStat(); saveat = [80.0], seed = 1, replicate = 1)
+final_size(prob_big; seed = 1, replicate = 1)
+
+n_reps = 30
+t_jp = @elapsed begin
+    r = Xoshiro(7)
+    for _ in 1:n_reps; solve(jprob_big, SSAStepper(); rng = r); end
+end
+t_os = @elapsed for i in 1:n_reps
+    solve(prob_big, SellkeOrderStat(); saveat = [80.0], seed = 7, replicate = i)
+end
+t_fs = @elapsed for i in 1:n_reps
+    final_size(prob_big; seed = 7, replicate = i)
+end
+
+println("N = $N_bench ($n_reps reps):")
+println("  JumpProblem (SortingDirect) : ", round(1000 * t_jp / n_reps; digits = 3), " ms/rep")
+println("  SellkeOrderStat (full path) : ", round(1000 * t_os / n_reps; digits = 3), " ms/rep")
+println("  SellkeFinalSize (time-free) : ", round(1000 * t_fs / n_reps; digits = 3), " ms/rep")
+```
+
+## 3. Exact Erlang Linear-Chain Expansion (`expand_erlang = true`)
+
+Passing `expand_erlang = true` automatically lowers integer-shape `Gamma(k, θ)` / `Erlang(k, θ)` dwells—including competing exponential exits (e.g. background mortality) and `@branch` Erlang chains—into an exact Markovian `ReactionSystem` with pure mass-action reactions (`S + I_j --> I_1 + I_j`, `I_1 --> I_2 --> ... --> I_k --> R`):
+
+```{julia}
+# Guardrail: refusing silent conversion unless expand_erlang = true is passed
+try
+    JumpProblem(prob_g3, SortingDirect())
+    error("Expected ArgumentError")
+catch err
+    println("Guardrail message:\n  ", sprint(showerror, err))
+end
+
+# Exact 3-stage Erlang JumpProblem
+jprob_g3 = JumpProblem(prob_g3, SortingDirect(); expand_erlang = true)
+rng3 = Xoshiro(1203)
+z_jp_g3 = [195 - solve(jprob_g3, SSAStepper(); rng = rng3).u[end][1] for _ in 1:M]
+z_sk_g3 = [final_size(prob_g3; seed = 1203, replicate = r).total_infected for r in 1:M]
+
+println("Gamma(3) SIR mean newly infected (M=$M): JumpProblem(Erlang) = ",
+        round(mean(z_jp_g3); digits = 2), ", SellkeFinalSize = ", round(mean(z_sk_g3); digits = 2))
+@assert abs(mean(z_jp_g3) - mean(z_sk_g3)) < 5.0
+```
+
+It also handles **competing exponential mortality** alongside a `Gamma(k)` dwell and **`@branch` SEIR** models where newly exposed individuals split into distinct Erlang chains:
+
+```{julia}
+branch_seir = @sellke_network begin
+    @parameters β p_a γ N
+    β / N, S + Ia --> E + Ia
+    β / N, S + Is --> E + Is
+    @branch E begin
+        p_a,     ~ Gamma(2, 1.5), E --> Ia
+        1 - p_a, ~ Gamma(3, 1.0), E --> Is
+    end
+    γ, Ia --> R
+    γ, Is --> R
+end
+
+prob_br = SellkeProblem(branch_seir,
+                        [:S => 95, :E => 0, :Ia => 3, :Is => 2, :R => 0],
+                        (0.0, 120.0),
+                        [:β => 0.5, :p_a => 0.4, :γ => 0.2, :N => 100.0])
+
+@assert convertible_types(prob_br)[JumpProblem].status === :exact_erlang
+jp_br = JumpProblem(prob_br, SortingDirect(); expand_erlang = true)
+rng_br = Xoshiro(1204)
+z_jp_br = [95 - solve(jp_br, SSAStepper(); rng = rng_br).u[end][1] for _ in 1:500]
+z_sk_br = [95 - solve(prob_br, SellkeIndividual(); seed = 1204, replicate = r, saveat = [120.0])[:S][end] for r in 1:500]
+println("@branch SEIR mean newly infected: JumpProblem(Erlang) = ",
+        round(mean(z_jp_br); digits = 2), ", SellkeIndividual = ", round(mean(z_sk_br); digits = 2))
+@assert abs(mean(z_jp_br) - mean(z_sk_br)) < 4.0
+```
+
+### Contract Guardrail (`:coupled` / `:labelled`)
+
+External backends do not preserve Philox4x64 pathwise coupling or individual identities, so converting a `:coupled` problem requires an explicit opt-in (`force_counts = true`):
+
+```{julia}
+prob_cpl = SellkeProblem(sir, u0_sir, (0.0, 80.0), p_sir; equivalence = :coupled)
+try
+    JumpProblem(prob_cpl)
+    error("Expected ArgumentError")
+catch err
+    println("Coupled guardrail:\n  ", sprint(showerror, err))
+end
+jprob_forced = JumpProblem(prob_cpl, SortingDirect(); force_counts = true)
+@assert jprob_forced isa JumpProblem
+```
+
+## 4. Mean-Field `ODEProblem` & Chemical Langevin `SDEProblem`
+
+`ODEProblem(prob)` and `SDEProblem(prob)` require **no additional packages** (both are core `SciMLBase` + `Catalyst` lowerings). They support:
+- exact Erlang stage expansion (`expand_erlang = true`), including `:equilibrium` uniform initial stage splitting,
+- explicit non-Erlang approximations (`approximate = :markov_surrogate` using ADR-001 routing-matched rates, or `approximate = :erlang` using moment-matched stages), and
+- coupled `ContinuousFlow` `(xd, xc)` ODEs.
+
+```{julia}
+# Minimal RK4 integrator so this vignette needs no external ODE solver package
+function rk4_final(oprob::ODEProblem; n_steps::Int = 800)
+    t0, t1 = oprob.tspan
+    h = (t1 - t0) / n_steps
+    u = copy(oprob.u0)
+    k1 = similar(u); k2 = similar(u); k3 = similar(u); k4 = similar(u); tmp = similar(u)
+    t = t0
+    for _ in 1:n_steps
+        oprob.f(k1, u, oprob.p, t)
+        @. tmp = u + 0.5 * h * k1
+        oprob.f(k2, tmp, oprob.p, t + 0.5 * h)
+        @. tmp = u + 0.5 * h * k2
+        oprob.f(k3, tmp, oprob.p, t + 0.5 * h)
+        @. tmp = u + h * k3
+        oprob.f(k4, tmp, oprob.p, t + h)
+        @. u = u + (h / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
+        t += h
+    end
+    return u
+end
+
+# Pure Markov ODE & SDE
+prob_ode_base = SellkeProblem(sir, [:S => 990, :I => 10, :R => 0], (0.0, 150.0),
+                              [:β => 0.4, :γ => 0.2, :N => 1000.0])
+oprob_markov = ODEProblem(prob_ode_base)
+sprob_markov = SDEProblem(prob_ode_base)
+u_end_markov = rk4_final(oprob_markov)
+
+# Exact Gamma(3) Erlang ODE (:fresh vs :equilibrium initial stages)
+prob_g3_fluid = SellkeProblem(gamma3_sir, [:S => 990, :I => 12, :R => 0], (0.0, 150.0),
+                              [:β => 0.4, :γ => 0.2, :N => 1002.0])
+prob_g3_eq    = SellkeProblem(gamma3_sir, [:S => 990, :I => 12, :R => 0], (0.0, 150.0),
+                              [:β => 0.4, :γ => 0.2, :N => 1002.0]; initial_condition = :equilibrium)
+oprob_g3    = ODEProblem(prob_g3_fluid; expand_erlang = true)
+oprob_g3_eq = ODEProblem(prob_g3_eq; expand_erlang = true)
+sprob_g3    = SDEProblem(prob_g3_fluid; expand_erlang = true)
+
+# Explicit surrogate approximations on Weibull SIR
+oprob_wb_surr = ODEProblem(prob_wb; approximate = :markov_surrogate)
+oprob_wb_erl  = ODEProblem(prob_wb; approximate = :erlang)
+
+println("Markov ODE final state (S, I, R) : ", round.(u_end_markov; digits = 2))
+println("Gamma(3) ODE u0 (:fresh)         : ", oprob_g3.u0)
+println("Gamma(3) ODE u0 (:equilibrium)   : ", oprob_g3_eq.u0)
+println("Markov SDE noise matrix size     : ", size(sprob_markov.noise_rate_prototype))
+println("Gamma(3) SDE noise matrix size   : ", size(sprob_g3.noise_rate_prototype))
+println("Weibull moment-matched Erlang ODE dim: ", length(oprob_wb_erl.u0),
+        " (vs Markov surrogate dim ", length(oprob_wb_surr.u0), ")")
+
+@assert isapprox(sum(u_end_markov), 1000.0; atol = 1e-6)
+@assert oprob_g3_eq.u0 == [990.0, 4.0, 4.0, 4.0, 0.0]
+```
+
+## 5. $O(1)$-in-$N$ Vectorized Chain-Binomial `DiscreteProblem` & `SellkeChainBinomial`
+
+While `SellkeDiscrete()` tracks individual thresholds (giving exact coupling, individual heterogeneity, discrete renewal, and transmission trees), for large well-mixed Markov / Reed–Frost / Erlang populations you can convert directly to an **$O(1)$-in-$N$ vectorized chain-binomial `SciMLBase.DiscreteProblem`** and solve it with the built-in `SellkeChainBinomial()` solver (or `FunctionMap()` from `OrdinaryDiffEq`):
+
+```{julia}
+# 5a. Exact Reed–Frost (:probability mode) parity with SellkeDiscrete
+rf_rn = @reaction_network begin
+    p_inf, S + I --> 2I
+    p_rec, I --> R
+end
+prob_rf = SellkeProblem(rf_rn, [:S => 95, :I => 5, :R => 0], (0.0, 20.0),
+                        [:p_inf => 0.02, :p_rec => 1.0])
+dprob_rf = DiscreteProblem(prob_rf; dt = 1.0, hazard_mode = :probability)
+
+rng_rf = Xoshiro(1205)
+z_cb = [95 - solve(dprob_rf, SellkeChainBinomial(); rng = rng_rf).u[end][1] for _ in 1:1000]
+z_sd = [95 - solve(prob_rf, SellkeDiscrete(dt = 1.0, hazard_mode = :probability);
+                   seed = 1205, replicate = r)[:S][end] for r in 1:1000]
+println("Reed–Frost mean Z (M=1000): DiscreteProblem/ChainBinomial = ",
+        round(mean(z_cb); digits = 2), ", SellkeDiscrete = ", round(mean(z_sd); digits = 2))
+@assert abs(mean(z_cb) - mean(z_sd)) < 3.0
+
+# 5b. O(1)-in-N scaling at N = 10,000,000!
+prob_10m = SellkeProblem(sir, [:S => 9_999_900, :I => 100, :R => 0], (0.0, 120.0),
+                         [:β => 0.4, :γ => 0.2, :N => 10_000_000.0])
+dprob_10m = DiscreteProblem(prob_10m; dt = 1.0, hazard_mode = :exp_survival)
+solve(dprob_10m, SellkeChainBinomial(); rng = Xoshiro(1)) # warm up
+t_10m = @elapsed sol_10m = solve(dprob_10m, SellkeChainBinomial(); rng = Xoshiro(1206))
+
+@assert all(u -> all(>=(0), u) && sum(u) == 10_000_000, sol_10m.u)
+println("N = 10,000,000 (120 steps) solved in ", round(1000 * t_10m; digits = 3),
+        " ms -> final (S, I, R) = ", sol_10m.u[end])
+```
+
+## 6. Coupled `ContinuousFlow` & `PDMPProblem` Interoperability
+
+When a Markov `SellkeProblem` is paired with a `ContinuousFlow` (e.g., an environmental pathogen reservoir or behavioral awareness state $x_c(t)$ modulating transmission), `convertible_types(prob; continuous_flow = cf)` confirms eligibility for `JumpProblem`, `ODEProblem`, and `PDMPProblem`:
+
+```{julia}
+cf = ContinuousFlow(
+    [0.0],
+    (dxc, xc, xd, t) -> (dxc[1] = 0.05 * xd[2] / 200.0 - 0.1 * xc[1]);
+    hazard_multiplier = (xc, xd, g_id, t) -> 1.0 / (1.0 + 2.0 * max(0.0, xc[1])),
+)
+
+rep_cf = convertible_types(prob_markov; continuous_flow = cf)
+println(rep_cf)
+
+# Convert to coupled SciML ODEProblem + VariableRateJump JumpProblem
+jprob_cf = JumpProblem(prob_markov, Direct(); continuous_flow = cf)
+oprob_cf = ODEProblem(prob_markov; continuous_flow = cf)
+u_cf_end = rk4_final(oprob_cf)
+println("Coupled ContinuousFlow JumpProblem type : ", nameof(typeof(jprob_cf)))
+println("Coupled ContinuousFlow ODE final [S,I,R,xc] = ", round.(u_cf_end; digits = 3))
+@assert jprob_cf isa JumpProblem
+@assert length(u_cf_end) == 4
+```
+
+If `PiecewiseDeterministicMarkovProcesses.jl` is loaded in your environment, the same call lowers directly via `to_pdmp_problem(prob_markov; continuous_flow = cf, phantom_rate = 0.2)` (where `phantom_rate > 0` appends a zero-stoichiometry null-jump channel so `PDMP.CHV` never divides by zero upon epidemic extinction $I = 0$).

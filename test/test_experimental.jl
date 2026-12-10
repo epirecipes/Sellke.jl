@@ -176,6 +176,7 @@ using Sellke
             "vignettes/09_networks_and_households.qmd",
             "vignettes/10_experimental_extensions.qmd",
             "vignettes/11_discrete_time_sellke.qmd",
+            "vignettes/12_problem_converters.qmd",
             "benchmark/benchmarks.jl",
             "ext/SellkeGraphsExt.jl",
             "ext/SellkeQuadGKExt.jl",

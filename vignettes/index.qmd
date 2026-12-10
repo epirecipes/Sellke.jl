@@ -20,6 +20,7 @@ Welcome to the **Sellke.jl** vignette series. Each vignette is an executable Qua
 | 9 | [Structured Populations: Networks, Households & Space](09_networks_and_households.qmd) | `SellkeNetwork`, `NetworkContact` (`Graphs.jl`), two-level `Households`, `MultiLayer`, `SpatialKernel`, network transmission trees |
 | 10 | [Experimental Research Modules](10_experimental_extensions.qmd) | `Sellke.Experimental`: rank-$R$ `LowRankMixing` geometric clocks and mean-field Dynamic Survival Analysis (`DSASpec`, `dsa_survival_curve`, `dsa_loglikelihood`) |
 | 11 | [Discrete-Time Sellke Simulation](11_discrete_time_sellke.qmd) | `SellkeDiscrete`, `reed_frost_rate`, `:exp_survival` & `:probability` Reed–Frost modes, continuous-vs-discrete coupling, discrete renewal, open demography, discrete networks & households |
+| 12 | [Problem Converters & Ecosystem Interoperability](12_problem_converters.qmd) | `convertible_types`, `ConversionReport`, `can_convert`, `JumpProblem` (`JumpProcesses.jl`), exact Erlang linear-chain expansion (`expand_erlang = true`), `ODEProblem`, `SDEProblem`, $O(1)$-in-$N$ `DiscreteProblem` & `SellkeChainBinomial`, coupled `ContinuousFlow` & `to_pdmp_problem` |
 
 ## Rendering Locally
 
