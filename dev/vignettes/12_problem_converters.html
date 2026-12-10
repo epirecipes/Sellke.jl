@@ -2527,11 +2527,11 @@ Approximate targets for Gamma(3) SIR : [:ODEProblem, :SDEProblem]</code></pre>
 </section>
 <section id="exact-markov-conversion-via-jumpprocesses.jl" class="level2">
 <h2 class="anchored" data-anchor-id="exact-markov-conversion-via-jumpprocesses.jl">2. Exact Markov Conversion via <code>JumpProcesses.jl</code></h2>
-<p>When <code>JumpProcesses</code> is loaded, <code>SellkeJumpProcessesExt</code> provides <code>JumpProblem(prob, aggregator)</code>, <code>convert(JumpProblem, prob)</code>, <code>to_jump_problem(prob, aggregator)</code>, and direct <code>solve(prob, SortingDirect())</code> dispatch:</p>
+<p>When <code>JumpProcesses</code> is loaded, <code>SellkeJumpProcessesExt</code> provides <code>JumpProblem(prob, aggregator)</code>, <code>to_jump_problem(prob, aggregator)</code>, and direct <code>solve(prob, SortingDirect())</code> dispatch:</p>
 <div id="8" class="cell" data-execution_count="1">
 <div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb7"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb7-1"><a href="#cb7-1" aria-hidden="true" tabindex="-1"></a><span class="co"># Convert once and solve many replicates with SSAStepper()</span></span>
 <span id="cb7-2"><a href="#cb7-2" aria-hidden="true" tabindex="-1"></a>jprob <span class="op">=</span> <span class="fu">JumpProblem</span>(prob_markov, <span class="fu">SortingDirect</span>())</span>
-<span id="cb7-3"><a href="#cb7-3" aria-hidden="true" tabindex="-1"></a><span class="pp">@assert</span> <span class="fu">convert</span>(JumpProblem, prob_markov) isa JumpProblem</span>
+<span id="cb7-3"><a href="#cb7-3" aria-hidden="true" tabindex="-1"></a><span class="pp">@assert</span> <span class="fu">to_jump_problem</span>(prob_markov, <span class="fu">SortingDirect</span>()) isa JumpProblem</span>
 <span id="cb7-4"><a href="#cb7-4" aria-hidden="true" tabindex="-1"></a></span>
 <span id="cb7-5"><a href="#cb7-5" aria-hidden="true" tabindex="-1"></a><span class="co"># Direct ergonomic dispatch on SellkeProblem:</span></span>
 <span id="cb7-6"><a href="#cb7-6" aria-hidden="true" tabindex="-1"></a>sol_direct <span class="op">=</span> <span class="fu">solve</span>(prob_markov, <span class="fu">SortingDirect</span>(); rng <span class="op">=</span> <span class="fu">Xoshiro</span>(<span class="fl">12</span>))</span>
@@ -2584,9 +2584,9 @@ Markov SIR mean newly infected (M=1000): JumpProblem = 147.68, SellkeFinalSize =
 <span id="cb9-26"><a href="#cb9-26" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;  SellkeFinalSize (time-free) : &quot;</span>, <span class="fu">round</span>(<span class="fl">1000</span> <span class="op">*</span> t_fs <span class="op">/</span> n_reps; digits <span class="op">=</span> <span class="fl">3</span>), <span class="st">&quot; ms/rep&quot;</span>)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <div class="cell-output cell-output-stdout">
 <pre><code>N = 2000 (30 reps):
-  JumpProblem (SortingDirect) : 0.163 ms/rep
-  SellkeOrderStat (full path) : 0.383 ms/rep
-  SellkeFinalSize (time-free) : 0.17 ms/rep</code></pre>
+  JumpProblem (SortingDirect) : 0.169 ms/rep
+  SellkeOrderStat (full path) : 0.371 ms/rep
+  SellkeFinalSize (time-free) : 0.157 ms/rep</code></pre>
 </div>
 </div>
 </section>
@@ -2767,7 +2767,7 @@ Weibull moment-matched Erlang ODE dim: 7 (vs Markov surrogate dim 3)</code></pre
 <span id="cb19-27"><a href="#cb19-27" aria-hidden="true" tabindex="-1"></a>        <span class="st">&quot; ms -&gt; final (S, I, R) = &quot;</span>, sol_10m.u[<span class="kw">end</span>])</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <div class="cell-output cell-output-stdout">
 <pre><code>Reed–Frost mean Z (M=1000): DiscreteProblem/ChainBinomial = 75.66, SellkeDiscrete = 75.64
-N = 10,000,000 (120 steps) solved in 0.074 ms -&gt; final (S, I, R) = [1545893, 1898, 8452209]</code></pre>
+N = 10,000,000 (120 steps) solved in 0.101 ms -&gt; final (S, I, R) = [1545893, 1898, 8452209]</code></pre>
 </div>
 </div>
 </section>

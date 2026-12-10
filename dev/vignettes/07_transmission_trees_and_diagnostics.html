@@ -2365,7 +2365,7 @@ Mean offspring         : 0.97</code></pre>
 <div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb3"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb3-1"><a href="#cb3-1" aria-hidden="true" tabindex="-1"></a>nwk <span class="op">=</span> <span class="fu">to_newick</span>(tree; prefix <span class="op">=</span> <span class="st">&quot;host_&quot;</span>)</span>
 <span id="cb3-2"><a href="#cb3-2" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Newick prefix (first 120 chars): &quot;</span>, <span class="fu">first</span>(nwk, <span class="fu">min</span>(<span class="fl">120</span>, <span class="fu">length</span>(nwk))), <span class="st">&quot;...&quot;</span>)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <div class="cell-output cell-output-stdout">
-<pre><code>Newick prefix (first 120 chars): (host_1:0.77702139,((((((((host_16:2.04455778,(host_29:6.98424365,host_10:0.18875577):1.73105661):0.53189352,(host_11:4....</code></pre>
+<pre><code>Newick prefix (first 120 chars): (host_1:0.7770213943776229,((((((((host_16:2.0445577799335517,(host_29:6.984243651823814,host_10:0.18875577155223766):1....</code></pre>
 </div>
 </div>
 <div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb5"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb5-1"><a href="#cb5-1" aria-hidden="true" tabindex="-1"></a><span class="co"># When Phylodynamics.jl is installed (ext/SellkePhylodynamicsExt.jl):</span></span>
