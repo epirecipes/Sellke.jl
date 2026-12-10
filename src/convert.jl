@@ -1,0 +1,1936 @@
+# ===========================================================================
+# Problem Converters & Target Compatibility Inspection
+# ===========================================================================
+#
+# Provides:
+#   - `convertible_types(prob; ...)` -> `ConversionReport` (inspect & display
+#     all target problem types a `SellkeProblem` can be converted to, with
+#     exactness status, required options, package availability, and reasons)
+#   - `can_convert(prob, target; ...)` -> `Bool`
+#   - Shared Erlang linear-chain & Markovian surrogate `ReactionSystem` lowering
+#   - Core converters (zero extra dependencies):
+#       * `ODEProblem(prob; ...)` / `to_ode_problem`
+#       * `SDEProblem(prob; ...)` / `to_sde_problem`
+#       * `DiscreteProblem(prob; ...)` / `to_discrete_problem` (O(1)-in-N
+#         vectorized chain-binomial / multinomial discrete-time simulator)
+#       * `SellkeChainBinomial` (built-in solver for `DiscreteProblem` & `SellkeProblem`)
+#   - Extension hooks:
+#       * `to_jump_problem(prob, aggregator; ...)` & `JumpProblem(prob, ...)`
+#         via `ext/SellkeJumpProcessesExt.jl`
+#       * `to_pdmp_problem(prob; ...)` via `ext/SellkePDMPExt.jl`
+
+const _JUMP_BACKEND = Ref{Any}(nothing)
+const _JUMP_TYPE_REF = Ref{Any}(:JumpProblem)
+const _PDMP_TYPE_REF = Ref{Any}(:PDMPProblem)
+
+# ---------------------------------------------------------------------------
+# ConversionCandidate & ConversionReport
+# ---------------------------------------------------------------------------
+
+"""
+    ConversionCandidate
+
+Describes whether and how a `SellkeProblem` can be converted to a single target
+problem type (`:JumpProblem`, `:ODEProblem`, `:SDEProblem`, `:DiscreteProblem`,
+or `:PDMPProblem`).
+
+Fields:
+- `target::Symbol`: canonical target name
+- `target_type::Any`: concrete Julia `DataType` when available, else `Symbol`
+- `status::Symbol`: `:exact`, `:exact_erlang`, `:approximate`, or `:unsupported`
+- `available::Bool`: `true` if the target constructor is loaded in this session
+- `requires_package::Union{Nothing, String}`: optional package needed to load the extension
+- `requires_option::Union{Nothing, String}`: keyword option needed (e.g. `"expand_erlang = true"`)
+- `notes::String`: concise summary of mathematical semantics and performance
+- `reasons::Vector{String}`: blocking reasons (if `:unsupported`) or caveats
+"""
+struct ConversionCandidate
+    target::Symbol
+    target_type::Any
+    status::Symbol
+    available::Bool
+    requires_package::Union{Nothing, String}
+    requires_option::Union{Nothing, String}
+    notes::String
+    reasons::Vector{String}
+end
+
+"""
+    ConversionReport
+
+Structured report returned by `convertible_types(prob::SellkeProblem; ...)`.
+Pretty-prints a summary of all target problem types to which `prob` can (or
+cannot) be converted, including exactness status, package availability,
+required options, and blocking reasons or caveats.
+"""
+struct ConversionReport
+    prob::SellkeProblem
+    candidates::Vector{ConversionCandidate}
+    model_traits::NamedTuple
+end
+
+Base.length(rep::ConversionReport) = length(rep.candidates)
+Base.iterate(rep::ConversionReport, state...) = iterate(rep.candidates, state...)
+
+function _normalize_target_symbol(target)::Symbol
+    if target isa Symbol
+        return target
+    elseif target isa Type
+        nm = nameof(target)
+        return nm
+    else
+        throw(ArgumentError("Expected a target `Symbol` or `Type` (e.g. `:JumpProblem`, `ODEProblem`); got `$(typeof(target))`."))
+    end
+end
+
+function Base.getindex(rep::ConversionReport, target::Union{Symbol, Type})
+    sym = _normalize_target_symbol(target)
+    idx = findfirst(c -> c.target === sym, rep.candidates)
+    idx === nothing && throw(KeyError(target))
+    return rep.candidates[idx]
+end
+
+function Base.in(target::Union{Symbol, Type}, rep::ConversionReport)::Bool
+    sym = _normalize_target_symbol(target)
+    idx = findfirst(c -> c.target === sym, rep.candidates)
+    return idx !== nothing && rep.candidates[idx].status !== :unsupported
+end
+
+"""
+    exact_targets(rep::ConversionReport) -> Vector{ConversionCandidate}
+
+Return all candidates in `rep` whose conversion is mathematically exact
+(`status === :exact` or `status === :exact_erlang`).
+"""
+exact_targets(rep::ConversionReport) =
+    [c for c in rep.candidates if c.status === :exact || c.status === :exact_erlang]
+
+"""
+    approximate_targets(rep::ConversionReport) -> Vector{ConversionCandidate}
+
+Return all candidates in `rep` whose conversion is approximate
+(`status === :approximate`).
+"""
+approximate_targets(rep::ConversionReport) =
+    [c for c in rep.candidates if c.status === :approximate]
+
+"""
+    can_convert(prob::SellkeProblem, target;
+                continuous_flow = nothing,
+                contact = WellMixed(),
+                allow_approximate::Bool = true) -> Bool
+
+Return `true` if `prob` can be converted to `target` (e.g. `JumpProblem`,
+`:JumpProblem`, `ODEProblem`, `SDEProblem`, `DiscreteProblem`, `:PDMPProblem`).
+Set `allow_approximate = false` to require an exact (`:exact` or `:exact_erlang`)
+conversion.
+"""
+function can_convert(prob::SellkeProblem, target::Union{Symbol, Type};
+                     continuous_flow = nothing,
+                     contact::AbstractContactStructure = WellMixed(),
+                     allow_approximate::Bool = true)::Bool
+    rep = convertible_types(prob; continuous_flow = continuous_flow, contact = contact,
+                            include_approximate = true, include_unsupported = true)
+    sym = _normalize_target_symbol(target)
+    idx = findfirst(c -> c.target === sym, rep.candidates)
+    idx === nothing && return false
+    st = rep.candidates[idx].status
+    if allow_approximate
+        return st !== :unsupported
+    else
+        return st === :exact || st === :exact_erlang
+    end
+end
+
+function _status_label(st::Symbol)::String
+    st === :exact        && return "exact"
+    st === :exact_erlang && return "exact (Erlang)"
+    st === :approximate  && return "approximate"
+    return "unsupported"
+end
+
+function Base.show(io::IO, rep::ConversionReport)
+    ad = rep.prob.report.structural.adapted
+    tr = rep.model_traits
+    println(io, "Sellke ConversionReport")
+    println(io, "  model       : $(length(ad.species)) species, $(length(ad.reactions)) reactions (Sellke level: :$(rep.prob.report.level), equivalence: :$(rep.prob.equivalence))")
+    flags = String[]
+    tr.has_nonexp             && push!(flags, tr.erlang_expandable_stochastic ? "non-exp (exact Erlang)" : (tr.erlang_expandable_fluid ? "non-exp (fluid Erlang)" : "non-exp"))
+    !tr.has_nonexp            && push!(flags, "Markovian")
+    tr.time_dependent         && push!(flags, "time-varying")
+    tr.has_heterogeneity      && push!(flags, "heterogeneous")
+    tr.has_infectivity_kernel && push!(flags, "@infectivity")
+    tr.has_continuous_flow    && push!(flags, "ContinuousFlow")
+    !(tr.contact_type === WellMixed) && push!(flags, string(nameof(tr.contact_type)))
+    tr.non_fresh_ic_on_nonexp && push!(flags, "non-:fresh IC")
+    println(io, "  traits      : ", join(flags, ", "))
+    println(io, "  targets:")
+    for c in rep.candidates
+        st_str = rpad(_status_label(c.status), 15)
+        nm_str = rpad(string(c.target), 17)
+        pkg_str = if c.available
+            "[ready]"
+        elseif c.requires_package !== nothing
+            "[load $(c.requires_package)]"
+        else
+            "[unavailable]"
+        end
+        opt_str = c.requires_option === nothing ? "" : " (via $(c.requires_option))"
+        println(io, "    ", nm_str, " ", st_str, " ", rpad(pkg_str, 42), opt_str)
+        if !isempty(c.notes)
+            println(io, "        ", c.notes)
+        end
+        for r in c.reasons
+            prefix = c.status === :unsupported ? "x " : "! "
+            println(io, "        ", prefix, r)
+        end
+    end
+end
+
+# ---------------------------------------------------------------------------
+# Internal Trait & Erlang Expandability Analysis
+# ---------------------------------------------------------------------------
+
+function _is_exact_erlang(d::UnivariateDistribution)
+    if d isa Exponential
+        r = 1.0 / Float64(Distributions.scale(d))
+        if isfinite(r) && r > 0.0
+            return (ok = true, k = 1, rate = r)
+        end
+        return (ok = false, k = 0, rate = 0.0)
+    elseif d isa Erlang
+        k = Int(Distributions.shape(d))
+        θ = Float64(Distributions.scale(d))
+        if k >= 1 && isfinite(θ) && θ > 0.0
+            return (ok = true, k = k, rate = 1.0 / θ)
+        end
+        return (ok = false, k = 0, rate = 0.0)
+    elseif d isa Gamma
+        kf = Float64(Distributions.shape(d))
+        θ = Float64(Distributions.scale(d))
+        kr = round(Int, kf)
+        if isfinite(kf) && kr >= 1 && isapprox(kf, Float64(kr); atol = 1e-12, rtol = 0.0) &&
+           isfinite(θ) && θ > 0.0
+            return (ok = true, k = kr, rate = 1.0 / θ)
+        end
+        return (ok = false, k = 0, rate = 0.0)
+    end
+    return (ok = false, k = 0, rate = 0.0)
+end
+
+function _moment_matched_erlang(d::UnivariateDistribution; max_stages::Int = 50)
+    ex = _is_exact_erlang(d)
+    ex.ok && return (k = ex.k, rate = ex.rate, exact = true)
+    μ = try
+        Float64(mean(d))
+    catch
+        NaN
+    end
+    (isfinite(μ) && μ > 0.0) ||
+        throw(ArgumentError("Cannot approximate distribution `$d` with an Erlang chain: requires finite positive mean (got $μ)."))
+    v = try
+        Float64(var(d))
+    catch
+        NaN
+    end
+    if !isfinite(v) || v < 0.0
+        return (k = 1, rate = 1.0 / μ, exact = false)
+    elseif v == 0.0
+        k = max(1, max_stages)
+        return (k = k, rate = k / μ, exact = false)
+    else
+        k = clamp(round(Int, (μ * μ) / v), 1, max_stages)
+        return (k = k, rate = k / μ, exact = false)
+    end
+end
+
+struct _BranchChainPlan
+    k::Int
+    rate::Float64
+    prob::Float64
+    dest::Union{Int, Nothing}
+end
+
+struct _CompartmentExpansionPlan
+    species_idx::Int
+    mode::Symbol                         # :unchanged, :single_chain, :multi_branch_chains, :markov_surrogate
+    # For :single_chain (covers single Gamma/Erlang, competing Gamma+Exp, shared-dist @branch)
+    k::Int
+    stage_rate::Float64
+    terminal_dests::Vector{Union{Int, Nothing}}
+    terminal_probs::Vector{Float64}
+    # Competing exponential exits applied to EVERY stage
+    exp_exit_dests::Vector{Union{Int, Nothing}}
+    exp_exit_rates::Vector{Float64}
+    # For :multi_branch_chains (distinct Erlang branches in @branch / :composite)
+    branches::Vector{_BranchChainPlan}
+    # For :markov_surrogate
+    surrogate_dests::Vector{Union{Int, Nothing}}
+    surrogate_rates::Vector{Float64}
+    exact_stochastic::Bool
+    exact_fluid::Bool
+    reason::String
+end
+
+function _analyze_compartment_expansion(spec::CompiledAutonomousExit, u0_count::Int,
+                                        sp_name::Symbol;
+                                        approximate::Symbol = :none,
+                                        max_stages::Int = 50)::_CompartmentExpansionPlan
+    if spec.policy === :absorbing || spec.policy === :markov
+        return _CompartmentExpansionPlan(
+            spec.species_idx, :unchanged, 1, 0.0,
+            Union{Int, Nothing}[], Float64[],
+            Union{Int, Nothing}[], Float64[],
+            _BranchChainPlan[],
+            Union{Int, Nothing}[], Float64[],
+            true, true, "",
+        )
+    end
+
+    # Collect exponential vs non-exponential exits
+    if spec.policy === :competing
+        exp_dests = Union{Int, Nothing}[]
+        exp_rates = Float64[]
+        nonexp_idxs = Int[]
+        for i in eachindex(spec.dists)
+            d = spec.dists[i]
+            if d isa Exponential
+                push!(exp_dests, spec.dest_idxs[i])
+                push!(exp_rates, 1.0 / Float64(Distributions.scale(d)))
+            else
+                push!(nonexp_idxs, i)
+            end
+        end
+        if isempty(nonexp_idxs)
+            return _CompartmentExpansionPlan(
+                spec.species_idx, :unchanged, 1, 0.0,
+                Union{Int, Nothing}[], Float64[],
+                Union{Int, Nothing}[], Float64[],
+                _BranchChainPlan[],
+                Union{Int, Nothing}[], Float64[],
+                true, true, "",
+            )
+        elseif length(nonexp_idxs) == 1
+            idx = nonexp_idxs[1]
+            d = spec.dists[idx]
+            er = _is_exact_erlang(d)
+            if er.ok
+                return _CompartmentExpansionPlan(
+                    spec.species_idx, :single_chain, er.k, er.rate,
+                    Union{Int, Nothing}[spec.dest_idxs[idx]], [1.0],
+                    exp_dests, exp_rates,
+                    _BranchChainPlan[],
+                    Union{Int, Nothing}[], Float64[],
+                    true, true, "",
+                )
+            elseif approximate === :erlang
+                me = _moment_matched_erlang(d; max_stages = max_stages)
+                return _CompartmentExpansionPlan(
+                    spec.species_idx, :single_chain, me.k, me.rate,
+                    Union{Int, Nothing}[spec.dest_idxs[idx]], [1.0],
+                    exp_dests, exp_rates,
+                    _BranchChainPlan[],
+                    Union{Int, Nothing}[], Float64[],
+                    false, false,
+                    "Compartment `$sp_name` has non-Erlang dwell `$d` (approximated by Erlang($(me.k))).",
+                )
+            elseif approximate === :markov_surrogate
+                sr = surrogate_rates_competing(spec.dists)
+                return _CompartmentExpansionPlan(
+                    spec.species_idx, :markov_surrogate, 1, 0.0,
+                    Union{Int, Nothing}[], Float64[],
+                    Union{Int, Nothing}[], Float64[],
+                    _BranchChainPlan[],
+                    copy(spec.dest_idxs), sr.rates,
+                    false, false,
+                    "Compartment `$sp_name` has non-Erlang dwell `$d` (moment-matched Markov surrogate).",
+                )
+            else
+                return _CompartmentExpansionPlan(
+                    spec.species_idx, :unchanged, 0, 0.0,
+                    Union{Int, Nothing}[], Float64[],
+                    Union{Int, Nothing}[], Float64[],
+                    _BranchChainPlan[],
+                    Union{Int, Nothing}[], Float64[],
+                    false, false,
+                    "Compartment `$sp_name` has non-Erlang dwell `$d`.",
+                )
+            end
+        else
+            # Multiple non-exponential competing exits: cannot be exactly Erlang-expanded
+            if approximate === :markov_surrogate || approximate === :erlang
+                sr = surrogate_rates_competing(spec.dists)
+                return _CompartmentExpansionPlan(
+                    spec.species_idx, :markov_surrogate, 1, 0.0,
+                    Union{Int, Nothing}[], Float64[],
+                    Union{Int, Nothing}[], Float64[],
+                    _BranchChainPlan[],
+                    copy(spec.dest_idxs), sr.rates,
+                    false, false,
+                    "Compartment `$sp_name` has multiple non-exponential competing risks (Markov surrogate).",
+                )
+            else
+                return _CompartmentExpansionPlan(
+                    spec.species_idx, :unchanged, 0, 0.0,
+                    Union{Int, Nothing}[], Float64[],
+                    Union{Int, Nothing}[], Float64[],
+                    _BranchChainPlan[],
+                    Union{Int, Nothing}[], Float64[],
+                    false, false,
+                    "Compartment `$sp_name` has $(length(nonexp_idxs)) competing non-exponential clocks.",
+                )
+            end
+        end
+    elseif spec.policy === :branching || spec.policy === :composite
+        # External exits (for :composite) must be Exponential for exact Erlang expansion
+        exp_dests = Union{Int, Nothing}[]
+        exp_rates = Float64[]
+        ext_all_exp = true
+        if spec.policy === :composite
+            for i in eachindex(spec.ext_dists)
+                d = spec.ext_dists[i]
+                if d isa Exponential
+                    push!(exp_dests, spec.ext_dest_idxs[i])
+                    push!(exp_rates, 1.0 / Float64(Distributions.scale(d)))
+                else
+                    ext_all_exp = false
+                end
+            end
+        end
+
+        n_br = length(spec.branch_dists)
+        br_erlangs = [_is_exact_erlang(d) for d in spec.branch_dists]
+        all_br_exact = ext_all_exp && all(e -> e.ok, br_erlangs)
+
+        if all_br_exact
+            # Check if all branches share identical (k, rate) -> single chain!
+            k0 = br_erlangs[1].k
+            r0 = br_erlangs[1].rate
+            shared = all(e -> e.k == k0 && isapprox(e.rate, r0; rtol = 1e-12, atol = 1e-15), br_erlangs)
+            if shared
+                return _CompartmentExpansionPlan(
+                    spec.species_idx, :single_chain, k0, r0,
+                    copy(spec.branch_dest_idxs), copy(spec.branch_probs),
+                    exp_dests, exp_rates,
+                    _BranchChainPlan[],
+                    Union{Int, Nothing}[], Float64[],
+                    true, true, "",
+                )
+            else
+                branches = [
+                    _BranchChainPlan(br_erlangs[b].k, br_erlangs[b].rate,
+                                     spec.branch_probs[b], spec.branch_dest_idxs[b])
+                    for b in 1:n_br
+                ]
+                exact_st = (u0_count == 0)
+                reason = exact_st ? "" :
+                    "Compartment `$sp_name` has `@branch` with distinct branch distributions and u0[$sp_name] = $u0_count > 0 (stochastic initial branch assignment is random)."
+                return _CompartmentExpansionPlan(
+                    spec.species_idx, :multi_branch_chains, 0, 0.0,
+                    Union{Int, Nothing}[], Float64[],
+                    exp_dests, exp_rates,
+                    branches,
+                    Union{Int, Nothing}[], Float64[],
+                    exact_st, true, reason,
+                )
+            end
+        elseif approximate === :erlang && ext_all_exp
+            mes = [_moment_matched_erlang(d; max_stages = max_stages) for d in spec.branch_dists]
+            k0 = mes[1].k
+            r0 = mes[1].rate
+            shared = all(e -> e.k == k0 && isapprox(e.rate, r0; rtol = 1e-12, atol = 1e-15), mes)
+            if shared
+                return _CompartmentExpansionPlan(
+                    spec.species_idx, :single_chain, k0, r0,
+                    copy(spec.branch_dest_idxs), copy(spec.branch_probs),
+                    exp_dests, exp_rates,
+                    _BranchChainPlan[],
+                    Union{Int, Nothing}[], Float64[],
+                    false, false,
+                    "Compartment `$sp_name` `@branch` approximated by Erlang($k0).",
+                )
+            else
+                branches = [
+                    _BranchChainPlan(mes[b].k, mes[b].rate,
+                                     spec.branch_probs[b], spec.branch_dest_idxs[b])
+                    for b in 1:n_br
+                ]
+                return _CompartmentExpansionPlan(
+                    spec.species_idx, :multi_branch_chains, 0, 0.0,
+                    Union{Int, Nothing}[], Float64[],
+                    exp_dests, exp_rates,
+                    branches,
+                    Union{Int, Nothing}[], Float64[],
+                    false, false,
+                    "Compartment `$sp_name` `@branch` approximated by parallel Erlang chains.",
+                )
+            end
+        elseif approximate === :markov_surrogate || approximate === :erlang
+            sr = surrogate_rates_branching(spec.branch_probs, spec.branch_dists)
+            s_dests = copy(spec.branch_dest_idxs)
+            s_rates = copy(sr.rates)
+            if spec.policy === :composite
+                for i in eachindex(spec.ext_dists)
+                    push!(s_dests, spec.ext_dest_idxs[i])
+                    push!(s_rates, 1.0 / Float64(mean(spec.ext_dists[i])))
+                end
+            end
+            return _CompartmentExpansionPlan(
+                spec.species_idx, :markov_surrogate, 1, 0.0,
+                Union{Int, Nothing}[], Float64[],
+                Union{Int, Nothing}[], Float64[],
+                _BranchChainPlan[],
+                s_dests, s_rates,
+                false, false,
+                "Compartment `$sp_name` `@branch` replaced by moment-and-routing-matched Markov surrogate.",
+            )
+        else
+            msg = !ext_all_exp ?
+                "Compartment `$sp_name` has non-exponential external competing exit alongside `@branch`." :
+                "Compartment `$sp_name` has non-Erlang branch distribution(s) in `@branch`."
+            return _CompartmentExpansionPlan(
+                spec.species_idx, :unchanged, 0, 0.0,
+                Union{Int, Nothing}[], Float64[],
+                Union{Int, Nothing}[], Float64[],
+                _BranchChainPlan[],
+                Union{Int, Nothing}[], Float64[],
+                false, false, msg,
+            )
+        end
+    end
+
+    return _CompartmentExpansionPlan(
+        spec.species_idx, :unchanged, 0, 0.0,
+        Union{Int, Nothing}[], Float64[],
+        Union{Int, Nothing}[], Float64[],
+        _BranchChainPlan[],
+        Union{Int, Nothing}[], Float64[],
+        false, false, "Unsupported autonomous exit policy `:$(spec.policy)` on `$sp_name`.",
+    )
+end
+
+function _has_any_heterogeneity(report::CompilationReport)::Bool
+    sus_dists, inf_dists = _get_cached_het_dists(report)
+    return any(!isnothing, sus_dists) || any(!isnothing, inf_dists)
+end
+
+function _has_multi_consumed_substrate(adapted::AdaptedSystem)::Bool
+    for rx in adapted.reactions
+        n_consumed = 0
+        for (_, dn) in rx.net
+            if dn < 0
+                n_consumed += 1
+                if dn < -1
+                    return true
+                end
+            end
+        end
+        if n_consumed > 1
+            return true
+        end
+    end
+    return false
+end
+
+function _analyze_conversion_traits(prob::SellkeProblem;
+                                    continuous_flow = nothing,
+                                    contact::AbstractContactStructure = WellMixed())
+    rep = prob.report
+    sc = rep.structural
+    ad = sc.adapted
+
+    has_nonexp = _get_cached_has_nonexp(rep)
+    time_dep = !ad.is_autonomous || any(rx -> rx.time_dependent, ad.reactions)
+    has_het = _has_any_heterogeneity(rep)
+    has_inf_k = _has_infectivity_kernels(ad)
+    has_cf = continuous_flow !== nothing
+    multi_sub = _has_multi_consumed_substrate(ad)
+
+    auto_exits = _get_cached_auto_exits_vec(rep)
+    plans = Dict{Int, _CompartmentExpansionPlan}()
+    erlang_st = true
+    erlang_fl = true
+    erlang_reasons_st = String[]
+    erlang_reasons_fl = String[]
+    has_nonexp_init_occ = false
+
+    for u in sc.autonomous
+        spec = auto_exits[u]
+        plan = _analyze_compartment_expansion(spec, prob.u0[u], ad.species_names[u])
+        plans[u] = plan
+        if spec.policy !== :absorbing && spec.policy !== :markov
+            if prob.u0[u] > 0
+                has_nonexp_init_occ = true
+            end
+        end
+        if !plan.exact_stochastic
+            erlang_st = false
+            !isempty(plan.reason) && push!(erlang_reasons_st, plan.reason)
+        end
+        if !plan.exact_fluid
+            erlang_fl = false
+            !isempty(plan.reason) && push!(erlang_reasons_fl, plan.reason)
+        end
+    end
+
+    # Non-:fresh initial condition restrictions when non-exponential compartments have u0 > 0
+    ic = prob.initial_condition
+    non_fresh_ic_on_nonexp = has_nonexp && has_nonexp_init_occ && ic !== :fresh
+    non_fresh_or_eq_ic_on_nonexp = has_nonexp && has_nonexp_init_occ && (ic !== :fresh && ic !== :equilibrium)
+
+    # Check if any reaction consumes an expanded compartment as a non-autonomous (:general_rtc) reaction
+    expanded_sp_set = Set(u for (u, pl) in plans if pl.mode !== :unchanged)
+    general_consumes_expanded = false
+    for (r_idx, rx) in enumerate(ad.reactions)
+        if sc.reaction_kinds[r_idx] === :general_rtc
+            for (si, dn) in rx.net
+                if dn < 0 && (si in expanded_sp_set)
+                    general_consumes_expanded = true
+                end
+            end
+        end
+    end
+    if general_consumes_expanded
+        erlang_st = false
+        erlang_fl = false
+        push!(erlang_reasons_st, "A general multi-body reaction consumes a non-exponential compartment.")
+        push!(erlang_reasons_fl, "A general multi-body reaction consumes a non-exponential compartment.")
+    end
+
+    return (
+        has_nonexp = has_nonexp,
+        erlang_expandable_stochastic = has_nonexp ? erlang_st : true,
+        erlang_expandable_fluid = has_nonexp ? erlang_fl : true,
+        erlang_reasons_stochastic = erlang_reasons_st,
+        erlang_reasons_fluid = erlang_reasons_fl,
+        time_dependent = time_dep,
+        has_heterogeneity = has_het,
+        has_infectivity_kernel = has_inf_k,
+        has_continuous_flow = has_cf,
+        contact_type = typeof(contact),
+        equivalence = prob.equivalence,
+        non_fresh_ic_on_nonexp = non_fresh_ic_on_nonexp,
+        non_fresh_or_eq_ic_on_nonexp = non_fresh_or_eq_ic_on_nonexp,
+        multi_consumed_substrate = multi_sub,
+        plans = plans,
+    )
+end
+
+# ---------------------------------------------------------------------------
+# Public Inspection API: convertible_types
+# ---------------------------------------------------------------------------
+
+"""
+    convertible_types(prob::SellkeProblem;
+                      continuous_flow = nothing,
+                      contact = WellMixed(),
+                      include_approximate = true,
+                      include_unsupported = true) -> ConversionReport
+
+Analyze `prob` and return a `ConversionReport` listing all external SciML and
+ecosystem problem types (`JumpProblem`, `DiscreteProblem`, `PDMPProblem`,
+`ODEProblem`, `SDEProblem`) to which `prob` can be converted, along with:
+- mathematical status (`:exact`, `:exact_erlang`, `:approximate`, `:unsupported`),
+- whether the target constructor is currently loaded (`available`),
+- required keyword options (e.g. `expand_erlang = true`), and
+- blocking reasons or semantic caveats (such as dropping `:coupled` Philox4x64 noise).
+"""
+function convertible_types(prob::SellkeProblem;
+                           continuous_flow = nothing,
+                           contact::AbstractContactStructure = WellMixed(),
+                           include_approximate::Bool = true,
+                           include_unsupported::Bool = true)::ConversionReport
+    tr = _analyze_conversion_traits(prob; continuous_flow = continuous_flow, contact = contact)
+    candidates = ConversionCandidate[]
+
+    eq_caveat = prob.equivalence === :counts ? nothing :
+        "Requires `force_counts = true` (drops `:$(prob.equivalence)` Sellke noise/identity contract; reproduces `:counts` law only)."
+
+    # --- 1. JumpProcesses.JumpProblem ---
+    let
+        blockers = String[]
+        caveats = String[]
+        tr.has_infectivity_kernel && push!(blockers, "Age-of-infection `@infectivity` kernel requires `SellkeHybrid` / `SellkeRenewal` / `SellkeDiscrete`.")
+        tr.has_heterogeneity      && push!(blockers, "Individual susceptibility/infectivity heterogeneity cannot be represented in count-level `JumpProblem`.")
+        !(contact isa WellMixed)  && push!(blockers, "Structured contact `$(nameof(tr.contact_type))` is not lowered; use `SellkeNetwork()` or `SellkeDiscrete()` (already faster than per-edge SSA).")
+        tr.non_fresh_ic_on_nonexp && push!(blockers, "Non-`:fresh` initial condition `$(prob.initial_condition)` on non-exponential compartment(s) cannot be represented with fixed integer `u0`.")
+        if tr.has_nonexp && !tr.erlang_expandable_stochastic
+            append!(blockers, tr.erlang_reasons_stochastic)
+            push!(blockers, "For an approximate conversion, pass `approximate = :markov_surrogate` or `approximate = :erlang`.")
+        end
+
+        status, req_opt, notes = if !isempty(blockers)
+            (:unsupported, nothing, "Exact SSA / VariableRateJump simulation via JumpProcesses.jl.")
+        elseif !tr.has_nonexp
+            n = if tr.has_continuous_flow
+                "Exact coupled ODE + VariableRateJump PDMP via JumpProcesses.jl."
+            elseif tr.time_dependent
+                "Exact time-varying VariableRateJump via JumpProcesses.jl."
+            else
+                "Exact CTMC SSA (`Direct`, `SortingDirect`, `RSSA`, `NRM`); typically 2x-4x faster than Sellke for well-mixed Markov full trajectories."
+            end
+            (:exact, nothing, n)
+        else
+            (:exact_erlang, "expand_erlang = true",
+             "Exact Erlang linear-chain CTMC expansion via JumpProcesses.jl (fastest for small integer shape k <= 8).")
+        end
+        if status !== :unsupported && eq_caveat !== nothing
+            push!(caveats, eq_caveat)
+        end
+        cand = ConversionCandidate(
+            :JumpProblem, _JUMP_TYPE_REF[], status, _JUMP_BACKEND[] !== nothing,
+            "JumpProcesses", req_opt, notes,
+            status === :unsupported ? blockers : caveats,
+        )
+        if status !== :unsupported || include_unsupported
+            push!(candidates, cand)
+        end
+    end
+
+    # --- 2. SciMLBase.DiscreteProblem (O(1)-in-N chain-binomial) ---
+    let
+        blockers = String[]
+        caveats = String[]
+        tr.has_infectivity_kernel   && push!(blockers, "Age-of-infection `@infectivity` kernel requires `SellkeDiscrete` / `SellkeRenewal`.")
+        tr.has_heterogeneity        && push!(blockers, "Individual susceptibility/infectivity heterogeneity cannot be represented in aggregate binomial counts.")
+        !(contact isa WellMixed)    && push!(blockers, "Structured contact `$(nameof(tr.contact_type))` requires `SellkeDiscrete(; contact = ...)` or `SellkeNetwork()`.")
+        tr.has_continuous_flow      && push!(blockers, "`ContinuousFlow` is not supported in discrete-time `DiscreteProblem`; use `SellkeHybrid` or `JumpProblem` / `PDMPProblem`.")
+        tr.multi_consumed_substrate && push!(blockers, "Multi-substrate reactions consuming >1 distinct compartment cannot be factored into per-compartment binomial draws.")
+        tr.non_fresh_ic_on_nonexp   && push!(blockers, "Non-`:fresh` initial condition `$(prob.initial_condition)` on non-exponential compartment(s) cannot be represented in aggregate counts.")
+        if tr.has_nonexp && !tr.erlang_expandable_stochastic
+            append!(blockers, tr.erlang_reasons_stochastic)
+            push!(blockers, "For an approximate conversion, pass `approximate = :markov_surrogate` or `approximate = :erlang`.")
+        end
+
+        status, req_opt, notes = if !isempty(blockers)
+            (:unsupported, nothing, "O(1)-in-N vectorized chain-binomial / multinomial discrete-time simulator.")
+        elseif !tr.has_nonexp
+            (:exact, nothing,
+             "Exact O(1)-in-N chain-binomial matching `SellkeDiscrete(; dt, hazard_mode)` (and discrete-time approx of continuous CTMC); solve with `SellkeChainBinomial()` or `FunctionMap()`.")
+        else
+            (:exact_erlang, "expand_erlang = true",
+             "Exact Erlang-expanded O(1)-in-N chain-binomial matching `SellkeDiscrete`; solve with `SellkeChainBinomial()` or `FunctionMap()`.")
+        end
+        if status !== :unsupported && eq_caveat !== nothing
+            push!(caveats, eq_caveat)
+        end
+        cand = ConversionCandidate(
+            :DiscreteProblem, SciMLBase.DiscreteProblem, status, true,
+            nothing, req_opt, notes,
+            status === :unsupported ? blockers : caveats,
+        )
+        if status !== :unsupported || include_unsupported
+            push!(candidates, cand)
+        end
+    end
+
+    # --- 3. PiecewiseDeterministicMarkovProcesses.PDMPProblem ---
+    let
+        blockers = String[]
+        caveats = String[]
+        tr.has_infectivity_kernel && push!(blockers, "Age-of-infection `@infectivity` kernel cannot be represented in `PDMPProblem`.")
+        tr.has_heterogeneity      && push!(blockers, "Individual susceptibility/infectivity heterogeneity cannot be represented in `PDMPProblem`.")
+        !(contact isa WellMixed)  && push!(blockers, "Structured contact `$(nameof(tr.contact_type))` is not lowered to `PDMPProblem`.")
+        tr.non_fresh_ic_on_nonexp && push!(blockers, "Non-`:fresh` initial condition `$(prob.initial_condition)` on non-exponential compartment(s) cannot be represented in `PDMPProblem`.")
+        if tr.has_nonexp && !tr.erlang_expandable_stochastic
+            append!(blockers, tr.erlang_reasons_stochastic)
+            push!(blockers, "For an approximate conversion, pass `approximate = :markov_surrogate` or `approximate = :erlang`.")
+        end
+
+        status, req_opt, notes = if !isempty(blockers)
+            (:unsupported, nothing, "Piecewise-deterministic Markov process (CHV / Rejection) via PiecewiseDeterministicMarkovProcesses.jl.")
+        elseif !tr.has_nonexp
+            (:exact, nothing,
+             "Exact PDMP via `to_pdmp_problem(prob; continuous_flow=..., phantom_rate=...)` (pass `phantom_rate > 0` if extinction I = 0 is reachable).")
+        else
+            (:exact_erlang, "expand_erlang = true",
+             "Exact Erlang-expanded PDMP via `to_pdmp_problem(prob; expand_erlang = true, ...)`")
+        end
+        if status !== :unsupported && eq_caveat !== nothing
+            push!(caveats, eq_caveat)
+        end
+        cand = ConversionCandidate(
+            :PDMPProblem, _PDMP_TYPE_REF[], status, _PDMP_BACKEND[] !== nothing,
+            "PiecewiseDeterministicMarkovProcesses", req_opt, notes,
+            status === :unsupported ? blockers : caveats,
+        )
+        if status !== :unsupported || include_unsupported
+            push!(candidates, cand)
+        end
+    end
+
+    # --- 4. SciMLBase.ODEProblem (mean-field fluid limit) ---
+    let
+        blockers = String[]
+        caveats = String[]
+        tr.has_infectivity_kernel       && push!(blockers, "Age-of-infection `@infectivity` kernel cannot be lowered to a finite-dimensional ODE.")
+        !(contact isa WellMixed)        && push!(blockers, "Structured contact `$(nameof(tr.contact_type))` cannot be lowered to a well-mixed ODE.")
+        tr.has_heterogeneity            && push!(blockers, "Individual heterogeneity requires `allow_heterogeneity = true` (replaces multipliers by mean values).")
+        tr.non_fresh_or_eq_ic_on_nonexp && push!(blockers, "Initial condition `$(prob.initial_condition)` on non-exponential compartment(s) cannot be lowered to an Erlang ODE (only `:fresh` and `:equilibrium` are supported).")
+
+        status, req_opt, notes = if !isempty(blockers)
+            (:unsupported, nothing, "Deterministic mean-field (Kurtz fluid-limit) ODEProblem.")
+        elseif !tr.has_nonexp
+            n = tr.has_continuous_flow ?
+                "Deterministic mean-field ODE coupled with `ContinuousFlow` (O(1) in N)." :
+                "Deterministic mean-field (Kurtz fluid-limit) ODEProblem (O(1) in N)."
+            (:approximate, nothing, n)
+        elseif tr.erlang_expandable_fluid
+            (:approximate, "expand_erlang = true",
+             "Exact Erlang-chain mean-field ODE limit (expands integer Gamma/Erlang dwells; O(1) in N).")
+        else
+            (:approximate, "approximate = :markov_surrogate (or :erlang)",
+             "Mean-field ODE limit using moment-and-routing-matched Markovian or Erlang surrogate.")
+        end
+        if status !== :unsupported
+            push!(caveats, "Deterministic large-N approximation (drops demographic stochasticity and extinction probability).")
+        end
+        cand = ConversionCandidate(
+            :ODEProblem, SciMLBase.ODEProblem, status, true,
+            nothing, req_opt, notes,
+            status === :unsupported ? blockers : caveats,
+        )
+        if (status === :approximate && include_approximate) ||
+           (status === :unsupported && include_unsupported)
+            push!(candidates, cand)
+        end
+    end
+
+    # --- 5. SciMLBase.SDEProblem (chemical Langevin diffusion limit) ---
+    let
+        blockers = String[]
+        caveats = String[]
+        tr.has_infectivity_kernel       && push!(blockers, "Age-of-infection `@infectivity` kernel cannot be lowered to a finite-dimensional SDE.")
+        !(contact isa WellMixed)        && push!(blockers, "Structured contact `$(nameof(tr.contact_type))` cannot be lowered to a well-mixed SDE.")
+        tr.has_continuous_flow          && push!(blockers, "`ContinuousFlow` is not supported in `SDEProblem`; use `ODEProblem`, `JumpProblem`, or `PDMPProblem`.")
+        tr.has_heterogeneity            && push!(blockers, "Individual heterogeneity requires `allow_heterogeneity = true` (replaces multipliers by mean values).")
+        tr.non_fresh_or_eq_ic_on_nonexp && push!(blockers, "Initial condition `$(prob.initial_condition)` on non-exponential compartment(s) cannot be lowered to an Erlang SDE (only `:fresh` and `:equilibrium` are supported).")
+
+        status, req_opt, notes = if !isempty(blockers)
+            (:unsupported, nothing, "Chemical Langevin diffusion SDEProblem.")
+        elseif !tr.has_nonexp
+            (:approximate, nothing, "Chemical Langevin SDEProblem (continuous-state diffusion approximation; O(1) in N).")
+        elseif tr.erlang_expandable_fluid
+            (:approximate, "expand_erlang = true",
+             "Erlang-expanded chemical Langevin SDEProblem (O(1) in N).")
+        else
+            (:approximate, "approximate = :markov_surrogate (or :erlang)",
+             "Chemical Langevin SDEProblem using moment-and-routing-matched Markovian or Erlang surrogate.")
+        end
+        if status !== :unsupported
+            push!(caveats, "Continuous-state diffusion approximation (may hit zero boundary at small counts; drops discrete extinction exactness).")
+        end
+        cand = ConversionCandidate(
+            :SDEProblem, SciMLBase.SDEProblem, status, true,
+            nothing, req_opt, notes,
+            status === :unsupported ? blockers : caveats,
+        )
+        if (status === :approximate && include_approximate) ||
+           (status === :unsupported && include_unsupported)
+            push!(candidates, cand)
+        end
+    end
+
+    return ConversionReport(prob, candidates, tr)
+end
+
+# ---------------------------------------------------------------------------
+# Shared Erlang Linear-Chain & Surrogate ReactionSystem Lowering
+# ---------------------------------------------------------------------------
+
+function _make_fresh_species(base::Symbol, used::Set{Symbol}, t_iv)
+    nm = base
+    idx = 1
+    while nm in used
+        nm = Symbol(base, :_, idx)
+        idx += 1
+    end
+    push!(used, nm)
+    sp = Catalyst.tospecies(Symbolics.variable(nm; T = Symbolics.FnType{Tuple, Real, Nothing})(t_iv))
+    return nm, sp
+end
+
+function _validate_conversion_common(prob::SellkeProblem, tr, target_name::String;
+                                     exact_target::Bool,
+                                     expand_erlang::Bool,
+                                     approximate::Symbol,
+                                     force_counts::Bool,
+                                     allow_heterogeneity::Bool = false,
+                                     allow_continuous_flow::Bool = false,
+                                     require_single_substrate::Bool = false)
+    (approximate === :none || approximate === :markov_surrogate || approximate === :erlang) ||
+        throw(ArgumentError("`approximate` must be `:none`, `:markov_surrogate`, or `:erlang`; got `:$approximate`."))
+
+    tr.has_infectivity_kernel &&
+        throw(ArgumentError("Cannot convert to `$target_name`: model uses age-of-infection `@infectivity` kernel (requires `SellkeHybrid`, `SellkeRenewal`, or `SellkeDiscrete`)."))
+
+    if tr.has_heterogeneity && !allow_heterogeneity
+        hint = exact_target ? "" : " Pass `allow_heterogeneity = true` to average out individual multipliers in the mean-field/diffusion limit."
+        throw(ArgumentError("Cannot convert to `$target_name`: model has individual susceptibility/infectivity heterogeneity.$hint"))
+    end
+
+    if tr.has_continuous_flow && !allow_continuous_flow
+        throw(ArgumentError("Cannot convert to `$target_name`: `ContinuousFlow` is not supported by this target."))
+    end
+
+    if require_single_substrate && tr.multi_consumed_substrate
+        throw(ArgumentError("Cannot convert to `$target_name`: reaction consumes >1 substrate simultaneously, which cannot be factored into per-compartment binomial draws."))
+    end
+
+    if exact_target && prob.equivalence !== :counts && !force_counts
+        throw(ArgumentError("Cannot convert `:$(prob.equivalence)` `SellkeProblem` to `$target_name` without `force_counts = true` (external backends do not preserve `:$(prob.equivalence)` Philox4x64 coupling or individual identities)."))
+    end
+
+    if tr.has_nonexp
+        if exact_target && tr.non_fresh_ic_on_nonexp
+            throw(ArgumentError("Cannot convert to `$target_name`: non-`:fresh` initial condition `$(prob.initial_condition)` on non-exponential compartment(s) cannot be represented with fixed integer `u0`."))
+        elseif !exact_target && tr.non_fresh_or_eq_ic_on_nonexp
+            throw(ArgumentError("Cannot convert to `$target_name`: initial condition `$(prob.initial_condition)` on non-exponential compartment(s) is not supported (only `:fresh` and `:equilibrium`)."))
+        end
+        if !expand_erlang && approximate === :none
+            can_er = exact_target ? tr.erlang_expandable_stochastic : tr.erlang_expandable_fluid
+            if can_er
+                throw(ArgumentError("Cannot convert non-exponential `SellkeProblem` to `$target_name` with `expand_erlang = false`. Pass `expand_erlang = true` for exact Erlang linear-chain expansion (or `approximate = :markov_surrogate`)."))
+            else
+                reasons_str = join(exact_target ? tr.erlang_reasons_stochastic : tr.erlang_reasons_fluid, " ")
+                throw(ArgumentError("Cannot convert non-exponential `SellkeProblem` to `$target_name` exactly: $reasons_str Pass `approximate = :markov_surrogate` or `approximate = :erlang` to opt into an explicit approximation."))
+            end
+        elseif expand_erlang && approximate === :none
+            can_er = exact_target ? tr.erlang_expandable_stochastic : tr.erlang_expandable_fluid
+            if !can_er
+                reasons_str = join(exact_target ? tr.erlang_reasons_stochastic : tr.erlang_reasons_fluid, " ")
+                throw(ArgumentError("Exact Erlang expansion (`expand_erlang = true`) is not valid for `$target_name`: $reasons_str Pass `approximate = :markov_surrogate` or `approximate = :erlang` for an explicit approximation."))
+            end
+        end
+    end
+    return nothing
+end
+
+"""
+    _lower_to_markov_system(prob::SellkeProblem;
+                            expand_erlang = false,
+                            approximate = :none,
+                            max_stages = 50,
+                            for_fluid = false)
+
+Lower `prob` into a pure-Markov Catalyst `ReactionSystem` (without non-exponential
+Sellke metadata), expanding integer `Gamma`/`Erlang` dwells into exact linear chains
+when `expand_erlang = true` or replacing general non-exponential dwells when
+`approximate ∈ (:markov_surrogate, :erlang)`.
+"""
+function _lower_to_markov_system(prob::SellkeProblem;
+                                 expand_erlang::Bool = false,
+                                 approximate::Symbol = :none,
+                                 max_stages::Int = 50,
+                                 for_fluid::Bool = false)
+    rep = prob.report
+    sc = rep.structural
+    ad = sc.adapted
+    n_sp = length(ad.species)
+    has_nonexp = _get_cached_has_nonexp(rep)
+
+    p_pairs = Pair{Any, Float64}[p => rep.param_values[p] for p in ad.parameters]
+
+    if !has_nonexp
+        u0_vals = for_fluid ? Float64.(prob.u0) : copy(prob.u0)
+        u0_pairs = Pair{Any, eltype(u0_vals)}[ad.species[i] => u0_vals[i] for i in 1:n_sp]
+        return (
+            rn = prob.system,
+            u0_pairs = u0_pairs,
+            u0_vec = u0_vals,
+            p_pairs = p_pairs,
+            species = copy(ad.species),
+            species_names = copy(ad.species_names),
+            stage_map = Dict{Symbol, Vector{Symbol}}(),
+            expanded = false,
+        )
+    end
+
+    auto_exits = _get_cached_auto_exits_vec(rep)
+    t_iv = ad.iv
+    used_names = Set{Symbol}(ad.species_names)
+
+    # Build per-compartment expansion plan
+    plans = Dict{Int, _CompartmentExpansionPlan}()
+    for u in sc.autonomous
+        plans[u] = _analyze_compartment_expansion(
+            auto_exits[u], prob.u0[u], ad.species_names[u];
+            approximate = approximate, max_stages = max_stages,
+        )
+    end
+
+    # Track for every original species index `i`:
+    #   - `stage_syms[i]`      : Vector{Any} of all symbolic stage species representing `i`
+    #   - `stage_names[i]`     : Vector{Symbol} of stage names
+    #   - `entry_branches[i]`  : Vector{Tuple{Float64, Any}} of `(prob, entry_stage_sym)`
+    #   - `sum_expr[i]`        : symbolic sum of all stage species for `i`
+    new_sps = Any[]
+    new_sp_names = Symbol[]
+    u0_new = for_fluid ? Float64[] : Int[]
+    stage_syms = Vector{Vector{Any}}(undef, n_sp)
+    stage_names = Vector{Vector{Symbol}}(undef, n_sp)
+    entry_branches = Vector{Vector{Tuple{Float64, Any}}}(undef, n_sp)
+    sum_expr = Vector{Any}(undef, n_sp)
+    stage_map = Dict{Symbol, Vector{Symbol}}()
+
+    ic = prob.initial_condition
+
+    for i in 1:n_sp
+        pl = get(plans, i, nothing)
+        sname = ad.species_names[i]
+        if pl === nothing || pl.mode === :unchanged || pl.mode === :markov_surrogate
+            sp = ad.species[i]
+            push!(new_sps, sp)
+            push!(new_sp_names, sname)
+            push!(u0_new, for_fluid ? Float64(prob.u0[i]) : prob.u0[i])
+            stage_syms[i] = Any[sp]
+            stage_names[i] = Symbol[sname]
+            entry_branches[i] = Tuple{Float64, Any}[(1.0, sp)]
+            sum_expr[i] = sp
+        elseif pl.mode === :single_chain
+            k = pl.k
+            if k == 1
+                sp = ad.species[i]
+                push!(new_sps, sp)
+                push!(new_sp_names, sname)
+                push!(u0_new, for_fluid ? Float64(prob.u0[i]) : prob.u0[i])
+                stage_syms[i] = Any[sp]
+                stage_names[i] = Symbol[sname]
+                entry_branches[i] = Tuple{Float64, Any}[(1.0, sp)]
+                sum_expr[i] = sp
+            else
+                syms = Any[]
+                nms = Symbol[]
+                for j in 1:k
+                    nm, sp = _make_fresh_species(Symbol(sname, :_, j), used_names, t_iv)
+                    push!(new_sps, sp)
+                    push!(new_sp_names, nm)
+                    push!(syms, sp)
+                    push!(nms, nm)
+                    if for_fluid
+                        if ic === :equilibrium
+                            push!(u0_new, Float64(prob.u0[i]) / k)
+                        else
+                            push!(u0_new, j == 1 ? Float64(prob.u0[i]) : 0.0)
+                        end
+                    else
+                        push!(u0_new, j == 1 ? prob.u0[i] : 0)
+                    end
+                end
+                stage_syms[i] = syms
+                stage_names[i] = nms
+                entry_branches[i] = Tuple{Float64, Any}[(1.0, syms[1])]
+                sum_expr[i] = sum(syms)
+                stage_map[sname] = nms
+            end
+        elseif pl.mode === :multi_branch_chains
+            syms = Any[]
+            nms = Symbol[]
+            ebr = Tuple{Float64, Any}[]
+            # Equilibrium weights proportional to p_b * (k_b / rate_b) split uniformly across k_b stages
+            eq_tot = sum(br.prob * (br.k / br.rate) for br in pl.branches)
+            for (b_idx, br) in enumerate(pl.branches)
+                b_syms = Any[]
+                for j in 1:br.k
+                    nm, sp = _make_fresh_species(Symbol(sname, :_b, b_idx, :_, j), used_names, t_iv)
+                    push!(new_sps, sp)
+                    push!(new_sp_names, nm)
+                    push!(syms, sp)
+                    push!(nms, nm)
+                    push!(b_syms, sp)
+                    if for_fluid
+                        if ic === :equilibrium && eq_tot > 0.0
+                            push!(u0_new, Float64(prob.u0[i]) * (br.prob / br.rate) / eq_tot)
+                        else
+                            push!(u0_new, j == 1 ? Float64(prob.u0[i]) * br.prob : 0.0)
+                        end
+                    else
+                        # Validated: u0[i] == 0 for stochastic multi-branch distinct chains
+                        push!(u0_new, 0)
+                    end
+                end
+                push!(ebr, (br.prob, b_syms[1]))
+            end
+            stage_syms[i] = syms
+            stage_names[i] = nms
+            entry_branches[i] = ebr
+            sum_expr[i] = sum(syms)
+            stage_map[sname] = nms
+        end
+    end
+
+    # Map original species symbolic -> sum_expr for substitution in general rate expressions
+    sp_sub_map = Dict{Any, Any}(ad.species[i] => sum_expr[i] for i in 1:n_sp if length(stage_syms[i]) > 1)
+
+    new_rxs = Catalyst.Reaction[]
+
+    # Helper to push a first-order move/exit reaction from `src_sp` to optional original destination `dest_idx`
+    function _push_first_order!(rate_val::Float64, src_sp, dest_idx::Union{Int, Nothing})
+        rate_val <= 0.0 && return nothing
+        if dest_idx === nothing
+            push!(new_rxs, Catalyst.Reaction(rate_val, [src_sp], nothing, [1], nothing))
+        else
+            for (p_b, dst_sp) in entry_branches[dest_idx]
+                r_b = rate_val * p_b
+                r_b <= 0.0 && continue
+                push!(new_rxs, Catalyst.Reaction(r_b, [src_sp], [dst_sp], [1], [1]))
+            end
+        end
+        return nothing
+    end
+
+    # Track which original reaction indices are replaced by autonomous chain/surrogate reactions
+    replaced_rx_idxs = Set{Int}()
+    for (u, pl) in plans
+        if pl.mode !== :unchanged
+            spec = auto_exits[u]
+            for r in spec.rx_idxs; push!(replaced_rx_idxs, r); end
+            for r in spec.branch_rx_idxs; push!(replaced_rx_idxs, r); end
+            for r in spec.ext_rx_idxs; push!(replaced_rx_idxs, r); end
+        end
+    end
+
+    # 1. Emit rewritten original reactions that are NOT replaced by autonomous expansions
+    for (r_idx, rx) in enumerate(ad.reactions)
+        r_idx in replaced_rx_idxs && continue
+
+        # Identify which substrates are catalysts (net >= 0) vs consumed (net < 0)
+        net_dict = Dict{Int, Int}(rx.net)
+        prod_dict = Dict{Int, Int}(rx.products)
+        sub_dict = Dict{Int, Int}(rx.substrates)
+
+        # Check if any expanded species appears in rate_expr directly (not just via mass-action substrates)
+        rate_vars = Symbolics.get_variables(rx.rate_expr)
+        expanded_in_rate = any(i -> length(stage_syms[i]) > 1 && any(v -> isequal(v, ad.species[i]), rate_vars), 1:n_sp)
+
+        # Expanded substrates with stoichiometry 1 that can be split into pure mass-action reactions
+        expanded_subs = [si for (si, _) in rx.substrates if length(stage_syms[si]) > 1]
+        can_split_massaction = rx.is_massaction && !rx.only_use_rate && !expanded_in_rate &&
+                               all(si -> sub_dict[si] == 1, expanded_subs) &&
+                               (isempty(expanded_subs) || prod(length(stage_syms[si]) for si in expanded_subs) <= 64)
+
+        # Products whose entry has multiple branches (or expanded single entry)
+        net_pos_species = [(si, dn) for (si, dn) in rx.net if dn > 0]
+        # Can only split multi-branch products if net gain is 1 per produced multi-branch species
+        multi_br_prods = [si for (si, dn) in net_pos_species if length(entry_branches[si]) > 1 && dn == 1]
+
+        if can_split_massaction && all(si -> length(entry_branches[si]) == 1 || (si in multi_br_prods), [si for (si, _) in net_pos_species])
+            # Cartesian expansion over expanded catalyst/substrate stages
+            sub_choices = isempty(expanded_subs) ? [Tuple{}()] :
+                collect(Iterators.product((stage_syms[si] for si in expanded_subs)...))
+            br_choices = isempty(multi_br_prods) ? [Tuple{}()] :
+                collect(Iterators.product((entry_branches[si] for si in multi_br_prods)...))
+
+            for sc_tup in sub_choices
+                sub_stage_map = Dict{Int, Any}()
+                for (k, si) in enumerate(expanded_subs)
+                    sub_stage_map[si] = sc_tup[k]
+                end
+                for bc_tup in br_choices
+                    br_prob = 1.0
+                    prod_entry_map = Dict{Int, Any}()
+                    for (k, si) in enumerate(multi_br_prods)
+                        p_b, dst_sp = bc_tup[k]
+                        br_prob *= p_b
+                        prod_entry_map[si] = dst_sp
+                    end
+                    br_prob <= 0.0 && continue
+
+                    # Build substrates list
+                    r_subs = Any[]
+                    r_sub_s = Int[]
+                    for (si, st) in rx.substrates
+                        sp_use = haskey(sub_stage_map, si) ? sub_stage_map[si] : ad.species[si]
+                        push!(r_subs, sp_use)
+                        push!(r_sub_s, st)
+                    end
+
+                    # Build products list: preserve catalyst stages + add net positive entries
+                    prod_accum = Dict{Any, Int}()
+                    prod_order = Any[]
+                    function _add_prod!(sp_obj, cnt::Int)
+                        cnt <= 0 && return
+                        if !haskey(prod_accum, sp_obj)
+                            push!(prod_order, sp_obj)
+                            prod_accum[sp_obj] = cnt
+                        else
+                            prod_accum[sp_obj] += cnt
+                        end
+                    end
+                    # Retained substrates (catalyst portion: min(sub_s, prod_s))
+                    for (si, st) in rx.substrates
+                        pst = get(prod_dict, si, 0)
+                        retained = min(st, pst)
+                        if retained > 0
+                            sp_use = haskey(sub_stage_map, si) ? sub_stage_map[si] : ad.species[si]
+                            _add_prod!(sp_use, retained)
+                        end
+                    end
+                    # Newly produced units (net > 0) enter stage 1 (or chosen branch entry)
+                    for (si, dn) in net_pos_species
+                        dst_sp = if haskey(prod_entry_map, si)
+                            prod_entry_map[si]
+                        else
+                            entry_branches[si][1][2]
+                        end
+                        _add_prod!(dst_sp, dn)
+                    end
+
+                    r_prods = isempty(prod_order) ? nothing : prod_order
+                    r_prod_s = isempty(prod_order) ? nothing : [prod_accum[sp] for sp in prod_order]
+                    r_subs_arg = isempty(r_subs) ? nothing : r_subs
+                    r_sub_s_arg = isempty(r_subs) ? nothing : r_sub_s
+                    r_rate = br_prob == 1.0 ? rx.rate_expr : br_prob * rx.rate_expr
+                    push!(new_rxs, Catalyst.Reaction(r_rate, r_subs_arg, r_prods, r_sub_s_arg, r_prod_s))
+                end
+            end
+        else
+            # General rate expression: substitute expanded species -> sum of stages, use only_use_rate = true
+            prop_sub = isempty(sp_sub_map) ? rx.propensity_expr : Symbolics.substitute(rx.propensity_expr, sp_sub_map)
+            br_choices = isempty(multi_br_prods) ? [Tuple{}()] :
+                collect(Iterators.product((entry_branches[si] for si in multi_br_prods)...))
+            for bc_tup in br_choices
+                br_prob = 1.0
+                prod_entry_map = Dict{Int, Any}()
+                for (k, si) in enumerate(multi_br_prods)
+                    p_b, dst_sp = bc_tup[k]
+                    br_prob *= p_b
+                    prod_entry_map[si] = dst_sp
+                end
+                br_prob <= 0.0 && continue
+
+                r_subs = Any[]
+                r_sub_s = Int[]
+                r_prods = Any[]
+                r_prod_s = Int[]
+                for (si, dn) in rx.net
+                    if dn < 0
+                        # Only non-expanded substrates can be consumed here
+                        push!(r_subs, ad.species[si])
+                        push!(r_sub_s, -dn)
+                    elseif dn > 0
+                        dst_sp = haskey(prod_entry_map, si) ? prod_entry_map[si] : entry_branches[si][1][2]
+                        push!(r_prods, dst_sp)
+                        push!(r_prod_s, dn)
+                    end
+                end
+                r_rate = br_prob == 1.0 ? prop_sub : br_prob * prop_sub
+                push!(new_rxs, Catalyst.Reaction(
+                    r_rate,
+                    isempty(r_subs) ? nothing : r_subs,
+                    isempty(r_prods) ? nothing : r_prods,
+                    isempty(r_subs) ? nothing : r_sub_s,
+                    isempty(r_prods) ? nothing : r_prod_s;
+                    only_use_rate = true,
+                ))
+            end
+        end
+    end
+
+    # 2. Emit autonomous Erlang chain / Markov surrogate reactions
+    for u in sc.autonomous
+        pl = plans[u]
+        if pl.mode === :unchanged
+            continue
+        elseif pl.mode === :markov_surrogate
+            src_sp = ad.species[u]
+            for j in eachindex(pl.surrogate_dests)
+                _push_first_order!(pl.surrogate_rates[j], src_sp, pl.surrogate_dests[j])
+            end
+        elseif pl.mode === :single_chain
+            syms = stage_syms[u]
+            k = pl.k
+            # Stage-to-stage progression
+            for j in 1:(k - 1)
+                push!(new_rxs, Catalyst.Reaction(pl.stage_rate, [syms[j]], [syms[j + 1]], [1], [1]))
+            end
+            # Terminal stage exits
+            for b in eachindex(pl.terminal_dests)
+                _push_first_order!(pl.stage_rate * pl.terminal_probs[b], syms[k], pl.terminal_dests[b])
+            end
+            # Independent exponential competing exits from EVERY stage
+            for j in 1:k
+                for e in eachindex(pl.exp_exit_dests)
+                    _push_first_order!(pl.exp_exit_rates[e], syms[j], pl.exp_exit_dests[e])
+                end
+            end
+        elseif pl.mode === :multi_branch_chains
+            syms = stage_syms[u]
+            offset = 0
+            for br in pl.branches
+                b_syms = syms[(offset + 1):(offset + br.k)]
+                offset += br.k
+                for j in 1:(br.k - 1)
+                    push!(new_rxs, Catalyst.Reaction(br.rate, [b_syms[j]], [b_syms[j + 1]], [1], [1]))
+                end
+                _push_first_order!(br.rate, b_syms[br.k], br.dest)
+                for j in 1:br.k
+                    for e in eachindex(pl.exp_exit_dests)
+                        _push_first_order!(pl.exp_exit_rates[e], b_syms[j], pl.exp_exit_dests[e])
+                    end
+                end
+            end
+        end
+    end
+
+    rn_raw = Catalyst.ReactionSystem(new_rxs, t_iv, new_sps, ad.parameters;
+                                     name = :sellke_lowered,
+                                     combinatoric_ratelaws = ad.combinatoric_ratelaws)
+    rn_low = Catalyst.complete(rn_raw)
+    u0_pairs = Pair{Any, eltype(u0_new)}[new_sps[i] => u0_new[i] for i in eachindex(new_sps)]
+
+    return (
+        rn = rn_low,
+        u0_pairs = u0_pairs,
+        u0_vec = u0_new,
+        p_pairs = p_pairs,
+        species = new_sps,
+        species_names = new_sp_names,
+        stage_map = stage_map,
+        expanded = true,
+    )
+end
+
+# ---------------------------------------------------------------------------
+# Core Converters: ODEProblem & SDEProblem (zero extra dependencies)
+# ---------------------------------------------------------------------------
+
+"""
+    SciMLBase.ODEProblem(prob::SellkeProblem;
+                         expand_erlang = false,
+                         approximate = :none,
+                         max_stages = 50,
+                         continuous_flow = nothing,
+                         allow_heterogeneity = false,
+                         kwargs...)
+
+Convert `prob` into a deterministic mean-field (Kurtz fluid-limit)
+`SciMLBase.ODEProblem`.
+
+- For pure Markov models, lowers `prob.system` directly via Catalyst.
+- For integer-shape `Gamma`/`Erlang` dwells, pass `expand_erlang = true` for
+  the exact Erlang linear-chain mean-field ODE.
+- For general non-exponential dwells, pass `approximate = :markov_surrogate` or
+  `approximate = :erlang`.
+- When `continuous_flow::ContinuousFlow` is supplied, constructs a coupled
+  mean-field ODE on `[u_species; xc]`.
+"""
+function SciMLBase.ODEProblem(prob::SellkeProblem;
+                              expand_erlang::Bool = false,
+                              approximate::Symbol = :none,
+                              max_stages::Int = 50,
+                              continuous_flow::Union{Nothing, ContinuousFlow} = nothing,
+                              allow_heterogeneity::Bool = false,
+                              kwargs...)
+    tr = _analyze_conversion_traits(prob; continuous_flow = continuous_flow)
+    _validate_conversion_common(prob, tr, "ODEProblem";
+                                exact_target = false,
+                                expand_erlang = expand_erlang,
+                                approximate = approximate,
+                                force_counts = true,
+                                allow_heterogeneity = allow_heterogeneity,
+                                allow_continuous_flow = true)
+
+    low = _lower_to_markov_system(prob; expand_erlang = expand_erlang,
+                                  approximate = approximate,
+                                  max_stages = max_stages, for_fluid = true)
+
+    if continuous_flow === nothing
+        return SciMLBase.ODEProblem(low.rn, low.u0_pairs, prob.tspan, low.p_pairs; kwargs...)
+    end
+
+    # Coupled mean-field ODE combining reaction drift with ContinuousFlow
+    prob_low = low.expanded ? SellkeProblem(low.rn, low.u0_pairs, prob.tspan, low.p_pairs) : prob
+    rep_low = prob_low.report
+    ad_low = rep_low.structural.adapted
+    cp = _get_cached_propensities(rep_low)
+    n_sp = length(ad_low.species)
+    n_rx = length(ad_low.reactions)
+    n_xc = length(continuous_flow.u0)
+
+    # Precompute stoichiometry and driven group IDs for hazard_multiplier
+    nets = [rx.net for rx in ad_low.reactions]
+    rx_gid = zeros(Int, n_rx)
+    if continuous_flow.hazard_multiplier !== nothing
+        dp = _get_cached_driven_plan(rep_low, prob.exit_grouping)
+        for (g_id, grp) in enumerate(dp.groups)
+            for r_idx in grp.rx_idxs
+                rx_gid[r_idx] = g_id
+            end
+        end
+    end
+
+    rates_buf = Vector{Float64}(undef, n_rx)
+    u0_full = vcat(Float64.(low.u0_vec), copy(continuous_flow.u0))
+    hm = continuous_flow.hazard_multiplier
+    cf_f! = continuous_flow.f!
+
+    function _coupled_ode_rhs!(du, u, p, t)
+        xd = @view u[1:n_sp]
+        xc = @view u[(n_sp + 1):(n_sp + n_xc)]
+        dxd = @view du[1:n_sp]
+        dxc = @view du[(n_sp + 1):(n_sp + n_xc)]
+        fill!(dxd, 0.0)
+        cp(rates_buf, xd, t)
+        @inbounds for r in 1:n_rx
+            rate_r = rates_buf[r]
+            if hm !== nothing && rx_gid[r] > 0
+                rate_r *= Float64(hm(xc, xd, rx_gid[r], t))
+            end
+            for (si, dn) in nets[r]
+                dxd[si] += dn * rate_r
+            end
+        end
+        cf_f!(dxc, xc, xd, t)
+        return nothing
+    end
+
+    return SciMLBase.ODEProblem(_coupled_ode_rhs!, u0_full, prob.tspan; kwargs...)
+end
+
+"""
+    to_ode_problem(prob::SellkeProblem; kwargs...) -> SciMLBase.ODEProblem
+
+Functional alias for `ODEProblem(prob; kwargs...)`.
+"""
+to_ode_problem(prob::SellkeProblem; kwargs...) = SciMLBase.ODEProblem(prob; kwargs...)
+
+Base.convert(::Type{SciMLBase.ODEProblem}, prob::SellkeProblem) = SciMLBase.ODEProblem(prob)
+
+"""
+    SciMLBase.SDEProblem(prob::SellkeProblem;
+                         expand_erlang = false,
+                         approximate = :none,
+                         max_stages = 50,
+                         allow_heterogeneity = false,
+                         kwargs...)
+
+Convert `prob` into a chemical Langevin `SciMLBase.SDEProblem`.
+Supports exact Erlang linear-chain expansion (`expand_erlang = true`) or
+explicit moment-matched surrogates (`approximate = :markov_surrogate` / `:erlang`).
+"""
+function SciMLBase.SDEProblem(prob::SellkeProblem;
+                              expand_erlang::Bool = false,
+                              approximate::Symbol = :none,
+                              max_stages::Int = 50,
+                              allow_heterogeneity::Bool = false,
+                              kwargs...)
+    tr = _analyze_conversion_traits(prob)
+    _validate_conversion_common(prob, tr, "SDEProblem";
+                                exact_target = false,
+                                expand_erlang = expand_erlang,
+                                approximate = approximate,
+                                force_counts = true,
+                                allow_heterogeneity = allow_heterogeneity,
+                                allow_continuous_flow = false)
+
+    low = _lower_to_markov_system(prob; expand_erlang = expand_erlang,
+                                  approximate = approximate,
+                                  max_stages = max_stages, for_fluid = true)
+    return SciMLBase.SDEProblem(low.rn, low.u0_pairs, prob.tspan, low.p_pairs; kwargs...)
+end
+
+"""
+    to_sde_problem(prob::SellkeProblem; kwargs...) -> SciMLBase.SDEProblem
+
+Functional alias for `SDEProblem(prob; kwargs...)`.
+"""
+to_sde_problem(prob::SellkeProblem; kwargs...) = SciMLBase.SDEProblem(prob; kwargs...)
+
+Base.convert(::Type{SciMLBase.SDEProblem}, prob::SellkeProblem) = SciMLBase.SDEProblem(prob)
+
+# ---------------------------------------------------------------------------
+# Core Converter: O(1)-in-N Chain-Binomial DiscreteProblem & SellkeChainBinomial
+# ---------------------------------------------------------------------------
+
+struct _ChainBinomialParams{CP, RNG}
+    cp::CP
+    n_sp::Int
+    n_rx::Int
+    dt::Float64
+    hazard_mode::Symbol
+    # Outgoing single-substrate reactions grouped by source compartment
+    out_rxs::Vector{Vector{Int}}
+    # Pure entry reactions (no consumed substrate)
+    entry_rxs::Vector{Int}
+    # Net stoichiometry per reaction
+    nets::Vector{Vector{Pair{Int, Int}}}
+    # Precomputed Reed-Frost / probability info per reaction (length n_rx, used in :probability mode)
+    prob_info::Vector{_DiscreteProbRxInfo}
+    # Scratch buffers
+    rates_buf::Vector{Float64}
+    h_buf::Vector{Float64}
+    p_buf::Vector{Float64}
+    m_buf::Vector{Int}
+    rx_counts::Vector{Int}
+    species_names::Vector{Symbol}
+    rng::RNG
+end
+
+function _build_all_discrete_prob_info(ad::AdaptedSystem, sc::StructuralClassification,
+                                       param_values::Dict{Any, Float64})::Vector{_DiscreteProbRxInfo}
+    sps = ad.species
+    n_rx = length(ad.reactions)
+    subs_map = Dict{Any, Any}(p => v for (p, v) in param_values)
+    infos = Vector{_DiscreteProbRxInfo}(undef, n_rx)
+    for r_idx in 1:n_rx
+        rx = ad.reactions[r_idx]
+        # Identify consumed source compartment (if any)
+        src = 0
+        for (si, dn) in rx.net
+            if dn < 0
+                src = si
+                break
+            end
+        end
+        if src == 0
+            infos[r_idx] = _DiscreteProbRxInfo(false, 0, 0.0, 0.0)
+            continue
+        end
+        h_expr = sc.per_capita_hazards[r_idx]
+        h_sub = Symbolics.substitute(h_expr, subs_map)
+        vars = Symbolics.get_variables(h_sub)
+        deps = [si for (si, sp) in enumerate(sps) if any(v -> isequal(v, sp), vars)]
+        matched = false
+        if length(deps) == 1 && !rx.time_dependent
+            c_sp = deps[1]
+            ok, coeff_ex = _linear_factor_in(h_sub, sps[c_sp])
+            coeff = ok ? _extract_const_float(coeff_ex) : nothing
+            if coeff !== nothing && isfinite(coeff)
+                (0.0 <= coeff <= 1.0) ||
+                    throw(DomainError(coeff, "DiscreteProblem(hazard_mode=:probability): per-contact probability for reaction `$(rx.id)` must lie in [0, 1]; got $coeff."))
+                infos[r_idx] = _DiscreteProbRxInfo(true, c_sp, coeff, reed_frost_rate(coeff))
+                matched = true
+            end
+        elseif isempty(deps) && !rx.time_dependent
+            coeff = _extract_const_float(h_sub)
+            if coeff !== nothing && isfinite(coeff)
+                (0.0 <= coeff <= 1.0) ||
+                    throw(DomainError(coeff, "DiscreteProblem(hazard_mode=:probability): per-step probability for reaction `$(rx.id)` must lie in [0, 1]; got $coeff."))
+                infos[r_idx] = _DiscreteProbRxInfo(false, 0, coeff, reed_frost_rate(coeff))
+                matched = true
+            end
+        end
+        if !matched
+            infos[r_idx] = _DiscreteProbRxInfo(false, -1, 0.0, 0.0)
+        end
+    end
+    return infos
+end
+
+function _chain_binomial_step!(u_next::AbstractVector{Int}, u::AbstractVector{Int},
+                               cb::_ChainBinomialParams, t::Real)
+    n_sp = cb.n_sp
+    n_rx = cb.n_rx
+    dt = cb.dt
+    rng = cb.rng
+    rates = cb.rates_buf
+    counts = cb.rx_counts
+    fill!(counts, 0)
+
+    cb.cp(rates, u, t)
+
+    # 1. Sample exits per compartment (strictly <= u[s], so u_next >= 0 ALWAYS!)
+    @inbounds for s in 1:n_sp
+        us = u[s]
+        us <= 0 && continue
+        rxs = cb.out_rxs[s]
+        nr = length(rxs)
+        nr == 0 && continue
+
+        if cb.hazard_mode === :exp_survival
+            inv_us = 1.0 / us
+            H_tot = 0.0
+            for k in 1:nr
+                r_idx = rxs[k]
+                hr = max(0.0, rates[r_idx] * inv_us)
+                cb.h_buf[k] = hr
+                H_tot += hr
+            end
+            H_tot <= 0.0 && continue
+            p_tot = -expm1(-H_tot * dt)
+            p_tot = clamp(p_tot, 0.0, 1.0)
+            m_tot = p_tot == 0.0 ? 0 : (p_tot == 1.0 ? us : rand(rng, Binomial(us, p_tot)))
+            m_tot == 0 && continue
+            if nr == 1
+                counts[rxs[1]] = m_tot
+            else
+                inv_H = 1.0 / H_tot
+                p_view = @view cb.p_buf[1:nr]
+                s_p = 0.0
+                for k in 1:nr
+                    pk = cb.h_buf[k] * inv_H
+                    p_view[k] = pk
+                    s_p += pk
+                end
+                # Guard against floating-point sum drift in Multinomial
+                if s_p != 1.0
+                    p_view ./= s_p
+                end
+                m_view = @view cb.m_buf[1:nr]
+                rand!(rng, Multinomial(m_tot, p_view), m_view)
+                for k in 1:nr
+                    counts[rxs[k]] = m_view[k]
+                end
+            end
+        else
+            # hazard_mode === :probability (exact Reed-Frost / survival-linked probabilities)
+            Λ_tot = 0.0
+            inf_k = 0
+            inv_us = 1.0 / us
+            for k in 1:nr
+                r_idx = rxs[k]
+                info = cb.prob_info[r_idx]
+                lam = if info.is_linear_pairwise
+                    nd = u[info.donor_sp]
+                    nd <= 0 ? 0.0 : (isinf(info.log_escape) ? Inf : info.log_escape * nd)
+                elseif info.donor_sp == 0
+                    info.log_escape
+                else
+                    p_val = rates[r_idx] * inv_us
+                    (isfinite(p_val) && 0.0 <= p_val <= 1.0) ||
+                        throw(DomainError(p_val, "DiscreteProblem(hazard_mode=:probability): per-capita probability must lie in [0, 1]; got $p_val."))
+                    reed_frost_rate(p_val)
+                end
+                if isinf(lam) && inf_k == 0
+                    inf_k = k
+                end
+                cb.h_buf[k] = lam
+                Λ_tot += lam
+            end
+            if inf_k > 0
+                counts[rxs[inf_k]] = us
+                continue
+            end
+            Λ_tot <= 0.0 && continue
+            p_tot = clamp(-expm1(-Λ_tot), 0.0, 1.0)
+            m_tot = p_tot == 0.0 ? 0 : (p_tot == 1.0 ? us : rand(rng, Binomial(us, p_tot)))
+            m_tot == 0 && continue
+            if nr == 1
+                counts[rxs[1]] = m_tot
+            else
+                inv_L = 1.0 / Λ_tot
+                p_view = @view cb.p_buf[1:nr]
+                s_p = 0.0
+                for k in 1:nr
+                    pk = cb.h_buf[k] * inv_L
+                    p_view[k] = pk
+                    s_p += pk
+                end
+                if s_p != 1.0
+                    p_view ./= s_p
+                end
+                m_view = @view cb.m_buf[1:nr]
+                rand!(rng, Multinomial(m_tot, p_view), m_view)
+                for k in 1:nr
+                    counts[rxs[k]] = m_view[k]
+                end
+            end
+        end
+    end
+
+    # 2. Sample pure entry reactions (births, immigration, shedding) via Poisson(a_r * dt)
+    @inbounds for r_idx in cb.entry_rxs
+        lam = max(0.0, rates[r_idx]) * dt
+        if lam > 0.0
+            counts[r_idx] = rand(rng, Poisson(lam))
+        end
+    end
+
+    # 3. Apply simultaneous net stoichiometry updates
+    @inbounds for i in 1:n_sp
+        u_next[i] = u[i]
+    end
+    @inbounds for r in 1:n_rx
+        c = counts[r]
+        c == 0 && continue
+        for (si, dn) in cb.nets[r]
+            u_next[si] += dn * c
+        end
+    end
+    return u_next
+end
+
+"""
+    SciMLBase.DiscreteProblem(prob::SellkeProblem;
+                              dt = 1.0,
+                              hazard_mode = :exp_survival,
+                              expand_erlang = false,
+                              approximate = :none,
+                              max_stages = 50,
+                              force_counts = false,
+                              rng = nothing,
+                              kwargs...)
+
+Convert a well-mixed `SellkeProblem` into an `O(1)`-in-`N` vectorized
+chain-binomial / multinomial `SciMLBase.DiscreteProblem` (matching
+`SellkeDiscrete(; dt, hazard_mode)`).
+
+- `hazard_mode = :exp_survival` (default; alias `:rate`): uses exact survival
+  probability `p_step = 1 - exp(-H * dt)` per compartment, guaranteeing
+  `u(t) >= 0` for any `dt > 0`.
+- `hazard_mode = :probability`: exact Reed–Frost chain-binomial
+  `q_t = (1 - p)^I_t` (validates `p ∈ [0, 1]`).
+- Solve with `solve(dprob, SellkeChainBinomial())` (built-in, zero extra
+  dependencies) or any SciML `DiscreteProblem` solver such as `FunctionMap()`.
+"""
+function SciMLBase.DiscreteProblem(prob::SellkeProblem;
+                                   dt::Real = 1.0,
+                                   hazard_mode::Symbol = :exp_survival,
+                                   expand_erlang::Bool = false,
+                                   approximate::Symbol = :none,
+                                   max_stages::Int = 50,
+                                   force_counts::Bool = false,
+                                   rng = nothing,
+                                   kwargs...)
+    dtf = Float64(dt)
+    (isfinite(dtf) && dtf > 0.0) ||
+        throw(ArgumentError("DiscreteProblem conversion requires finite dt > 0; got $dt."))
+    hm = hazard_mode === :rate ? :exp_survival : hazard_mode
+    (hm === :exp_survival || hm === :probability) ||
+        throw(ArgumentError("`hazard_mode` must be `:exp_survival` (or `:rate`) or `:probability`; got `:$hazard_mode`."))
+
+    tr = _analyze_conversion_traits(prob)
+    _validate_conversion_common(prob, tr, "DiscreteProblem";
+                                exact_target = true,
+                                expand_erlang = expand_erlang,
+                                approximate = approximate,
+                                force_counts = force_counts,
+                                allow_heterogeneity = false,
+                                allow_continuous_flow = false,
+                                require_single_substrate = true)
+
+    low = _lower_to_markov_system(prob; expand_erlang = expand_erlang,
+                                  approximate = approximate,
+                                  max_stages = max_stages, for_fluid = false)
+    prob_low = low.expanded ?
+        SellkeProblem(low.rn, low.u0_pairs, prob.tspan, low.p_pairs; equivalence = :counts) :
+        prob
+
+    rep_low = prob_low.report
+    sc_low = rep_low.structural
+    ad_low = sc_low.adapted
+    cp = _get_cached_propensities(rep_low)
+    n_sp = length(ad_low.species)
+    n_rx = length(ad_low.reactions)
+
+    out_rxs = [Int[] for _ in 1:n_sp]
+    entry_rxs = Int[]
+    nets = [rx.net for rx in ad_low.reactions]
+    for (r_idx, rx) in enumerate(ad_low.reactions)
+        src = 0
+        for (si, dn) in rx.net
+            if dn < 0
+                src = si
+                break
+            end
+        end
+        if src == 0
+            push!(entry_rxs, r_idx)
+        else
+            push!(out_rxs[src], r_idx)
+        end
+    end
+
+    prob_info = hm === :probability ?
+        _build_all_discrete_prob_info(ad_low, sc_low, rep_low.param_values) :
+        _DiscreteProbRxInfo[]
+
+    max_out = max(1, maximum(length, out_rxs))
+    use_rng = rng === nothing ? Random.Xoshiro(prob.noise.seed ⊻ (prob.noise.replicate * 0x9e3779b97f4a7c15)) : rng
+
+    cb = _ChainBinomialParams(
+        cp, n_sp, n_rx, dtf, hm,
+        out_rxs, entry_rxs, nets, prob_info,
+        Vector{Float64}(undef, n_rx),
+        Vector{Float64}(undef, max_out),
+        Vector{Float64}(undef, max_out),
+        Vector{Int}(undef, max_out),
+        Vector{Int}(undef, n_rx),
+        copy(ad_low.species_names),
+        use_rng,
+    )
+
+    return SciMLBase.DiscreteProblem(_chain_binomial_step!, copy(low.u0_vec), prob.tspan, cb; kwargs...)
+end
+
+"""
+    to_discrete_problem(prob::SellkeProblem; kwargs...) -> SciMLBase.DiscreteProblem
+
+Functional alias for `DiscreteProblem(prob; kwargs...)`.
+"""
+to_discrete_problem(prob::SellkeProblem; kwargs...) = SciMLBase.DiscreteProblem(prob; kwargs...)
+
+Base.convert(::Type{SciMLBase.DiscreteProblem}, prob::SellkeProblem) = SciMLBase.DiscreteProblem(prob)
+
+"""
+    SellkeChainBinomial(; dt = nothing, hazard_mode = :exp_survival,
+                          expand_erlang = false, approximate = :none,
+                          max_stages = 50, force_counts = false)
+
+Built-in `O(1)`-in-`N` vectorized chain-binomial / multinomial solver that works
+both on a converted `SciMLBase.DiscreteProblem` (`solve(dprob, SellkeChainBinomial())`)
+and directly on a `SellkeProblem` (`solve(prob, SellkeChainBinomial(dt = 1.0))`)
+with zero external solver dependencies.
+"""
+struct SellkeChainBinomial <: AbstractSellkeAlgorithm
+    dt::Union{Nothing, Float64}
+    hazard_mode::Symbol
+    expand_erlang::Bool
+    approximate::Symbol
+    max_stages::Int
+    force_counts::Bool
+end
+
+function SellkeChainBinomial(; dt::Union{Nothing, Real} = nothing,
+                             hazard_mode::Symbol = :exp_survival,
+                             expand_erlang::Bool = false,
+                             approximate::Symbol = :none,
+                             max_stages::Int = 50,
+                             force_counts::Bool = false)
+    dtf = dt === nothing ? nothing : Float64(dt)
+    if dtf !== nothing && !(isfinite(dtf) && dtf > 0.0)
+        throw(ArgumentError("SellkeChainBinomial requires finite dt > 0; got $dt."))
+    end
+    return SellkeChainBinomial(dtf, hazard_mode, expand_erlang, approximate, max_stages, force_counts)
+end
+
+function SciMLBase.solve(dprob::SciMLBase.DiscreteProblem, alg::SellkeChainBinomial;
+                         dt::Union{Nothing, Real} = nothing,
+                         saveat = nothing,
+                         rng = nothing,
+                         kwargs...)
+    p = dprob.p
+    dt_use = if dt !== nothing
+        Float64(dt)
+    elseif alg.dt !== nothing
+        alg.dt
+    elseif p isa _ChainBinomialParams
+        p.dt
+    else
+        1.0
+    end
+    (isfinite(dt_use) && dt_use > 0.0) ||
+        throw(ArgumentError("SellkeChainBinomial requires finite dt > 0; got $dt_use."))
+
+    # Use independent RNG if supplied (avoid mutating shared dprob.p.rng when user passes rng)
+    p_run = if rng !== nothing && p isa _ChainBinomialParams
+        _ChainBinomialParams(
+            p.cp, p.n_sp, p.n_rx, dt_use, p.hazard_mode,
+            p.out_rxs, p.entry_rxs, p.nets, p.prob_info,
+            similar(p.rates_buf), similar(p.h_buf), similar(p.p_buf),
+            similar(p.m_buf), similar(p.rx_counts), p.species_names, rng,
+        )
+    elseif p isa _ChainBinomialParams && dt_use != p.dt
+        _ChainBinomialParams(
+            p.cp, p.n_sp, p.n_rx, dt_use, p.hazard_mode,
+            p.out_rxs, p.entry_rxs, p.nets, p.prob_info,
+            similar(p.rates_buf), similar(p.h_buf), similar(p.p_buf),
+            similar(p.m_buf), similar(p.rx_counts), p.species_names, p.rng,
+        )
+    else
+        p
+    end
+
+    t0 = Float64(dprob.tspan[1])
+    t1 = Float64(dprob.tspan[2])
+    n_steps = max(0, floor(Int, (t1 - t0) / dt_use + 1e-12))
+
+    u_cur = copy(dprob.u0)
+    u_next = similar(u_cur)
+    f_step = dprob.f
+
+    save_all = saveat === nothing
+    save_times = if saveat isa AbstractVector
+        sort(Float64.(saveat))
+    elseif saveat isa Real
+        collect(t0:Float64(saveat):t1)
+    else
+        Float64[]
+    end
+    ts = Float64[]
+    us = Vector{typeof(u_cur)}()
+    next_save_idx = 1
+
+    if save_all
+        sizehint!(ts, n_steps + 1)
+        sizehint!(us, n_steps + 1)
+        push!(ts, t0)
+        push!(us, copy(u_cur))
+    else
+        while next_save_idx <= length(save_times) && save_times[next_save_idx] <= t0 + 1e-12
+            push!(ts, save_times[next_save_idx])
+            push!(us, copy(u_cur))
+            next_save_idx += 1
+        end
+    end
+
+    t_cur = t0
+    for step in 1:n_steps
+        t_next = min(t1, t0 + step * dt_use)
+        if SciMLBase.isinplace(dprob)
+            f_step(u_next, u_cur, p_run, t_cur)
+        else
+            u_next = f_step(u_cur, p_run, t_cur)
+        end
+        if save_all
+            push!(ts, t_next)
+            push!(us, copy(u_next))
+        else
+            while next_save_idx <= length(save_times) && save_times[next_save_idx] < t_next - 1e-12
+                push!(ts, save_times[next_save_idx])
+                push!(us, copy(u_cur))
+                next_save_idx += 1
+            end
+            while next_save_idx <= length(save_times) && save_times[next_save_idx] <= t_next + 1e-12
+                push!(ts, save_times[next_save_idx])
+                push!(us, copy(u_next))
+                next_save_idx += 1
+            end
+        end
+        u_cur, u_next = u_next, u_cur
+        t_cur = t_next
+    end
+
+    if !save_all
+        while next_save_idx <= length(save_times)
+            push!(ts, save_times[next_save_idx])
+            push!(us, copy(u_cur))
+            next_save_idx += 1
+        end
+    end
+
+    return SciMLBase.build_solution(dprob, alg, ts, us; retcode = SciMLBase.ReturnCode.Success)
+end
+
+function SciMLBase.__solve(dprob::SciMLBase.DiscreteProblem, alg::SellkeChainBinomial; kwargs...)
+    return SciMLBase.solve(dprob, alg; kwargs...)
+end
+
+# ---------------------------------------------------------------------------
+# JumpProcesses Extension Hook
+# ---------------------------------------------------------------------------
+
+"""
+    to_jump_problem(prob::SellkeProblem, aggregator = nothing;
+                    expand_erlang = false,
+                    approximate = :none,
+                    max_stages = 50,
+                    continuous_flow = nothing,
+                    force_counts = false,
+                    save_positions = (false, false),
+                    kwargs...)
+
+Convert a `SellkeProblem` into a `JumpProcesses.JumpProblem` (specialized by
+`ext/SellkeJumpProcessesExt.jl` when `JumpProcesses.jl` is loaded).
+
+When `JumpProcesses` is loaded, `JumpProblem(prob, aggregator; ...)` and
+`convert(JumpProblem, prob)` are also available directly.
+"""
+function to_jump_problem(prob::SellkeProblem, aggregator = nothing; kwargs...)
+    fn = _JUMP_BACKEND[]
+    if fn !== nothing
+        return fn(prob, aggregator; kwargs...)
+    end
+    throw(ArgumentError("`to_jump_problem` requires `JumpProcesses.jl` to be loaded (`using JumpProcesses`)."))
+end

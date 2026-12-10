@@ -19,6 +19,7 @@ Symbolics = "0c5d862f-8b57-4792-8d23-62f2024744c7"
 
 [weakdeps]
 Graphs = "86223c79-3864-5bf0-83f7-82e725a168b6"
+JumpProcesses = "ccbc3e58-028d-4f4c-8cd5-9ae44345cda5"
 OrdinaryDiffEqCore = "bbf590c4-e513-4bbe-9b18-05decba2e5d8"
 Phylodynamics = "7a4e8c92-3b1f-4d8a-9c56-1e8f0a2b3c4d"
 PiecewiseDeterministicMarkovProcesses = "86206cdf-4603-54e0-bd58-22a2dcbf57aa"
@@ -27,6 +28,7 @@ ReproductiveNumbers = "b9a1f4c2-6d3e-4f8a-9c0b-2e7d5a1f3c68"
 
 [extensions]
 SellkeGraphsExt = "Graphs"
+SellkeJumpProcessesExt = "JumpProcesses"
 SellkeOrdinaryDiffEqExt = "OrdinaryDiffEqCore"
 SellkePhylodynamicsExt = "Phylodynamics"
 SellkePDMPExt = "PiecewiseDeterministicMarkovProcesses"

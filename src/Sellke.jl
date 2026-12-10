@@ -32,6 +32,7 @@ include("solvers/hybrid.jl")
 include("solvers/network.jl")
 include("solvers/discrete.jl")
 include("problem.jl")
+include("convert.jl")
 include("diagnostics.jl")
 include("plotting.jl")
 include("experimental.jl")
@@ -67,6 +68,10 @@ export SellkeMetadataKey, SellkeSystemMetadata, gamma,
        CalendarTimeInversion, AnalyticInversion, CHVInversion, ThinningInversion,
        QuadratureInversion, SellkeHybrid, SellkeRenewal, HybridMetadata, to_pdmp_problem,
        SellkeProblem, SellkeSolution, sellke_ensemble_prob_func,
+       ConversionCandidate, ConversionReport,
+       convertible_types, can_convert, exact_targets, approximate_targets,
+       to_ode_problem, to_sde_problem, to_discrete_problem, to_jump_problem,
+       SellkeChainBinomial,
        SellkeResidualResult, sellke_residuals, loglikelihood_jump_path
 
 end # module Sellke

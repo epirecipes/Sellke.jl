@@ -15,6 +15,7 @@ const ALL_TEST_FILES = [
     "test_hybrid.jl",
     "test_network.jl",
     "test_discrete.jl",
+    "test_convert.jl",
     "test_experimental.jl",
 ]
 

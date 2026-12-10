@@ -310,6 +310,17 @@ function SciMLBase.solve(prob::SellkeProblem, alg = SellkeAuto();
                               rtc_sol.species_names, rtc_sol.events, rtc_sol.n_events,
                               0, Inf, Dict{Symbol, Float64}(), Dict{Symbol, Float64}(),
                               tape, prob.report, nothing)
+    elseif resolved_alg isa SellkeChainBinomial
+        save_transmission_tree &&
+            throw(ArgumentError("`save_transmission_tree = true` is not supported on aggregate `SellkeChainBinomial()`; use `SellkeDiscrete()` or `SellkeIndividual()`."))
+        dprob = SciMLBase.DiscreteProblem(prob;
+                                          dt = something(resolved_alg.dt, 1.0),
+                                          hazard_mode = resolved_alg.hazard_mode,
+                                          expand_erlang = resolved_alg.expand_erlang,
+                                          approximate = resolved_alg.approximate,
+                                          max_stages = resolved_alg.max_stages,
+                                          force_counts = resolved_alg.force_counts)
+        return SciMLBase.solve(dprob, resolved_alg; saveat = saveat, kwargs...)
     elseif resolved_alg isa SellkeFinalSize
         throw(ArgumentError("`SellkeFinalSize()` is a time-free final-size query engine (ADR-002). Call `final_size(prob)` instead of trajectory `solve(prob, SellkeFinalSize())`."))
     else
@@ -341,15 +352,33 @@ end
 const _PDMP_BACKEND = Ref{Any}(nothing)
 
 """
-    to_pdmp_problem(prob::SellkeProblem; continuous_flow = nothing)
+    to_pdmp_problem(prob::SellkeProblem;
+                    continuous_flow = nothing,
+                    expand_erlang = false,
+                    approximate = :none,
+                    max_stages = 50,
+                    force_counts = false,
+                    phantom_rate = 0.0)
 
 Optional bridge hook specialized by `ext/SellkePDMPExt.jl` when
 `PiecewiseDeterministicMarkovProcesses.jl` is loaded (ADR-007).
 """
-function to_pdmp_problem(prob::SellkeProblem; continuous_flow = nothing)
+function to_pdmp_problem(prob::SellkeProblem;
+                         continuous_flow = nothing,
+                         expand_erlang::Bool = false,
+                         approximate::Symbol = :none,
+                         max_stages::Int = 50,
+                         force_counts::Bool = false,
+                         phantom_rate::Real = 0.0)
     fn = _PDMP_BACKEND[]
     if fn !== nothing
-        return fn(prob; continuous_flow = continuous_flow)
+        return fn(prob;
+                  continuous_flow = continuous_flow,
+                  expand_erlang = expand_erlang,
+                  approximate = approximate,
+                  max_stages = max_stages,
+                  force_counts = force_counts,
+                  phantom_rate = Float64(phantom_rate))
     end
     throw(ArgumentError("`to_pdmp_problem` requires `PiecewiseDeterministicMarkovProcesses.jl` to be loaded."))
 end

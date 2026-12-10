@@ -2,6 +2,15 @@
 
 Chronological log of planning, literature synthesis, architecture decisions, and implementation progress for **Sellke.jl** (newest first).
 
+## 2026-12-10 (Problem Converters & `convertible_types` Added) — `JumpProblem`, `ODEProblem`, `SDEProblem`, `DiscreteProblem` & `PDMPProblem`
+
+- **Added `src/convert.jl` and `ext/SellkeJumpProcessesExt.jl`, and upgraded `ext/SellkePDMPExt.jl`:**
+  - **`convertible_types(prob; continuous_flow=..., contact=...) -> ConversionReport`** (plus `can_convert`, `exact_targets`, `approximate_targets`, and formatted `Base.show`): inspects any `SellkeProblem` and displays all convertible external problem types (`JumpProblem`, `DiscreteProblem`, `PDMPProblem`, `ODEProblem`, `SDEProblem`) with mathematical status (`:exact`, `:exact_erlang`, `:approximate`, `:unsupported`), package availability, required options (`expand_erlang = true`, `force_counts = true`, `approximate = :markov_surrogate` / `:erlang`), and blocking reasons or caveats.
+  - **Shared Erlang linear-chain & surrogate lowering (`_lower_to_markov_system`):** exact linear-chain expansion of integer-shape `Gamma`/`Erlang` dwells, competing `Gamma` + `Exponential` exits, and `@branch` Erlang chains (preserving pure mass-action reactions like `S + I_j --> I_1 + I_j` and substituting `I -> ∑ I_j` in nonlinear `only_use_rate` propensities), plus `:equilibrium` uniform stage splits for fluid models and explicit `:markov_surrogate` / `:erlang` approximations.
+  - **Core converters (zero extra deps):** `ODEProblem(prob)` (including coupled `ContinuousFlow`), `SDEProblem(prob)`, and $O(1)$-in-$N$ vectorized chain-binomial / multinomial `DiscreteProblem(prob; dt, hazard_mode)` + built-in `SellkeChainBinomial()` solver (plus `Base.convert` methods).
+  - **Weak-dependency extensions:** new `ext/SellkeJumpProcessesExt.jl` (`JumpProblem(prob, alg)`, `to_jump_problem`, `convert(JumpProblem, prob)`, direct `solve(prob, alg::AbstractAggregatorAlgorithm)`, and coupled `ContinuousFlow` `VariableRateJump` support) and hardened `ext/SellkePDMPExt.jl` (strict validation, Erlang/surrogate lowering, `hazard_multiplier`, `jump_affect!`, and `phantom_rate` regularization).
+- **Tests:** Added `test/test_convert.jl` (`139 / 139` PASS) covering `ConversionReport` inspection, guardrails, exact ODE/SDE RHS/diffusion & Erlang stage expansion, `JumpProblem` statistical parity (Markov, Erlang, competing death, `@branch` SEIR), and exact Reed–Frost analytical PMF $\chi^2$ + $N = 10^7$ $O(1)$-in-$N$ `DiscreteProblem` scaling.
+
 ## 2026-12-10 (Discrete-Time Sellke Extension Added) — `SellkeDiscrete`, `reed_frost_rate`, Networks/Households & Vignette 11
 
 - **Implemented `SellkeDiscrete` and `reed_frost_rate` in `src/solvers/discrete.jl` (core export, dispatched through `SellkeProblem` / `solve`):**
