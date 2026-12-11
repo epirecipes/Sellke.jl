@@ -2429,7 +2429,7 @@ Dimer under :labelled -&gt; unsupported ([&quot;L2.1: higher-order or multi-indi
 <span id="cb7-14"><a href="#cb7-14" aria-hidden="true" tabindex="-1"></a>sol_os <span class="op">=</span> <span class="fu">solve</span>(prob_big, <span class="fu">SellkeOrderStat</span>(); noise <span class="op">=</span> <span class="fu">SellkeNoise</span>(<span class="fl">7</span>, <span class="fl">1</span>))</span>
 <span id="cb7-15"><a href="#cb7-15" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;SellkeOrderStat at N = 10^6 finished in </span><span class="sc">$</span>(sol_os.n_events)<span class="st"> events; final S = </span><span class="sc">$</span>(sol_os[<span class="op">:</span>S][<span class="kw">end</span>])<span class="st">&quot;</span>)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <div class="cell-output cell-output-stdout">
-<pre><code>100 final-size reps at N = 10^6 in 2991.16 ms (mean Z = 1.78)
+<pre><code>100 final-size reps at N = 10^6 in 4764.56 ms (mean Z = 1.78)
 SellkeOrderStat at N = 10^6 finished in 11 events; final S = 999992</code></pre>
 </div>
 </div>
