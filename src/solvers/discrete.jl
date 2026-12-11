@@ -158,7 +158,8 @@ end
 @inline function _sample_discrete_hop_int(noise::SellkeNoise, spec::CompiledAutonomousExit,
                                           entity_id::UInt64, hop_step::Int,
                                           dt::Float64, hazard_mode::Symbol,
-                                          dwell_rounding::Symbol)::Tuple{Float64, Int, Int}
+                                          dwell_rounding::Symbol,
+                                          t_enter::Float64 = 0.0)::Tuple{Float64, Int, Int}
     pol = spec.policy
     if pol === :absorbing
         return (Inf, 0, 0)
@@ -245,7 +246,7 @@ end
             @inbounds return (Float64(steps) * dt, _dest_to_int(spec.dest_idxs[k]), spec.rx_idxs[k])
         end
     else
-        τ_raw, d_int, rx = _sample_autonomous_hop_int(noise, spec, entity_id, hop_step)
+        τ_raw, d_int, rx = _sample_autonomous_hop_at(noise, spec, entity_id, hop_step, t_enter)
         return (_quantize_dwell_to_grid(τ_raw, dt, dwell_rounding), d_int, rx)
     end
 end
@@ -857,7 +858,7 @@ function _simulate_discrete_wellmixed(report::CompilationReport,
                                 push!(pending_tree_inserts, (dest, nid, ι))
                             end
                             if spec !== nothing && spec.policy !== :absorbing
-                                τ_d, u_next, rx_next = _sample_discrete_hop_int(noise, spec, eid, 1, dt, hazard_mode, dwell_rounding)
+                                τ_d, u_next, rx_next = _sample_discrete_hop_int(noise, spec, eid, 1, dt, hazard_mode, dwell_rounding, t_next)
                                 if isfinite(τ_d)
                                     ev_seq += 1
                                     push!(pending_auto_events, _AutoEvent(t_next + τ_d, ev_seq, eid, dest, u_next, rx_next, 1, ι, t_next))
@@ -971,7 +972,7 @@ function _simulate_discrete_wellmixed(report::CompilationReport,
                                     push!(pending_tree_inserts, (dest, nid, ι))
                                 end
                                 if spec !== nothing && spec.policy !== :absorbing
-                                    τ_d, u_next, rx_next = _sample_discrete_hop_int(noise, spec, eid, 1, dt, hazard_mode, dwell_rounding)
+                                    τ_d, u_next, rx_next = _sample_discrete_hop_int(noise, spec, eid, 1, dt, hazard_mode, dwell_rounding, t_next)
                                     if isfinite(τ_d)
                                         ev_seq += 1
                                         push!(pending_auto_events, _AutoEvent(t_next + τ_d, ev_seq, eid, dest, u_next, rx_next, 1, ι, t_next))
@@ -1041,7 +1042,7 @@ function _simulate_discrete_wellmixed(report::CompilationReport,
                     end
                     if spec !== nothing && spec.policy !== :absorbing
                         next_hop = ev.hop_step + 1
-                        τ_d, u_next, rx_next = _sample_discrete_hop_int(noise, spec, ev.entity_id, next_hop, dt, hazard_mode, dwell_rounding)
+                        τ_d, u_next, rx_next = _sample_discrete_hop_int(noise, spec, ev.entity_id, next_hop, dt, hazard_mode, dwell_rounding, t_next)
                         if isfinite(τ_d)
                             ev_seq += 1
                             push!(pending_auto_events, _AutoEvent(t_next + τ_d, ev_seq, ev.entity_id, dest, u_next, rx_next, next_hop, ι, t_next))
@@ -1116,7 +1117,7 @@ function _simulate_discrete_wellmixed(report::CompilationReport,
                                 push!(pending_tree_inserts, (dest, nid, ι))
                             end
                             if spec !== nothing && spec.policy !== :absorbing
-                                τ_d, u_next, rx_next = _sample_discrete_hop_int(noise, spec, eid, 1, dt, hazard_mode, dwell_rounding)
+                                τ_d, u_next, rx_next = _sample_discrete_hop_int(noise, spec, eid, 1, dt, hazard_mode, dwell_rounding, t_next)
                                 if isfinite(τ_d)
                                     ev_seq += 1
                                     push!(pending_auto_events, _AutoEvent(t_next + τ_d, ev_seq, eid, dest, u_next, rx_next, 1, ι, t_next))
@@ -1161,8 +1162,13 @@ function _simulate_discrete_wellmixed(report::CompilationReport,
             end
             driven_h_eval = _compile_hazard_functions(adapted, driven_h_exprs, cur_pvals; cache_key = driven_rx_list)
             entry_eval = _compile_hazard_functions(adapted, entry_p_exprs, cur_pvals; cache_key = entry_key)
+            old_auto_exits_vec = auto_exits_vec
             iv_rep = classify_params(sc, cur_pvals; equivalence = report.equivalence)
             auto_exits_vec = _get_cached_auto_exits_vec(iv_rep)
+            if iv.carry_autonomous && !isempty(event_heap)
+                event_heap = _carry_event_heap(event_heap, old_auto_exits_vec, auto_exits_vec, t;
+                                               dt = dt, dwell_rounding = dwell_rounding)
+            end
             if has_het_inf
                 iv_plan = _get_cached_driven_plan(iv_rep, exit_grouping)
                 driven_het_base_eval = iv_plan.driven_het_base_eval

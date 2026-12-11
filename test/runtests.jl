@@ -18,6 +18,7 @@ const ALL_TEST_FILES = [
     "test_convert.jl",
     "test_experimental.jl",
     "test_regressions.jl",
+    "test_clocks_and_ng.jl",
 ]
 
 selected = isempty(ARGS) ? ALL_TEST_FILES : ARGS

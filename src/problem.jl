@@ -105,6 +105,32 @@ function SellkeProblem(rn::ReactionSystem, u0map, tspan::Tuple{<:Real, <:Real}, 
 end
 
 """
+    driven_group_id(prob::SellkeProblem, rx::Pair{Symbol, <:Union{Symbol, Nothing}};
+                    exit_grouping = prob.exit_grouping) -> Int
+
+Return the driven exit group index `g_id` matching the transition `src => dest`
+(e.g., `driven_group_id(prob, :L => :A)` or `:L => nothing` for `L --> ∅`), for use
+in `ContinuousFlow(..., hazard_multiplier = (xc, xd, g_id, t) -> ...)`.
+"""
+function driven_group_id(prob::SellkeProblem, rx::Pair{Symbol, <:Union{Symbol, Nothing}};
+                         exit_grouping::Symbol = prob.exit_grouping)::Int
+    src_sym, dest_sym = rx
+    sc = prob.report.structural
+    ad = sc.adapted
+    plan = _get_cached_driven_plan(prob.report, exit_grouping)
+    for (g_id, grp) in enumerate(plan.groups)
+        ad.species_names[grp.src_sp] === src_sym || continue
+        for d in grp.outcome_dests
+            d_sym = d === nothing ? nothing : ad.species_names[d]
+            if d_sym === dest_sym
+                return g_id
+            end
+        end
+    end
+    throw(ArgumentError("No active driven exit group matching `$src_sym => $dest_sym` in SellkeProblem."))
+end
+
+"""
     SciMLBase.remake(prob::SellkeProblem; u0=..., tspan=..., p=...,
                      noise=..., seed=..., replicate=..., equivalence=...,
                      initial_condition=..., exit_grouping=...,

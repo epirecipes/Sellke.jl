@@ -18,6 +18,12 @@ const _DSL_STD_DISTS = Set{Symbol}([
     :Geometric, :DiscreteNonParametric, :Truncated, :Product, :MixtureModel,
 ])
 
+const _DSL_SELLKE_DIST_HELPERS = Set{Symbol}([
+    :gamma_mean_cv, :gamma_mean_sd,
+    :weibull_mean_cv, :weibull_mean_sd,
+    :lognormal_mean_cv, :lognormal_mean_sd,
+])
+
 const _DSL_NON_PARAMS = Set{Symbol}([
     :t, :∅, :nothing, :missing, :π, :pi, :ℯ, :Inf, :NaN,
     :+, :-, :*, :/, :^, :÷, :%, :sqrt, :exp, :log, :log10, :log2, :sin, :cos, :tan,
@@ -25,8 +31,56 @@ const _DSL_NON_PARAMS = Set{Symbol}([
     :Exponential, :Gamma, :Erlang, :Weibull, :LogNormal, :Uniform, :Dirac,
     :InverseGaussian, :Beta, :Normal, :Poisson, :Binomial, :NegativeBinomial,
     :Geometric, :DiscreteNonParametric,
+    :gamma_mean_cv, :gamma_mean_sd, :weibull_mean_cv, :weibull_mean_sd,
+    :lognormal_mean_cv, :lognormal_mean_sd,
     :Truncated, :Product, :MixtureModel, :Distributions, :SpecialFunctions, :Base, :Main,
 ])
+
+function _subst_sym(ex, sym::Symbol, val)
+    if ex === sym
+        return val
+    elseif ex isa Expr
+        if ex.head === :. || ex.head === :quote || ex.head === :inert
+            return ex
+        elseif ex.head === :call
+            return Expr(:call, ex.args[1], (_subst_sym(a, sym, val) for a in ex.args[2:end])...)
+        elseif ex.head === :kw || ex.head === :(=)
+            return Expr(ex.head, ex.args[1], _subst_sym(ex.args[2], sym, val))
+        else
+            return Expr(ex.head, (_subst_sym(a, sym, val) for a in ex.args)...)
+        end
+    end
+    return ex
+end
+
+function _expr_uses_symbol(ex, sym::Symbol)::Bool
+    if ex isa Symbol
+        return ex === sym
+    elseif ex isa Expr
+        head = ex.head
+        if head === :call
+            for i in 2:length(ex.args)
+                a = ex.args[i]
+                if a isa Expr && a.head === :kw
+                    _expr_uses_symbol(a.args[2], sym) && return true
+                else
+                    _expr_uses_symbol(a, sym) && return true
+                end
+            end
+            return false
+        elseif head === :. || head === :quote || head === :inert
+            return false
+        elseif head === :kw || head === :(=)
+            return _expr_uses_symbol(ex.args[2], sym)
+        else
+            for a in ex.args
+                _expr_uses_symbol(a, sym) && return true
+            end
+            return false
+        end
+    end
+    return false
+end
 
 function _collect_free_symbols!(out::Set{Symbol}, ex, bound::Set{Symbol},
                                 declared_params::Set{Symbol} = Set{Symbol}())
@@ -120,6 +174,8 @@ function _symbolic_mean_expr(dist_ex)
         return (args[1], true)
     elseif base_name === :Beta && length(args) == 2
         return (:($(args[1]) / ($(args[1]) + $(args[2]))), true)
+    elseif (base_name in _DSL_SELLKE_DIST_HELPERS) && length(args) == 2
+        return (args[1], true)
     else
         return (1.0, false)
     end
@@ -223,6 +279,8 @@ function _qualify_dist_calls(ex, bound_params::Set{Symbol})
             new_args = Any[_qualify_dist_calls(a, bound_params) for a in ex.args[2:end]]
             if (fn in _DSL_STD_DISTS) && !(fn in bound_params)
                 return Expr(:call, GlobalRef(Distributions, fn), new_args...)
+            elseif (fn in _DSL_SELLKE_DIST_HELPERS) && !(fn in bound_params)
+                return Expr(:call, GlobalRef(Sellke, fn), new_args...)
             else
                 return Expr(:call, esc(fn), new_args...)
             end
@@ -249,6 +307,17 @@ function _build_param_closure(expr, used_params::Vector{Symbol})
     return Expr(:->, pdict, body)
 end
 
+function _build_param_time_closure(expr, used_params::Vector{Symbol})
+    pdict = gensym(:p_sym)
+    targ = esc(:t)
+    pset = Set(used_params)
+    push!(pset, :t)
+    qexpr = _qualify_dist_calls(expr, pset)
+    bindings = [Expr(:(=), esc(s), :($pdict[$(QuoteNode(s))])) for s in used_params]
+    body = isempty(bindings) ? qexpr : Expr(:let, Expr(:block, bindings...), qexpr)
+    return Expr(:->, Expr(:tuple, pdict, targ), body)
+end
+
 function _merge_misc_bracket(meta_ex, tag::Symbol, role::Union{Nothing, Symbol})
     entries = Any[:(sellke_rx = $(QuoteNode(tag)))]
     if role !== nothing
@@ -262,8 +331,8 @@ function _merge_misc_bracket(meta_ex, tag::Symbol, role::Union{Nothing, Symbol})
     new_items = Any[]
     found_misc = false
     for item in meta_ex.args
-        if item isa Expr && item.head === :(=) && item.args[1] === :sellke_role
-            # Stripped (already folded into misc)
+        if item isa Expr && item.head === :(=) && (item.args[1] === :sellke_role || item.args[1] === :threshold)
+            # Stripped (folded into misc / SellkeSystemMetadata)
             continue
         elseif item isa Expr && item.head === :(=) && item.args[1] === :misc
             found_misc = true
@@ -547,19 +616,24 @@ function _parse_sellke_block(block_ex::Expr)
             rx_ex = st.args[2]
             meta_ex = length(st.args) == 3 ? st.args[3] : nothing
 
-            # Check for [sellke_role = :...] in metadata bracket
+            # Check for [sellke_role = :..., threshold = Dist] in metadata bracket
             role = nothing
+            threshold_ex = nothing
             if meta_ex isa Expr && meta_ex.head === :vect
                 for item in meta_ex.args
                     if item isa Expr && item.head === :(=) && item.args[1] === :sellke_role
                         rhs = item.args[2]
                         role = rhs isa QuoteNode ? rhs.value : Symbol(rhs)
+                    elseif item isa Expr && item.head === :(=) && item.args[1] === :threshold
+                        threshold_ex = item.args[2]
                     end
                 end
             end
 
             is_tilde, dist_ex, mr_ex = _extract_tilde_and_meanrate(rate_ex)
             if is_tilde
+                threshold_ex === nothing ||
+                    error("@sellke_network: cannot combine `~ Dist` with `[threshold = ...]` on the same reaction `$rx_ex`.")
                 src_sym, dest_sym = _parse_reaction_arrow(rx_ex)
                 src_sym === nothing && error("@sellke_network: `~ Dist` cannot be placed on a zero-source immigration reaction `$rx_ex`.")
                 rx_counter = Threads.atomic_add!(_SELLKE_DSL_TAG_COUNTER, 1) + 1
@@ -571,6 +645,8 @@ function _parse_sellke_block(block_ex::Expr)
                 union!(harvested_params, r_params)
                 r_pvec = sort!(collect(r_params))
 
+                is_td = !(:t in declared_params) && !(:t in declared_species) && _expr_uses_symbol(dist_ex, :t)
+
                 surrogate_rate_ex = if mr_ex !== nothing
                     mr_ex
                 else
@@ -581,20 +657,43 @@ function _parse_sellke_block(block_ex::Expr)
                         push!(note_strings, msg)
                         1.0
                     else
-                        :(1 / ($m_ex))
+                        m_sub = is_td ? _subst_sym(m_ex, :t, 0.0) : m_ex
+                        :(1 / ($m_sub))
                     end
                 end
 
                 new_meta = _merge_misc_bracket(meta_ex, tag, role)
                 push!(catalyst_stmts, Expr(:tuple, surrogate_rate_ex, rx_ex, new_meta))
 
-                d_fn_ex = _build_param_closure(dist_ex, r_pvec)
+                d_fn_ex = is_td ? _build_param_time_closure(dist_ex, r_pvec) : _build_param_closure(dist_ex, r_pvec)
                 mr_fn_ex = mr_ex === nothing ? :nothing : _build_param_closure(mr_ex, r_pvec)
                 dest_q = dest_sym === nothing ? :nothing : QuoteNode(dest_sym)
                 push!(rx_spec_exprs,
                     :($(QuoteNode(tag)) => $(GlobalRef(Sellke, :PassageSpec))(
                         $(QuoteNode(tag)), $(QuoteNode(src_sym)), $dest_q,
-                        $d_fn_ex, $r_pvec, $mr_fn_ex, $(string(dist_ex))
+                        $d_fn_ex, $r_pvec, $mr_fn_ex, $(string(dist_ex)), $is_td
+                    )))
+                continue
+            elseif threshold_ex !== nothing
+                src_sym, dest_sym = _parse_reaction_arrow(rx_ex)
+                src_sym === nothing && error("@sellke_network: `[threshold = ...]` requires a single source species; got `$rx_ex`.")
+                rx_counter = Threads.atomic_add!(_SELLKE_DSL_TAG_COUNTER, 1) + 1
+                tag = Symbol(:sellke_thresh_rx_, rx_counter)
+
+                t_params = Set{Symbol}()
+                _collect_free_symbols!(t_params, threshold_ex, declared_species, declared_params)
+                union!(harvested_params, t_params)
+                t_pvec = sort!(collect(t_params))
+
+                new_meta = _merge_misc_bracket(meta_ex, tag, role)
+                push!(catalyst_stmts, Expr(:tuple, rate_ex, rx_ex, new_meta))
+
+                d_fn_ex = _build_param_closure(threshold_ex, t_pvec)
+                dest_q = dest_sym === nothing ? :nothing : QuoteNode(dest_sym)
+                push!(rx_spec_exprs,
+                    :($(QuoteNode(tag)) => $(GlobalRef(Sellke, :ThresholdSpec))(
+                        $(QuoteNode(tag)), $(QuoteNode(src_sym)), $dest_q,
+                        $d_fn_ex, $t_pvec, $(string(threshold_ex))
                     )))
                 continue
             elseif role !== nothing

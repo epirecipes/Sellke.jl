@@ -31,28 +31,54 @@ struct BranchingSojourn <: AbstractExitPolicy end
     PassageSpec
 
 Passage-time specification attached to a single autonomous reaction.
+If `time_dependent == true`, `dist_fn` takes `(p_sym::Dict{Symbol,Float64}, t_enter::Float64)`
+and evaluates the dwell distribution at the occupant's compartment entry time `t_enter`.
 """
 struct PassageSpec
     rx_tag::Symbol
     source::Symbol
     dest::Union{Symbol, Nothing}
-    dist_fn::Any                   # Dict{Symbol,Float64} -> UnivariateDistribution
+    dist_fn::Any                   # (p_sym) or (p_sym, t_enter) -> UnivariateDistribution
     param_syms::Vector{Symbol}
     explicit_mean_rate::Any        # nothing or (Dict{Symbol,Float64} -> Float64)
     label::String
+    time_dependent::Bool
 end
+
+PassageSpec(rx_tag::Symbol, source::Symbol, dest::Union{Symbol, Nothing},
+            dist_fn, param_syms::Vector{Symbol}, explicit_mean_rate, label::String) =
+    PassageSpec(rx_tag, source, dest, dist_fn, param_syms, explicit_mean_rate, label, false)
 
 function PassageSpec(d::UnivariateDistribution; rx_tag::Symbol = :direct,
                      source::Symbol = :_, dest::Union{Symbol, Nothing} = nothing,
                      label::String = string(d))
-    return PassageSpec(rx_tag, source, dest, _ -> d, Symbol[], nothing, label)
+    return PassageSpec(rx_tag, source, dest, _ -> d, Symbol[], nothing, label, false)
 end
 
 function PassageSpec(fn::Function; rx_tag::Symbol = :direct,
                      source::Symbol = :_, dest::Union{Symbol, Nothing} = nothing,
                      params::Vector{Symbol} = Symbol[],
-                     mean_rate = nothing, label::String = "parametric")
-    return PassageSpec(rx_tag, source, dest, fn, params, mean_rate, label)
+                     mean_rate = nothing, label::String = "parametric",
+                     time_dependent::Bool = false)
+    return PassageSpec(rx_tag, source, dest, fn, params, mean_rate, label, time_dependent)
+end
+
+"""
+    ThresholdSpec
+
+Generalized threshold distribution `[threshold = Dist]` attached to a driven reaction.
+Instead of the default Sellke unit-exponential threshold `Q_i ~ Exp(1)`, each occupant
+draws a physiological-time threshold `M_i ~ Dist` and exits when the cumulative
+integrated rate `Λ_g(t) - Λ_g(t_enter) = M_i` (supporting Nisbet & Gurney 1983 Type-3/Type-5
+state-dependent delays and Blythe, Nisbet & Gurney 1984 distributed maturation periods).
+"""
+struct ThresholdSpec
+    rx_tag::Symbol
+    source::Symbol
+    dest::Union{Symbol, Nothing}
+    dist_fn::Any                   # Dict{Symbol,Float64} -> UnivariateDistribution
+    param_syms::Vector{Symbol}
+    label::String
 end
 
 """
@@ -103,18 +129,123 @@ SpeciesSellkeSpec(; susceptibility = nothing, infectivity = nothing,
                     infectivity_kernel::Union{Nothing, InfectivityKernel} = nothing) =
     SpeciesSellkeSpec(susceptibility, infectivity, is_counter, param_syms, infectivity_kernel)
 
-function _eval_dist(spec, p_sym::Dict{Symbol, Float64})::UnivariateDistribution
+function _eval_dist(spec, p_sym::AbstractDict)::UnivariateDistribution
     d = spec isa UnivariateDistribution ? spec : spec(p_sym)
     d isa UnivariateDistribution ||
         throw(ArgumentError("Sellke distribution specification must evaluate to a Distributions.UnivariateDistribution; got $(typeof(d))."))
     return d
 end
 
-function _eval_scalar(fn, p_sym::Dict{Symbol, Float64})::Float64
-    v = fn isa Number ? Float64(fn) : Float64(fn(p_sym))
-    (isfinite(v) && v >= 0.0) ||
+function _eval_dist_at(spec, p_sym::AbstractDict, t_enter::Float64, time_dep::Bool)::UnivariateDistribution
+    d = if spec isa UnivariateDistribution
+        spec
+    elseif time_dep
+        spec(p_sym, t_enter)
+    else
+        spec(p_sym)
+    end
+    d isa UnivariateDistribution ||
+        throw(ArgumentError("Sellke distribution specification must evaluate to a Distributions.UnivariateDistribution; got $(typeof(d))."))
+    return d
+end
+
+function _eval_scalar(fn, p_sym::AbstractDict)
+    v = fn isa Number ? fn : fn(p_sym)
+    (isfinite(v) && v >= 0) ||
         throw(ArgumentError("Sellke weight/rate must be finite and non-negative; got $v."))
     return v
+end
+
+"""
+    gamma_mean_cv(μ, cv) -> Gamma
+
+Construct a `Distributions.Gamma(shape, scale)` with exact mean `μ > 0` and
+coefficient of variation `cv = σ / μ > 0` (`shape = 1 / cv^2`, `scale = μ * cv^2`).
+"""
+function gamma_mean_cv(μ::Real, cv::Real)
+    (isfinite(μ) && μ > 0) || throw(DomainError(μ, "gamma_mean_cv requires mean μ > 0."))
+    (isfinite(cv) && cv > 0) || throw(DomainError(cv, "gamma_mean_cv requires cv > 0."))
+    cv2 = cv * cv
+    return Gamma(inv(cv2), μ * cv2)
+end
+
+"""
+    gamma_mean_sd(μ, σ) -> Gamma
+
+Construct a `Distributions.Gamma(shape, scale)` with exact mean `μ > 0` and
+standard deviation `σ > 0`.
+"""
+function gamma_mean_sd(μ::Real, σ::Real)
+    (isfinite(μ) && μ > 0) || throw(DomainError(μ, "gamma_mean_sd requires mean μ > 0."))
+    (isfinite(σ) && σ > 0) || throw(DomainError(σ, "gamma_mean_sd requires sd σ > 0."))
+    return gamma_mean_cv(μ, σ / μ)
+end
+
+"""
+    weibull_mean_cv(μ, cv) -> Weibull
+
+Construct a `Distributions.Weibull(shape, scale)` with exact mean `μ > 0` and
+coefficient of variation `cv = σ / μ > 0`, solving
+`log Γ(1 + 2/k) - 2 log Γ(1 + 1/k) = log(1 + cv^2)` for shape `k > 0`.
+"""
+function weibull_mean_cv(μ::Real, cv::Real)
+    μf = Float64(μ)
+    cvf = Float64(cv)
+    (isfinite(μf) && μf > 0.0) || throw(DomainError(μ, "weibull_mean_cv requires mean μ > 0."))
+    (isfinite(cvf) && cvf > 0.0) || throw(DomainError(cv, "weibull_mean_cv requires cv > 0."))
+    target = log1p(cvf * cvf)
+    # f(k) = log Γ(1 + 2/k) - 2 log Γ(1 + 1/k) - log(1 + cv^2) is strictly decreasing in k > 0
+    f(k) = SpecialFunctions.loggamma(1.0 + 2.0 / k) - 2.0 * SpecialFunctions.loggamma(1.0 + 1.0 / k) - target
+    lo = 0.05
+    while f(lo) < 0.0 && lo > 1e-6
+        lo *= 0.5
+    end
+    hi = max(2.0, 2.0 / cvf)
+    while f(hi) > 0.0 && hi < 1e9
+        hi *= 2.0
+    end
+    k = Roots.find_zero(f, (lo, hi), Roots.Brent(); xatol = 1e-13, xrtol = 1e-13)
+    λ = μf / SpecialFunctions.gamma(1.0 + 1.0 / k)
+    return Weibull(k, λ)
+end
+
+"""
+    weibull_mean_sd(μ, σ) -> Weibull
+
+Construct a `Distributions.Weibull(shape, scale)` with exact mean `μ > 0` and
+standard deviation `σ > 0` (matching `AlgebraicABMs.jl` `weibullpar(mean, sd)`).
+"""
+function weibull_mean_sd(μ::Real, σ::Real)
+    (isfinite(Float64(μ)) && μ > 0) || throw(DomainError(μ, "weibull_mean_sd requires mean μ > 0."))
+    (isfinite(Float64(σ)) && σ > 0) || throw(DomainError(σ, "weibull_mean_sd requires sd σ > 0."))
+    return weibull_mean_cv(μ, σ / μ)
+end
+
+"""
+    lognormal_mean_cv(μ, cv) -> LogNormal
+
+Construct a `Distributions.LogNormal(μ_ln, σ_ln)` with exact mean `μ > 0` and
+coefficient of variation `cv = σ / μ > 0`.
+"""
+function lognormal_mean_cv(μ::Real, cv::Real)
+    (isfinite(μ) && μ > 0) || throw(DomainError(μ, "lognormal_mean_cv requires mean μ > 0."))
+    (isfinite(cv) && cv > 0) || throw(DomainError(cv, "lognormal_mean_cv requires cv > 0."))
+    s2 = log1p(cv * cv)
+    σ_ln = sqrt(s2)
+    μ_ln = log(μ) - 0.5 * s2
+    return LogNormal(μ_ln, σ_ln)
+end
+
+"""
+    lognormal_mean_sd(μ, σ) -> LogNormal
+
+Construct a `Distributions.LogNormal(μ_ln, σ_ln)` with exact mean `μ > 0` and
+standard deviation `σ > 0`.
+"""
+function lognormal_mean_sd(μ::Real, σ::Real)
+    (isfinite(μ) && μ > 0) || throw(DomainError(μ, "lognormal_mean_sd requires mean μ > 0."))
+    (isfinite(σ) && σ > 0) || throw(DomainError(σ, "lognormal_mean_sd requires sd σ > 0."))
+    return lognormal_mean_cv(μ, σ / μ)
 end
 
 # ---------------------------------------------------------------------------
@@ -428,7 +559,26 @@ struct CompiledAutonomousExit
     ext_rx_idxs::Vector{Int}
     ext_dest_idxs::Vector{Union{Int, Nothing}}
     ext_dists::Vector{UnivariateDistribution}
+    # Optional enabling-time-dependent dwell evaluators (~ Dist(t))
+    has_time_dep::Bool
+    dist_fns::Vector{Any}
+    dist_time_dep::Vector{Bool}
+    ext_dist_fns::Vector{Any}
+    ext_time_dep::Vector{Bool}
+    p_sym::Dict{Symbol, Float64}
 end
+
+CompiledAutonomousExit(species_idx::Int, policy::Symbol,
+                       rx_idxs::Vector{Int}, dest_idxs::Vector{Union{Int, Nothing}},
+                       rates::Vector{Float64}, dists::Vector{UnivariateDistribution}, total_rate::Float64,
+                       branch_rx_idxs::Vector{Int}, branch_dest_idxs::Vector{Union{Int, Nothing}},
+                       branch_probs::Vector{Float64}, branch_dists::Vector{UnivariateDistribution},
+                       ext_rx_idxs::Vector{Int}, ext_dest_idxs::Vector{Union{Int, Nothing}},
+                       ext_dists::Vector{UnivariateDistribution}) =
+    CompiledAutonomousExit(species_idx, policy, rx_idxs, dest_idxs, rates, dists, total_rate,
+                           branch_rx_idxs, branch_dest_idxs, branch_probs, branch_dists,
+                           ext_rx_idxs, ext_dest_idxs, ext_dists,
+                           false, Any[], Bool[], Any[], Bool[], Dict{Symbol, Float64}())
 
 @inline _dest_to_int(d::Nothing)::Int = 0
 @inline _dest_to_int(d::Int)::Int = d
@@ -497,6 +647,136 @@ destination. Used identically by both `SellkeFinalSize` and `SellkeIndividual`.
                                        entity_id::UInt64, hop_step::Int)
     τ, d_int, rx = _sample_autonomous_hop_int(noise, spec, entity_id, hop_step)
     return (τ, d_int == 0 ? nothing : d_int, rx)
+end
+
+"""
+    _sample_autonomous_hop_at(noise, spec, entity_id, hop_step, t_enter) -> (τ, dest_int, rx_idx)
+
+Enabling-time-aware autonomous hop sampler: delegates to the zero-overhead static
+`_sample_autonomous_hop_int` when `!spec.has_time_dep`, and otherwise evaluates
+time-dependent `~ Dist(t)` specifications at compartment entry time `t_enter`.
+"""
+@inline function _sample_autonomous_hop_at(noise::SellkeNoise, spec::CompiledAutonomousExit,
+                                           entity_id::UInt64, hop_step::Int,
+                                           t_enter::Float64)::Tuple{Float64, Int, Int}
+    if !spec.has_time_dep
+        return _sample_autonomous_hop_int(noise, spec, entity_id, hop_step)
+    end
+    pol = spec.policy
+    if pol === :competing
+        best_τ = Inf
+        best_k = 1
+        @inbounds for k in eachindex(spec.dists)
+            dk = spec.dist_time_dep[k] ? _eval_dist_at(spec.dist_fns[k], spec.p_sym, t_enter, true) : spec.dists[k]
+            τk = _draw_dwell_fast(noise, dk, entity_id, k, hop_step)
+            if τk < best_τ
+                best_τ = τk
+                best_k = k
+            end
+        end
+        @inbounds return (best_τ, _dest_to_int(spec.dest_idxs[best_k]), spec.rx_idxs[best_k])
+    elseif pol === :composite
+        k_int = draw_categorical(noise, spec.branch_probs, entity_id, 0, hop_step)
+        τ_int = @inbounds _draw_dwell_fast(noise, spec.branch_dists[k_int], entity_id, 0, hop_step)
+        best_τ = τ_int
+        best_dest = @inbounds _dest_to_int(spec.branch_dest_idxs[k_int])
+        best_rx = @inbounds spec.branch_rx_idxs[k_int]
+        @inbounds for e in eachindex(spec.ext_dists)
+            de = spec.ext_time_dep[e] ? _eval_dist_at(spec.ext_dist_fns[e], spec.p_sym, t_enter, true) : spec.ext_dists[e]
+            τe = _draw_dwell_fast(noise, de, entity_id, 1000 + e, hop_step)
+            if τe < best_τ
+                best_τ = τe
+                best_dest = _dest_to_int(spec.ext_dest_idxs[e])
+                best_rx = spec.ext_rx_idxs[e]
+            end
+        end
+        return (best_τ, best_dest, best_rx)
+    else
+        return _sample_autonomous_hop_int(noise, spec, entity_id, hop_step)
+    end
+end
+
+"""
+    carry_conditional_residual(d_old, d_new, elapsed_age, old_total_dwell) -> Float64
+
+Exact quantile-carry mapping (`CompetingClocks.jl`-style) for an in-flight autonomous clock
+whose dwell distribution shifts mid-sojourn from `d_old` to `d_new` at `elapsed_age = a >= 0`
+(with `old_total_dwell = τ_old >= a`).
+
+Preserves the conditional survival quantile `S_new(τ_new) / S_new(a) = S_old(τ_old) / S_old(a)`
+in log-survival space (`E_rem = logccdf(d_old, a) - logccdf(d_old, τ_old)`), returning the
+updated total sojourn `τ_new >= a`:
+- Exact identity (`τ_new == τ_old`) when `d_new == d_old`.
+- Exact memoryless rate rescaling `(γ_old / γ_new) * (τ_old - a)` for `Exponential`.
+- Exact deterministic cutoff `max(a, d_new.value)` when `d_new isa Dirac`.
+"""
+function carry_conditional_residual(d_old::UnivariateDistribution, d_new::UnivariateDistribution,
+                                    elapsed_age::Real, old_total_dwell::Real)::Float64
+    a = Float64(elapsed_age)
+    τ_old = Float64(old_total_dwell)
+    a >= 0.0 || throw(DomainError(a, "elapsed_age must be >= 0."))
+    if τ_old <= a
+        return a
+    end
+    if d_new == d_old
+        return τ_old
+    end
+    if d_new isa Dirac
+        dv = _validate_nonneg_dwell(Float64(d_new.value), d_new)
+        return max(a, dv)
+    end
+    if d_old isa Dirac
+        # Deterministic old clock carried into continuous new clock: map linearly by elapsed fraction
+        dv_old = Float64(d_old.value)
+        if dv_old <= a || dv_old <= 0.0
+            return a
+        end
+        if d_new isa Exponential
+            return a + (dv_old - a)
+        end
+        # Preserve relative remaining fraction via median-consistent conditional survival
+        u_rem = clamp((dv_old - a) / dv_old, 1e-15, 1.0 - 1e-15)
+        e_rem = -log(u_rem)
+        lc_new_a = Float64(Distributions.logccdf(d_new, a))
+        !isfinite(lc_new_a) && return a
+        τ_new = _inv_logccdf_safe(d_new, lc_new_a - e_rem)
+        return max(a, τ_new)
+    end
+    # General continuous / exponential old -> new
+    lc_old_a = Float64(Distributions.logccdf(d_old, a))
+    lc_old_t = Float64(Distributions.logccdf(d_old, τ_old))
+    if !isfinite(lc_old_a) || !isfinite(lc_old_t)
+        return a
+    end
+    e_rem = max(0.0, lc_old_a - lc_old_t)
+    if d_new isa Exponential
+        return a + Float64(Distributions.scale(d_new)) * e_rem
+    end
+    lc_new_a = Float64(Distributions.logccdf(d_new, a))
+    if !isfinite(lc_new_a)
+        return a
+    end
+    τ_new = _inv_logccdf_safe(d_new, lc_new_a - e_rem)
+    return max(a, τ_new)
+end
+
+function _inv_logccdf_safe(d::UnivariateDistribution, target_lc::Float64)::Float64
+    if d isa Exponential
+        return -Float64(Distributions.scale(d)) * target_lc
+    elseif d isa Weibull
+        return Float64(Distributions.scale(d)) * (-target_lc)^(1.0 / Float64(Distributions.shape(d)))
+    end
+    val = try
+        Float64(Distributions.invlogccdf(d, target_lc))
+    catch
+        p = clamp(-expm1(target_lc), 0.0, 1.0)
+        Float64(Distributions.quantile(d, p))
+    end
+    if !isfinite(val)
+        p = clamp(-expm1(target_lc), 0.0, 1.0)
+        val = Float64(Distributions.quantile(d, p))
+    end
+    return val
 end
 
 # ---------------------------------------------------------------------------
@@ -997,7 +1277,7 @@ function _has_nonexponential_metadata(adapted::AdaptedSystem)::Bool
     meta = adapted.system_metadata
     if meta !== nothing
         for (_, v) in meta.reaction_specs
-            if v isa PassageSpec || v isa BranchSpec
+            if v isa PassageSpec || v isa BranchSpec || v isa ThresholdSpec
                 return true
             end
         end
@@ -1008,6 +1288,48 @@ function _has_nonexponential_metadata(adapted::AdaptedSystem)::Bool
         end
     end
     return false
+end
+
+function _has_time_dep_passages(adapted::AdaptedSystem)::Bool
+    meta = adapted.system_metadata
+    meta === nothing && return false
+    for (_, v) in meta.reaction_specs
+        if v isa PassageSpec && v.time_dependent
+            return true
+        end
+    end
+    return false
+end
+
+"""
+    _compile_driven_thresholds(report::CompilationReport) -> Dict{Int, UnivariateDistribution}
+
+Return a mapping `rx_idx => UnivariateDistribution` for every active driven reaction
+carrying a `[threshold = Dist]` (`ThresholdSpec`) annotation.
+"""
+function _compile_driven_thresholds(report::CompilationReport)::Dict{Int, UnivariateDistribution}
+    sc = report.structural
+    adapted = sc.adapted
+    meta = adapted.system_metadata
+    out = Dict{Int, UnivariateDistribution}()
+    meta === nothing && return out
+    thresh_by_tag = Dict{Symbol, ThresholdSpec}()
+    for (_, v) in meta.reaction_specs
+        if v isa ThresholdSpec
+            thresh_by_tag[v.rx_tag] = v
+        end
+    end
+    isempty(thresh_by_tag) && return out
+    p_sym = _param_symbol_dict(adapted, report.param_values)
+    for r_idx in report.active_reactions
+        tag = _extract_rx_sellke_tag(adapted.reactions[r_idx].misc)
+        if tag !== nothing && haskey(thresh_by_tag, tag)
+            tspec = thresh_by_tag[tag]
+            d = _eval_dist(tspec.dist_fn, p_sym)
+            out[r_idx] = d
+        end
+    end
+    return out
 end
 
 """
@@ -1154,6 +1476,9 @@ function compile_autonomous_exits(report::CompilationReport)::Dict{Int, Compiled
             else
                 ext_dests = Union{Int, Nothing}[]
                 ext_dists = UnivariateDistribution[]
+                ext_fns = Any[]
+                ext_td = Bool[]
+                any_ext_td = false
                 for r_idx in ext_rxs
                     d_idx = sc.reaction_dests[r_idx]
                     d_sym = d_idx === nothing ? nothing : sps_names[d_idx]
@@ -1163,19 +1488,26 @@ function compile_autonomous_exits(report::CompilationReport)::Dict{Int, Compiled
                         pspec = get(passage_by_rx_pair, (u_sym, d_sym), nothing)
                     end
                     if pspec !== nothing
-                        push!(ext_dists, _eval_dist(pspec.dist_fn, p_sym))
+                        push!(ext_dists, _eval_dist_at(pspec.dist_fn, p_sym, 0.0, pspec.time_dependent))
+                        push!(ext_fns, pspec.dist_fn)
+                        push!(ext_td, pspec.time_dependent)
+                        any_ext_td |= pspec.time_dependent
                     else
                         h_val = _extract_const_float(Symbolics.substitute(sc.per_capita_hazards[r_idx], subs_map))
                         (h_val !== nothing && h_val > 0.0) ||
                             throw(ArgumentError("Cannot evaluate external competing exit rate for reaction $(adapted.reactions[r_idx].id)."))
-                        push!(ext_dists, Exponential(1.0 / h_val))
+                        d_e = Exponential(1.0 / h_val)
+                        push!(ext_dists, d_e)
+                        push!(ext_fns, d_e)
+                        push!(ext_td, false)
                     end
                     push!(ext_dests, d_idx)
                 end
                 result[u_idx] = CompiledAutonomousExit(
                     u_idx, :composite, Int[], Union{Int,Nothing}[], Float64[], UnivariateDistribution[], 0.0,
                     b_rx_idxs, b_dest_idxs, b_probs, b_dists,
-                    ext_rxs, ext_dests, ext_dists
+                    ext_rxs, ext_dests, ext_dists,
+                    any_ext_td, Any[], Bool[], ext_fns, ext_td, any_ext_td ? copy(p_sym) : Dict{Symbol, Float64}()
                 )
             end
         else
@@ -1237,10 +1569,13 @@ function compile_autonomous_exits(report::CompilationReport)::Dict{Int, Compiled
 
             # Pure :markov or :competing (when any exit has PassageSpec)
             any_spec = false
+            any_td = false
             rx_idxs = Int[]
             dest_idxs = Union{Int, Nothing}[]
             rates = Float64[]
             dists = UnivariateDistribution[]
+            dist_fns = Any[]
+            dist_td = Bool[]
 
             for r_idx in out_rxs
                 d_idx = sc.reaction_dests[r_idx]
@@ -1252,20 +1587,26 @@ function compile_autonomous_exits(report::CompilationReport)::Dict{Int, Compiled
                 end
                 if pspec !== nothing
                     any_spec = true
-                    d = _eval_dist(pspec.dist_fn, p_sym)
+                    any_td |= pspec.time_dependent
+                    d = _eval_dist_at(pspec.dist_fn, p_sym, 0.0, pspec.time_dependent)
                     push!(rx_idxs, r_idx)
                     push!(dest_idxs, d_idx)
                     push!(dists, d)
+                    push!(dist_fns, pspec.dist_fn)
+                    push!(dist_td, pspec.time_dependent)
                     push!(rates, 1.0 / max(1e-300, Float64(mean(d))))
                 else
                     h_val = _extract_const_float(Symbolics.substitute(sc.per_capita_hazards[r_idx], subs_map))
                     (h_val !== nothing && h_val >= 0.0) ||
                         throw(ArgumentError("Cannot evaluate constant autonomous exit rate for reaction $(adapted.reactions[r_idx].id)."))
                     if h_val > 0.0
+                        d_e = Exponential(1.0 / h_val)
                         push!(rx_idxs, r_idx)
                         push!(dest_idxs, d_idx)
                         push!(rates, h_val)
-                        push!(dists, Exponential(1.0 / h_val))
+                        push!(dists, d_e)
+                        push!(dist_fns, d_e)
+                        push!(dist_td, false)
                     end
                 end
             end
@@ -1286,7 +1627,8 @@ function compile_autonomous_exits(report::CompilationReport)::Dict{Int, Compiled
                 result[u_idx] = CompiledAutonomousExit(
                     u_idx, :competing, rx_idxs, dest_idxs, rates, dists, sum(rates),
                     Int[], Union{Int,Nothing}[], Float64[], UnivariateDistribution[],
-                    Int[], Union{Int,Nothing}[], UnivariateDistribution[]
+                    Int[], Union{Int,Nothing}[], UnivariateDistribution[],
+                    any_td, dist_fns, dist_td, Any[], Bool[], any_td ? copy(p_sym) : Dict{Symbol, Float64}()
                 )
             end
         end

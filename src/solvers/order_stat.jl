@@ -282,7 +282,7 @@ function _order_stat_inner_loop!(
                     end
                 end
                 if spec !== nothing && spec.policy !== :absorbing
-                    τ, u_next, rx_next = _sample_autonomous_hop_int(noise, spec, eid, 1)
+                    τ, u_next, rx_next = _sample_autonomous_hop_at(noise, spec, eid, 1, t)
                     if isfinite(τ)
                         ev_seq += 1
                         push!(event_heap, _AutoEvent(t + τ, ev_seq, eid, dest, u_next, rx_next, 1, ι, t))
@@ -316,7 +316,7 @@ function _order_stat_inner_loop!(
                 end
                 if spec !== nothing && spec.policy !== :absorbing
                     next_hop = ev.hop_step + 1
-                    τ, u_next, rx_next = _sample_autonomous_hop_int(noise, spec, ev.entity_id, next_hop)
+                    τ, u_next, rx_next = _sample_autonomous_hop_at(noise, spec, ev.entity_id, next_hop, t)
                     if isfinite(τ)
                         ev_seq += 1
                         push!(event_heap, _AutoEvent(t + τ, ev_seq, ev.entity_id, dest, u_next, rx_next, next_hop, ι, t))
@@ -349,7 +349,7 @@ function _order_stat_inner_loop!(
                     end
                 end
                 if spec !== nothing && spec.policy !== :absorbing
-                    τ, u_next, rx_next = _sample_autonomous_hop_int(noise, spec, eid, 1)
+                    τ, u_next, rx_next = _sample_autonomous_hop_at(noise, spec, eid, 1, t)
                     if isfinite(τ)
                         ev_seq += 1
                         push!(event_heap, _AutoEvent(t + τ, ev_seq, eid, dest, u_next, rx_next, 1, ι, t))
@@ -418,6 +418,11 @@ function _simulate_order_stat(report::CompilationReport,
     for d_sp in active_driven
         if sus_dists[d_sp] !== nothing
             throw(ArgumentError("SellkeOrderStat requires homogeneous susceptibility on driven compartment `$(adapted.species_names[d_sp])`; use `SellkeIndividual()` for heterogeneous susceptibility."))
+        end
+    end
+    for grp in groups
+        if grp.threshold_dist !== nothing
+            throw(ArgumentError("SellkeOrderStat requires exponential Sellke thresholds; use `SellkeIndividual()` or `SellkeHybrid()` for generalized `[threshold = ...]` reactions."))
         end
     end
 

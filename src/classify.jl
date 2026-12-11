@@ -396,7 +396,16 @@ function _classify_structure_impl(adapted::AdaptedSystem;
     end
 
     # Partition species into driven (D) vs autonomous (U)
-    # A species X is driven iff at least one outgoing move/exit has per-capita hazard depending on some species
+    # A species X is driven iff at least one outgoing move/exit has per-capita hazard depending
+    # on some species, OR carries a generalized `[threshold = Dist]` (`ThresholdSpec`) clock.
+    thresh_tags = Set{Symbol}()
+    if adapted.system_metadata !== nothing
+        for (k, v) in adapted.system_metadata.reaction_specs
+            if hasproperty(v, :rx_tag) && typeof(v) !== Nothing && nameof(typeof(v)) === :ThresholdSpec
+                push!(thresh_tags, v.rx_tag)
+            end
+        end
+    end
     driven = Int[]
     autonomous = Int[]
     for si in 1:n_sp
@@ -404,6 +413,12 @@ function _classify_structure_impl(adapted::AdaptedSystem;
         is_driven = false
         for r in 1:n_rx
             rx_sources[r] == si || continue
+            rx_misc = adapted.reactions[r].misc
+            if !isempty(thresh_tags) && rx_misc isa NamedTuple && haskey(rx_misc, :sellke_rx) &&
+               (rx_misc.sellke_rx in thresh_tags)
+                is_driven = true
+                break
+            end
             if !lin_src[r]
                 # Nonlinear in source => per-capita hazard depends on x_si
                 is_driven = true
@@ -759,6 +774,27 @@ function _classify_params_impl(sc::StructuralClassification, pmap;
         if src !== nothing && src in auto_set && dst !== nothing && dst in driven_set
             l1_ok = false
             push!(reasons, "L1.3: re-entry reaction `$(adapted.reactions[r].id)` moves autonomous `$(sp_names[src])` back into driven `$(sp_names[dst])`.")
+        end
+    end
+
+    # L1: Disqualify Level-1 final-size if active ThresholdSpec or enabling-time-dependent PassageSpec is present
+    if adapted.system_metadata !== nothing
+        active_tags = Set{Symbol}()
+        for r in active
+            m = adapted.reactions[r].misc
+            if m isa NamedTuple && haskey(m, :sellke_rx) && m.sellke_rx isa Symbol
+                push!(active_tags, m.sellke_rx)
+            end
+        end
+        for (_, v) in adapted.system_metadata.reaction_specs
+            tname = nameof(typeof(v))
+            if tname === :ThresholdSpec && (v.rx_tag in active_tags)
+                l1_ok = false
+                push!(reasons, "L1: driven reaction `$(v.source) --> $(v.dest === nothing ? :∅ : v.dest)` uses generalized threshold distribution `$(v.label)`.")
+            elseif tname === :PassageSpec && (v.rx_tag in active_tags) && hasproperty(v, :time_dependent) && v.time_dependent
+                l1_ok = false
+                push!(reasons, "L1: autonomous dwell `$(v.label)` depends explicitly on enabling time `t`.")
+            end
         end
     end
 

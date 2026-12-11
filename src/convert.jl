@@ -563,6 +563,12 @@ function _analyze_conversion_traits(prob::SellkeProblem;
                 has_nonexp_init_occ = true
             end
         end
+        if spec.has_time_dep
+            erlang_st = false
+            erlang_fl = false
+            push!(erlang_reasons_st, "Compartment `$(ad.species_names[u])` has enabling-time-dependent `~ Dist(t)` dwell.")
+            push!(erlang_reasons_fl, "Compartment `$(ad.species_names[u])` has enabling-time-dependent `~ Dist(t)` dwell.")
+        end
         if !plan.exact_stochastic
             erlang_st = false
             !isempty(plan.reason) && push!(erlang_reasons_st, plan.reason)
@@ -571,6 +577,12 @@ function _analyze_conversion_traits(prob::SellkeProblem;
             erlang_fl = false
             !isempty(plan.reason) && push!(erlang_reasons_fl, plan.reason)
         end
+    end
+    if !isempty(_compile_driven_thresholds(rep))
+        erlang_st = false
+        erlang_fl = false
+        push!(erlang_reasons_st, "Generalized driven `[threshold = ...]` clocks require native `SellkeIndividual` / `SellkeHybrid`.")
+        push!(erlang_reasons_fl, "Generalized driven `[threshold = ...]` clocks require native `SellkeIndividual` / `SellkeHybrid`.")
     end
 
     # Non-:fresh initial condition restrictions when non-exponential compartments have u0 > 0

@@ -2,6 +2,24 @@
 
 Chronological log of planning, literature synthesis, architecture decisions, and implementation progress for **Sellke.jl** (newest first).
 
+## 2026-12-11 (Competing-Clock Extensions & Stochastic Nisbet–Gurney Models) — `~ Dist(t)`, Quantile-Carry, Differentiable Non-Markovian Path Likelihood & `[threshold = Dist]`
+
+- **Prototyped `CompetingClocks.jl` / `AlgebraicABMs.jl`-inspired capabilities:**
+  - **Mean/SD & Mean/CV distribution helpers (`src/distributions.jl`, `src/dsl.jl`):** exported `gamma_mean_cv`, `gamma_mean_sd`, `weibull_mean_cv`, `weibull_mean_sd`, `lognormal_mean_cv`, `lognormal_mean_sd` with automatic Markovian surrogate mean synthesis inside `@sellke_network`.
+  - **Enabling-time-dependent autonomous dwells (`~ Dist(t)`):** `@sellke_network` detects `t` inside `~ Dist(...)`, builds `(p_sym, t_enter)` closures on `PassageSpec`, disqualifies Level-1 `:final_size` / Erlang expansion, and evaluates entry-time distributions across `SellkeIndividual`, `SellkeHybrid`, `SellkeOrderStat`, and `SellkeDiscrete`.
+  - **Mid-flight autonomous dwell interventions (`ScheduledIntervention(...; carry_autonomous = true)`):** exported `carry_conditional_residual(d_old, d_new, elapsed_age, old_total_dwell)` implementing log-survival quantile-carry across active in-flight clocks in `SellkeHybrid` and `SellkeDiscrete`.
+  - **Differentiable non-Markovian path log-likelihood (`loglikelihood_sellke_path`):** extended `EventLedger` (`entity_ids`, `enter_times`, `initial_ages`, `censored_sojourns`) and added `loglikelihood_sellke_path(sol, pmap)` supporting `CompetingRisks`, `@branch`, `:composite`, `~ Dist(t)`, ADR-006 initial ages, right-censored active occupants, and generic `Real` / dual-number AD evaluation (including pure-Julia AD-safe incomplete gamma `logccdf`).
+- **Generalized driven physiological thresholds (`[threshold = Dist]` / `ThresholdSpec`) & `slwu89/stochastic_ng` models:**
+  - Added `[threshold = Dist]` reaction metadata in `@sellke_network`, dedicated threshold-driven exit groups in `_DrivenClassPool` (`SellkeIndividual` & `SellkeHybrid`), `driven_group_id(prob, :L => :A)` helper, and augmented CHV physiological-clock crossing (`_CHVRHS` / `_CHVStop`) in `CHVInversion`.
+  - Implemented all three `slwu89/stochastic_ng` models (plus Blythe, Nisbet & Gurney 1984 distributed maturation) in executable Quarto vignette **`vignettes/13_stochastic_ng_and_clocks.qmd`**:
+    1. **Nicholson's Blowflies (Type-2 fixed delay)** — exact individual juvenile maturation vs. mortality.
+    2. **Larval Competition (Type-3 delay)** — quadratic larval death `alpha * L^2` competing with `[threshold = Dirac(tau)]`.
+    3. **Damselfly Model (Type-5 state-dependent physiological delay)** — coupled food ODE `ContinuousFlow` + `[threshold = Dirac(m)]` with **zero DDEs**, solved cleanly by both `CalendarTimeInversion()` and `CHVInversion()`.
+- **Verification (100% GREEN):**
+  - Added `test/test_clocks_and_ng.jl` (`83 / 83` PASS, including dual-number AD gradients, Markov combinatorial identity, exact Damselfly physiological integral $\Phi(t_{\text{mat}}) = m$, and `CalendarTimeInversion` vs. `CHVInversion` parity).
+  - Full unfiltered `Pkg.test()` (`--threads=2`, all 15 test files): **`29,850 / 29,850` PASS** (`2m33.2s`).
+  - All 13 Quarto vignettes (`01`–`13`): **`13 / 13` PASS (`64 / 64` chunks)**; local `docs/make.jl` clean.
+
 ## 2026-12-10 (3-Model Code Review Hardening — All Critical, High, Medium, API/DSL & Performance Fixes)
 
 - **Triangulated full codebase audit** across Gemini 4 Carbon, Claude Opus 5.5, and GPT-6.2 Sol (`lab/reviews/code-review-{gemini4-carbon,claude-opus55,codex-gpt62sol,combined}.md`), then implemented and verified every Critical, High, Medium, API/DSL, and Performance finding:

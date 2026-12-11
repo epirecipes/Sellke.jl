@@ -82,12 +82,22 @@ end
 """
     EventLedger
 
-Recorded jump event history `(times, reaction_ids)`.
+Recorded jump event history `(times, reaction_ids)` plus optional individual sojourn
+metadata (`entity_ids`, `enter_times`, `initial_ages`, `censored_sojourns`) populated by
+`SellkeIndividual` and `SellkeHybrid` when `save_events = true` for exact non-Markovian
+path log-likelihood evaluation (`loglikelihood_sellke_path`).
 """
 struct EventLedger
     times::Vector{Float64}
     reaction_ids::Vector{Int}
+    entity_ids::Vector{UInt64}
+    enter_times::Vector{Float64}
+    initial_ages::Vector{Float64}
+    censored_sojourns::Vector{Tuple{Int, Float64, Float64}} # (src_u, effective_enter_time, initial_age)
 end
+
+EventLedger(times::Vector{Float64}, reaction_ids::Vector{Int}) =
+    EventLedger(times, reaction_ids, UInt64[], Float64[], Float64[], Tuple{Int, Float64, Float64}[])
 
 """
     RTCSolution
