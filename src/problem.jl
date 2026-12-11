@@ -12,11 +12,17 @@
                   replicate = 1,
                   exit_grouping = :role,
                   counter_species = Symbol[],
-                  declared_normalizers = Vector{Int}[])
+                  declared_normalizers = Vector{Int}[],
+                  continuous_flow = nothing,
+                  interventions = nothing)
 
 SciMLBase-compatible problem container for stochastic epidemic simulation in `Sellke.jl`.
 Caches Pass-1 structural classification and validates Pass-2 parametric classification
 (automatically re-validated whenever parameters change via `remake`).
+
+When `rn` declares a `@flow` block or an embedded `@interventions` block via
+`@sellke_network`, `SellkeProblem` picks them up automatically unless overridden by
+`continuous_flow` or `interventions`.
 """
 struct SellkeProblem{RS, U, P, T, R} <: SciMLBase.AbstractDEProblem
     system::RS
@@ -32,6 +38,8 @@ struct SellkeProblem{RS, U, P, T, R} <: SciMLBase.AbstractDEProblem
     counter_species::Vector{Symbol}
     declared_normalizers::Vector{Vector{Int}}
     allow_shed_species::Bool
+    continuous_flow::Any
+    interventions::Any
     kwargs::T
 end
 
@@ -85,6 +93,8 @@ function SellkeProblem(rn::ReactionSystem, u0map, tspan::Tuple{<:Real, <:Real}, 
                        counter_species::AbstractVector{Symbol} = Symbol[],
                        declared_normalizers::AbstractVector{<:AbstractVector{<:Integer}} = Vector{Int}[],
                        allow_shed_species::Bool = false,
+                       continuous_flow = nothing,
+                       interventions = nothing,
                        kwargs...)
     adapted = adapt_reaction_system(rn)
     sc = classify_structure(adapted; counter_species = counter_species,
@@ -98,10 +108,18 @@ function SellkeProblem(rn::ReactionSystem, u0map, tspan::Tuple{<:Real, <:Real}, 
         throw(ArgumentError("Invalid tspan $ts: requires finite tspan[1] and tspan[2] >= tspan[1]."))
     tape = noise === nothing ? SellkeNoise(seed, replicate) : noise
     norm_vecs = [Int.(v) for v in declared_normalizers]
+    meta = adapted.system_metadata
+    eff_ivs = if interventions !== nothing
+        interventions
+    elseif meta !== nothing && meta.interventions !== nothing
+        meta.interventions
+    else
+        nothing
+    end
     return SellkeProblem(rn, u0, u0map, ts, pmap, report, equivalence,
                          initial_condition, tape, exit_grouping,
                          collect(Symbol, counter_species), norm_vecs,
-                         allow_shed_species, kwargs)
+                         allow_shed_species, continuous_flow, eff_ivs, kwargs)
 end
 
 """
@@ -151,7 +169,9 @@ function SciMLBase.remake(prob::SellkeProblem;
                           equivalence = nothing,
                           initial_condition = nothing,
                           exit_grouping = nothing,
-                          allow_shed_species = nothing)
+                          allow_shed_species = nothing,
+                          continuous_flow = :__unchanged__,
+                          interventions = :__unchanged__)
     new_ic = initial_condition === nothing ? prob.initial_condition : initial_condition
     new_eq = equivalence === nothing ? prob.equivalence : equivalence
     new_shed = allow_shed_species === nothing ? prob.allow_shed_species : Bool(allow_shed_species)
@@ -187,10 +207,12 @@ function SciMLBase.remake(prob::SellkeProblem;
         prob.noise
     end
     new_grp = exit_grouping === nothing ? prob.exit_grouping : exit_grouping
+    new_cf = continuous_flow === :__unchanged__ ? prob.continuous_flow : continuous_flow
+    new_ivs = interventions === :__unchanged__ ? prob.interventions : interventions
     return SellkeProblem(prob.system, new_u0, new_u0map, new_tspan, new_p, new_report,
                          new_eq, new_ic, new_noise, new_grp,
                          prob.counter_species, prob.declared_normalizers,
-                         new_shed, prob.kwargs)
+                         new_shed, new_cf, new_ivs, prob.kwargs)
 end
 
 # ---------------------------------------------------------------------------
@@ -277,19 +299,94 @@ function _resolve_sol_species_index(sol::SellkeSolution, sym)
     throw(KeyError(sym))
 end
 
+function _eval_observed_series(sol::SellkeSolution, name::Symbol)
+    adapted = sol.report.structural.adapted
+    # 1. Check Catalyst @observables on adapted.system
+    obs_eqs = try
+        ModelingToolkitBase.observed(adapted.system)
+    catch
+        Any[]
+    end
+    for eq in obs_eqs
+        if _species_symbol(eq.lhs) === name
+            ev = _compile_hazard_functions(adapted, Any[eq.rhs], sol.report.param_values)
+            out = Vector{Float64}(undef, length(sol.t))
+            buf = Vector{Float64}(undef, 1)
+            u_f = Vector{Float64}(undef, length(adapted.species))
+            @inbounds for k in eachindex(sol.t)
+                uk = sol.u[k]
+                for i in eachindex(uk)
+                    u_f[i] = Float64(uk[i])
+                end
+                ev.eval!(buf, u_f, sol.t[k])
+                out[k] = buf[1]
+            end
+            return out
+        end
+    end
+    # 2. Check declarative @flow continuous variable names on HybridMetadata
+    meta = adapted.system_metadata
+    if meta !== nothing && meta.flow_spec !== nothing && sol.hybrid_metadata !== nothing
+        f_idx = findfirst(==(name), meta.flow_spec.var_names)
+        if f_idx !== nothing
+            xc_t = sol.hybrid_metadata.xc_t
+            xc_v = sol.hybrid_metadata.xc
+            isempty(xc_t) && return Float64[]
+            out = Vector{Float64}(undef, length(sol.t))
+            @inbounds for k in eachindex(sol.t)
+                tk = sol.t[k]
+                pos = searchsortedlast(xc_t, tk)
+                if pos <= 0
+                    out[k] = xc_v[1][f_idx]
+                elseif pos >= length(xc_t) || xc_t[pos] == tk
+                    out[k] = xc_v[pos][f_idx]
+                else
+                    t0_s = xc_t[pos]
+                    t1_s = xc_t[pos + 1]
+                    w = t1_s > t0_s ? (tk - t0_s) / (t1_s - t0_s) : 0.0
+                    out[k] = (1.0 - w) * xc_v[pos][f_idx] + w * xc_v[pos + 1][f_idx]
+                end
+            end
+            return out
+        end
+    end
+    return nothing
+end
+
 function Base.getindex(sol::SellkeSolution, name::Symbol)
-    idx = _resolve_sol_species_index(sol, name)
-    return [state[idx] for state in sol.u]
+    idx = findfirst(==(name), sol.species_names)
+    if idx !== nothing
+        return [state[idx] for state in sol.u]
+    end
+    obs_vals = _eval_observed_series(sol, name)
+    obs_vals !== nothing && return obs_vals
+    throw(KeyError(name))
 end
 
 function Base.getindex(sol::SellkeSolution, syms::AbstractVector)
-    idxs = Int[_resolve_sol_species_index(sol, s) for s in syms]
-    return [Int[state[i] for i in idxs] for state in sol.u]
+    if all(s -> (s isa Symbol && findfirst(==(s), sol.species_names) !== nothing) || !(s isa Symbol), syms)
+        try
+            idxs = Int[_resolve_sol_species_index(sol, s) for s in syms]
+            return [Int[state[i] for i in idxs] for state in sol.u]
+        catch e
+            e isa KeyError || rethrow()
+        end
+    end
+    cols = [sol[s] for s in syms]
+    return [Float64[cols[j][k] for j in eachindex(cols)] for k in eachindex(sol.t)]
 end
 
 function Base.getindex(sol::SellkeSolution, sym)
-    idx = _resolve_sol_species_index(sol, sym)
-    return [state[idx] for state in sol.u]
+    try
+        idx = _resolve_sol_species_index(sol, sym)
+        return [state[idx] for state in sol.u]
+    catch e
+        e isa KeyError || rethrow()
+    end
+    sname = _species_symbol(sym)
+    obs_vals = _eval_observed_series(sol, sname)
+    obs_vals !== nothing && return obs_vals
+    throw(KeyError(sym))
 end
 
 Base.length(sol::SellkeSolution) = length(sol.t)
@@ -318,9 +415,48 @@ function _has_infectivity_kernels(adapted::AdaptedSystem)::Bool
     return false
 end
 
+function _has_problem_flow(prob::SellkeProblem)::Bool
+    prob.continuous_flow !== nothing && return true
+    meta = prob.report.structural.adapted.system_metadata
+    return meta !== nothing && meta.flow_spec !== nothing
+end
+
+function _has_problem_interventions(prob::SellkeProblem)::Bool
+    ivs = prob.interventions
+    ivs === nothing && return false
+    if ivs isa InterventionProgram
+        return !isempty(ivs.atoms)
+    elseif ivs isa AbstractVector
+        return !isempty(ivs)
+    else
+        return true
+    end
+end
+
+function _resolve_problem_interventions(prob::SellkeProblem,
+                                        alg_ivs::Vector{ScheduledIntervention})::Vector{ScheduledIntervention}
+    !isempty(alg_ivs) && return alg_ivs
+    ivs = prob.interventions
+    ivs === nothing && return ScheduledIntervention[]
+    if ivs isa InterventionProgram
+        isempty(ivs.atoms) && return ScheduledIntervention[]
+        adapted = prob.report.structural.adapted
+        p_sym = _param_symbol_dict(adapted, prob.report.param_values)
+        return compile_interventions(ivs, p_sym)
+    elseif ivs isa ScheduledIntervention
+        return ScheduledIntervention[ivs]
+    elseif ivs isa AbstractVector{<:ScheduledIntervention}
+        return sort(collect(ScheduledIntervention, ivs); by = iv -> iv.time)
+    else
+        throw(ArgumentError("Unsupported `interventions` type `$(typeof(ivs))`; expected `InterventionProgram` or `Vector{ScheduledIntervention}`."))
+    end
+end
+
 function _select_auto_alg(report::CompilationReport)
     adapted = report.structural.adapted
-    if !adapted.is_autonomous || any(rx -> rx.time_dependent, adapted.reactions) || _has_infectivity_kernels(adapted)
+    if !adapted.is_autonomous || any(rx -> rx.time_dependent, adapted.reactions) ||
+       _has_infectivity_kernels(adapted) ||
+       (adapted.system_metadata !== nothing && adapted.system_metadata.flow_spec !== nothing)
         return SellkeHybrid(CalendarTimeInversion())
     elseif report.level === :final_size || report.level === :trajectory
         return SellkeIndividual()
@@ -329,6 +465,13 @@ function _select_auto_alg(report::CompilationReport)
     else
         throw(ArgumentError("Cannot solve `:unsupported` model under contract `:$(report.equivalence)`: $(join(report.reasons, "; "))"))
     end
+end
+
+function _select_auto_alg(prob::SellkeProblem)
+    if _has_problem_flow(prob) || _has_problem_interventions(prob)
+        return SellkeHybrid(CalendarTimeInversion())
+    end
+    return _select_auto_alg(prob.report)
 end
 
 function SciMLBase.solve(prob::SellkeProblem, alg = SellkeAuto();
@@ -348,7 +491,7 @@ function SciMLBase.solve(prob::SellkeProblem, alg = SellkeAuto();
     maxevents_eff = maxevents !== nothing ? Int(maxevents) : Int(get(pkw, :maxevents, 10_000_000))
     obs_mode = saveat_eff === nothing ? :full_events : :sampled
 
-    resolved_alg = (alg === nothing || alg isa SellkeAuto) ? _select_auto_alg(prob.report) : alg
+    resolved_alg = (alg === nothing || alg isa SellkeAuto) ? _select_auto_alg(prob) : alg
     tape = if noise !== nothing
         noise
     elseif seed !== nothing || replicate !== nothing
@@ -365,6 +508,8 @@ function SciMLBase.solve(prob::SellkeProblem, alg = SellkeAuto();
     end
 
     if resolved_alg isa SellkeIndividual
+        (_has_problem_flow(prob) || _has_problem_interventions(prob)) &&
+            throw(ArgumentError("SellkeProblem has `@flow`/`continuous_flow` or `interventions`; use `SellkeAuto()`, `SellkeHybrid(...)`, or `SellkeDiscrete(...)` instead of `SellkeIndividual()`."))
         res = _simulate_individual(prob.report, prob.u0, prob.tspan, resolved_alg;
                                    noise = tape, saveat = saveat_eff, save_events = save_events_eff,
                                    save_transmission_tree = save_tree_eff,
@@ -377,6 +522,8 @@ function SciMLBase.solve(prob::SellkeProblem, alg = SellkeAuto();
                               res.severity, res.final_pressure, tape, prob.report,
                               res.transmission_tree, nothing, obs_mode)
     elseif resolved_alg isa SellkeOrderStat
+        (_has_problem_flow(prob) || _has_problem_interventions(prob)) &&
+            throw(ArgumentError("SellkeProblem has `@flow`/`continuous_flow` or `interventions`; use `SellkeAuto()`, `SellkeHybrid(...)`, or `SellkeDiscrete(...)` instead of `SellkeOrderStat()`."))
         save_tree_eff &&
             throw(ArgumentError("`save_transmission_tree = true` requires `SellkeIndividual()`, not count-only `SellkeOrderStat()`."))
         res = _simulate_order_stat(prob.report, prob.u0, prob.tspan, resolved_alg;
@@ -392,12 +539,17 @@ function SciMLBase.solve(prob::SellkeProblem, alg = SellkeAuto();
     elseif resolved_alg isa SellkeHybrid
         save_tree_eff &&
             throw(ArgumentError("`save_transmission_tree = true` is not yet supported on `SellkeHybrid`; use `SellkeIndividual()`."))
-        res = _simulate_hybrid(prob.report, prob.u0, prob.tspan, resolved_alg;
+        eff_cf = resolved_alg.continuous_flow !== nothing ? resolved_alg.continuous_flow : prob.continuous_flow
+        eff_ivs = _resolve_problem_interventions(prob, resolved_alg.interventions)
+        eff_alg = (eff_cf === resolved_alg.continuous_flow && eff_ivs === resolved_alg.interventions) ?
+                  resolved_alg :
+                  SellkeHybrid(resolved_alg.inversion; continuous_flow = eff_cf, interventions = eff_ivs)
+        res = _simulate_hybrid(prob.report, prob.u0, prob.tspan, eff_alg;
                                noise = tape, saveat = saveat_eff, save_events = save_events_eff,
                                maxevents = maxevents_eff,
                                initial_condition = prob.initial_condition,
                                exit_grouping = prob.exit_grouping)
-        return SellkeSolution(res.t, res.u, prob, resolved_alg, res.retcode,
+        return SellkeSolution(res.t, res.u, prob, eff_alg, res.retcode,
                               prob.report.structural.adapted.species_names,
                               res.events, res.n_events, res.rebase_count, res.min_margin,
                               res.severity, res.final_pressure, tape, prob.report,
@@ -414,18 +566,27 @@ function SciMLBase.solve(prob::SellkeProblem, alg = SellkeAuto();
                               res.severity, res.final_pressure, tape, prob.report,
                               res.transmission_tree, nothing, obs_mode)
     elseif resolved_alg isa SellkeDiscrete
-        res = _simulate_discrete(prob.report, prob.u0, prob.tspan, resolved_alg;
+        _has_problem_flow(prob) &&
+            throw(ArgumentError("SellkeProblem has `@flow`/`continuous_flow`, which requires `SellkeHybrid(...)` rather than `SellkeDiscrete(...)`."))
+        eff_ivs = _resolve_problem_interventions(prob, resolved_alg.interventions)
+        eff_alg = eff_ivs === resolved_alg.interventions ? resolved_alg :
+                  SellkeDiscrete(resolved_alg.dt, resolved_alg.hazard_mode, resolved_alg.within_step,
+                                 resolved_alg.dwell_rounding, resolved_alg.contact,
+                                 resolved_alg.initial_infected, eff_ivs, resolved_alg.rebase_interval)
+        res = _simulate_discrete(prob.report, prob.u0, prob.tspan, eff_alg;
                                  noise = tape, saveat = saveat_eff, save_events = save_events_eff,
                                  save_transmission_tree = save_tree_eff,
                                  maxevents = maxevents_eff,
                                  initial_condition = prob.initial_condition,
                                  exit_grouping = prob.exit_grouping)
-        return SellkeSolution(res.t, res.u, prob, resolved_alg, res.retcode,
+        return SellkeSolution(res.t, res.u, prob, eff_alg, res.retcode,
                               prob.report.structural.adapted.species_names,
                               res.events, res.n_events, res.rebase_count, res.min_margin,
                               res.severity, res.final_pressure, tape, prob.report,
                               res.transmission_tree, nothing, obs_mode)
     elseif resolved_alg isa SellkeRTC
+        (_has_problem_flow(prob) || _has_problem_interventions(prob)) &&
+            throw(ArgumentError("SellkeProblem has `@flow`/`continuous_flow` or `interventions`; use `SellkeAuto()` or `SellkeHybrid(...)` instead of `SellkeRTC()`."))
         save_tree_eff &&
             throw(ArgumentError("`save_transmission_tree = true` requires `SellkeIndividual()`, not `SellkeRTC()`."))
         rtc_sol = simulate_rtc(prob.report, prob.u0, prob.tspan;

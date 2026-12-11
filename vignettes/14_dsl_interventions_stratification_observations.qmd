@@ -1,0 +1,247 @@
+---
+title: "14. High-Level DSL, Composable Interventions, Stratification & Observation Models"
+subtitle: "Indexed `@for` loops, `@flow` continuous states, `[bounds]` & `@observables`, categorical `@interventions` with state pulses, programmatic `stratify` + `lift_interventions`, and declarative surveillance observation models"
+---
+
+## Overview
+
+This vignette showcases `Sellke.jl`'s high-level modeling layer—combining the best ergonomic patterns from `Catalyst.jl`, `ModelingToolkit.jl`, `CategoricalInterventions.jl`, and `ecorecipes` packages while preserving exact Sellke semantics underneath:
+
+1. **Compact `@sellke_network` DSL v2:** compile-time `@for` indexed loops, `@description` metadata, parameter `[bounds = (lo, hi)]` validation, Catalyst `@observables` indexing (`sol[:I_tot]`), and unified `(rate, ~ Dist)` physiological-delay syntax.
+2. **Declarative `@flow` blocks:** write coupled `(xc, xd)` hybrid PDMPs (behavioral feedback, resource/food dynamics) directly inside `@sellke_network` without manual `ContinuousFlow` wiring or DDEs.
+3. **Composable categorical-style `@interventions`:** `scale_param`, `set_param`, `add_param`, `cap_param`, `floor_param`, plus instantaneous population pulses `transfer_pop` (mass vaccination / quarantine) and `pulse_pop` (importation)—with algebraic overlap conflict checking, automatic baseline restoration at span end, and `carry_autonomous = true` mid-flight dwell rescaling.
+4. **Programmatic `stratify` & `lift_interventions`:** lift any base `@sellke_network` (including non-exponential dwells and `@branch` routing) across age, risk, or spatial strata with numeric or symbolic mixing matrices, and transport base intervention programs automatically via `stratify_map`.
+5. **Declarative observation models:** separate latent epidemic trajectories from noisy surveillance (`BinomialReporting`, `PoissonReporting`, `NegativeBinomialReporting`, `PrevalenceSurvey`, `DelayedReporting`) with `observe` and AD-safe `observation_loglikelihood`.
+
+---
+
+## 1. Indexed `@for` Loops, `@description`, `[bounds]` & `@observables`
+
+Instead of repeating reactions for multi-group models, use compile-time `@for` loops alongside parameter bounds, model descriptions, and Catalyst `@observables`:
+
+```{julia}
+using Sellke, Catalyst, Distributions, SciMLBase, Random, Statistics
+
+age_sir = @sellke_network begin
+    @description "Two-group SIR with compile-time @for loops and parameter bounds"
+    @parameters β [bounds = (0.0, 5.0)] γ [bounds = (0.01, 5.0)] N [bounds = (1.0, 1e9)]
+    @for g in (:child, :adult) begin
+        γ, I[g] --> R[g]
+    end
+    @for i in (:child, :adult), j in (:child, :adult) begin
+        β / N, S[i] + I[j] --> I[i] + I[j]
+    end
+    @observables begin
+        I_tot ~ I_child + I_adult
+        prev  ~ (I_child + I_adult) / (S_child + S_adult + I_child + I_adult + R_child + R_adult)
+    end
+end
+
+u0 = [:S_child => 45, :S_adult => 50, :I_child => 5, :I_adult => 0, :R_child => 0, :R_adult => 0]
+p  = [:β => 0.55, :γ => 0.2, :N => 100.0]
+
+prob = SellkeProblem(age_sir, u0, (0.0, 50.0), p; seed = 42)
+explain(prob)
+```
+
+Direct indexing on `SellkeSolution` evaluates `@observables` automatically, and out-of-bounds parameters are rejected immediately at problem construction or `remake`:
+
+```{julia}
+sol = solve(prob)
+println("Peak total infected (I_tot) : ", maximum(sol[:I_tot]))
+println("Peak prevalence (prev)      : ", round(maximum(sol[:prev]); digits = 3))
+
+try
+    remake(prob; p = [:β => -0.2])
+catch err
+    println("Bounds guard caught         : ", err)
+end
+```
+
+---
+
+## 2. Declarative `@flow` Continuous States & `(rate, ~ Dist)` Physiological Delays
+
+### 2.1 Behavioral-Feedback SIR
+
+With `@flow`, continuous ODE variables are declared directly in `@sellke_network`. `SellkeAuto()` automatically lowers the model to `SellkeHybrid(CalendarTimeInversion())`, and `sol[:c]` indexes the continuous flow aligned to `sol.t`:
+
+```{julia}
+beh_sir = @sellke_network begin
+    @description "SIR with continuous behavioral caution flow c(t)"
+    @flow c(t) = 0.0 => α * I / N - δ * c
+    β * (1 - c) / N, S + I --> 2I
+    γ, I --> R
+end
+
+prob_beh = SellkeProblem(
+    beh_sir,
+    [:S => 190, :I => 10, :R => 0],
+    (0.0, 40.0),
+    [:β => 0.8, :γ => 0.2, :N => 200.0, :α => 0.6, :δ => 0.1];
+    seed = 101,
+)
+sol_beh = solve(prob_beh)
+println("Engine selected by SellkeAuto(): ", typeof(sol_beh.alg))
+println("Final S = ", sol_beh[:S][end], ", peak caution c(t) = ", round(maximum(sol_beh[:c]); digits = 3))
+```
+
+### 2.2 DDE-Free Damselfly Model (`@flow` + `(rate, ~ Dirac(m))`)
+
+Combining `@flow` with the unified `(rate, ~ Dist)` threshold syntax expresses Nisbet & Gurney's Type-5 state-dependent physiological delay (larvae mature once cumulative food assimilation reaches mass $m$) in just 5 lines—with zero manual `ContinuousFlow` callbacks and zero DDEs:
+
+```{julia}
+damselfly = @sellke_network begin
+    @description "Stochastic Nisbet-Gurney Type-5 Damselfly model"
+    @flow f(t) = f0 => r * max(0.0, f) * (1 - max(0.0, f) / K) - Af * max(0.0, f) / (Kf + max(0.0, f)) * L
+    (eps * Af * max(0.0, f) / (Kf + max(0.0, f)), ~ Dirac(m)), L --> A
+    μL, L --> ∅
+    μA, A --> ∅
+    ρ, A --> A + L
+end
+
+p_damsel = [:f0 => 2.5, :r => 0.8, :K => 10.0, :Af => 1.2, :Kf => 1.5,
+            :eps => 0.6, :m => 2.0, :μL => 0.05, :μA => 0.15, :ρ => 0.6]
+prob_damsel = SellkeProblem(damselfly, [:L => 15, :A => 3], (0.0, 20.0), p_damsel; seed = 9)
+sol_cal = solve(prob_damsel, SellkeHybrid(CalendarTimeInversion()))
+sol_chv = solve(prob_damsel, SellkeHybrid(CHVInversion(; phantom_rate = 0.2)))
+println("CalendarTime end state: L=$(sol_cal[:L][end]), A=$(sol_cal[:A][end]), f=$(round(sol_cal[:f][end]; digits=2))")
+println("CHVInversion end state: L=$(sol_chv[:L][end]), A=$(sol_chv[:A][end]), f=$(round(sol_chv[:f][end]; digits=2))")
+```
+
+---
+
+## 3. Composable Categorical-Style `@interventions` & State Pulses
+
+`@interventions` builds an algebraic `InterventionProgram` where:
+- Overlapping `scale_param` spans compose multiplicatively (`0.5 * 0.8 = 0.4`), and baseline parameter values are restored automatically when spans end.
+- Conflicting absolute assignments (`set_param` vs. `set_param` with different values) or non-commuting `scale_param` + `add_param` overlaps raise `InterventionConflictError` unless `conflict_policy = :latest_wins` is explicitly requested.
+- Instantaneous population pulses (`transfer_pop` for vaccination/quarantine, `pulse_pop` for case importation) work in both `SellkeHybrid` and `SellkeDiscrete`.
+
+```{julia}
+npi_lockdown = @interventions begin
+    lockdown = scale_param(:β, 0.5; during = (10.0, 25.0))
+end
+
+npi_masks_vax = @interventions begin
+    masks       = scale_param(:β, 0.8; during = (15.0, 35.0))
+    vaccination = transfer_pop(:S => :R, 40; at = 12.0)
+    importation = pulse_pop(:I, 3; at = 28.0)
+end
+
+combined = compose_interventions(npi_lockdown, npi_masks_vax)
+explain(combined)
+```
+
+Verify conflict detection and apply `combined` directly to a `SellkeProblem`:
+
+```{julia}
+try
+    compose_interventions(
+        InterventionProgram([set_param(:β, 0.2; during = (5.0, 15.0), id = :policy_a)]),
+        InterventionProgram([set_param(:β, 0.3; during = (10.0, 20.0), id = :policy_b)]),
+    )
+catch err
+    println("Conflict guard caught: ", err)
+end
+
+sir_base = @reaction_network begin
+    β / N, S + I --> 2I
+    γ, I --> R
+end
+
+prob_npi = SellkeProblem(
+    sir_base, [:S => 190, :I => 10, :R => 0], (0.0, 50.0),
+    [:β => 0.6, :γ => 0.2, :N => 200.0];
+    interventions = combined, seed = 77,
+)
+prob_ctrl = remake(prob_npi; interventions = nothing)
+
+sol_npi  = solve(prob_npi)
+sol_ctrl = solve(prob_ctrl)
+println("Control final S      : ", sol_ctrl[:S][end])
+println("Intervention final S : ", sol_npi[:S][end], " (with 40 vaccinated at t=12 & 3 imported at t=28)")
+```
+
+---
+
+## 4. Programmatic `stratify` & `lift_interventions`
+
+Start from a single-population Gamma-SEIR model with `@branch` hospitalization routing, then lift it cleanly across age strata with a WAIFW contact matrix—preserving every non-exponential dwell, `@branch` distribution, and parameter bound—and transport the base intervention policy onto the stratified model with `lift_interventions`:
+
+```{julia}
+seir_base = @sellke_network begin
+    @description "Gamma-SEIR with branching hospitalization"
+    @parameters β [bounds = (0.0, 5.0)] N [bounds = (1.0, 1e9)] μ_E μ_I p_hosp
+    β / N, S + I --> E + I
+    (~ Gamma(3.0, μ_E / 3.0)), E --> I
+    @branch I begin
+        p_hosp,     ~ Gamma(2.0, μ_I / 2.0), I --> H
+        1 - p_hosp, ~ Gamma(2.0, μ_I / 2.0), I --> R
+    end
+    0.2, H --> R
+end
+
+# Lift across child & adult age strata with asymmetric WAIFW mixing and stratum-specific p_hosp
+WAIFW = [2.4 0.8; 0.8 1.4]
+seir_age = stratify(seir_base, :age => [:child, :adult];
+                    mixing = WAIFW, split_params = [:p_hosp])
+
+# Lift a base vaccination + lockdown program onto the stratified compartments
+smap = stratify_map(seir_base, :age => [:child, :adult]; split_params = [:p_hosp])
+base_policy = @interventions begin
+    lockdown = scale_param(:β, 0.5; during = (8.0, 22.0))
+    vax      = transfer_pop(:S => :R, 30; at = 10.0)
+end
+age_policy = lift_interventions(base_policy, smap; split_counts = true)
+explain(age_policy)
+
+u0_age = [
+    :S_child => 75, :E_child => 0, :I_child => 5, :H_child => 0, :R_child => 0,
+    :S_adult => 80, :E_adult => 0, :I_adult => 0, :H_adult => 0, :R_adult => 0,
+]
+p_age = [:β => 0.35, :N => 160.0, :μ_E => 2.0, :μ_I => 4.0,
+         :p_hosp_child => 0.05, :p_hosp_adult => 0.35]
+
+prob_age_iv = SellkeProblem(seir_age, u0_age, (0.0, 60.0), p_age;
+                            interventions = age_policy, seed = 21)
+sol_age_iv = solve(prob_age_iv)
+println("Remaining susceptibles: S_child=$(sol_age_iv[:S_child][end]), S_adult=$(sol_age_iv[:S_adult][end])")
+```
+
+---
+
+## 5. Declarative Observation Models & Profile Log-Likelihood
+
+Keep the latent stochastic trajectory clean and attach surveillance noise afterward via `observe` and `observation_loglikelihood` (written in generic `Real` arithmetic via `SpecialFunctions.loggamma` so it differentiates directly under `ForwardDiff.jl`):
+
+```{julia}
+prob_obs = SellkeProblem(
+    sir_base, [:S => 480, :I => 20, :R => 0], (0.0, 40.0),
+    [:β => 0.55, :γ => 0.2, :N => 500.0]; seed = 314,
+)
+sol_latent = solve(prob_obs; save_events = true)
+bin_edges = collect(0.0:4.0:40.0)
+
+# Simulate under-reported, overdispersed, delayed case counts + cross-sectional prevalence survey
+obs_nb   = NegativeBinomialReporting(0.35, 8.0; background = 0.5)
+obs_del  = DelayedReporting(PoissonReporting(0.4), [0.3, 0.5, 0.2])
+obs_surv = PrevalenceSurvey(100; species = :I, sensitivity = 0.9, specificity = 0.98)
+
+rng = MersenneTwister(2026)
+dat_nb   = observe(obs_nb,   sol_latent; times = bin_edges, rng = rng)
+dat_del  = observe(obs_del,  sol_latent; times = bin_edges, rng = rng)
+dat_surv = observe(obs_surv, sol_latent; times = bin_edges, rng = rng)
+
+println("True 4-day incidence    : ", Int.(dat_nb.true_signal))
+println("NegBin observed cases   : ", dat_nb.counts)
+println("Delayed Poisson cases   : ", dat_del.counts)
+println("Prevalence survey (+/100): ", dat_surv.counts)
+
+# Profile log-likelihood over reporting probability ρ for NegativeBinomialReporting
+ρ_grid = 0.15:0.05:0.60
+lls = [observation_loglikelihood(NegativeBinomialReporting(ρ, 8.0; background = 0.5),
+                                 sol_latent, dat_nb.counts; times = bin_edges) for ρ in ρ_grid]
+best_idx = argmax(lls)
+println("MLE reporting fraction ρ̂ = ", ρ_grid[best_idx], " (true ρ = 0.35), max log-lik = ", round(lls[best_idx]; digits = 2))
+```

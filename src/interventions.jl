@@ -1,0 +1,572 @@
+# ===========================================================================
+# Composable Time-Varying Interventions (inspired by CategoricalInterventions.jl)
+# ===========================================================================
+#
+# Provides typed parameter-span & state-pulse atoms (`scale_param`, `set_param`,
+# `add_param`, `cap_param`, `floor_param`, `transfer_pop`, `pulse_pop`),
+# algebraic overlap composition & conflict detection (`InterventionConflictError`),
+# epoch normalization (`epochize`), `lift_interventions` transport for stratified
+# models, and lowering into `ScheduledIntervention` events.
+
+"""
+    AbstractInterventionSupport
+
+Temporal support of an `InterventionAtom`: either `TimeSpan(lo, hi)` (half-open `[lo, hi)`)
+or `TimeInstant(t)` (instantaneous state pulse or permanent parameter step at `t`).
+"""
+abstract type AbstractInterventionSupport end
+
+struct TimeSpan <: AbstractInterventionSupport
+    lo::Float64
+    hi::Float64
+    function TimeSpan(lo::Real, hi::Real)
+        l = Float64(lo)
+        h = Float64(hi)
+        (isfinite(l) && h > l) ||
+            throw(ArgumentError("TimeSpan requires finite lo and hi > lo; got ($lo, $hi)."))
+        return new(l, h)
+    end
+end
+
+struct TimeInstant <: AbstractInterventionSupport
+    t::Float64
+    function TimeInstant(t::Real)
+        tv = Float64(t)
+        isfinite(tv) || throw(ArgumentError("TimeInstant requires finite time; got $t."))
+        return new(tv)
+    end
+end
+
+_to_span(s::TimeSpan) = s
+_to_span(t::Tuple{<:Real, <:Real}) = TimeSpan(t[1], t[2])
+_to_span(r::AbstractRange{<:Real}) = TimeSpan(first(r), last(r))
+_to_span(p::Pair{<:Real, <:Real}) = TimeSpan(p.first, p.second)
+_to_span(x) = throw(ArgumentError("Expected `during = (lo, hi)` or `TimeSpan(lo, hi)`; got `$x`."))
+
+"""
+    AbstractInterventionEffect
+
+Algebraic effect applied to a parameter or population compartment.
+"""
+abstract type AbstractInterventionEffect end
+
+struct ScaleEffect <: AbstractInterventionEffect
+    factor::Float64
+    function ScaleEffect(f::Real)
+        fv = Float64(f)
+        (isfinite(fv) && fv >= 0.0) || throw(ArgumentError("ScaleEffect factor must be finite >= 0; got $f."))
+        return new(fv)
+    end
+end
+
+struct SetEffect <: AbstractInterventionEffect
+    value::Float64
+    function SetEffect(v::Real)
+        vv = Float64(v)
+        isfinite(vv) || throw(ArgumentError("SetEffect value must be finite; got $v."))
+        return new(vv)
+    end
+end
+
+struct AddEffect <: AbstractInterventionEffect
+    delta::Float64
+    function AddEffect(d::Real)
+        dv = Float64(d)
+        isfinite(dv) || throw(ArgumentError("AddEffect delta must be finite; got $d."))
+        return new(dv)
+    end
+end
+
+struct CapEffect <: AbstractInterventionEffect
+    limit::Float64
+    function CapEffect(l::Real)
+        lv = Float64(l)
+        isfinite(lv) || throw(ArgumentError("CapEffect limit must be finite; got $l."))
+        return new(lv)
+    end
+end
+
+struct FloorEffect <: AbstractInterventionEffect
+    limit::Float64
+    function FloorEffect(l::Real)
+        lv = Float64(l)
+        isfinite(lv) || throw(ArgumentError("FloorEffect limit must be finite; got $l."))
+        return new(lv)
+    end
+end
+
+struct TransferEffect <: AbstractInterventionEffect
+    to::Symbol
+    amount::Int
+    strict::Bool
+    function TransferEffect(to::Symbol, amount::Integer, strict::Bool = false)
+        a = Int(amount)
+        a >= 0 || throw(ArgumentError("TransferEffect amount must be >= 0; got $amount."))
+        return new(to, a, strict)
+    end
+end
+
+struct PulseAddEffect <: AbstractInterventionEffect
+    amount::Int
+    function PulseAddEffect(amount::Integer)
+        a = Int(amount)
+        a >= 0 || throw(ArgumentError("PulseAddEffect amount must be >= 0; got $amount."))
+        return new(a)
+    end
+end
+
+"""
+    StatePulse
+
+Instantaneous discrete state edit executed at a scheduled intervention time:
+- `kind === :transfer`: move `amount` individuals from `source` to `dest` (`strict` rejects `u[source] < amount`, otherwise clamps to `min(amount, u[source])`)
+- `kind === :add`: import `amount` fresh individuals into `dest`
+"""
+struct StatePulse
+    kind::Symbol
+    source::Union{Nothing, Symbol}
+    dest::Symbol
+    amount::Int
+    strict::Bool
+end
+
+"""
+    InterventionAtom
+
+Single named intervention edit targeting a parameter (`:parameter`) or species (`:state`).
+"""
+struct InterventionAtom
+    id::Symbol
+    target::Symbol
+    kind::Symbol   # :parameter or :state
+    support::AbstractInterventionSupport
+    effect::AbstractInterventionEffect
+    carry_autonomous::Bool
+end
+
+const _INTERVENTION_ID_COUNTER = Threads.Atomic{Int}(0)
+function _auto_iv_id(prefix::Symbol, target::Symbol)::Symbol
+    c = Threads.atomic_add!(_INTERVENTION_ID_COUNTER, 1) + 1
+    return Symbol(prefix, :_, target, :_, c)
+end
+
+"""
+    scale_param(target::Symbol, factor::Real; during, carry_autonomous = false, id = nothing)
+
+Multiply parameter `target` by `factor` on the half-open time span `during = (lo, hi)`
+(or `TimeSpan(lo, hi)`), restoring baseline automatically at `hi`. Overlapping `scale_param`
+atoms on the same parameter compose multiplicatively (`f1 * f2`).
+"""
+function scale_param(target::Symbol, factor::Real;
+                     during,
+                     carry_autonomous::Bool = false,
+                     id::Union{Nothing, Symbol} = nothing)
+    aid = id === nothing ? _auto_iv_id(:scale, target) : id
+    return InterventionAtom(aid, target, :parameter, _to_span(during), ScaleEffect(factor), carry_autonomous)
+end
+
+"""
+    set_param(target::Symbol, value::Real; during = nothing, at = nothing,
+              carry_autonomous = false, id = nothing)
+
+Assign parameter `target = value` over a bounded span `during = (lo, hi)` (restoring baseline
+at `hi`) or permanently from `at = t` onward (`TimeSpan(t, Inf)`).
+"""
+function set_param(target::Symbol, value::Real;
+                   during = nothing,
+                   at = nothing,
+                   carry_autonomous::Bool = false,
+                   id::Union{Nothing, Symbol} = nothing)
+    (during === nothing) == (at === nothing) &&
+        throw(ArgumentError("set_param requires exactly one of `during = (lo, hi)` or `at = t`."))
+    sup = during !== nothing ? _to_span(during) : TimeSpan(Float64(at), Inf)
+    aid = id === nothing ? _auto_iv_id(:set, target) : id
+    return InterventionAtom(aid, target, :parameter, sup, SetEffect(value), carry_autonomous)
+end
+
+"""
+    add_param(target::Symbol, delta::Real; during, carry_autonomous = false, id = nothing)
+
+Add `delta` to parameter `target` on `during = (lo, hi)`. Overlapping `add_param` atoms
+compose additively (`d1 + d2`).
+"""
+function add_param(target::Symbol, delta::Real;
+                   during,
+                   carry_autonomous::Bool = false,
+                   id::Union{Nothing, Symbol} = nothing)
+    aid = id === nothing ? _auto_iv_id(:add, target) : id
+    return InterventionAtom(aid, target, :parameter, _to_span(during), AddEffect(delta), carry_autonomous)
+end
+
+"""
+    cap_param(target::Symbol, limit::Real; during, carry_autonomous = false, id = nothing)
+
+Bound parameter `target` above by `limit` (`min(val, limit)`) on `during = (lo, hi)`.
+"""
+function cap_param(target::Symbol, limit::Real;
+                   during,
+                   carry_autonomous::Bool = false,
+                   id::Union{Nothing, Symbol} = nothing)
+    aid = id === nothing ? _auto_iv_id(:cap, target) : id
+    return InterventionAtom(aid, target, :parameter, _to_span(during), CapEffect(limit), carry_autonomous)
+end
+
+"""
+    floor_param(target::Symbol, limit::Real; during, carry_autonomous = false, id = nothing)
+
+Bound parameter `target` below by `limit` (`max(val, limit)`) on `during = (lo, hi)`.
+"""
+function floor_param(target::Symbol, limit::Real;
+                     during,
+                     carry_autonomous::Bool = false,
+                     id::Union{Nothing, Symbol} = nothing)
+    aid = id === nothing ? _auto_iv_id(:floor, target) : id
+    return InterventionAtom(aid, target, :parameter, _to_span(during), FloorEffect(limit), carry_autonomous)
+end
+
+"""
+    transfer_pop(pair::Pair{Symbol, Symbol}, amount::Integer; at, strict = false, id = nothing)
+
+Conservative instantaneous transfer of `amount` individuals from `pair.first` to `pair.second`
+at time `at` (e.g., `transfer_pop(:S => :R, 50; at = 15.0)` for pulse vaccination).
+If `strict = false` (default), clamps safely to `min(amount, u[from])`.
+"""
+function transfer_pop(pair::Pair{Symbol, Symbol}, amount::Integer;
+                      at::Real,
+                      strict::Bool = false,
+                      id::Union{Nothing, Symbol} = nothing)
+    from, to = pair
+    aid = id === nothing ? _auto_iv_id(:transfer, Symbol(from, :_, to)) : id
+    return InterventionAtom(aid, from, :state, TimeInstant(at), TransferEffect(to, amount, strict), false)
+end
+
+"""
+    pulse_pop(species::Symbol, amount::Integer; at, id = nothing)
+
+Instantaneous importation / seeding pulse adding `amount` fresh individuals into `species`
+at time `at` (e.g., `pulse_pop(:I, 5; at = 20.0)`).
+"""
+function pulse_pop(species::Symbol, amount::Integer;
+                   at::Real,
+                   id::Union{Nothing, Symbol} = nothing)
+    aid = id === nothing ? _auto_iv_id(:pulse, species) : id
+    return InterventionAtom(aid, species, :state, TimeInstant(at), PulseAddEffect(amount), false)
+end
+
+"""
+    InterventionConflictError
+
+Raised when two overlapping `InterventionAtom`s on the same parameter cannot be combined
+under `:algebra` (e.g., conflicting `set_param` assignments on an overlapping time span).
+"""
+struct InterventionConflictError <: Exception
+    atom1::Symbol
+    atom2::Symbol
+    target::Symbol
+    overlap::Tuple{Float64, Float64}
+    message::String
+end
+
+function Base.showerror(io::IO, e::InterventionConflictError)
+    print(io, "InterventionConflictError on `:$(e.target)` over [$(e.overlap[1]), $(e.overlap[2])): ",
+          "`$(e.atom1)` conflicts with `$(e.atom2)` — $(e.message)")
+end
+
+function _span_overlap(a::TimeSpan, b::TimeSpan)
+    lo = max(a.lo, b.lo)
+    hi = min(a.hi, b.hi)
+    return hi > lo ? (lo, hi) : nothing
+end
+
+function _check_param_overlap(a1::InterventionAtom, a2::InterventionAtom, policy::Symbol)
+    policy === :latest_wins && return nothing
+    (a1.kind === :parameter && a2.kind === :parameter && a1.target === a2.target) || return nothing
+    ov = _span_overlap(a1.support::TimeSpan, a2.support::TimeSpan)
+    ov === nothing && return nothing
+    e1, e2 = a1.effect, a2.effect
+    # Partial commutative monoid compatibility rules (CategoricalInterventions.jl Affine/PCM algebra):
+    # - Scale + Scale -> multiplicative; Add + Add -> additive; Cap + Cap -> min; Floor + Floor -> max
+    # - Set + Scale (or Set + Add / Cap / Floor) -> Affine ("set once, then scale/modify")
+    # - Set + Set with DIFFERENT values -> conflict!
+    if e1 isa SetEffect && e2 isa SetEffect
+        if e1.value != e2.value
+            throw(InterventionConflictError(
+                a1.id, a2.id, a1.target, ov,
+                "overlapping absolute assignments ($(e1.value) vs $(e2.value)). Pass `conflict_policy = :latest_wins` to resolve by order."
+            ))
+        end
+    elseif (e1 isa ScaleEffect && e2 isa AddEffect) || (e1 isa AddEffect && e2 isa ScaleEffect)
+        throw(InterventionConflictError(
+            a1.id, a2.id, a1.target, ov,
+            "overlapping ScaleEffect and AddEffect do not commute. Pass `conflict_policy = :latest_wins` or split spans."
+        ))
+    end
+    return nothing
+end
+
+"""
+    InterventionProgram(atoms; conflict_policy = :algebra)
+
+Validated, composable program of `InterventionAtom`s (parameter spans and instantaneous
+population pulses). Checks algebraic overlap compatibility under `conflict_policy = :algebra`
+(default) or applies order-dependent resolution under `conflict_policy = :latest_wins`.
+"""
+struct InterventionProgram
+    atoms::Vector{InterventionAtom}
+    conflict_policy::Symbol
+    function InterventionProgram(atoms::AbstractVector{<:InterventionAtom};
+                                 conflict_policy::Symbol = :algebra)
+        conflict_policy in (:algebra, :latest_wins) ||
+            throw(ArgumentError("Unsupported conflict_policy `:$conflict_policy`; expected `:algebra` or `:latest_wins`."))
+        vec = collect(InterventionAtom, atoms)
+        for i in 1:length(vec)
+            for j in (i + 1):length(vec)
+                _check_param_overlap(vec[i], vec[j], conflict_policy)
+            end
+        end
+        return new(vec, conflict_policy)
+    end
+end
+
+InterventionProgram(; conflict_policy::Symbol = :algebra) =
+    InterventionProgram(InterventionAtom[]; conflict_policy = conflict_policy)
+
+"""
+    compose_interventions(p1::InterventionProgram, p2::InterventionProgram;
+                          conflict_policy = nothing) -> InterventionProgram
+
+Compose two `InterventionProgram`s, verifying algebraic conflict-freeness across all atoms.
+"""
+function compose_interventions(p1::InterventionProgram, p2::InterventionProgram;
+                               conflict_policy::Union{Nothing, Symbol} = nothing)
+    pol = conflict_policy !== nothing ? conflict_policy :
+          (p1.conflict_policy === :latest_wins || p2.conflict_policy === :latest_wins ? :latest_wins : :algebra)
+    return InterventionProgram(vcat(p1.atoms, p2.atoms); conflict_policy = pol)
+end
+
+"""
+    @interventions begin
+        lockdown    = scale_param(:β, 0.5; during = (10.0, 30.0))
+        antiviral   = set_param(:μ_I, 4.0; during = (15.0, 35.0), carry_autonomous = true)
+        vaccination = transfer_pop(:S => :R, 50; at = 15.0)
+    end
+
+Declarative block macro for building a validated `InterventionProgram` (matching
+`CategoricalInterventions.jl`'s `@interventions` style). Each `name = call(...)`
+assignment sets `id = :name`.
+"""
+macro interventions(block)
+    block isa Expr && block.head === :block ||
+        error("@interventions expects a `begin ... end` block.")
+    return _build_interventions_expr(Any[a for a in block.args])
+end
+
+"""
+    epochize(prog::InterventionProgram) -> (epochs, pulses)
+
+Normalize `prog` into non-overlapping time epochs `(lo, hi, active_param_atoms)` on which
+the active parameter-edit set is constant, plus sorted instantaneous state pulses `(t, atoms)`.
+"""
+function epochize(prog::InterventionProgram)
+    param_atoms = InterventionAtom[a for a in prog.atoms if a.kind === :parameter]
+    state_atoms = InterventionAtom[a for a in prog.atoms if a.kind === :state]
+
+    pts = Float64[]
+    for a in param_atoms
+        sp = a.support::TimeSpan
+        push!(pts, sp.lo)
+        isfinite(sp.hi) && push!(pts, sp.hi)
+    end
+    sort!(unique!(pts))
+
+    epochs = NamedTuple{(:lo, :hi, :atoms), Tuple{Float64, Float64, Vector{InterventionAtom}}}[]
+    for k in eachindex(pts)
+        lo = pts[k]
+        hi = k < length(pts) ? pts[k + 1] : Inf
+        active = InterventionAtom[
+            a for a in param_atoms if (a.support::TimeSpan).lo <= lo && (a.support::TimeSpan).hi >= hi
+        ]
+        push!(epochs, (lo = lo, hi = hi, atoms = active))
+    end
+
+    # Group state pulses by exact timestamp
+    pulse_times = sort!(unique!(Float64[(a.support::TimeInstant).t for a in state_atoms]))
+    pulses = NamedTuple{(:t, :atoms), Tuple{Float64, Vector{InterventionAtom}}}[]
+    for pt in pulse_times
+        pas = InterventionAtom[a for a in state_atoms if (a.support::TimeInstant).t == pt]
+        push!(pulses, (t = pt, atoms = pas))
+    end
+    return (epochs = epochs, pulses = pulses)
+end
+
+function _apply_param_atoms_to_value(base_val::Float64, atoms::Vector{InterventionAtom},
+                                     policy::Symbol)::Float64
+    isempty(atoms) && return base_val
+    if policy === :latest_wins
+        v = base_val
+        for a in atoms
+            e = a.effect
+            if e isa SetEffect
+                v = e.value
+            elseif e isa ScaleEffect
+                v *= e.factor
+            elseif e isa AddEffect
+                v += e.delta
+            elseif e isa CapEffect
+                v = min(v, e.limit)
+            elseif e isa FloorEffect
+                v = max(v, e.limit)
+            end
+        end
+        return v
+    end
+    # Canonical Affine/PCM normal form: Set (if any) -> Scale product / Add sum -> Floor/Cap
+    v = base_val
+    for a in atoms
+        if a.effect isa SetEffect
+            v = a.effect.value
+        end
+    end
+    scale_prod = 1.0
+    add_sum = 0.0
+    for a in atoms
+        if a.effect isa ScaleEffect
+            scale_prod *= a.effect.factor
+        elseif a.effect isa AddEffect
+            add_sum += a.effect.delta
+        end
+    end
+    v = v * scale_prod + add_sum
+    for a in atoms
+        if a.effect isa FloorEffect
+            v = max(v, a.effect.limit)
+        elseif a.effect isa CapEffect
+            v = min(v, a.effect.limit)
+        end
+    end
+    return v
+end
+
+"""
+    compile_interventions(prog::InterventionProgram, base_p_sym::Dict{Symbol, Float64}) -> Vector{ScheduledIntervention}
+
+Lower an `InterventionProgram` into a sorted vector of `ScheduledIntervention` events
+(automatically restoring baseline parameter values at span endpoints and bundling any
+instantaneous `StatePulse`s at matching timestamps).
+"""
+function compile_interventions(prog::InterventionProgram,
+                               base_p_sym::AbstractDict{Symbol, <:Real})
+    epochs, pulses = epochize(prog)
+    touched_params = sort!(unique!(Symbol[a.target for a in prog.atoms if a.kind === :parameter]))
+    for tp in touched_params
+        haskey(base_p_sym, tp) ||
+            throw(ArgumentError("InterventionProgram targets unknown parameter `:$tp` (available: $(sort!(collect(keys(base_p_sym)))))."))
+    end
+
+    # Collect all distinct change-point timestamps (epoch starts + pulse instants)
+    epoch_by_t = Dict{Float64, Vector{InterventionAtom}}()
+    for ep in epochs
+        epoch_by_t[ep.lo] = ep.atoms
+    end
+    pulse_by_t = Dict{Float64, Vector{InterventionAtom}}()
+    for pl in pulses
+        pulse_by_t[pl.t] = pl.atoms
+    end
+    all_ts = sort!(unique!(vcat(collect(keys(epoch_by_t)), collect(keys(pulse_by_t)))))
+
+    # Track whether any atom with carry_autonomous = true started or ended at t
+    carry_at_t = Dict{Float64, Bool}()
+    for a in prog.atoms
+        if a.kind === :parameter && a.carry_autonomous
+            sp = a.support::TimeSpan
+            carry_at_t[sp.lo] = true
+            isfinite(sp.hi) && (carry_at_t[sp.hi] = true)
+        end
+    end
+
+    out = ScheduledIntervention[]
+    for tk in all_ts
+        ups = Pair{Symbol, Float64}[]
+        if haskey(epoch_by_t, tk)
+            act = epoch_by_t[tk]
+            for tp in touched_params
+                tp_atoms = InterventionAtom[a for a in act if a.target === tp]
+                new_val = _apply_param_atoms_to_value(base_p_sym[tp], tp_atoms, prog.conflict_policy)
+                push!(ups, tp => new_val)
+            end
+        end
+        spulses = StatePulse[]
+        if haskey(pulse_by_t, tk)
+            for pa in pulse_by_t[tk]
+                eff = pa.effect
+                if eff isa TransferEffect
+                    push!(spulses, StatePulse(:transfer, pa.target, eff.to, eff.amount, eff.strict))
+                elseif eff isa PulseAddEffect
+                    push!(spulses, StatePulse(:add, nothing, pa.target, eff.amount, false))
+                end
+            end
+        end
+        do_carry = get(carry_at_t, tk, false)
+        push!(out, ScheduledIntervention(tk, ups, do_carry, spulses))
+    end
+    return out
+end
+
+"""
+    lift_interventions(prog::InterventionProgram, target_map::AbstractDict{Symbol, <:AbstractVector{Symbol}}) -> InterventionProgram
+
+Transport an `InterventionProgram` defined on a base model onto a stratified model
+(inspired by `CategoricalInterventions.jl`'s `lift`), expanding each target `k` mapped in
+`target_map` into one atom per stratum target (and splitting integer `TransferEffect` /
+`PulseAddEffect` amounts evenly or proportionally if desired; by default copies the atom per
+mapped stratum).
+"""
+function lift_interventions(prog::InterventionProgram,
+                            target_map::AbstractDict{Symbol, <:AbstractVector{Symbol}};
+                            split_counts::Bool = false)
+    lifted = InterventionAtom[]
+    for a in prog.atoms
+        targets = get(target_map, a.target, Symbol[a.target])
+        K = length(targets)
+        for (idx, t_new) in enumerate(targets)
+            new_id = K == 1 ? a.id : Symbol(a.id, :_, t_new)
+            eff = a.effect
+            if eff isa TransferEffect
+                dests = get(target_map, eff.to, Symbol[eff.to])
+                d_new = length(dests) == K ? dests[idx] : dests[1]
+                amt = split_counts ? div(eff.amount, K) + (idx <= rem(eff.amount, K) ? 1 : 0) : eff.amount
+                eff = TransferEffect(d_new, amt, eff.strict)
+            elseif eff isa PulseAddEffect && split_counts
+                amt = div(eff.amount, K) + (idx <= rem(eff.amount, K) ? 1 : 0)
+                eff = PulseAddEffect(amt)
+            end
+            push!(lifted, InterventionAtom(new_id, t_new, a.kind, a.support, eff, a.carry_autonomous))
+        end
+    end
+    return InterventionProgram(lifted; conflict_policy = prog.conflict_policy)
+end
+
+function explain(prog::InterventionProgram; io::IO = stdout)
+    epochs, pulses = epochize(prog)
+    println(io, "Sellke InterventionProgram ($(length(prog.atoms)) atom(s), policy = :$(prog.conflict_policy))")
+    if !isempty(epochs)
+        println(io, "  Parameter epochs:")
+        for ep in epochs
+            hi_s = isfinite(ep.hi) ? string(ep.hi) : "∞"
+            if isempty(ep.atoms)
+                println(io, "    [", ep.lo, ", ", hi_s, ") : (baseline restored)")
+            else
+                desc = join(["$(a.id)($(a.target): $(a.effect))" for a in ep.atoms], ", ")
+                println(io, "    [", ep.lo, ", ", hi_s, ") : ", desc)
+            end
+        end
+    end
+    if !isempty(pulses)
+        println(io, "  State pulses:")
+        for pl in pulses
+            desc = join(["$(a.id)($(a.target): $(a.effect))" for a in pl.atoms], ", ")
+            println(io, "    t = ", pl.t, " : ", desc)
+        end
+    end
+    return nothing
+end

@@ -1,0 +1,437 @@
+# ===========================================================================
+# Programmatic Model Stratification (Age / Risk / Spatial Patch Lifting)
+# ===========================================================================
+#
+# Provides `stratify(rn, strata; mixing, split_params, name)` and `stratify_map(...)`
+# inspired by `AlgebraicPetri.jl` / `CategoricalPopulationDynamics.jl` /
+# `CategoricalInterventions.jl`: lifts any single-population Catalyst / `@sellke_network`
+# `ReactionSystem` (including non-exponential `PassageSpec`, `@branch`, `ThresholdSpec`,
+# susceptibility/infectivity heterogeneity, `@infectivity` kernels, and `param_bounds`)
+# into a multi-stratum `ReactionSystem` with full `SellkeSystemMetadata`.
+
+function _make_strat_species(nm::Symbol, t_iv)
+    return Catalyst.tospecies(Symbolics.variable(nm; T = Symbolics.FnType{Tuple, Real, Nothing})(t_iv))
+end
+
+function _make_strat_param(nm::Symbol)
+    v = Symbolics.variable(nm)
+    if isdefined(Catalyst, :toparam)
+        return Catalyst.toparam(v)
+    elseif isdefined(ModelingToolkitBase, :toparam)
+        return ModelingToolkitBase.toparam(v)
+    else
+        return v
+    end
+end
+
+function _remap_param_dict(p_sym::AbstractDict, split_map::Dict{Symbol, Symbol})::Dict{Symbol, Float64}
+    out = Dict{Symbol, Float64}()
+    for (k, v) in p_sym
+        out[k] = Float64(v)
+    end
+    for (orig_p, new_p) in split_map
+        if haskey(p_sym, new_p)
+            out[orig_p] = Float64(p_sym[new_p])
+        end
+    end
+    return out
+end
+
+function _wrap_stratum_fn(fn, split_map::Dict{Symbol, Symbol}, time_dep::Bool = false)
+    (fn === nothing || fn isa Number || fn isa UnivariateDistribution || isempty(split_map)) && return fn
+    if time_dep
+        return (p_sym, t) -> fn(_remap_param_dict(p_sym, split_map), t)
+    else
+        return p_sym -> fn(_remap_param_dict(p_sym, split_map))
+    end
+end
+
+function _wrap_stratum_kernel(ik::InfectivityKernel, new_sp::Symbol,
+                              split_map::Dict{Symbol, Symbol})::InfectivityKernel
+    new_psyms = Symbol[get(split_map, p, p) for p in ik.param_syms]
+    kfn = ik.kernel_fn
+    new_fn = isempty(split_map) ? kfn : ((p_sym, τ) -> kfn(_remap_param_dict(p_sym, split_map), τ))
+    return InfectivityKernel(new_sp, new_fn, new_psyms, ik.label)
+end
+
+"""
+    stratify_map(rn::ReactionSystem, strata::Pair{Symbol, <:AbstractVector};
+                 split_params::AbstractVector{Symbol} = Symbol[]) -> Dict{Symbol, Vector{Symbol}}
+
+Return the mapping from each base species (and any parameter listed in `split_params`)
+to its vector of stratified symbols (e.g., `:S => [:S_child, :S_adult]`), suitable for
+passing directly to `lift_interventions(prog, smap)`.
+"""
+function stratify_map(rn::ReactionSystem, strata::Pair{Symbol, <:AbstractVector};
+                      split_params::AbstractVector{Symbol} = Symbol[])
+    _, raw_labels = strata
+    labels = Symbol[Symbol(l) for l in raw_labels]
+    isempty(labels) && throw(ArgumentError("stratify_map requires at least one stratum label."))
+    length(unique(labels)) == length(labels) ||
+        throw(ArgumentError("Stratum labels must be unique; got $labels."))
+
+    adapted = adapt_reaction_system(rn)
+    split_set = Set{Symbol}(Symbol.(split_params))
+    for sp in split_set
+        sp in adapted.parameter_names ||
+            throw(ArgumentError("Unknown parameter `:$sp` in `split_params` (available: $(adapted.parameter_names))."))
+    end
+
+    tmap = Dict{Symbol, Vector{Symbol}}()
+    for s in adapted.species_names
+        tmap[s] = Symbol[Symbol(s, :_, l) for l in labels]
+    end
+    for p in split_set
+        tmap[p] = Symbol[Symbol(p, :_, l) for l in labels]
+    end
+    return tmap
+end
+
+"""
+    stratify(rn::ReactionSystem, strata::Pair{Symbol, <:AbstractVector};
+             mixing = nothing,
+             split_params::AbstractVector{Symbol} = Symbol[],
+             name::Union{Nothing, Symbol} = nothing) -> ReactionSystem
+
+Lift a base Catalyst / `@sellke_network` `ReactionSystem` across discrete strata
+(e.g., `stratify(sir, :age => [:child, :adult]; mixing = [4.0 1.5; 1.5 2.0])` or
+`mixing = :C` to create symbolic contact-matrix parameters `C_child_adult`, etc.).
+
+- **Unimolecular / single-stratum reactions** (progression, recovery, births, deaths,
+  non-exponential `~ Dist`, `@branch`, `[threshold = Dist]`) are replicated in each stratum
+  with all `SellkeSystemMetadata` preserved.
+- **Cross-stratum infection reactions** (bimolecular `S + I --> 2I` / `S + I --> E + I`,
+  or single-substrate rate expressions depending on one other species like `β * I / N, S --> I`)
+  are expanded over all `(recipient_stratum, donor_stratum)` pairs weighted by `mixing[s, i]`.
+- Parameters listed in `split_params` become stratum-specific (`p_<label>`); all other
+  parameters remain shared across strata.
+
+Use `stratify_map(rn, strata; split_params = ...)` with `lift_interventions` to transport
+a base `InterventionProgram` onto the stratified system.
+"""
+function stratify(rn::ReactionSystem, strata::Pair{Symbol, <:AbstractVector};
+                  mixing = nothing,
+                  split_params::AbstractVector{Symbol} = Symbol[],
+                  name::Union{Nothing, Symbol} = nothing)
+    axis_name, raw_labels = strata
+    labels = Symbol[Symbol(l) for l in raw_labels]
+    K = length(labels)
+    K >= 1 || throw(ArgumentError("stratify requires at least one stratum label."))
+    length(unique(labels)) == K ||
+        throw(ArgumentError("Stratum labels must be unique; got $labels."))
+
+    adapted = adapt_reaction_system(rn)
+    meta = adapted.system_metadata
+    if meta !== nothing && meta.flow_spec !== nothing
+        throw(ArgumentError("`stratify` does not automatically lift declarative `@flow` continuous ODEs; define multi-stratum flows explicitly with `@for` + `@flow`."))
+    end
+
+    iv = adapted.iv
+    n_sp = length(adapted.species)
+    n_p = length(adapted.parameters)
+    split_set = Set{Symbol}(Symbol.(split_params))
+    for sp in split_set
+        sp in adapted.parameter_names ||
+            throw(ArgumentError("Unknown parameter `:$sp` in `split_params` (available: $(adapted.parameter_names))."))
+    end
+
+    # 1. Construct stratified species matrix sp_mat[base_sp, stratum]
+    sp_mat = Matrix{Any}(undef, n_sp, K)
+    sp_name_mat = Matrix{Symbol}(undef, n_sp, K)
+    new_sps = Any[]
+    for i in 1:n_sp
+        base_nm = adapted.species_names[i]
+        for k in 1:K
+            nm = Symbol(base_nm, :_, labels[k])
+            sp_v = _make_strat_species(nm, iv)
+            sp_mat[i, k] = sp_v
+            sp_name_mat[i, k] = nm
+            push!(new_sps, sp_v)
+        end
+    end
+
+    # 2. Construct parameter set (shared + split + optional symbolic mixing matrix)
+    p_mat = Matrix{Any}(undef, n_p, K)
+    new_ps = Any[]
+    split_maps = [Dict{Symbol, Symbol}() for _ in 1:K]
+    for j in 1:n_p
+        p_nm = adapted.parameter_names[j]
+        if p_nm in split_set
+            for k in 1:K
+                nm = Symbol(p_nm, :_, labels[k])
+                pv = _make_strat_param(nm)
+                p_mat[j, k] = pv
+                split_maps[k][p_nm] = nm
+                push!(new_ps, pv)
+            end
+        else
+            pv = adapted.parameters[j]
+            for k in 1:K
+                p_mat[j, k] = pv
+            end
+            push!(new_ps, pv)
+        end
+    end
+
+    # Build mixing matrix (K × K)
+    mix_mat = Matrix{Any}(undef, K, K)
+    if mixing === nothing
+        fill!(mix_mat, 1.0)
+    elseif mixing isa Symbol
+        for s in 1:K, i in 1:K
+            mnm = Symbol(mixing, :_, labels[s], :_, labels[i])
+            mv = _make_strat_param(mnm)
+            mix_mat[s, i] = mv
+            push!(new_ps, mv)
+        end
+    elseif mixing isa AbstractMatrix
+        size(mixing) == (K, K) ||
+            throw(ArgumentError("`mixing` matrix size $(size(mixing)) must match ($K, $K) for strata $labels."))
+        for s in 1:K, i in 1:K
+            v = mixing[s, i]
+            if v isa Real && !(v isa Symbolics.Num)
+                (isfinite(Float64(v)) && Float64(v) >= 0.0) ||
+                    throw(DomainError(v, "`mixing[$s, $i]` must be finite and non-negative."))
+                mix_mat[s, i] = Float64(v)
+            else
+                mix_mat[s, i] = v
+            end
+        end
+    else
+        throw(ArgumentError("Unsupported `mixing` argument of type `$(typeof(mixing))`; expected `nothing`, a `K × K` matrix, or a `Symbol`."))
+    end
+
+    # Helper to build substitution Dict for a given stratum k (plus optional donor species override)
+    function _sub_dict(s::Int; donor_override::Union{Nothing, Pair{Int, Int}} = nothing)
+        d = Dict{Any, Any}()
+        for i in 1:n_sp
+            d[adapted.species[i]] = sp_mat[i, s]
+        end
+        if donor_override !== nothing
+            d[adapted.species[donor_override.first]] = sp_mat[donor_override.first, donor_override.second]
+        end
+        for j in 1:n_p
+            if adapted.parameter_names[j] in split_set
+                d[adapted.parameters[j]] = p_mat[j, s]
+            end
+        end
+        return d
+    end
+
+    # 3. Expand reactions and build tag mapping for SellkeSystemMetadata
+    new_rxs = Catalyst.Reaction[]
+    old_to_new_tags = Dict{Tuple{Symbol, Int}, Symbol}()  # (old_tag, stratum_idx) => new_tag
+    tag_counter = Ref(0)
+    function _fresh_strat_tag(old_tag::Symbol, s::Int)
+        tag_counter[] += 1
+        nt = Symbol(old_tag, :_, labels[s], :_, tag_counter[])
+        old_to_new_tags[(old_tag, s)] = nt
+        return nt
+    end
+
+    function _clone_misc(old_misc, s::Int)
+        old_misc === nothing && return nothing
+        if old_misc isa NamedTuple && haskey(old_misc, :sellke_rx) && old_misc.sellke_rx isa Symbol
+            nt = _fresh_strat_tag(old_misc.sellke_rx, s)
+            return merge(old_misc, (sellke_rx = nt,))
+        end
+        return old_misc
+    end
+
+    for rx in adapted.reactions
+        # Detect cross-stratum bimolecular infection:
+        # (a) Mass-action `S + I --> 2I` or `S + I --> E + I`: 1 net-consumed substrate (stoich 1) + 1 catalyst (stoich 1)
+        consumed_entries = [p for p in rx.net if p.second < 0]
+        is_bimol_cat = !rx.only_use_rate &&
+                       length(consumed_entries) == 1 && consumed_entries[1].second == -1 &&
+                       length(rx.catalysts) == 1 && rx.catalysts[1].second == 1 &&
+                       length(rx.substrates) == 2 &&
+                       consumed_entries[1].first != rx.catalysts[1].first
+
+        # (b) Rate-expression cross-stratum infection: `β * I / N, S --> I` (1 substrate S, rate depends on 1 other species I)
+        rate_dep_other = Int[]
+        if !is_bimol_cat && length(consumed_entries) == 1 && consumed_entries[1].second == -1 &&
+           length(rx.substrates) == 1 && rx.substrates[1].first == consumed_entries[1].first
+            rvars = Symbolics.get_variables(rx.rate_expr)
+            for (si, sp) in enumerate(adapted.species)
+                if si != consumed_entries[1].first && any(v -> isequal(v, sp), rvars)
+                    push!(rate_dep_other, si)
+                end
+            end
+        end
+        is_rate_donor = length(rate_dep_other) == 1
+
+        if is_bimol_cat
+            src_idx = consumed_entries[1].first
+            cat_idx = rx.catalysts[1].first
+            pos_net = [p for p in rx.net if p.second > 0]
+            for s in 1:K, i in 1:K
+                m_si = mix_mat[s, i]
+                (m_si isa Float64 && m_si == 0.0) && continue
+                sd = _sub_dict(s; donor_override = (cat_idx => i))
+                r_rate = Symbolics.substitute(rx.rate_expr, sd)
+                r_rate = (m_si isa Float64 && m_si == 1.0) ? r_rate : (m_si * r_rate)
+
+                r_subs = Any[sp_mat[src_idx, s], sp_mat[cat_idx, i]]
+                r_sub_s = Int[1, 1]
+
+                # Products: catalyst sp_mat[cat_idx, i] + net-positive products in stratum s
+                prod_acc = Dict{Any, Int}()
+                prod_ord = Any[]
+                function _ap!(sp_v, cnt)
+                    if !haskey(prod_acc, sp_v)
+                        prod_acc[sp_v] = cnt
+                        push!(prod_ord, sp_v)
+                    else
+                        prod_acc[sp_v] += cnt
+                    end
+                end
+                _ap!(sp_mat[cat_idx, i], 1)
+                for (pi, dn) in pos_net
+                    _ap!(sp_mat[pi, s], dn)
+                end
+                r_prods = prod_ord
+                r_prod_s = Int[prod_acc[sp_v] for sp_v in prod_ord]
+
+                rmeta = _clone_misc(rx.misc, s)
+                kw = rmeta === nothing ? NamedTuple() : (metadata = [(:misc => rmeta)],)
+                push!(new_rxs, Catalyst.Reaction(r_rate, r_subs, r_prods, r_sub_s, r_prod_s; kw...))
+            end
+        elseif is_rate_donor
+            src_idx = consumed_entries[1].first
+            donor_idx = rate_dep_other[1]
+            pos_net = [p for p in rx.net if p.second > 0]
+            for s in 1:K, i in 1:K
+                m_si = mix_mat[s, i]
+                (m_si isa Float64 && m_si == 0.0) && continue
+                sd = _sub_dict(s; donor_override = (donor_idx => i))
+                r_rate = Symbolics.substitute(rx.rate_expr, sd)
+                r_rate = (m_si isa Float64 && m_si == 1.0) ? r_rate : (m_si * r_rate)
+
+                r_subs = Any[sp_mat[src_idx, s]]
+                r_sub_s = Int[1]
+                r_prods = isempty(pos_net) ? nothing : Any[sp_mat[pi, s] for (pi, _) in pos_net]
+                r_prod_s = isempty(pos_net) ? nothing : Int[dn for (_, dn) in pos_net]
+
+                rmeta = _clone_misc(rx.misc, s)
+                kw = rmeta === nothing ? (only_use_rate = rx.only_use_rate,) :
+                     (only_use_rate = rx.only_use_rate, metadata = [(:misc => rmeta)])
+                push!(new_rxs, Catalyst.Reaction(r_rate, r_subs, r_prods, r_sub_s, r_prod_s; kw...))
+            end
+        else
+            # Replicate single-stratum reaction across s = 1:K
+            for s in 1:K
+                sd = _sub_dict(s)
+                r_rate = Symbolics.substitute(rx.rate_expr, sd)
+                r_subs = isempty(rx.substrates) ? nothing : Any[sp_mat[si, s] for (si, _) in rx.substrates]
+                r_sub_s = isempty(rx.substrates) ? nothing : Int[st for (_, st) in rx.substrates]
+                r_prods = isempty(rx.products) ? nothing : Any[sp_mat[si, s] for (si, _) in rx.products]
+                r_prod_s = isempty(rx.products) ? nothing : Int[st for (_, st) in rx.products]
+                rmeta = _clone_misc(rx.misc, s)
+                kw = rmeta === nothing ? (only_use_rate = rx.only_use_rate,) :
+                     (only_use_rate = rx.only_use_rate, metadata = [(:misc => rmeta)])
+                push!(new_rxs, Catalyst.Reaction(r_rate, r_subs, r_prods, r_sub_s, r_prod_s; kw...))
+            end
+        end
+    end
+
+    # 4. Lift SellkeSystemMetadata (PassageSpec, BranchSpec, ThresholdSpec, SpeciesSellkeSpec, bounds, description)
+    new_meta = nothing
+    if meta !== nothing
+        new_rx_specs = Dict{Symbol, Any}()
+        new_sp_specs = Dict{Symbol, Any}()
+        new_bounds = Dict{Symbol, Tuple{Float64, Float64}}()
+        new_notes = copy(meta.notes)
+
+        for (k, v) in meta.reaction_specs
+            if v isa PassageSpec
+                for s in 1:K
+                    nt = get(old_to_new_tags, (v.rx_tag, s), nothing)
+                    nt === nothing && continue
+                    new_src = Symbol(v.source, :_, labels[s])
+                    new_dst = v.dest === nothing ? nothing : Symbol(v.dest, :_, labels[s])
+                    new_psyms = Symbol[get(split_maps[s], p, p) for p in v.param_syms]
+                    new_dfn = _wrap_stratum_fn(v.dist_fn, split_maps[s], v.time_dependent)
+                    new_mrfn = _wrap_stratum_fn(v.explicit_mean_rate, split_maps[s], false)
+                    new_rx_specs[nt] = PassageSpec(nt, new_src, new_dst, new_dfn, new_psyms,
+                                                   new_mrfn, v.label, v.time_dependent)
+                end
+            elseif v isa ThresholdSpec
+                for s in 1:K
+                    nt = get(old_to_new_tags, (v.rx_tag, s), nothing)
+                    nt === nothing && continue
+                    new_src = Symbol(v.source, :_, labels[s])
+                    new_dst = v.dest === nothing ? nothing : Symbol(v.dest, :_, labels[s])
+                    new_psyms = Symbol[get(split_maps[s], p, p) for p in v.param_syms]
+                    new_dfn = _wrap_stratum_fn(v.dist_fn, split_maps[s], false)
+                    new_rx_specs[nt] = ThresholdSpec(nt, new_src, new_dst, new_dfn, new_psyms, v.label)
+                end
+            elseif v isa BranchSpec
+                for s in 1:K
+                    new_tags = Symbol[]
+                    for ot in v.rx_tags
+                        nt = get(old_to_new_tags, (ot, s), nothing)
+                        nt !== nothing && push!(new_tags, nt)
+                    end
+                    length(new_tags) == length(v.rx_tags) || continue
+                    new_src = Symbol(v.source, :_, labels[s])
+                    new_dsts = Union{Symbol, Nothing}[d === nothing ? nothing : Symbol(d, :_, labels[s]) for d in v.dests]
+                    new_wfns = Any[_wrap_stratum_fn(wf, split_maps[s], false) for wf in v.weight_fns]
+                    new_dfns = Any[_wrap_stratum_fn(df, split_maps[s], false) for df in v.dist_fns]
+                    new_psyms = Symbol[get(split_maps[s], p, p) for p in v.param_syms]
+                    bkey = Symbol(k, :_, labels[s])
+                    new_rx_specs[bkey] = BranchSpec(new_src, new_tags, new_dsts, new_wfns,
+                                                    new_dfns, new_psyms, v.label)
+                end
+            end
+        end
+
+        for (sp_sym, v) in meta.species_specs
+            for s in 1:K
+                new_sp = Symbol(sp_sym, :_, labels[s])
+                if v isa InfectivityKernel
+                    new_sp_specs[new_sp] = _wrap_stratum_kernel(v, new_sp, split_maps[s])
+                elseif v isa SpeciesSellkeSpec
+                    new_sus = _wrap_stratum_fn(v.susceptibility, split_maps[s], false)
+                    new_inf = _wrap_stratum_fn(v.infectivity, split_maps[s], false)
+                    new_ik = v.infectivity_kernel === nothing ? nothing :
+                             _wrap_stratum_kernel(v.infectivity_kernel, new_sp, split_maps[s])
+                    new_psyms = Symbol[get(split_maps[s], p, p) for p in v.param_syms]
+                    new_sp_specs[new_sp] = SpeciesSellkeSpec(new_sus, new_inf, v.is_counter,
+                                                             new_psyms, new_ik)
+                else
+                    new_sp_specs[new_sp] = v
+                end
+            end
+        end
+
+        for (p_sym, bnd) in meta.param_bounds
+            if p_sym in split_set
+                for s in 1:K
+                    new_bounds[Symbol(p_sym, :_, labels[s])] = bnd
+                end
+            else
+                new_bounds[p_sym] = bnd
+            end
+        end
+
+        new_desc = isempty(meta.description) ? "" :
+                   "$(meta.description) [stratified by $axis_name ∈ ($(join(string.(labels), ", ")))]"
+        # Lift embedded InterventionProgram automatically if present!
+        new_ivs = if meta.interventions isa InterventionProgram
+            smap = stratify_map(rn, strata; split_params = split_params)
+            lift_interventions(meta.interventions, smap)
+        else
+            meta.interventions
+        end
+        new_meta = SellkeSystemMetadata(new_rx_specs, new_sp_specs, new_notes,
+                                        nothing, new_bounds, new_desc, new_ivs)
+    end
+
+    sys_name = name === nothing ? Symbol(nameof(rn), :_, axis_name) : name
+    rn_raw = Catalyst.ReactionSystem(new_rxs, iv, new_sps, new_ps;
+                                     name = sys_name,
+                                     combinatoric_ratelaws = adapted.combinatoric_ratelaws)
+    rn_done = Catalyst.complete(rn_raw)
+    return new_meta === nothing ? rn_done : set_sellke_metadata(rn_done, new_meta)
+end

@@ -397,12 +397,19 @@ function _classify_structure_impl(adapted::AdaptedSystem;
 
     # Partition species into driven (D) vs autonomous (U)
     # A species X is driven iff at least one outgoing move/exit has per-capita hazard depending
-    # on some species, OR carries a generalized `[threshold = Dist]` (`ThresholdSpec`) clock.
+    # on some species, carries a generalized `[threshold = Dist]` (`ThresholdSpec`) clock,
+    # or references a declarative `@flow` continuous state variable.
     thresh_tags = Set{Symbol}()
+    flow_tags = Set{Symbol}()
     if adapted.system_metadata !== nothing
         for (k, v) in adapted.system_metadata.reaction_specs
             if hasproperty(v, :rx_tag) && typeof(v) !== Nothing && nameof(typeof(v)) === :ThresholdSpec
                 push!(thresh_tags, v.rx_tag)
+            end
+        end
+        if adapted.system_metadata.flow_spec !== nothing
+            for k in keys(adapted.system_metadata.flow_spec.rx_multipliers)
+                push!(flow_tags, k)
             end
         end
     end
@@ -414,8 +421,8 @@ function _classify_structure_impl(adapted::AdaptedSystem;
         for r in 1:n_rx
             rx_sources[r] == si || continue
             rx_misc = adapted.reactions[r].misc
-            if !isempty(thresh_tags) && rx_misc isa NamedTuple && haskey(rx_misc, :sellke_rx) &&
-               (rx_misc.sellke_rx in thresh_tags)
+            if (!isempty(thresh_tags) || !isempty(flow_tags)) && rx_misc isa NamedTuple && haskey(rx_misc, :sellke_rx) &&
+               ((rx_misc.sellke_rx in thresh_tags) || (rx_misc.sellke_rx in flow_tags))
                 is_driven = true
                 break
             end
@@ -669,6 +676,20 @@ function _classify_params_impl(sc::StructuralClassification, pmap;
 
     # Recompute active driven/autonomous sets (in case zero-pruning deactivated an exit!)
     counter_set = Set(sc.counter_indices)
+    thresh_tags = Set{Symbol}()
+    flow_tags = Set{Symbol}()
+    if adapted.system_metadata !== nothing
+        for (_, v) in adapted.system_metadata.reaction_specs
+            if hasproperty(v, :rx_tag) && typeof(v) !== Nothing && nameof(typeof(v)) === :ThresholdSpec
+                push!(thresh_tags, v.rx_tag)
+            end
+        end
+        if adapted.system_metadata.flow_spec !== nothing
+            for k in keys(adapted.system_metadata.flow_spec.rx_multipliers)
+                push!(flow_tags, k)
+            end
+        end
+    end
     active_driven = Int[]
     active_auto   = Int[]
     for si in eachindex(sps)
@@ -676,6 +697,12 @@ function _classify_params_impl(sc::StructuralClassification, pmap;
         is_dr = false
         for r in active
             sc.reaction_sources[r] == si || continue
+            rx_misc = adapted.reactions[r].misc
+            if (!isempty(thresh_tags) || !isempty(flow_tags)) && rx_misc isa NamedTuple && haskey(rx_misc, :sellke_rx) &&
+               ((rx_misc.sellke_rx in thresh_tags) || (rx_misc.sellke_rx in flow_tags))
+                is_dr = true
+                break
+            end
             if !sc.linear_in_source[r] || _depends_on_any_species(sub_hs[r], sps)
                 is_dr = true
                 break
@@ -777,8 +804,13 @@ function _classify_params_impl(sc::StructuralClassification, pmap;
         end
     end
 
-    # L1: Disqualify Level-1 final-size if active ThresholdSpec or enabling-time-dependent PassageSpec is present
+    # L1: Disqualify Level-1 final-size if active ThresholdSpec, enabling-time-dependent PassageSpec, or @flow is present
     if adapted.system_metadata !== nothing
+        if adapted.system_metadata.flow_spec !== nothing
+            l1_ok = false
+            fnames = join(string.(adapted.system_metadata.flow_spec.var_names), ", ")
+            push!(reasons, "L1: model includes declarative `@flow` continuous state variable(s) ($fnames).")
+        end
         active_tags = Set{Symbol}()
         for r in active
             m = adapted.reactions[r].misc

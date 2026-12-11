@@ -16,6 +16,27 @@ via `sellke_extend`).
 struct SellkeMetadataKey end
 
 """
+    FlowSpec
+
+Declarative continuous ODE flow specification compiled from `@flow` blocks inside
+`@sellke_network`. Stores named continuous variables `var_names`, initial-condition
+closures `u0_fns`, species-indexed RHS closures `rhs_fns`, and per-reaction continuous
+hazard-multiplier closures `rx_multipliers` keyed by `rx_tag`.
+"""
+struct FlowSpec
+    var_names::Vector{Symbol}
+    u0_fns::Vector{Any}                        # p_sym -> Float64
+    rhs_fns::Vector{Any}                       # (xc, xd, sp_idx, p_sym, t) -> Float64
+    rhs_species::Vector{Vector{Symbol}}        # species referenced by each RHS
+    rx_multipliers::Dict{Symbol, Any}          # rx_tag => (xc, xd, sp_idx, p_sym, t) -> Float64
+    rx_mult_species::Dict{Symbol, Vector{Symbol}}
+end
+
+FlowSpec(var_names::Vector{Symbol}, u0_fns::Vector{Any}, rhs_fns::Vector{Any},
+         rhs_species::Vector{Vector{Symbol}}) =
+    FlowSpec(var_names, u0_fns, rhs_fns, rhs_species, Dict{Symbol, Any}(), Dict{Symbol, Vector{Symbol}}())
+
+"""
     SellkeSystemMetadata
 
 Container for optional whole-system Sellke annotations attached via `SellkeMetadataKey`.
@@ -24,12 +45,23 @@ struct SellkeSystemMetadata
     reaction_specs::Dict{Symbol, Any}
     species_specs::Dict{Symbol, Any}
     notes::Vector{String}
+    flow_spec::Union{Nothing, FlowSpec}
+    param_bounds::Dict{Symbol, Tuple{Float64, Float64}}
+    description::String
+    interventions::Any
 end
+
+SellkeSystemMetadata(rx_specs::Dict{Symbol, Any}, sp_specs::Dict{Symbol, Any}, notes::Vector{String}) =
+    SellkeSystemMetadata(rx_specs, sp_specs, notes, nothing, Dict{Symbol, Tuple{Float64, Float64}}(), "", nothing)
 
 SellkeSystemMetadata(; reaction_specs = Dict{Symbol, Any}(),
                        species_specs = Dict{Symbol, Any}(),
-                       notes = String[]) =
-    SellkeSystemMetadata(reaction_specs, species_specs, notes)
+                       notes = String[],
+                       flow_spec = nothing,
+                       param_bounds = Dict{Symbol, Tuple{Float64, Float64}}(),
+                       description::AbstractString = "",
+                       interventions = nothing) =
+    SellkeSystemMetadata(reaction_specs, species_specs, notes, flow_spec, param_bounds, String(description), interventions)
 
 has_sellke_metadata(rn::ReactionSystem) =
     ModelingToolkitBase.hasmetadata(rn, SellkeMetadataKey)
@@ -74,6 +106,18 @@ function sellke_extend(rs1::ReactionSystem, rs2::ReactionSystem)
             sp_specs[k] = v
         end
         notes = vcat(m2.notes, m1.notes)
-        return set_sellke_metadata(merged_sys, SellkeSystemMetadata(rx_specs, sp_specs, notes))
+        if m1.flow_spec !== nothing && m2.flow_spec !== nothing
+            error("Conflicting `@flow` specifications during sellke_extend.")
+        end
+        flow_spec = m1.flow_spec !== nothing ? m1.flow_spec : m2.flow_spec
+        pbounds = copy(m2.param_bounds)
+        for (k, v) in m1.param_bounds
+            pbounds[k] = v
+        end
+        desc = isempty(m1.description) ? m2.description :
+               isempty(m2.description) ? m1.description : "$(m2.description); $(m1.description)"
+        ivs = m1.interventions !== nothing ? m1.interventions : m2.interventions
+        return set_sellke_metadata(merged_sys,
+            SellkeSystemMetadata(rx_specs, sp_specs, notes, flow_spec, pbounds, desc, ivs))
     end
 end

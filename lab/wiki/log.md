@@ -2,6 +2,26 @@
 
 Chronological log of planning, literature synthesis, architecture decisions, and implementation progress for **Sellke.jl** (newest first).
 
+## 2026-12-11 (DSL v2, Composable Categorical Interventions, Programmatic Stratification & Observation Models)
+
+- **Upgraded `@sellke_network` DSL (`src/dsl.jl`, `src/metadata.jl`, `src/adapter.jl`, `src/classify.jl`):**
+  - **Compile-time `@for` indexed loops:** unrolls 1D/2D integer ranges and Symbol strata (`@for i in 1:K`, `@for i in (:child, :adult), j in (:child, :adult)`) with automatic indexed symbol expansion (`S[i]` $\to$ `S_i`, `β[i, j]` $\to$ `β_i_j`).
+  - **Parameter `[bounds = (lo, hi)]` & `@description`:** parsed into `SellkeSystemMetadata`, enforced with `DomainError` in `resolve_parameters` (covering both `SellkeProblem` and `remake`), and surfaced in `explain(prob)`.
+  - **Unified physiological threshold syntax `(rate_expr, ~ Dist), L --> A`:** clean alternative to trailing `[threshold = Dist]` metadata while keeping `[threshold = Dist]` supported.
+  - **Declarative `@flow` blocks (`FlowSpec`):** `@flow f(t) = u0 => rhs` compiles directly into `ContinuousFlow` + per-group `hazard_multiplier` closures in `SellkeHybrid` (with live parameter-update propagation from `ScheduledIntervention`), disqualifies Level-1 `:final_size`, routes `SellkeAuto()` to `SellkeHybrid(CalendarTimeInversion())`, and supports `sol[:flow_var]` aligned to `sol.t` (piecewise-linear interpolation of `hybrid_metadata.xc`).
+  - **Catalyst `@observables` indexing (`src/problem.jl`):** `sol[:obs_name]` and `sol[[:S, :obs_name]]` evaluate `ModelingToolkitBase.observed(sys)` equations directly on `SellkeSolution`.
+- **Composable Categorical-Style Interventions (`src/interventions.jl`, `src/solvers/hybrid.jl`, `src/solvers/discrete.jl`, `src/problem.jl`):**
+  - Inspired by `CategoricalInterventions.jl`: `InterventionProgram`, `@interventions`, `scale_param`, `set_param`, `add_param`, `cap_param`, `floor_param`, `transfer_pop` (vaccination/quarantine with strict or clamped conservation), `pulse_pop` (case importation), `compose_interventions`, `epochize`, `compile_interventions`, `lift_interventions`, and `explain(prog)`.
+  - Enforces algebraic Partial Commutative Monoid overlap rules (`InterventionConflictError` on conflicting `set_param` or non-commuting `scale_param` + `add_param`, overridable via `conflict_policy = :latest_wins`), automatically restores baseline parameter values at span endpoints, supports embedded `@interventions` blocks inside `@sellke_network` and problem-level `SellkeProblem(...; interventions = ...)` / `remake`, and executes `StatePulse`s cleanly in both `SellkeHybrid` and `SellkeDiscrete` (forcing `:per_agent` tracking on transfer-source driven pools for exact $O(1)$ removal).
+- **Programmatic Model Stratification (`src/stratify.jl`):**
+  - `stratify(rn, :age => [:child, :adult]; mixing, split_params, name)` lifts any Catalyst / `@sellke_network` model (including non-exponential `PassageSpec`, `@branch`, `ThresholdSpec`, heterogeneity, `@infectivity` kernels, `param_bounds`, and embedded `InterventionProgram`) across discrete strata with numeric or symbolic (`mixing = :C`) mixing matrices; `stratify_map` generates target mappings for `lift_interventions`.
+- **Declarative Observation Models (`src/observations.jl`):**
+  - Exported `BinomialReporting`, `PoissonReporting`, `NegativeBinomialReporting` (`neg_binomial_2` mean-dispersion), `PrevalenceSurvey` (with imperfect sensitivity/specificity), and `DelayedReporting` (discrete lag convolution), plus `observe(obs, sol; ...)` (supporting counter accumulation, driven depletion, and `species = :S => :I` event-ledger counting) and generic-`Real` AD-safe `observation_loglikelihood(obs, sol, y_obs; ...)` using `SpecialFunctions.loggamma`.
+- **Verification (100% GREEN):**
+  - Added `test/test_dsl_v2.jl` (`95 / 95` PASS) and executable Quarto vignette **`vignettes/14_dsl_interventions_stratification_observations.qmd`** (`8 / 8` chunks PASS).
+  - Full unfiltered `Pkg.test()` (`--threads=2`, all 16 test files): **`29,945 / 29,945` PASS** (`3m15.5s`).
+  - All 14 Quarto vignettes (`01`–`14`): **`14 / 14` PASS (`72 / 72` chunks)**; local `docs/make.jl` clean.
+
 ## 2026-12-11 (Competing-Clock Extensions & Stochastic Nisbet–Gurney Models) — `~ Dist(t)`, Quantile-Carry, Differentiable Non-Markovian Path Likelihood & `[threshold = Dist]`
 
 - **Prototyped `CompetingClocks.jl` / `AlgebraicABMs.jl`-inspired capabilities:**

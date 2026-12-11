@@ -9,10 +9,13 @@
 #      (strictly xc-free, upgraded via ext/SellkeQuadGKExt.jl).
 
 """
-    ScheduledIntervention(time::Real, updates; carry_autonomous::Bool = false)
+    ScheduledIntervention(time::Real, updates;
+                          carry_autonomous::Bool = false,
+                          state_pulses::AbstractVector{StatePulse} = StatePulse[])
 
 Scheduled piecewise-constant parameter intervention applying `updates` (e.g.,
-`[:β => 0.15]`) at exact calendar time `time`, preempting any pending driven crossing.
+`[:β => 0.15]`) and/or instantaneous `state_pulses` (e.g., `transfer_pop`, `pulse_pop`)
+at exact calendar time `time`, preempting any pending driven crossing.
 When `carry_autonomous = true`, active in-flight autonomous sojourns are rescaled
 pathwise-monotonically via `carry_conditional_residual` (`CompetingClocks.jl`-style
 quantile-carry) to match the updated autonomous dwell distributions.
@@ -21,18 +24,25 @@ struct ScheduledIntervention
     time::Float64
     updates::Vector{Pair{Symbol, Float64}}
     carry_autonomous::Bool
+    state_pulses::Vector{StatePulse}
 end
 
+ScheduledIntervention(t::Float64, ups::Vector{Pair{Symbol, Float64}}, carry::Bool) =
+    ScheduledIntervention(t, ups, carry, StatePulse[])
+
 function ScheduledIntervention(t::Real, updates::AbstractVector{<:Pair};
-                               carry_autonomous::Bool = false)
+                               carry_autonomous::Bool = false,
+                               state_pulses::AbstractVector{StatePulse} = StatePulse[])
     tv = Float64(t)
     isfinite(tv) || throw(ArgumentError("ScheduledIntervention time must be finite; got $t."))
     ups = Pair{Symbol, Float64}[Symbol(k) => Float64(v) for (k, v) in updates]
-    return ScheduledIntervention(tv, ups, carry_autonomous)
+    return ScheduledIntervention(tv, ups, carry_autonomous, collect(StatePulse, state_pulses))
 end
 
-ScheduledIntervention(t::Real, u::Pair; carry_autonomous::Bool = false) =
-    ScheduledIntervention(t, [u]; carry_autonomous = carry_autonomous)
+ScheduledIntervention(t::Real, u::Pair;
+                      carry_autonomous::Bool = false,
+                      state_pulses::AbstractVector{StatePulse} = StatePulse[]) =
+    ScheduledIntervention(t, [u]; carry_autonomous = carry_autonomous, state_pulses = state_pulses)
 
 """
     ContinuousFlow(u0::AbstractVector{<:Real}, f!::Function;
@@ -493,6 +503,286 @@ function _dopri5_integrate(rhs!, y0::Vector{Float64}, t0::Float64, t1::Float64,
                            stop_cond = nothing)
     ws = _DOPRI5Workspace(length(y0))
     return _dopri5_integrate!(ws, rhs!, y0, t0, t1, abstol, reltol; stop_cond = stop_cond)
+end
+
+# ---------------------------------------------------------------------------
+# Compile declarative @flow (FlowSpec) into ContinuousFlow + mutable p_sym
+# ---------------------------------------------------------------------------
+
+function _compile_flow_spec(report::CompilationReport, exit_grouping::Symbol;
+                            p_sym_dict::Union{Nothing, Dict{Symbol, Float64}} = nothing)
+    adapted = report.structural.adapted
+    meta = adapted.system_metadata
+    fspec = meta === nothing ? nothing : meta.flow_spec
+    fspec === nothing && return (nothing, nothing)
+
+    p_sym = p_sym_dict !== nothing ? p_sym_dict : _param_symbol_dict(adapted, report.param_values)
+    u0_xc = Float64[Float64(fn(p_sym)) for fn in fspec.u0_fns]
+    rhs_sp_idxs = Vector{Vector{Int}}(undef, length(fspec.rhs_species))
+    for i in eachindex(fspec.rhs_species)
+        rhs_sp_idxs[i] = Int[
+            let si = findfirst(==(s), adapted.species_names)
+                si === nothing && error("@flow RHS references unknown species `:$s`.")
+                si
+            end for s in fspec.rhs_species[i]
+        ]
+    end
+    rhs_fns = fspec.rhs_fns
+    f! = function (dxc, xc, xd, t)
+        @inbounds for i in eachindex(rhs_fns)
+            dxc[i] = Float64(rhs_fns[i](xc, xd, rhs_sp_idxs[i], p_sym, t))
+        end
+        return nothing
+    end
+
+    plan = _get_cached_driven_plan(report, exit_grouping)
+    nG = length(plan.groups)
+    mult_fns = Vector{Any}(nothing, nG)
+    mult_sp_idxs = Vector{Vector{Int}}(undef, nG)
+    for g_id in 1:nG
+        mult_sp_idxs[g_id] = Int[]
+        for r_idx in plan.groups[g_id].rx_idxs
+            m = adapted.reactions[r_idx].misc
+            if m isa NamedTuple && haskey(m, :sellke_rx) && haskey(fspec.rx_multipliers, m.sellke_rx)
+                tag = m.sellke_rx
+                mult_fns[g_id] = fspec.rx_multipliers[tag]
+                mult_sp_idxs[g_id] = Int[
+                    let si = findfirst(==(s), adapted.species_names)
+                        si === nothing && error("@flow reaction multiplier references unknown species `:$s`.")
+                        si
+                    end for s in fspec.rx_mult_species[tag]
+                ]
+                break
+            end
+        end
+    end
+    hm = if any(!isnothing, mult_fns)
+        function (xc, xd, g_id, t)
+            fn = @inbounds mult_fns[g_id]
+            fn === nothing && return 1.0
+            return Float64(fn(xc, xd, @inbounds(mult_sp_idxs[g_id]), p_sym, t))
+        end
+    else
+        nothing
+    end
+    return (ContinuousFlow(u0_xc, f!; hazard_multiplier = hm), p_sym)
+end
+
+# ---------------------------------------------------------------------------
+# State Pulse Helpers (for transfer_pop / pulse_pop in ScheduledIntervention)
+# ---------------------------------------------------------------------------
+
+function _collect_transfer_source_species(ivs::Vector{ScheduledIntervention},
+                                          adapted::AdaptedSystem)::Set{Int}
+    out = Set{Int}()
+    for iv in ivs
+        for p in iv.state_pulses
+            if p.kind === :transfer && p.source !== nothing
+                si = findfirst(==(p.source), adapted.species_names)
+                si === nothing && throw(ArgumentError("StatePulse references unknown species `:$(p.source)`."))
+                push!(out, si)
+            end
+        end
+    end
+    return out
+end
+
+function _apply_init_state_pulses!(u0_work::Vector{Int},
+                                   ivs_init::Vector{ScheduledIntervention},
+                                   adapted::AdaptedSystem,
+                                   t0::Float64)
+    for iv in ivs_init
+        for p in iv.state_pulses
+            if p.kind === :transfer
+                src = findfirst(==(p.source), adapted.species_names)
+                dst = findfirst(==(p.dest), adapted.species_names)
+                src === nothing && throw(ArgumentError("StatePulse references unknown source species `:$(p.source)`."))
+                dst === nothing && throw(ArgumentError("StatePulse references unknown destination species `:$(p.dest)`."))
+                avail = u0_work[src]
+                n_move = if p.strict
+                    avail >= p.amount ? p.amount :
+                        throw(DomainError(p.amount, "Strict transfer_pop(:$(p.source) => :$(p.dest), $(p.amount)) at t=$t0 exceeds available count $avail."))
+                else
+                    min(p.amount, avail)
+                end
+                u0_work[src] -= n_move
+                u0_work[dst] += n_move
+            elseif p.kind === :add
+                dst = findfirst(==(p.dest), adapted.species_names)
+                dst === nothing && throw(ArgumentError("StatePulse references unknown destination species `:$(p.dest)`."))
+                u0_work[dst] += p.amount
+            end
+        end
+    end
+    return u0_work
+end
+
+function _remove_auto_events_random!(event_heap::BinaryMinHeap{_AutoEvent},
+                                     src::Int, n_remove::Int,
+                                     noise::SellkeNoise, seq_base::Int)
+    vals = event_heap.valtree
+    cand_idxs = Int[i for i in eachindex(vals) if vals[i].src_u == src]
+    k = min(n_remove, length(cand_idxs))
+    k == 0 && return (_AutoEvent[], event_heap)
+    # Partial Fisher-Yates pick of k indices from cand_idxs
+    m = length(cand_idxs)
+    picked_set = falses(length(vals))
+    removed = _AutoEvent[]
+    sizehint!(removed, k)
+    for j in 1:k
+        r = j + min(m - j, floor(Int, draw_uniform(noise, LANE_PERM, 950_000 + seq_base, src, j) * (m - j + 1)))
+        cand_idxs[j], cand_idxs[r] = cand_idxs[r], cand_idxs[j]
+        idx = cand_idxs[j]
+        picked_set[idx] = true
+        push!(removed, vals[idx])
+    end
+    kept = _AutoEvent[vals[i] for i in eachindex(vals) if !picked_set[i]]
+    return (removed, BinaryMinHeap(kept))
+end
+
+function _apply_hybrid_state_pulses!(pulses::Vector{StatePulse}, t::Float64,
+                                     adapted::AdaptedSystem, plan::_DrivenPlan,
+                                     auto_exits_vec::Vector{Union{Nothing, CompiledAutonomousExit}},
+                                     inf_dists::Vector{Union{Nothing, UnivariateDistribution}},
+                                     has_het_inf::Bool, kernel_vec, active_inf_pool,
+                                     pools::Vector{_DrivenClassPool}, use_pools::Bool,
+                                     Λ::Vector{Float64}, event_heap::BinaryMinHeap{_AutoEvent},
+                                     u::Vector{Int}, u_counts::Vector{Float64}, u_eff::Vector{Float64},
+                                     noise::SellkeNoise, st)
+    isempty(pulses) && return (false, event_heap)
+    changed = false
+    is_auto = plan.is_auto
+    driven_to_class_vec = plan.driven_to_class_vec
+    groups_by_class = plan.groups_by_class
+    has_kernels = kernel_vec !== nothing
+
+    for p in pulses
+        if p.kind === :transfer
+            src = findfirst(==(p.source), adapted.species_names)
+            dst = findfirst(==(p.dest), adapted.species_names)
+            src === nothing && throw(ArgumentError("StatePulse references unknown source species `:$(p.source)`."))
+            dst === nothing && throw(ArgumentError("StatePulse references unknown destination species `:$(p.dest)`."))
+            avail = u[src]
+            n_move = if p.strict
+                avail >= p.amount ? p.amount :
+                    throw(DomainError(p.amount, "Strict transfer_pop(:$(p.source) => :$(p.dest), $(p.amount)) at t=$t exceeds available count $avail."))
+            else
+                min(p.amount, avail)
+            end
+            n_move <= 0 && continue
+            src == dst && continue
+
+            # Remove n_move individuals from src
+            u[src] -= n_move
+            u_counts[src] = Float64(u[src])
+            if is_auto[src]
+                st.entry_agent_seq += 1
+                removed, event_heap = _remove_auto_events_random!(event_heap, src, n_move, noise, st.entry_agent_seq)
+                has_k_src = has_kernels && kernel_vec[src] !== nothing
+                for ev in removed
+                    if has_het_inf && inf_dists[src] !== nothing && !has_k_src
+                        u_eff[src] = u[src] == 0 ? 0.0 : max(0.0, u_eff[src] - ev.infectivity)
+                    end
+                    if has_k_src && active_inf_pool !== nothing
+                        _remove_active_infective!(active_inf_pool, ev.entity_id)
+                    end
+                end
+                if (!has_het_inf || inf_dists[src] === nothing) && !has_k_src
+                    u_eff[src] = Float64(u[src])
+                end
+            else
+                src_c = driven_to_class_vec[src]
+                if use_pools && src_c != 0
+                    for _ in 1:n_move
+                        st.entry_agent_seq += 1
+                        _pop_random_active!(pools[src_c], noise, st.entry_agent_seq)
+                    end
+                end
+                u_eff[src] = Float64(u[src])
+            end
+
+            # Insert n_move individuals into dst
+            u[dst] += n_move
+            u_counts[dst] = Float64(u[dst])
+            if is_auto[dst]
+                spec = auto_exits_vec[dst]
+                has_k_dst = has_kernels && kernel_vec[dst] !== nothing
+                for _ in 1:n_move
+                    st.entry_agent_seq += 1
+                    eid = pack_entity_id(30000, st.entry_agent_seq)
+                    d_inf = has_het_inf ? inf_dists[dst] : nothing
+                    ι = d_inf === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_INF, d_inf, eid, dst, 1)
+                    if d_inf !== nothing && !has_k_dst
+                        u_eff[dst] += ι
+                    elseif !has_k_dst
+                        u_eff[dst] += 1.0
+                    end
+                    if has_k_dst && active_inf_pool !== nothing
+                        _add_active_infective!(active_inf_pool, eid, dst, t, 0.0, ι)
+                    end
+                    if spec !== nothing && spec.policy !== :absorbing
+                        τ, u_next, rx_next = _sample_autonomous_hop_at(noise, spec, eid, 1, t)
+                        if isfinite(τ)
+                            st.ev_seq += 1
+                            push!(event_heap, _AutoEvent(t + τ, st.ev_seq, eid, dst, u_next, rx_next, 1, ι, t))
+                        end
+                    end
+                end
+            else
+                dst_c = driven_to_class_vec[dst]
+                if use_pools && dst_c != 0
+                    for _ in 1:n_move
+                        _insert_reentrant!(pools[dst_c], Λ, groups_by_class[dst_c], noise)
+                    end
+                end
+                u_eff[dst] = Float64(u[dst])
+            end
+            changed = true
+
+        elseif p.kind === :add
+            dst = findfirst(==(p.dest), adapted.species_names)
+            dst === nothing && throw(ArgumentError("StatePulse references unknown destination species `:$(p.dest)`."))
+            n_add = p.amount
+            n_add <= 0 && continue
+            u[dst] += n_add
+            u_counts[dst] = Float64(u[dst])
+            if is_auto[dst]
+                spec = auto_exits_vec[dst]
+                has_k_dst = has_kernels && kernel_vec[dst] !== nothing
+                for _ in 1:n_add
+                    st.entry_agent_seq += 1
+                    eid = pack_entity_id(30000, st.entry_agent_seq)
+                    d_inf = has_het_inf ? inf_dists[dst] : nothing
+                    ι = d_inf === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_INF, d_inf, eid, dst, 1)
+                    if d_inf !== nothing && !has_k_dst
+                        u_eff[dst] += ι
+                    elseif !has_k_dst
+                        u_eff[dst] += 1.0
+                    end
+                    if has_k_dst && active_inf_pool !== nothing
+                        _add_active_infective!(active_inf_pool, eid, dst, t, 0.0, ι)
+                    end
+                    if spec !== nothing && spec.policy !== :absorbing
+                        τ, u_next, rx_next = _sample_autonomous_hop_at(noise, spec, eid, 1, t)
+                        if isfinite(τ)
+                            st.ev_seq += 1
+                            push!(event_heap, _AutoEvent(t + τ, st.ev_seq, eid, dst, u_next, rx_next, 1, ι, t))
+                        end
+                    end
+                end
+            else
+                dst_c = driven_to_class_vec[dst]
+                if use_pools && dst_c != 0
+                    for _ in 1:n_add
+                        _insert_reentrant!(pools[dst_c], Λ, groups_by_class[dst_c], noise)
+                    end
+                end
+                u_eff[dst] = Float64(u[dst])
+            end
+            changed = true
+        end
+    end
+    return (changed, event_heap)
 end
 
 # ---------------------------------------------------------------------------
@@ -2066,9 +2356,14 @@ function _simulate_hybrid(report::CompilationReport,
           ScheduledIntervention[iv for iv in alg.interventions if t0 < iv.time <= t_end]
     n_ivs_applied = length(ivs_init)
 
+    u0_work = copy(u0)
+    if !isempty(ivs_init)
+        _apply_init_state_pulses!(u0_work, ivs_init, adapted, t0)
+    end
+
     active_report = report
     cur_pvals = nothing
-    if !isempty(ivs_init)
+    if !isempty(ivs_init) && any(iv -> !isempty(iv.updates), ivs_init)
         cur_pvals = copy(report.param_values)
         for iv in ivs_init
             for (psym, pval) in iv.updates
@@ -2078,6 +2373,18 @@ function _simulate_hybrid(report::CompilationReport,
             end
         end
         active_report = classify_params(sc, cur_pvals; equivalence = report.equivalence)
+    end
+
+    # Auto-compile declarative @flow if cflow wasn't supplied explicitly on alg
+    flow_p_sym = nothing
+    if cflow === nothing && adapted.system_metadata !== nothing && adapted.system_metadata.flow_spec !== nothing
+        cflow, flow_p_sym = _compile_flow_spec(active_report, exit_grouping)
+    end
+    if inv_alg isa QuadratureInversion && cflow !== nothing
+        throw(ArgumentError("QuadratureInversion is restricted strictly to `xc`-free hazards (ADR-007); cannot be combined with a `ContinuousFlow` or `@flow`. Use `CalendarTimeInversion()` or `CHVInversion()`."))
+    end
+    if inv_alg isa AnalyticInversion && cflow !== nothing
+        throw(ArgumentError("AnalyticInversion does not integrate a `ContinuousFlow` or `@flow`; use `CalendarTimeInversion()`, `CHVInversion()`, or `ThinningInversion()`."))
     end
 
     auto_exits_vec = _get_cached_auto_exits_vec(active_report)
@@ -2124,12 +2431,12 @@ function _simulate_hybrid(report::CompilationReport,
     xc_vals = Vector{Float64}[copy(xc)]
 
     # Discrete state u, raw counts u_counts, effective infectivity u_eff, and severity
-    u = copy(u0)
+    u = copy(u0_work)
     u_counts = Vector{Float64}(undef, n_sp)
     u_eff = Vector{Float64}(undef, n_sp)
     raw_sev = zeros(Float64, n_sp)
     @inbounds for i in 1:n_sp
-        fv = Float64(u0[i])
+        fv = Float64(u0_work[i])
         u_counts[i] = fv
         u_eff[i] = fv
     end
@@ -2151,11 +2458,14 @@ function _simulate_hybrid(report::CompilationReport,
         Float64[draw_exp(noise, LANE_CHANNEL, entry_rxs[k], 0, 1) for k in 1:nE]
     entry_fire_idx = isempty(entry_rxs) ? Int[] : ones(Int, nE)
 
-    pools = if is_aggregate_inverter && !has_thresh
+    transfer_srcs = _collect_transfer_source_species(ivs, adapted)
+    use_pools_outer = !is_aggregate_inverter || has_thresh
+    pools = if !use_pools_outer
         _DrivenClassPool[]
     else
-        _init_driven_pools(active_driven, groups, groups_by_class, u0, sus_dists, noise, report.equivalence;
-                           track_active_for_thresh = is_aggregate_inverter && has_thresh)
+        _init_driven_pools(active_driven, groups, groups_by_class, u0_work, sus_dists, noise, report.equivalence;
+                           track_active_for_thresh = is_aggregate_inverter && has_thresh,
+                           force_per_agent_species = transfer_srcs)
     end
 
     # Initialize autonomous founders (preserving sampled initial age for @infectivity kernels!)
@@ -2167,7 +2477,7 @@ function _simulate_hybrid(report::CompilationReport,
     for u_idx in auto_init_order
         spec = auto_exits_vec[u_idx]
         has_k = kernel_vec !== nothing && kernel_vec[u_idx] !== nothing
-        for occ_idx in 1:u0[u_idx]
+        for occ_idx in 1:u0_work[u_idx]
             founder_seq += 1
             eid = pack_entity_id(0, founder_seq)
             d_inf = has_het_inf ? inf_dists[u_idx] : nothing
@@ -2268,42 +2578,59 @@ function _simulate_hybrid(report::CompilationReport,
         )
         paused_iv || break
 
-        # Apply ScheduledIntervention and update runtime-parameter evaluators & autonomous exits
+        # Apply ScheduledIntervention and update runtime-parameter evaluators, autonomous exits & state pulses
         iv = ivs[st.iv_cursor]
         st.iv_cursor += 1
         n_ivs_applied += 1
-        if cur_pvals === nothing
-            cur_pvals = copy(active_report.param_values)
+        if !isempty(iv.updates)
+            if cur_pvals === nothing
+                cur_pvals = copy(active_report.param_values)
+            end
+            if driven_h_exprs === nothing
+                driven_h_exprs = Any[sc.per_capita_hazards[r] for r in driven_rx_list]
+                entry_p_exprs = Any[adapted.reactions[r].propensity_expr for r in entry_rxs]
+            end
+            for (psym, pval) in iv.updates
+                p_idx = findfirst(==(psym), adapted.parameter_names)
+                p_idx === nothing && throw(ArgumentError("ScheduledIntervention parameter `:$psym` not found in system."))
+                cur_pvals[adapted.parameters[p_idx]] = pval
+                if flow_p_sym !== nothing
+                    flow_p_sym[psym] = pval
+                end
+            end
+            # Cache-backed runtime-parameter RGF rebind (zero LLVM recompilation!)
+            driven_h_eval = _compile_hazard_functions(adapted, driven_h_exprs, cur_pvals; cache_key = driven_rx_list)
+            entry_eval = _compile_hazard_functions(adapted, entry_p_exprs, cur_pvals; cache_key = entry_key)
+            # Also recompile autonomous exits & infectivity kernels with updated parameters
+            old_auto_exits_vec = auto_exits_vec
+            iv_rep = classify_params(sc, cur_pvals; equivalence = report.equivalence)
+            auto_exits_vec = _get_cached_auto_exits_vec(iv_rep)
+            if iv.carry_autonomous && !isempty(event_heap)
+                event_heap = _carry_event_heap(event_heap, old_auto_exits_vec, auto_exits_vec, st.t)
+            end
+            if has_het_inf
+                iv_plan = _get_cached_driven_plan(iv_rep, exit_grouping)
+                driven_het_base_eval = iv_plan.driven_het_base_eval
+            else
+                driven_het_base_eval = driven_h_eval
+            end
+            k_new = _compile_infectivity_kernels(adapted, cur_pvals)
+            kernel_vec = isempty(k_new) ? nothing : _kernels_to_vec(k_new, n_sp)
+            if kernel_vec !== nothing && active_inf_pool === nothing
+                active_inf_pool = _ActiveInfectivePool()
+            end
         end
-        if driven_h_exprs === nothing
-            driven_h_exprs = Any[sc.per_capita_hazards[r] for r in driven_rx_list]
-            entry_p_exprs = Any[adapted.reactions[r].propensity_expr for r in entry_rxs]
-        end
-        for (psym, pval) in iv.updates
-            p_idx = findfirst(==(psym), adapted.parameter_names)
-            p_idx === nothing && throw(ArgumentError("ScheduledIntervention parameter `:$psym` not found in system."))
-            cur_pvals[adapted.parameters[p_idx]] = pval
-        end
-        # Cache-backed runtime-parameter RGF rebind (zero LLVM recompilation!)
-        driven_h_eval = _compile_hazard_functions(adapted, driven_h_exprs, cur_pvals; cache_key = driven_rx_list)
-        entry_eval = _compile_hazard_functions(adapted, entry_p_exprs, cur_pvals; cache_key = entry_key)
-        # Also recompile autonomous exits & infectivity kernels with updated parameters
-        old_auto_exits_vec = auto_exits_vec
-        iv_rep = classify_params(sc, cur_pvals; equivalence = report.equivalence)
-        auto_exits_vec = _get_cached_auto_exits_vec(iv_rep)
-        if iv.carry_autonomous && !isempty(event_heap)
-            event_heap = _carry_event_heap(event_heap, old_auto_exits_vec, auto_exits_vec, st.t)
-        end
-        if has_het_inf
-            iv_plan = _get_cached_driven_plan(iv_rep, exit_grouping)
-            driven_het_base_eval = iv_plan.driven_het_base_eval
-        else
-            driven_het_base_eval = driven_h_eval
-        end
-        k_new = _compile_infectivity_kernels(adapted, cur_pvals)
-        kernel_vec = isempty(k_new) ? nothing : _kernels_to_vec(k_new, n_sp)
-        if kernel_vec !== nothing && active_inf_pool === nothing
-            active_inf_pool = _ActiveInfectivePool()
+        if !isempty(iv.state_pulses)
+            pulse_changed, event_heap = _apply_hybrid_state_pulses!(
+                iv.state_pulses, st.t, adapted, plan, auto_exits_vec,
+                inf_dists, has_het_inf, kernel_vec, active_inf_pool,
+                pools, use_pools_outer, Λ, event_heap,
+                u, u_counts, u_eff, noise, st
+            )
+            if pulse_changed && save_grid === nothing
+                push!(ts, st.t)
+                push!(us, copy(u))
+            end
         end
     end
 

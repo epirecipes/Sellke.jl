@@ -474,7 +474,23 @@ function resolve_parameters(adapted::AdaptedSystem, pmap)
     if !isempty(missing_ps)
         throw(AdapterError(["Missing parameter value(s): $(join(string.(missing_ps), ", "))."]))
     end
+    _validate_param_bounds(adapted, pdict)
     return pdict
+end
+
+function _validate_param_bounds(adapted::AdaptedSystem, pdict::Dict{Any, Float64})
+    meta = adapted.system_metadata
+    (meta === nothing || isempty(meta.param_bounds)) && return nothing
+    for (p, pname) in zip(adapted.parameters, adapted.parameter_names)
+        if haskey(meta.param_bounds, pname) && haskey(pdict, p)
+            lo, hi = meta.param_bounds[pname]
+            val = pdict[p]
+            if val < lo || val > hi
+                throw(DomainError(val, "Parameter `:$pname` = $val violates declared bounds [$lo, $hi]."))
+            end
+        end
+    end
+    return nothing
 end
 
 """

@@ -134,14 +134,22 @@ function _build_driven_exit_groups(report::CompilationReport, exit_grouping::Sym
         out_rxs = [r for r in report.active_reactions if sc.reaction_sources[r] == d_sp]
         isempty(out_rxs) && continue
 
-        # Separate reactions carrying generalized `[threshold = Dist]` specs first
+        # Separate reactions carrying generalized `[threshold = Dist]` specs or `@flow` multipliers
+        flow_tags = (adapted.system_metadata !== nothing && adapted.system_metadata.flow_spec !== nothing) ?
+            Set{Symbol}(keys(adapted.system_metadata.flow_spec.rx_multipliers)) : Set{Symbol}()
         thresh_rxs = Int[]
+        flow_only_rxs = Int[]
         poisson_out_rxs = Int[]
         for r in out_rxs
             if haskey(thresh_map, r)
                 push!(thresh_rxs, r)
             else
-                push!(poisson_out_rxs, r)
+                m = adapted.reactions[r].misc
+                if !isempty(flow_tags) && m isa NamedTuple && haskey(m, :sellke_rx) && (m.sellke_rx in flow_tags)
+                    push!(flow_only_rxs, r)
+                else
+                    push!(poisson_out_rxs, r)
+                end
             end
         end
 
@@ -186,6 +194,14 @@ function _build_driven_exit_groups(report::CompilationReport, exit_grouping::Sym
             for r in other_rxs
                 push!(buckets, (:other, [r], nothing))
             end
+        end
+        for r in flow_only_rxs
+            rx = adapted.reactions[r]
+            role = _extract_rx_sellke_role(rx.misc)
+            vars = Symbolics.get_variables(sc.per_capita_hazards[r])
+            dep_other = any(si != d_sp && any(v -> isequal(v, sp), vars) for (si, sp) in enumerate(adapted.species))
+            fkind = (role === :infection || role === :transmission || (role === nothing && dep_other)) ? :infection : :other
+            push!(buckets, (fkind, [r], nothing))
         end
         for r in thresh_rxs
             push!(buckets, (:threshold, [r], thresh_map[r]))
@@ -413,7 +429,8 @@ function _init_driven_pools(active_driven::Vector{Int},
                             sus_dists::Vector{Union{Nothing, UnivariateDistribution}},
                             noise::SellkeNoise,
                             equivalence::Symbol;
-                            track_active_for_thresh::Bool = false)
+                            track_active_for_thresh::Bool = false,
+                            force_per_agent_species::Set{Int} = Set{Int}())
     nD = length(active_driven)
     pools = Vector{_DrivenClassPool}(undef, nD)
     for c_idx in 1:nD
@@ -424,7 +441,8 @@ function _init_driven_pools(active_driven::Vector{Int},
         g_is_inf = BitVector(groups[gid].is_infection_group for gid in g_ids)
         g_thresh = Union{Nothing, UnivariateDistribution}[groups[gid].threshold_dist for gid in g_ids]
         has_thresh = any(!isnothing, g_thresh)
-        if length(g_ids) == 1 && d_sus === nothing && !has_thresh
+        force_pa = d_sp in force_per_agent_species
+        if length(g_ids) == 1 && d_sus === nothing && !has_thresh && !force_pa
             q1 = na > 0 ? draw_exp(noise, LANE_Q_ORD, c_idx, 0, 1) / Float64(na) : Inf
             perm = (equivalence === :labelled && na > 0) ? draw_permutation(noise, c_idx, na) : nothing
             pools[c_idx] = _DrivenClassPool(
@@ -452,7 +470,7 @@ function _init_driven_pools(active_driven::Vector{Int},
             end
             # O(N) Floyd heapify instead of O(N log N) incremental push!
             g_heaps = [BinaryMinHeap(bufs[g_loc]) for g_loc in 1:n_loc]
-            do_track = track_active_for_thresh && has_thresh
+            do_track = (track_active_for_thresh && has_thresh) || force_pa
             act_agents = do_track ? collect(1:na) : Int[]
             act_pos = do_track ? collect(1:na) : Int[]
             pools[c_idx] = _DrivenClassPool(

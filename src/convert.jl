@@ -543,7 +543,7 @@ function _analyze_conversion_traits(prob::SellkeProblem;
     time_dep = !ad.is_autonomous || any(rx -> rx.time_dependent, ad.reactions)
     has_het = _has_any_heterogeneity(rep)
     has_inf_k = _has_infectivity_kernels(ad)
-    has_cf = continuous_flow !== nothing
+    has_cf = continuous_flow !== nothing || _has_problem_flow(prob)
     multi_sub = _has_multi_consumed_substrate(ad)
 
     auto_exits = _get_cached_auto_exits_vec(rep)
@@ -2069,16 +2069,46 @@ function explain(prob::SellkeProblem; io::IO = stdout)
     sc = rep.structural
     ad = sc.adapted
     sps = ad.species_names
+    meta = ad.system_metadata
 
     println(io, "SellkeProblem diagnostic summary")
+    if meta !== nothing && !isempty(meta.description)
+        println(io, "  Description          : ", meta.description)
+    end
     println(io, "  Classification level : :", rep.level, " (equivalence = :", prob.equivalence, ")")
     println(io, "  Driven compartments  : ", isempty(sc.driven) ? "(none)" : join(string.(sps[sc.driven]), ", "))
     println(io, "  Autonomous compart.  : ", isempty(sc.autonomous) ? "(none)" : join(string.(sps[sc.autonomous]), ", "))
     if !isempty(sc.counter_indices)
         println(io, "  Counter species      : ", join(string.(sps[sc.counter_indices]), ", "))
     end
+    if meta !== nothing && meta.flow_spec !== nothing
+        println(io, "  Continuous @flow     : ", join(string.(meta.flow_spec.var_names), ", "))
+    end
+    obs_eqs = try
+        ModelingToolkitBase.observed(ad.system)
+    catch
+        Any[]
+    end
+    if !isempty(obs_eqs)
+        obs_names = [_species_symbol(eq.lhs) for eq in obs_eqs]
+        println(io, "  Observables          : ", join(string.(obs_names), ", "))
+    end
+    if meta !== nothing && !isempty(meta.param_bounds)
+        b_strs = ["$k ∈ [$(v[1]), $(v[2])]" for (k, v) in sort!(collect(meta.param_bounds); by = first)]
+        println(io, "  Parameter bounds     : ", join(b_strs, ", "))
+    end
+    if _has_problem_interventions(prob)
+        ivs = prob.interventions
+        if ivs isa InterventionProgram
+            println(io, "  Interventions        : InterventionProgram ($(length(ivs.atoms)) atom(s), policy = :$(ivs.conflict_policy))")
+        elseif ivs isa AbstractVector
+            println(io, "  Interventions        : $(length(ivs)) ScheduledIntervention(s)")
+        else
+            println(io, "  Interventions        : ", typeof(ivs))
+        end
+    end
     if rep.level !== :unsupported
-        auto_alg = _select_auto_alg(rep)
+        auto_alg = _select_auto_alg(prob)
         println(io, "  SellkeAuto() engine  : ", typeof(auto_alg))
     else
         println(io, "  SellkeAuto() engine  : (unsupported)")

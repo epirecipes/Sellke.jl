@@ -318,6 +318,268 @@ function _build_param_time_closure(expr, used_params::Vector{Symbol})
     return Expr(:->, Expr(:tuple, pdict, targ), body)
 end
 
+# ---------------------------------------------------------------------------
+# Phase-1 DSL Extensions: @for unrolling, @flow ODE compilation,
+# (rate, ~ Dist) physiological thresholds, [bounds = (lo, hi)], @description
+# ---------------------------------------------------------------------------
+
+function _eval_for_iterable(ex)
+    if ex isa Expr && ex.head === :call && ex.args[1] === :(:) && length(ex.args) == 3
+        a = ex.args[2]
+        b = ex.args[3]
+        (a isa Integer && b isa Integer) ||
+            error("@for range bounds must be integer literals; got `$ex`.")
+        return collect(Int(a):Int(b))
+    elseif ex isa Expr && ex.head === :call && ex.args[1] === :(:) && length(ex.args) == 4
+        a, step, b = ex.args[2], ex.args[3], ex.args[4]
+        (a isa Integer && step isa Integer && b isa Integer) ||
+            error("@for range bounds must be integer literals; got `$ex`.")
+        return collect(Int(a):Int(step):Int(b))
+    elseif ex isa Expr && (ex.head === :tuple || ex.head === :vect)
+        vals = Any[]
+        for item in ex.args
+            if item isa QuoteNode && item.value isa Symbol
+                push!(vals, item.value)
+            elseif item isa Integer || item isa Symbol
+                push!(vals, item)
+            else
+                error("@for iterable element must be an integer or Symbol literal; got `$item`.")
+            end
+        end
+        return vals
+    else
+        error("@for expects a compile-time integer range (`1:3`) or tuple/vector of Symbols/Ints (`(:child, :adult)`); got `$ex`.")
+    end
+end
+
+function _parse_for_spec(spec)
+    if spec isa Expr && spec.head === :call && spec.args[1] in (:in, :∈) && spec.args[2] isa Symbol
+        return (spec.args[2], _eval_for_iterable(spec.args[3]))
+    elseif spec isa Expr && spec.head === :(=) && spec.args[1] isa Symbol
+        return (spec.args[1], _eval_for_iterable(spec.args[2]))
+    else
+        error("@for expects iterator binding `i in 1:K` or `g in (:a, :b)`; got `$spec`.")
+    end
+end
+
+function _subst_for_env(ex, env::Dict{Symbol, Any})
+    if ex isa Symbol
+        if haskey(env, ex)
+            v = env[ex]
+            return v isa Symbol ? QuoteNode(v) : v
+        end
+        return ex
+    elseif ex isa Expr
+        if ex.head === :ref && ex.args[1] isa Symbol &&
+           any(a -> a isa Symbol && haskey(env, a), ex.args[2:end])
+            # Indexed species/parameter: S[i] -> S_1, β[i, j] -> β_1_2, I[g] -> I_child
+            parts = Any[ex.args[1]]
+            for a in ex.args[2:end]
+                if a isa Symbol && haskey(env, a)
+                    push!(parts, :_, env[a])
+                elseif a isa Integer || a isa Symbol
+                    push!(parts, :_, a)
+                else
+                    error("@for: unsupported index `$a` in `$(ex)`.")
+                end
+            end
+            return Symbol(parts...)
+        elseif ex.head === :quote || ex.head === :inert
+            return ex
+        else
+            return Expr(ex.head, (_subst_for_env(a, env) for a in ex.args)...)
+        end
+    end
+    return ex
+end
+
+function _expand_for_stmts(stmts::Vector{Any})::Vector{Any}
+    out = Any[]
+    for st in stmts
+        if st isa Expr && st.head === :macrocall && st.args[1] == Symbol("@for")
+            # Collect iterator specs and body block
+            raw = Any[a for a in st.args[3:end] if !(a isa LineNumberNode)]
+            length(raw) >= 2 || error("@for requires iterator spec(s) and a `begin ... end` body.")
+            body = raw[end]
+            body isa Expr && body.head === :block ||
+                error("@for body must be a `begin ... end` block.")
+            spec_exprs = Any[]
+            for s in raw[1:(end - 1)]
+                if s isa Expr && s.head === :tuple
+                    append!(spec_exprs, s.args)
+                else
+                    push!(spec_exprs, s)
+                end
+            end
+            iters = [_parse_for_spec(s) for s in spec_exprs]
+            # Recursive Cartesian product expansion
+            function _unroll(idx::Int, env::Dict{Symbol, Any})
+                if idx > length(iters)
+                    for bst in body.args
+                        bst isa LineNumberNode && continue
+                        expanded = _subst_for_env(bst, env)
+                        if expanded isa Expr && expanded.head === :macrocall && expanded.args[1] == Symbol("@for")
+                            append!(out, _expand_for_stmts(Any[expanded]))
+                        else
+                            push!(out, expanded)
+                        end
+                    end
+                    return
+                end
+                var, vals = iters[idx]
+                for v in vals
+                    env[var] = v
+                    _unroll(idx + 1, env)
+                end
+                delete!(env, var)
+            end
+            _unroll(1, Dict{Symbol, Any}())
+        else
+            push!(out, st)
+        end
+    end
+    return out
+end
+
+function _collect_species_from_reaction_expr!(sp_set::Set{Symbol}, ex)
+    if ex isa Symbol
+        if !(ex in (:∅, :nothing, :+, :*, :(-->), :(=>), :(<-->), :⟶, :→, :⇒, :⟷, :↔, :(<--), :⟵, :←))
+            push!(sp_set, ex)
+        end
+    elseif ex isa Expr
+        if ex.head === :call && ex.args[1] === :*
+            # e.g., 2I or 2 * I -> last arg is species
+            _collect_species_from_reaction_expr!(sp_set, ex.args[end])
+        elseif ex.head === :call && ex.args[1] === :+
+            for a in ex.args[2:end]
+                _collect_species_from_reaction_expr!(sp_set, a)
+            end
+        elseif ex.head === :(-->) || ex.head === :(=>) || ex.head === :(<-->)
+            _collect_species_from_reaction_expr!(sp_set, ex.args[1])
+            _collect_species_from_reaction_expr!(sp_set, ex.args[2])
+        elseif ex.head === :call && ex.args[1] in (:(-->), :⟶, :→, :(=>), :⇒, :(<-->), :⟷, :↔, :(<--), :⟵, :←)
+            _collect_species_from_reaction_expr!(sp_set, ex.args[2])
+            _collect_species_from_reaction_expr!(sp_set, ex.args[3])
+        end
+    end
+    return sp_set
+end
+
+function _extract_rate_and_threshold(rate_ex)
+    # Unified physiological delay syntax: `(rate_expr, ~ Dist), A --> B`
+    if rate_ex isa Expr && rate_ex.head === :tuple && length(rate_ex.args) == 2 && _is_tilde_expr(rate_ex.args[2])
+        return (true, rate_ex.args[1], rate_ex.args[2].args[2])
+    end
+    return (false, rate_ex, nothing)
+end
+
+function _parse_flow_item(item)
+    # Form: `f(t) = u0 => rhs` or `f = u0 => rhs`
+    # Note: Julia parses `f(t) = expr` with `rhs` wrapped in `Expr(:block, LineNumberNode, expr)`
+    if item isa Expr && item.head === :(=)
+        rhs_body = item.args[2]
+        if rhs_body isa Expr && rhs_body.head === :block
+            non_ln = [a for a in rhs_body.args if !(a isa LineNumberNode)]
+            if length(non_ln) == 1
+                rhs_body = non_ln[1]
+            end
+        end
+        if rhs_body isa Expr && rhs_body.head === :call && rhs_body.args[1] === :(=>)
+            lhs = item.args[1]
+            fname = if lhs isa Symbol
+                lhs
+            elseif lhs isa Expr && lhs.head === :call && lhs.args[1] isa Symbol
+                lhs.args[1]
+            else
+                error("@flow: expected `f(t) = u0 => rhs` or `f = u0 => rhs`; got `$item`.")
+            end
+            u0_ex = rhs_body.args[2]
+            rhs_ex = rhs_body.args[3]
+            return (fname, u0_ex, rhs_ex)
+        end
+    end
+    error("@flow: expected `f(t) = u0 => rhs` or `f = u0 => rhs`; got `$item`.")
+end
+
+function _expr_uses_any_symbol(ex, syms::Set{Symbol})::Bool
+    isempty(syms) && return false
+    for s in syms
+        _expr_uses_symbol(ex, s) && return true
+    end
+    return false
+end
+
+function _collect_referenced_subset!(out::Set{Symbol}, ex, candidates::Set{Symbol})
+    if ex isa Symbol
+        (ex in candidates) && push!(out, ex)
+    elseif ex isa Expr
+        if ex.head === :. || ex.head === :quote || ex.head === :inert
+            return out
+        elseif ex.head === :call
+            for i in 2:length(ex.args)
+                a = ex.args[i]
+                _collect_referenced_subset!(out, (a isa Expr && a.head === :kw) ? a.args[2] : a, candidates)
+            end
+        elseif ex.head === :kw || ex.head === :(=)
+            _collect_referenced_subset!(out, ex.args[2], candidates)
+        else
+            for a in ex.args
+                _collect_referenced_subset!(out, a, candidates)
+            end
+        end
+    end
+    return out
+end
+
+function _build_flow_closure(expr, flow_vars::Vector{Symbol}, sp_syms::Vector{Symbol},
+                             param_syms::Vector{Symbol})
+    xc_s = gensym(:xc)
+    xd_s = gensym(:xd)
+    spidx_s = gensym(:sp_idx)
+    pdict = gensym(:p_sym)
+    targ = esc(:t)
+    bound = Set{Symbol}(flow_vars)
+    union!(bound, sp_syms)
+    union!(bound, param_syms)
+    push!(bound, :t)
+    qexpr = _qualify_dist_calls(expr, bound)
+    bindings = Expr[]
+    for (i, fv) in enumerate(flow_vars)
+        push!(bindings, Expr(:(=), esc(fv), :($xc_s[$i])))
+    end
+    for (i, sp) in enumerate(sp_syms)
+        push!(bindings, Expr(:(=), esc(sp), :(Float64($xd_s[$spidx_s[$i]]))))
+    end
+    for p in param_syms
+        push!(bindings, Expr(:(=), esc(p), :($pdict[$(QuoteNode(p))])))
+    end
+    body = isempty(bindings) ? :(Float64($qexpr)) : Expr(:let, Expr(:block, bindings...), :(Float64($qexpr)))
+    return Expr(:->, Expr(:tuple, xc_s, xd_s, spidx_s, pdict, targ), body)
+end
+
+function _build_interventions_expr(raw_stmts::Vector{Any})
+    atom_exprs = Any[]
+    for line in raw_stmts
+        line isa LineNumberNode && continue
+        if line isa Expr && line.head === :(=) && line.args[1] isa Symbol &&
+           line.args[2] isa Expr && line.args[2].head === :call
+            id = line.args[1]
+            call = copy(line.args[2])
+            kw = Expr(:kw, :id, QuoteNode(id))
+            if length(call.args) >= 2 && call.args[2] isa Expr && call.args[2].head === :parameters
+                new_p = Expr(:parameters, call.args[2].args..., kw)
+                call.args = Any[call.args[1], new_p, call.args[3:end]...]
+            else
+                call.args = Any[call.args[1], Expr(:parameters, kw), call.args[2:end]...]
+            end
+            push!(atom_exprs, esc(call))
+        else
+            push!(atom_exprs, esc(line))
+        end
+    end
+    return :($(GlobalRef(Sellke, :InterventionProgram))([$(atom_exprs...)]))
+end
+
 function _merge_misc_bracket(meta_ex, tag::Symbol, role::Union{Nothing, Symbol})
     entries = Any[:(sellke_rx = $(QuoteNode(tag)))]
     if role !== nothing
@@ -355,11 +617,34 @@ end
 
 function _parse_sellke_block(block_ex::Expr)
     block_ex.head === :block || error("@sellke_network expects a `begin ... end` block.")
-    stmts = block_ex.args
+    stmts = _expand_for_stmts(Any[a for a in block_ex.args])
 
     declared_species = _collect_species_names_from_block!(Set{Symbol}(), stmts)
+    # Also scan reaction arrows to know all species referenced by @flow RHS expressions
+    all_known_species = copy(declared_species)
+    for st in stmts
+        if st isa Expr && st.head === :tuple && (length(st.args) == 2 || length(st.args) == 3) && _is_reaction_arrow(st.args[2])
+            _collect_species_from_reaction_expr!(all_known_species, st.args[2])
+        end
+    end
     declared_params = _collect_declared_params!(Set{Symbol}(), stmts)
     harvested_params = Set{Symbol}()
+
+    # Pre-scan @flow blocks so flow variable names are known when parsing reactions
+    flow_entries = Tuple{Symbol, Any, Any}[]
+    flow_var_names = Symbol[]
+    flow_var_set = Set{Symbol}()
+    for st in stmts
+        if st isa Expr && st.head === :macrocall && st.args[1] == Symbol("@flow")
+            for item in _unwrap_block_items(st.args[3:end])
+                fname, u0_ex, rhs_ex = _parse_flow_item(item)
+                fname in flow_var_set && error("@flow: duplicate flow variable `$fname`.")
+                push!(flow_var_set, fname)
+                push!(flow_var_names, fname)
+                push!(flow_entries, (fname, u0_ex, rhs_ex))
+            end
+        end
+    end
 
     catalyst_stmts = Any[]
     all_species_items = Any[]
@@ -368,6 +653,11 @@ function _parse_sellke_block(block_ex::Expr)
     param_ln = LineNumberNode(0, :sellke_dsl)
     rx_spec_exprs = Any[]     # vector of :(tag => spec_obj)
     sp_spec_exprs = Any[]     # vector of :(sp => SpeciesSellkeSpec(...))
+    flow_mult_exprs = Any[]   # vector of :(tag => mult_fn)
+    flow_mult_sp_exprs = Any[]# vector of :(tag => Symbol[...])
+    param_bound_exprs = Any[] # vector of :(:p => (Float64(lo), Float64(hi)))
+    desc_str = ""
+    embedded_iv_expr = nothing
     note_strings = String[]
     branch_sources = Set{Symbol}()
     rx_counter = 0
@@ -378,17 +668,86 @@ function _parse_sellke_block(block_ex::Expr)
             continue
         end
 
-        # 0. Collect @parameters lines to coalesce into a single Catalyst @parameters option
+        # Skip @flow blocks here (compiled below into FlowSpec)
+        if st isa Expr && st.head === :macrocall && st.args[1] == Symbol("@flow")
+            continue
+        end
+
+        # @description "..."
+        if st isa Expr && st.head === :macrocall && st.args[1] == Symbol("@description")
+            raw_d = _unwrap_block_items(st.args[3:end])
+            length(raw_d) == 1 || error("@description expects a single string argument.")
+            desc_str = string(raw_d[1])
+            continue
+        end
+
+        # Embedded @interventions begin ... end
+        if st isa Expr && st.head === :macrocall && st.args[1] == Symbol("@interventions")
+            raw_iv = _unwrap_block_items(st.args[3:end])
+            embedded_iv_expr = _build_interventions_expr(raw_iv)
+            continue
+        end
+
+        # 0. Collect @parameters lines (extracting optional `[bounds = (lo, hi)]`)
         if st isa Expr && st.head === :macrocall && st.args[1] == Symbol("@parameters")
             param_ln = st.args[2]
-            for a in st.args[3:end]
-                if a isa Expr && a.head === :block
-                    for ba in a.args
-                        ba isa LineNumberNode && continue
-                        push!(all_param_items, ba)
+            raw_pitems = _unwrap_block_items(st.args[3:end])
+            pidx = 1
+            while pidx <= length(raw_pitems)
+                a = raw_pitems[pidx]
+                p_head = nothing
+                p_default = nothing
+                p_meta = Any[]
+                if a isa Expr && a.head === :(=)
+                    lhs_p = a.args[1]
+                    rhs_p = a.args[2]
+                    if rhs_p isa Expr && rhs_p.head === :ref
+                        p_head = lhs_p
+                        p_default = rhs_p.args[1]
+                        append!(p_meta, rhs_p.args[2:end])
+                        pidx += 1
+                    elseif pidx < length(raw_pitems) && raw_pitems[pidx + 1] isa Expr && raw_pitems[pidx + 1].head === :vect
+                        p_head = lhs_p
+                        p_default = rhs_p
+                        append!(p_meta, raw_pitems[pidx + 1].args)
+                        pidx += 2
+                    else
+                        push!(all_param_items, a)
+                        pidx += 1
+                        continue
                     end
+                elseif a isa Expr && a.head === :ref
+                    p_head = a.args[1]
+                    append!(p_meta, a.args[2:end])
+                    pidx += 1
+                elseif pidx < length(raw_pitems) && raw_pitems[pidx + 1] isa Expr && raw_pitems[pidx + 1].head === :vect
+                    p_head = a
+                    append!(p_meta, raw_pitems[pidx + 1].args)
+                    pidx += 2
                 else
                     push!(all_param_items, a)
+                    pidx += 1
+                    continue
+                end
+                p_sym = p_head isa Symbol ? p_head : error("@parameters: cannot parse `$p_head`.")
+                kept_pmeta = Any[]
+                for m in p_meta
+                    if m isa Expr && m.head === :(=) && m.args[1] === :bounds
+                        bex = m.args[2]
+                        (bex isa Expr && bex.head === :tuple && length(bex.args) == 2) ||
+                            error("@parameters: `[bounds = (lo, hi)]` requires a 2-tuple; got `$bex`.")
+                        push!(param_bound_exprs,
+                              :($(QuoteNode(p_sym)) => (Float64($(esc(bex.args[1]))), Float64($(esc(bex.args[2]))))))
+                    else
+                        push!(kept_pmeta, m)
+                    end
+                end
+                base_p = p_default === nothing ? p_head : Expr(:(=), p_head, p_default)
+                if isempty(kept_pmeta)
+                    push!(all_param_items, base_p)
+                else
+                    push!(all_param_items, base_p)
+                    push!(all_param_items, Expr(:vect, kept_pmeta...))
                 end
             end
             continue
@@ -630,7 +989,18 @@ function _parse_sellke_block(block_ex::Expr)
                 end
             end
 
-            is_tilde, dist_ex, mr_ex = _extract_tilde_and_meanrate(rate_ex)
+            # Also check unified physiological-threshold syntax: `(rate_expr, ~ Dist), A --> B`
+            is_rate_thresh, rate_inner_ex, tuple_thresh_ex = _extract_rate_and_threshold(rate_ex)
+            if is_rate_thresh
+                threshold_ex === nothing ||
+                    error("@sellke_network: cannot specify both `(rate, ~ Dist)` and `[threshold = ...]` on `$rx_ex`.")
+                threshold_ex = tuple_thresh_ex
+                rate_ex = rate_inner_ex
+            end
+
+            has_flow_dep = _expr_uses_any_symbol(rate_ex, flow_var_set)
+
+            is_tilde, dist_ex, mr_ex = is_rate_thresh ? (false, nothing, nothing) : _extract_tilde_and_meanrate(rate_ex)
             if is_tilde
                 threshold_ex === nothing ||
                     error("@sellke_network: cannot combine `~ Dist` with `[threshold = ...]` on the same reaction `$rx_ex`.")
@@ -676,17 +1046,30 @@ function _parse_sellke_block(block_ex::Expr)
                 continue
             elseif threshold_ex !== nothing
                 src_sym, dest_sym = _parse_reaction_arrow(rx_ex)
-                src_sym === nothing && error("@sellke_network: `[threshold = ...]` requires a single source species; got `$rx_ex`.")
+                src_sym === nothing && error("@sellke_network: `[threshold = ...]` / `(rate, ~ Dist)` requires a single source species; got `$rx_ex`.")
                 rx_counter = Threads.atomic_add!(_SELLKE_DSL_TAG_COUNTER, 1) + 1
                 tag = Symbol(:sellke_thresh_rx_, rx_counter)
 
                 t_params = Set{Symbol}()
-                _collect_free_symbols!(t_params, threshold_ex, declared_species, declared_params)
+                _collect_free_symbols!(t_params, threshold_ex, union(all_known_species, flow_var_set), declared_params)
                 union!(harvested_params, t_params)
                 t_pvec = sort!(collect(t_params))
 
+                cat_rate_ex = rate_ex
+                if has_flow_dep
+                    f_sp = sort!(collect(_collect_referenced_subset!(Set{Symbol}(), rate_ex, all_known_species)))
+                    f_params = Set{Symbol}()
+                    _collect_free_symbols!(f_params, rate_ex, union(all_known_species, flow_var_set), declared_params)
+                    union!(harvested_params, f_params)
+                    f_pvec = sort!(collect(f_params))
+                    mult_fn_ex = _build_flow_closure(rate_ex, flow_var_names, f_sp, f_pvec)
+                    push!(flow_mult_exprs, :($(QuoteNode(tag)) => $mult_fn_ex))
+                    push!(flow_mult_sp_exprs, :($(QuoteNode(tag)) => $f_sp))
+                    cat_rate_ex = 1.0
+                end
+
                 new_meta = _merge_misc_bracket(meta_ex, tag, role)
-                push!(catalyst_stmts, Expr(:tuple, rate_ex, rx_ex, new_meta))
+                push!(catalyst_stmts, Expr(:tuple, cat_rate_ex, rx_ex, new_meta))
 
                 d_fn_ex = _build_param_closure(threshold_ex, t_pvec)
                 dest_q = dest_sym === nothing ? :nothing : QuoteNode(dest_sym)
@@ -695,6 +1078,24 @@ function _parse_sellke_block(block_ex::Expr)
                         $(QuoteNode(tag)), $(QuoteNode(src_sym)), $dest_q,
                         $d_fn_ex, $t_pvec, $(string(threshold_ex))
                     )))
+                continue
+            elseif has_flow_dep
+                if (rx_ex isa Expr && rx_ex.head === :(=>)) ||
+                   (rx_ex isa Expr && rx_ex.head === :call && rx_ex.args[1] in (:(=>), :⇒))
+                    error("@sellke_network: reactions whose rate references `@flow` variable(s) must use mass-action `-->` arrows (not `=>`); got `$rx_ex`.")
+                end
+                rx_counter = Threads.atomic_add!(_SELLKE_DSL_TAG_COUNTER, 1) + 1
+                tag = Symbol(:sellke_flow_rx_, rx_counter)
+                f_sp = sort!(collect(_collect_referenced_subset!(Set{Symbol}(), rate_ex, all_known_species)))
+                f_params = Set{Symbol}()
+                _collect_free_symbols!(f_params, rate_ex, union(all_known_species, flow_var_set), declared_params)
+                union!(harvested_params, f_params)
+                f_pvec = sort!(collect(f_params))
+                mult_fn_ex = _build_flow_closure(rate_ex, flow_var_names, f_sp, f_pvec)
+                push!(flow_mult_exprs, :($(QuoteNode(tag)) => $mult_fn_ex))
+                push!(flow_mult_sp_exprs, :($(QuoteNode(tag)) => $f_sp))
+                new_meta = _merge_misc_bracket(meta_ex, tag, role)
+                push!(catalyst_stmts, Expr(:tuple, 1.0, rx_ex, new_meta))
                 continue
             elseif role !== nothing
                 rx_counter = Threads.atomic_add!(_SELLKE_DSL_TAG_COUNTER, 1) + 1
@@ -707,6 +1108,36 @@ function _parse_sellke_block(block_ex::Expr)
 
         # 4. Pass all other Catalyst statements through verbatim
         push!(catalyst_stmts, st)
+    end
+
+    # Compile @flow entries into FlowSpec expression if any
+    flow_spec_ex = nothing
+    if !isempty(flow_entries)
+        u0_fn_exprs = Any[]
+        rhs_fn_exprs = Any[]
+        rhs_sp_exprs = Any[]
+        bound_all = union(all_known_species, flow_var_set)
+        for (_, u0_ex, rhs_ex) in flow_entries
+            u0_p = Set{Symbol}()
+            _collect_free_symbols!(u0_p, u0_ex, bound_all, declared_params)
+            union!(harvested_params, u0_p)
+            push!(u0_fn_exprs, _build_param_closure(u0_ex, sort!(collect(u0_p))))
+
+            r_sp = sort!(collect(_collect_referenced_subset!(Set{Symbol}(), rhs_ex, all_known_species)))
+            r_p = Set{Symbol}()
+            _collect_free_symbols!(r_p, rhs_ex, bound_all, declared_params)
+            union!(harvested_params, r_p)
+            push!(rhs_fn_exprs, _build_flow_closure(rhs_ex, flow_var_names, r_sp, sort!(collect(r_p))))
+            push!(rhs_sp_exprs, r_sp)
+        end
+        flow_spec_ex = :($(GlobalRef(Sellke, :FlowSpec))(
+            $flow_var_names,
+            Any[$(u0_fn_exprs...)],
+            Any[$(rhs_fn_exprs...)],
+            Vector{Symbol}[$(rhs_sp_exprs...)],
+            Dict{Symbol, Any}($(flow_mult_exprs...)),
+            Dict{Symbol, Vector{Symbol}}($(flow_mult_sp_exprs...))
+        ))
     end
 
     # Emit single coalesced @species and @parameters options (Catalyst forbids duplicate options)
@@ -723,16 +1154,54 @@ function _parse_sellke_block(block_ex::Expr)
     return (lowered_block = lowered_block,
             rx_spec_exprs = rx_spec_exprs,
             sp_spec_exprs = sp_spec_exprs,
-            notes = note_strings)
+            notes = note_strings,
+            flow_spec_ex = flow_spec_ex,
+            param_bound_exprs = param_bound_exprs,
+            description = desc_str,
+            embedded_iv_expr = embedded_iv_expr)
+end
+
+function _emit_sellke_network(cat_call, parsed)
+    rn_sym = gensym(:sellke_rn)
+    wrapped_cat = Expr(:let, Expr(:(=), esc(:__sellke_gamma__), GlobalRef(SpecialFunctions, :gamma)), esc(cat_call))
+    has_any_meta = !isempty(parsed.rx_spec_exprs) || !isempty(parsed.sp_spec_exprs) ||
+                   !isempty(parsed.notes) || parsed.flow_spec_ex !== nothing ||
+                   !isempty(parsed.param_bound_exprs) || !isempty(parsed.description) ||
+                   parsed.embedded_iv_expr !== nothing
+    if !has_any_meta
+        return wrapped_cat
+    end
+    rx_dict_ex = :(Dict{Symbol, Any}($(parsed.rx_spec_exprs...)))
+    sp_dict_ex = :(Dict{Symbol, Any}($(parsed.sp_spec_exprs...)))
+    notes_ex = parsed.notes
+    flow_ex = parsed.flow_spec_ex === nothing ? :nothing : parsed.flow_spec_ex
+    bounds_ex = :(Dict{Symbol, Tuple{Float64, Float64}}($(parsed.param_bound_exprs...)))
+    desc_ex = parsed.description
+    iv_ex = parsed.embedded_iv_expr === nothing ? :nothing : parsed.embedded_iv_expr
+    return quote
+        $rn_sym = $wrapped_cat
+        $(GlobalRef(Sellke, :set_sellke_metadata))(
+            $rn_sym,
+            $(GlobalRef(Sellke, :SellkeSystemMetadata))(
+                $rx_dict_ex, $sp_dict_ex, $notes_ex,
+                $flow_ex, $bounds_ex, $desc_ex, $iv_ex
+            )
+        )
+    end
 end
 
 """
     @sellke_network [name] begin ... end
 
-Strict superset of `Catalyst.@reaction_network` adding non-exponential passage times
-(`~ Dist`), explicit branching-then-sojourn (`@branch`), species heterogeneity
-(`[susceptibility = Dist]`, `[infectivity = Dist]`, `[sellke_species = :counter]`),
-and reaction role tags (`[sellke_role = :...]`).
+Strict superset of `Catalyst.@reaction_network` adding:
+- Non-exponential passage times (`~ Dist`, enabling-time `~ Dist(t)`)
+- Generalized physiological delays (`(rate, ~ Dist), A --> B` or `[threshold = Dist]`)
+- Declarative continuous ODE flows (`@flow f(t) = u0 => rhs`)
+- Compile-time indexed loops (`@for i in 1:K begin ... end`)
+- Explicit branching-then-sojourn (`@branch`)
+- Species heterogeneity (`[susceptibility = Dist]`, `[infectivity = Dist]`, `[sellke_species = :counter]`)
+- Age-of-infection kernels (`@infectivity I(τ) = ...`)
+- Parameter `[bounds = (lo, hi)]`, `@description "..."`, and embedded `@interventions`
 
 Returns a genuine `Catalyst.ReactionSystem` whose reaction rates form a
 moment-and-routing-matched Markovian surrogate (ADR-001), carrying typed
@@ -740,40 +1209,12 @@ moment-and-routing-matched Markovian surrogate (ADR-001), carrying typed
 """
 macro sellke_network(ex)
     parsed = _parse_sellke_block(ex)
-    rn_sym = gensym(:sellke_rn)
     cat_call = Expr(:macrocall, GlobalRef(Catalyst, Symbol("@reaction_network")), __source__, parsed.lowered_block)
-    wrapped_cat = Expr(:let, Expr(:(=), esc(:__sellke_gamma__), GlobalRef(SpecialFunctions, :gamma)), esc(cat_call))
-    if isempty(parsed.rx_spec_exprs) && isempty(parsed.sp_spec_exprs) && isempty(parsed.notes)
-        return wrapped_cat
-    end
-    rx_dict_ex = :(Dict{Symbol, Any}($(parsed.rx_spec_exprs...)))
-    sp_dict_ex = :(Dict{Symbol, Any}($(parsed.sp_spec_exprs...)))
-    notes_ex = parsed.notes
-    return quote
-        $rn_sym = $wrapped_cat
-        $(GlobalRef(Sellke, :set_sellke_metadata))(
-            $rn_sym,
-            $(GlobalRef(Sellke, :SellkeSystemMetadata))($rx_dict_ex, $sp_dict_ex, $notes_ex)
-        )
-    end
+    return _emit_sellke_network(cat_call, parsed)
 end
 
 macro sellke_network(name, ex)
     parsed = _parse_sellke_block(ex)
-    rn_sym = gensym(:sellke_rn)
     cat_call = Expr(:macrocall, GlobalRef(Catalyst, Symbol("@reaction_network")), __source__, name, parsed.lowered_block)
-    wrapped_cat = Expr(:let, Expr(:(=), esc(:__sellke_gamma__), GlobalRef(SpecialFunctions, :gamma)), esc(cat_call))
-    if isempty(parsed.rx_spec_exprs) && isempty(parsed.sp_spec_exprs) && isempty(parsed.notes)
-        return wrapped_cat
-    end
-    rx_dict_ex = :(Dict{Symbol, Any}($(parsed.rx_spec_exprs...)))
-    sp_dict_ex = :(Dict{Symbol, Any}($(parsed.sp_spec_exprs...)))
-    notes_ex = parsed.notes
-    return quote
-        $rn_sym = $wrapped_cat
-        $(GlobalRef(Sellke, :set_sellke_metadata))(
-            $rn_sym,
-            $(GlobalRef(Sellke, :SellkeSystemMetadata))($rx_dict_ex, $sp_dict_ex, $notes_ex)
-        )
-    end
+    return _emit_sellke_network(cat_call, parsed)
 end

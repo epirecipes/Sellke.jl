@@ -21,6 +21,7 @@ include("noise.jl")
 include("classify.jl")
 include("distributions.jl")
 include("dsl.jl")
+include("interventions.jl")
 include("tree.jl")
 include("contact.jl")
 include("solvers/rtc.jl")
@@ -31,12 +32,14 @@ include("solvers/hybrid.jl")
 include("solvers/network.jl")
 include("solvers/discrete.jl")
 include("problem.jl")
+include("stratify.jl")
+include("observations.jl")
 include("convert.jl")
 include("diagnostics.jl")
 include("plotting.jl")
 include("experimental.jl")
 
-export SellkeMetadataKey, SellkeSystemMetadata,
+export SellkeMetadataKey, SellkeSystemMetadata, FlowSpec,
        has_sellke_metadata, get_sellke_metadata, set_sellke_metadata, sellke_extend,
        AdapterError, AdaptedReaction, AdaptedSystem, CompiledPropensities,
        adapt_reaction_system, resolve_parameters, resolve_u0, compile_propensities,
@@ -54,6 +57,16 @@ export SellkeMetadataKey, SellkeSystemMetadata,
        sample_autonomous_hop, sample_conditional_residual, sample_initial_autonomous_hop,
        compile_autonomous_exits, with_sellke,
        @sellke_network,
+       AbstractInterventionSupport, TimeSpan, TimeInstant,
+       AbstractInterventionEffect, ScaleEffect, SetEffect, AddEffect, CapEffect, FloorEffect,
+       TransferEffect, PulseAddEffect, StatePulse,
+       InterventionAtom, InterventionConflictError, InterventionProgram,
+       scale_param, set_param, add_param, cap_param, floor_param, transfer_pop, pulse_pop,
+       @interventions, compose_interventions, epochize, compile_interventions, lift_interventions,
+       stratify, stratify_map,
+       AbstractObservationModel, BinomialReporting, PoissonReporting,
+       NegativeBinomialReporting, PrevalenceSurvey, DelayedReporting,
+       observe, observation_loglikelihood,
        SheddingSpec, Level1Data, StructuralClassification, CompilationReport,
        classify_structure, classify_params, classify, analyze_sellke,
        TransmissionTree, secondary_cases, to_newick, to_phylotree,

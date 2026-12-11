@@ -23,4 +23,4 @@ sprob = SDEProblem(prob; expand_erlang = true)                    # chemical Lan
 
 ## Executable Quarto Vignettes
 
-Browse the full 13-part progressive tutorial series on the [Vignettes](vignettes.md) page—covering basic SIR, structural classification, non-exponential DSLs, heterogeneity, open populations & shedding, Philox4x64 coupling & Rao–Blackwellised inference, transmission trees, continuous-hazard PDMPs/CHV, networks & households, experimental modules, discrete-time Sellke simulation, problem converters, and competing-clock extensions & stochastic Nisbet–Gurney models.
+Browse the full 14-part progressive tutorial series on the [Vignettes](vignettes.md) page—covering basic SIR, structural classification, non-exponential DSLs, heterogeneity, open populations & shedding, Philox4x64 coupling & Rao–Blackwellised inference, transmission trees, continuous-hazard PDMPs/CHV, networks & households, experimental modules, discrete-time Sellke simulation, problem converters, competing-clock extensions & stochastic Nisbet–Gurney models, and the high-level DSL v2 (`@for`, `@flow`, `@interventions`, `stratify`, and declarative observation models).
