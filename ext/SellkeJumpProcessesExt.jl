@@ -27,7 +27,8 @@ function _build_jump_problem(prob::Sellke.SellkeProblem,
                              force_counts::Bool = false,
                              save_positions::Tuple{Bool, Bool} = (false, false),
                              kwargs...)
-    tr = Sellke._analyze_conversion_traits(prob; continuous_flow = continuous_flow)
+    eff_cf = Sellke._resolve_problem_flow(prob, continuous_flow)
+    tr = Sellke._analyze_conversion_traits(prob; continuous_flow = eff_cf)
     Sellke._validate_conversion_common(prob, tr, "JumpProblem";
                                        exact_target = true,
                                        expand_erlang = expand_erlang,
@@ -40,14 +41,14 @@ function _build_jump_problem(prob::Sellke.SellkeProblem,
                                          approximate = approximate,
                                          max_stages = max_stages, for_fluid = false)
 
-    if continuous_flow === nothing
+    if eff_cf === nothing
         return JumpProcesses.JumpProblem(low.rn, low.u0_pairs, prob.tspan, low.p_pairs;
                                          aggregator = aggregator,
                                          save_positions = save_positions,
                                          kwargs...)
     end
 
-    if low.expanded && continuous_flow.jump_affect! !== nothing
+    if low.expanded && eff_cf.jump_affect! !== nothing
         throw(ArgumentError("Cannot combine `ContinuousFlow` with `jump_affect!` and `expand_erlang = true` because Erlang stage expansion renumbers reactions; use `SellkeHybrid(...)` directly."))
     end
 
@@ -60,13 +61,13 @@ function _build_jump_problem(prob::Sellke.SellkeProblem,
     p_vec = Float64[rep_low.param_values[p] for p in ad_low.parameters]
     n_sp = length(ad_low.species)
     n_rx = length(ad_low.reactions)
-    n_xc = length(continuous_flow.u0)
+    n_xc = length(eff_cf.u0)
     is_exp = low.expanded
     stage_to_orig = low.stage_to_orig
     n_orig = low.n_orig
 
     rx_gid = zeros(Int, n_rx)
-    if continuous_flow.hazard_multiplier !== nothing
+    if eff_cf.hazard_multiplier !== nothing
         dp = Sellke._get_cached_driven_plan(rep_low, prob.exit_grouping)
         for (g_id, grp) in enumerate(dp.groups)
             for r_idx in grp.rx_idxs
@@ -75,8 +76,8 @@ function _build_jump_problem(prob::Sellke.SellkeProblem,
         end
     end
 
-    u0_full = vcat(Float64.(low.u0_vec), copy(continuous_flow.u0))
-    cf_f! = continuous_flow.f!
+    u0_full = vcat(Float64.(low.u0_vec), copy(eff_cf.u0))
+    cf_f! = eff_cf.f!
     function _pdmp_ode!(du, u, p, t)
         @inbounds for i in 1:n_sp
             du[i] = 0.0
@@ -95,8 +96,8 @@ function _build_jump_problem(prob::Sellke.SellkeProblem,
     end
     ode_prob = SciMLBase.ODEProblem(_pdmp_ode!, u0_full, prob.tspan)
 
-    hm = continuous_flow.hazard_multiplier
-    ja! = continuous_flow.jump_affect!
+    hm = eff_cf.hazard_multiplier
+    ja! = eff_cf.jump_affect!
     vrjs = JumpProcesses.VariableRateJump[]
     for r_idx in 1:n_rx
         rx_r = ad_low.reactions[r_idx]
@@ -190,7 +191,7 @@ function SciMLBase.solve(prob::Sellke.SellkeProblem,
                          rng = nothing,
                          kwargs...)
     tr = Sellke._analyze_conversion_traits(prob; continuous_flow = continuous_flow)
-    if stepper isa JumpProcesses.SSAStepper && (tr.time_dependent || continuous_flow !== nothing)
+    if stepper isa JumpProcesses.SSAStepper && (tr.time_dependent || tr.has_continuous_flow)
         throw(ArgumentError("`SSAStepper()` cannot integrate time-varying `VariableRateJump`s or `ContinuousFlow`. Pass an ODE solver via `stepper = Tsit5()`, convert with `JumpProblem(prob, alg)`, or solve with `SellkeHybrid(...)`."))
     end
     use_rng = rng === nothing ? Random.Xoshiro(prob.noise.seed ⊻ (prob.noise.replicate * 0x9e3779b97f4a7c15)) : rng

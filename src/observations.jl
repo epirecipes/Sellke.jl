@@ -72,8 +72,8 @@ Cross-sectional diagnostic survey testing `n_tested` individuals at each time `t
 If true prevalence is `p_k = u[species](t_k) / N(t_k)`, observed test positives follow
 `Y_k ~ Binomial(n_tested, se * p_k + (1 - sp) * (1 - p_k))`.
 """
-struct PrevalenceSurvey{T1 <: Real, T2 <: Real} <: AbstractObservationModel
-    n_tested::Int
+struct PrevalenceSurvey{N <: Union{Int, Vector{Int}}, T1 <: Real, T2 <: Real} <: AbstractObservationModel
+    n_tested::N
     species::Symbol
     total_species::Union{Nothing, Vector{Symbol}}
     sensitivity::T1
@@ -90,26 +90,61 @@ struct PrevalenceSurvey{T1 <: Real, T2 <: Real} <: AbstractObservationModel
         (0 <= specificity <= 1) ||
             throw(DomainError(specificity, "PrevalenceSurvey requires specificity ∈ [0, 1]; got $specificity."))
         ts_vec = total_species === nothing ? nothing : collect(Symbol, total_species)
-        return new{T1, T2}(nt, species, ts_vec, sensitivity, specificity)
+        return new{Int, T1, T2}(nt, species, ts_vec, sensitivity, specificity)
+    end
+    function PrevalenceSurvey(n_tested::AbstractVector{<:Integer};
+                              species::Symbol = :I,
+                              total_species::Union{Nothing, AbstractVector{Symbol}} = nothing,
+                              sensitivity::T1 = 1.0,
+                              specificity::T2 = 1.0) where {T1 <: Real, T2 <: Real}
+        nt_vec = Int[Int(x) for x in n_tested]
+        all(>=(0), nt_vec) || throw(DomainError(nt_vec, "PrevalenceSurvey requires all n_tested >= 0."))
+        (0 <= sensitivity <= 1) ||
+            throw(DomainError(sensitivity, "PrevalenceSurvey requires sensitivity ∈ [0, 1]; got $sensitivity."))
+        (0 <= specificity <= 1) ||
+            throw(DomainError(specificity, "PrevalenceSurvey requires specificity ∈ [0, 1]; got $specificity."))
+        ts_vec = total_species === nothing ? nothing : collect(Symbol, total_species)
+        return new{Vector{Int}, T1, T2}(nt_vec, species, ts_vec, sensitivity, specificity)
     end
 end
 
+function _full_discrete_convolve(w1::AbstractVector, w2::AbstractVector)
+    T = promote_type(eltype(w1), eltype(w2), Float64)
+    out = zeros(T, length(w1) + length(w2) - 1)
+    @inbounds for i in eachindex(w1), j in eachindex(w2)
+        out[i + j - 1] += w1[i] * w2[j]
+    end
+    return out
+end
+
 """
-    DelayedReporting(base::AbstractObservationModel, delay_weights::AbstractVector{<:Real})
+    DelayedReporting(base::Union{PoissonReporting, NegativeBinomialReporting, DelayedReporting},
+                     delay_weights::AbstractVector{<:Real})
 
 Convolves true interval incidence with discrete reporting-lag weights `delay_weights`
-(lag `0, 1, ..., L`; automatically normalized to sum to 1) before applying `base`.
+(lag `0, 1, ..., L`; automatically normalized to sum to 1) before applying `base`
+(Poisson or NegativeBinomial reporting, where deterministic rate convolution matches
+both `observe` and `observation_loglikelihood` identically). Nested `DelayedReporting`
+layers are automatically flattened by discrete convolution.
 """
-struct DelayedReporting{B <: AbstractObservationModel, W <: Real} <: AbstractObservationModel
+struct DelayedReporting{B <: Union{PoissonReporting, NegativeBinomialReporting}, W <: Real} <: AbstractObservationModel
     base::B
     delay_weights::Vector{W}
-    function DelayedReporting(base::B, delay_weights::AbstractVector{W}) where {B <: AbstractObservationModel, W <: Real}
+    function DelayedReporting(base::AbstractObservationModel, delay_weights::AbstractVector{W}) where {W <: Real}
+        if !(base isa PoissonReporting || base isa NegativeBinomialReporting || base isa DelayedReporting)
+            throw(ArgumentError("DelayedReporting requires a `PoissonReporting` or `NegativeBinomialReporting` base (got `$(typeof(base))`): `BinomialReporting` / `PrevalenceSurvey` with reporting lags do not factor into an exact convolution likelihood."))
+        end
         isempty(delay_weights) && throw(ArgumentError("DelayedReporting requires non-empty `delay_weights`."))
-        all(>=(0), delay_weights) || throw(DomainError(delay_weights, "DelayedReporting weights must be non-negative."))
+        all(w -> isfinite(w) && w >= 0, delay_weights) ||
+            throw(DomainError(delay_weights, "DelayedReporting weights must be finite and non-negative."))
         s = sum(delay_weights)
         s > 0 || throw(DomainError(s, "DelayedReporting weights must have positive sum."))
         wn = [w / s for w in delay_weights]
-        return new{B, eltype(wn)}(base, wn)
+        if base isa DelayedReporting
+            w_comb = _full_discrete_convolve(base.delay_weights, wn)
+            return new{typeof(base.base), eltype(w_comb)}(base.base, w_comb)
+        end
+        return new{typeof(base), eltype(wn)}(base, wn)
     end
 end
 
@@ -156,7 +191,7 @@ function _extract_signal_from_solution(sol::SellkeSolution,
         for k in eachindex(evs.times)
             (evs.reaction_ids[k] in matching_rxs) || continue
             tk = evs.times[k]
-            (tk < ts[1] || tk > ts[end]) && continue
+            (tk <= ts[1] || tk > ts[end]) && continue
             bin = searchsortedfirst(ts, tk) - 1
             bin = clamp(bin, 1, length(counts))
             counts[bin] += 1.0
@@ -233,20 +268,47 @@ function _extract_prevalence_ratios(obs::PrevalenceSurvey, sol::SellkeSolution,
     return prev
 end
 
+"""
+    observed_signal(sol::SellkeSolution, times::AbstractVector{<:Real};
+                    species = nothing, mode = :incidence, direction = :auto) -> Vector{Float64}
+
+Extract the latent incidence or prevalence signal vector from `sol` at `times` once,
+for repeated likelihood evaluations `observation_loglikelihood(obs, signal, y_obs)`.
+"""
+function observed_signal(sol::SellkeSolution,
+                         times::AbstractVector{<:Real};
+                         species = nothing,
+                         mode::Symbol = :incidence,
+                         direction::Symbol = :auto)::Vector{Float64}
+    return _extract_signal_from_solution(sol, times; species = species, mode = mode, direction = direction)
+end
+
 # ---------------------------------------------------------------------------
 # AD-Safe Generic-Real Log-PMFs (SpecialFunctions.loggamma)
 # ---------------------------------------------------------------------------
 
 @inline function _logpmf_binomial(y::Real, n::Real, p::Real)
     T = promote_type(typeof(y), typeof(n), typeof(p), Float64)
+    if !isfinite(y) || !isinteger(y) || !isfinite(n) || n < 0
+        return convert(T, -Inf)
+    end
     yf, nf, pf = convert(T, y), convert(T, n), convert(T, p)
     if yf < 0 || yf > nf
         return convert(T, -Inf)
     end
-    if pf <= 0
-        return yf == 0 ? zero(T) : convert(T, -Inf)
-    elseif pf >= 1
-        return yf == nf ? zero(T) : convert(T, -Inf)
+    if yf == 0
+        if pf >= one(T)
+            return nf == 0 ? zero(T) : convert(T, -Inf)
+        end
+        return nf * log1p(-pf)
+    elseif yf == nf
+        if pf <= zero(T)
+            return convert(T, -Inf)
+        end
+        return nf * log(pf)
+    end
+    if pf <= zero(T) || pf >= one(T)
+        return convert(T, -Inf)
     end
     return SpecialFunctions.loggamma(nf + one(T)) -
            SpecialFunctions.loggamma(yf + one(T)) -
@@ -256,21 +318,29 @@ end
 
 @inline function _logpmf_poisson(y::Real, λ::Real)
     T = promote_type(typeof(y), typeof(λ), Float64)
+    if !isfinite(y) || !isinteger(y)
+        return convert(T, -Inf)
+    end
     yf, λf = convert(T, y), convert(T, λ)
     yf < 0 && return convert(T, -Inf)
-    if λf <= 0
-        return yf == 0 ? zero(T) : convert(T, -Inf)
+    if yf == 0
+        return λf < zero(T) ? convert(T, -Inf) : -λf
     end
+    λf <= zero(T) && return convert(T, -Inf)
     return yf * log(λf) - λf - SpecialFunctions.loggamma(yf + one(T))
 end
 
 @inline function _logpmf_negbin_mean_disp(y::Real, μ::Real, ϕ::Real)
     T = promote_type(typeof(y), typeof(μ), typeof(ϕ), Float64)
+    if !isfinite(y) || !isinteger(y)
+        return convert(T, -Inf)
+    end
     yf, μf, ϕf = convert(T, y), convert(T, μ), convert(T, ϕ)
     yf < 0 && return convert(T, -Inf)
-    if μf <= 0
-        return yf == 0 ? zero(T) : convert(T, -Inf)
+    if yf == 0
+        return μf < zero(T) ? convert(T, -Inf) : (-ϕf * log1p(μf / ϕf))
     end
+    μf <= zero(T) && return convert(T, -Inf)
     # NB(r = ϕ, p = ϕ / (ϕ + μ))
     return SpecialFunctions.loggamma(yf + ϕf) -
            SpecialFunctions.loggamma(ϕf) -
@@ -359,42 +429,29 @@ function observe(obs::AbstractObservationModel, sol::SellkeSolution;
     ts = Float64[Float64(t) for t in times]
     if obs isa PrevalenceSurvey
         prev = _extract_prevalence_ratios(obs, sol, ts)
+        if obs.n_tested isa Vector{Int}
+            length(obs.n_tested) == length(ts) ||
+                throw(ArgumentError("PrevalenceSurvey `n_tested` vector length ($(length(obs.n_tested))) must match `times` length ($(length(ts)))."))
+        end
         se = Float64(obs.sensitivity)
         sp = Float64(obs.specificity)
         counts = Vector{Int}(undef, length(ts))
         expected = Vector{Float64}(undef, length(ts))
         for k in eachindex(ts)
+            nt_k = obs.n_tested isa Vector{Int} ? obs.n_tested[k] : obs.n_tested
             p_pos = clamp(se * prev[k] + (1.0 - sp) * (1.0 - prev[k]), 0.0, 1.0)
-            expected[k] = obs.n_tested * p_pos
-            counts[k] = obs.n_tested == 0 ? 0 : rand(rng, Binomial(obs.n_tested, p_pos))
+            expected[k] = nt_k * p_pos
+            counts[k] = nt_k == 0 ? 0 : rand(rng, Binomial(nt_k, p_pos))
         end
         return (times = ts, counts = counts, expected = expected, true_signal = prev)
     elseif obs isa DelayedReporting
         raw_sig = _extract_signal_from_solution(sol, ts; species = species, mode = mode, direction = direction)
-        M = length(raw_sig)
         w_f = Float64[Float64(w) for w in obs.delay_weights]
-        L = length(w_f)
-        # Multinomial lag allocation of each bin's true integer incidence
-        delayed_sig = zeros(Float64, M)
-        for j in 1:M
-            nj = max(0, round(Int, raw_sig[j]))
-            nj == 0 && continue
-            if L == 1
-                delayed_sig[j] += nj
-            else
-                alloc = rand(rng, Multinomial(nj, w_f))
-                for lag in 0:(L - 1)
-                    if j + lag <= M
-                        delayed_sig[j + lag] += alloc[lag + 1]
-                    end
-                end
-            end
-        end
-        counts, _ = _draw_from_base(obs.base, delayed_sig, rng)
-        exp_delayed = _convolve_signal(raw_sig, w_f)
-        _, expected = _draw_from_base(obs.base, exp_delayed, rng)
+        # Deterministic expected-signal convolution matching observation_loglikelihood identically
+        del_sig = _convolve_signal(raw_sig, w_f)
+        counts, expected = _draw_from_base(obs.base, del_sig, rng)
         obs_times = mode === :incidence ? ts[2:end] : ts
-        return (times = obs_times, counts = counts, expected = expected, true_signal = delayed_sig)
+        return (times = obs_times, counts = counts, expected = expected, true_signal = del_sig)
     else
         sig = _extract_signal_from_solution(sol, ts; species = species, mode = mode, direction = direction)
         counts, expected = _draw_from_base(obs, sig, rng)
@@ -442,10 +499,40 @@ end
                               y_obs::AbstractVector{<:Real};
                               times, species = nothing, mode = :incidence,
                               direction = :auto)
+    observation_loglikelihood(obs::AbstractObservationModel,
+                              signal::AbstractVector{<:Real},
+                              y_obs::AbstractVector{<:Real})
 
-Evaluate the exact log-likelihood `log P(y_obs | sol, obs)` in generic `Real` arithmetic
-(compatible with `ForwardDiff.jl` dual numbers for gradient-based inference).
+Evaluate the exact log-likelihood `log P(y_obs | sol, obs)` (or directly from a
+pre-extracted `signal` vector from `observed_signal(sol, times; ...)`) in generic
+`Real` arithmetic (compatible with `ForwardDiff.jl` dual numbers).
 """
+function observation_loglikelihood(obs::AbstractObservationModel,
+                                   signal::AbstractVector{<:Real},
+                                   y_obs::AbstractVector{<:Real})
+    length(y_obs) == length(signal) ||
+        throw(ArgumentError("`y_obs` length ($(length(y_obs))) must match `signal` length ($(length(signal)))."))
+    if obs isa PrevalenceSurvey
+        if obs.n_tested isa Vector{Int}
+            length(obs.n_tested) == length(signal) ||
+                throw(ArgumentError("PrevalenceSurvey `n_tested` vector length ($(length(obs.n_tested))) must match `signal` length ($(length(signal)))."))
+        end
+        T = promote_type(typeof(obs.sensitivity), typeof(obs.specificity), eltype(signal), eltype(y_obs), Float64)
+        ll = zero(T)
+        for k in eachindex(y_obs)
+            nt_k = obs.n_tested isa Vector{Int} ? obs.n_tested[k] : obs.n_tested
+            p_pos = obs.sensitivity * signal[k] + (one(T) - obs.specificity) * (one(T) - signal[k])
+            ll += _logpmf_binomial(y_obs[k], nt_k, p_pos)
+        end
+        return ll
+    elseif obs isa DelayedReporting
+        del_sig = _convolve_signal(signal, obs.delay_weights)
+        return _loglik_from_base(obs.base, del_sig, y_obs)
+    else
+        return _loglik_from_base(obs, signal, y_obs)
+    end
+end
+
 function observation_loglikelihood(obs::AbstractObservationModel,
                                    sol::SellkeSolution,
                                    y_obs::AbstractVector{<:Real};
@@ -458,23 +545,9 @@ function observation_loglikelihood(obs::AbstractObservationModel,
         length(y_obs) == length(ts) ||
             throw(ArgumentError("PrevalenceSurvey `y_obs` length ($(length(y_obs))) must match `times` length ($(length(ts)))."))
         prev = _extract_prevalence_ratios(obs, sol, ts)
-        T = promote_type(typeof(obs.sensitivity), typeof(obs.specificity), eltype(y_obs), Float64)
-        ll = zero(T)
-        for k in eachindex(y_obs)
-            p_pos = obs.sensitivity * prev[k] + (one(T) - obs.specificity) * (one(T) - prev[k])
-            ll += _logpmf_binomial(y_obs[k], obs.n_tested, p_pos)
-        end
-        return ll
-    elseif obs isa DelayedReporting
-        raw_sig = _extract_signal_from_solution(sol, ts; species = species, mode = mode, direction = direction)
-        length(y_obs) == length(raw_sig) ||
-            throw(ArgumentError("`y_obs` length ($(length(y_obs))) must match signal length ($(length(raw_sig)))."))
-        del_sig = _convolve_signal(raw_sig, obs.delay_weights)
-        return _loglik_from_base(obs.base, del_sig, y_obs)
+        return observation_loglikelihood(obs, prev, y_obs)
     else
         sig = _extract_signal_from_solution(sol, ts; species = species, mode = mode, direction = direction)
-        length(y_obs) == length(sig) ||
-            throw(ArgumentError("`y_obs` length ($(length(y_obs))) must match signal length ($(length(sig)))."))
-        return _loglik_from_base(obs, sig, y_obs)
+        return observation_loglikelihood(obs, sig, y_obs)
     end
 end

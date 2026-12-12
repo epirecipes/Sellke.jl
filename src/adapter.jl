@@ -484,6 +484,8 @@ function _validate_param_bounds(adapted::AdaptedSystem, pdict::Dict{Any, Float64
     for (p, pname) in zip(adapted.parameters, adapted.parameter_names)
         if haskey(meta.param_bounds, pname) && haskey(pdict, p)
             lo, hi = meta.param_bounds[pname]
+            (!isnan(lo) && !isnan(hi) && lo <= hi) ||
+                throw(ArgumentError("Invalid parameter bounds [$lo, $hi] declared for `:$pname`: requires non-NaN lo <= hi."))
             val = pdict[p]
             if val < lo || val > hi
                 throw(DomainError(val, "Parameter `:$pname` = $val violates declared bounds [$lo, $hi]."))

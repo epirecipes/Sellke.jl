@@ -161,6 +161,7 @@ function Base.show(io::IO, rep::ConversionReport)
     tr.has_heterogeneity      && push!(flags, "heterogeneous")
     tr.has_infectivity_kernel && push!(flags, "@infectivity")
     tr.has_continuous_flow    && push!(flags, "ContinuousFlow")
+    tr.has_interventions      && push!(flags, "interventions")
     !(tr.contact_type === WellMixed) && push!(flags, string(nameof(tr.contact_type)))
     tr.non_fresh_ic_on_nonexp && push!(flags, "non-:fresh IC")
     println(io, "  traits      : ", join(flags, ", "))
@@ -544,6 +545,7 @@ function _analyze_conversion_traits(prob::SellkeProblem;
     has_het = _has_any_heterogeneity(rep)
     has_inf_k = _has_infectivity_kernels(ad)
     has_cf = continuous_flow !== nothing || _has_problem_flow(prob)
+    has_ivs = _has_problem_interventions(prob)
     multi_sub = _has_multi_consumed_substrate(ad)
 
     auto_exits = _get_cached_auto_exits_vec(rep)
@@ -633,6 +635,7 @@ function _analyze_conversion_traits(prob::SellkeProblem;
         has_heterogeneity = has_het,
         has_infectivity_kernel = has_inf_k,
         has_continuous_flow = has_cf,
+        has_interventions = has_ivs,
         contact_type = typeof(contact),
         equivalence = prob.equivalence,
         non_fresh_ic_on_nonexp = non_fresh_ic_on_nonexp,
@@ -677,6 +680,7 @@ function convertible_types(prob::SellkeProblem;
         blockers = String[]
         caveats = String[]
         tr.has_infectivity_kernel && push!(blockers, "Age-of-infection `@infectivity` kernel requires `SellkeHybrid` / `SellkeRenewal` / `SellkeDiscrete`.")
+        tr.has_interventions      && push!(blockers, "Scheduled interventions / `InterventionProgram` are not lowered to `JumpProblem`; use `SellkeHybrid` or `SellkeDiscrete`.")
         tr.has_heterogeneity      && push!(blockers, "Individual susceptibility/infectivity heterogeneity cannot be represented in count-level `JumpProblem`.")
         !(contact isa WellMixed)  && push!(blockers, "Structured contact `$(nameof(tr.contact_type))` is not lowered; use `SellkeNetwork()` or `SellkeDiscrete()` (already faster than per-edge SSA).")
         tr.non_fresh_ic_on_nonexp && push!(blockers, "Non-`:fresh` initial condition `$(prob.initial_condition)` on non-exponential compartment(s) cannot be represented with fixed integer `u0`.")
@@ -718,6 +722,7 @@ function convertible_types(prob::SellkeProblem;
         blockers = String[]
         caveats = String[]
         tr.has_infectivity_kernel   && push!(blockers, "Age-of-infection `@infectivity` kernel requires `SellkeDiscrete` / `SellkeRenewal`.")
+        tr.has_interventions        && push!(blockers, "Scheduled interventions / `InterventionProgram` are not lowered to `DiscreteProblem`; use `SellkeDiscrete` or `SellkeHybrid`.")
         tr.has_heterogeneity        && push!(blockers, "Individual susceptibility/infectivity heterogeneity cannot be represented in aggregate binomial counts.")
         !(contact isa WellMixed)    && push!(blockers, "Structured contact `$(nameof(tr.contact_type))` requires `SellkeDiscrete(; contact = ...)` or `SellkeNetwork()`.")
         tr.has_continuous_flow      && push!(blockers, "`ContinuousFlow` is not supported in discrete-time `DiscreteProblem`; use `SellkeHybrid` or `JumpProblem` / `PDMPProblem`.")
@@ -755,6 +760,7 @@ function convertible_types(prob::SellkeProblem;
         blockers = String[]
         caveats = String[]
         tr.has_infectivity_kernel && push!(blockers, "Age-of-infection `@infectivity` kernel cannot be represented in `PDMPProblem`.")
+        tr.has_interventions      && push!(blockers, "Scheduled interventions / `InterventionProgram` are not lowered to `PDMPProblem`; use `SellkeHybrid`.")
         tr.has_heterogeneity      && push!(blockers, "Individual susceptibility/infectivity heterogeneity cannot be represented in `PDMPProblem`.")
         !(contact isa WellMixed)  && push!(blockers, "Structured contact `$(nameof(tr.contact_type))` is not lowered to `PDMPProblem`.")
         tr.non_fresh_ic_on_nonexp && push!(blockers, "Non-`:fresh` initial condition `$(prob.initial_condition)` on non-exponential compartment(s) cannot be represented in `PDMPProblem`.")
@@ -790,6 +796,7 @@ function convertible_types(prob::SellkeProblem;
         blockers = String[]
         caveats = String[]
         tr.has_infectivity_kernel       && push!(blockers, "Age-of-infection `@infectivity` kernel cannot be lowered to a finite-dimensional ODE.")
+        tr.has_interventions            && push!(blockers, "Scheduled interventions / `InterventionProgram` are not lowered to `ODEProblem`; use `SellkeHybrid` or attach callbacks manually.")
         !(contact isa WellMixed)        && push!(blockers, "Structured contact `$(nameof(tr.contact_type))` cannot be lowered to a well-mixed ODE.")
         tr.has_heterogeneity            && push!(blockers, "Individual heterogeneity requires `allow_heterogeneity = true` (replaces multipliers by mean values).")
         tr.non_fresh_or_eq_ic_on_nonexp && push!(blockers, "Initial condition `$(prob.initial_condition)` on non-exponential compartment(s) cannot be lowered to an Erlang ODE (only `:fresh` and `:equilibrium` are supported).")
@@ -827,6 +834,7 @@ function convertible_types(prob::SellkeProblem;
         blockers = String[]
         caveats = String[]
         tr.has_infectivity_kernel       && push!(blockers, "Age-of-infection `@infectivity` kernel cannot be lowered to a finite-dimensional SDE.")
+        tr.has_interventions            && push!(blockers, "Scheduled interventions / `InterventionProgram` are not lowered to `SDEProblem`; use `SellkeHybrid`.")
         !(contact isa WellMixed)        && push!(blockers, "Structured contact `$(nameof(tr.contact_type))` cannot be lowered to a well-mixed SDE.")
         tr.has_continuous_flow          && push!(blockers, "`ContinuousFlow` is not supported in `SDEProblem`; use `ODEProblem`, `JumpProblem`, or `PDMPProblem`.")
         tr.has_heterogeneity            && push!(blockers, "Individual heterogeneity requires `allow_heterogeneity = true` (replaces multipliers by mean values).")
@@ -889,6 +897,9 @@ function _validate_conversion_common(prob::SellkeProblem, tr, target_name::Strin
 
     tr.has_infectivity_kernel &&
         throw(ArgumentError("Cannot convert to `$target_name`: model uses age-of-infection `@infectivity` kernel (requires `SellkeHybrid`, `SellkeRenewal`, or `SellkeDiscrete`)."))
+
+    tr.has_interventions &&
+        throw(ArgumentError("Cannot convert to `$target_name`: `SellkeProblem` carries scheduled interventions / `InterventionProgram` (use `SellkeHybrid` or `SellkeDiscrete`)."))
 
     if tr.has_heterogeneity && !allow_heterogeneity
         hint = exact_target ? "" : " Pass `allow_heterogeneity = true` to average out individual multipliers in the mean-field/diffusion limit."
@@ -954,10 +965,11 @@ function _lower_to_markov_system(prob::SellkeProblem;
     ad = sc.adapted
     n_sp = length(ad.species)
     has_nonexp = _get_cached_has_nonexp(rep)
+    thresh_map = _compile_driven_thresholds(rep)
 
     p_pairs = Pair{Any, Float64}[p => rep.param_values[p] for p in ad.parameters]
 
-    if !has_nonexp
+    if !has_nonexp && isempty(thresh_map)
         u0_vals = for_fluid ? Float64.(prob.u0) : copy(prob.u0)
         u0_pairs = Pair{Any, eltype(u0_vals)}[ad.species[i] => u0_vals[i] for i in 1:n_sp]
         return (
@@ -1146,6 +1158,23 @@ function _lower_to_markov_system(prob::SellkeProblem;
     for (r_idx, rx) in enumerate(ad.reactions)
         r_idx in replaced_rx_idxs && continue
 
+        # Under approximate lowering, scale non-Exp(1) driven threshold reactions by 1 / E[M]
+        base_rate_expr = rx.rate_expr
+        base_prop_expr = rx.propensity_expr
+        if haskey(thresh_map, r_idx)
+            td = thresh_map[r_idx]
+            m_td = try
+                Float64(mean(td))
+            catch
+                NaN
+            end
+            (isfinite(m_td) && m_td > 0.0) ||
+                throw(ArgumentError("Cannot lower driven threshold `$td` on reaction `$(rx.id)`: requires finite positive mean (got $m_td)."))
+            inv_m = inv(m_td)
+            base_rate_expr = inv_m * rx.rate_expr
+            base_prop_expr = inv_m * rx.propensity_expr
+        end
+
         # Identify which substrates are catalysts (net >= 0) vs consumed (net < 0)
         net_dict = Dict{Int, Int}(rx.net)
         prod_dict = Dict{Int, Int}(rx.products)
@@ -1237,13 +1266,13 @@ function _lower_to_markov_system(prob::SellkeProblem;
                     r_prod_s = isempty(prod_order) ? nothing : [prod_accum[sp] for sp in prod_order]
                     r_subs_arg = isempty(r_subs) ? nothing : r_subs
                     r_sub_s_arg = isempty(r_subs) ? nothing : r_sub_s
-                    r_rate = br_prob == 1.0 ? rx.rate_expr : br_prob * rx.rate_expr
+                    r_rate = br_prob == 1.0 ? base_rate_expr : br_prob * base_rate_expr
                     push!(new_rxs, Catalyst.Reaction(r_rate, r_subs_arg, r_prods, r_sub_s_arg, r_prod_s))
                 end
             end
         else
             # General rate expression: substitute expanded species -> sum of stages, use only_use_rate = true
-            prop_sub = isempty(sp_sub_map) ? rx.propensity_expr : Symbolics.substitute(rx.propensity_expr, sp_sub_map)
+            prop_sub = isempty(sp_sub_map) ? base_prop_expr : Symbolics.substitute(base_prop_expr, sp_sub_map)
             br_choices = isempty(multi_br_prods) ? [Tuple{}()] :
                 collect(Iterators.product((entry_branches[si] for si in multi_br_prods)...))
             for bc_tup in br_choices
@@ -1330,9 +1359,31 @@ function _lower_to_markov_system(prob::SellkeProblem;
         end
     end
 
-    rn_raw = Catalyst.ReactionSystem(new_rxs, t_iv, new_sps, ad.parameters;
-                                     name = :sellke_lowered,
-                                     combinatoric_ratelaws = ad.combinatoric_ratelaws)
+    orig_obs = try
+        ModelingToolkitBase.observed(ad.system)
+    catch
+        Any[]
+    end
+    new_obs = Symbolics.Equation[]
+    for eq in orig_obs
+        rhs_sub = isempty(sp_sub_map) ? eq.rhs : Symbolics.substitute(eq.rhs, sp_sub_map)
+        push!(new_obs, eq.lhs ~ rhs_sub)
+    end
+    for i in 1:n_sp
+        if length(stage_syms[i]) > 1
+            push!(new_obs, ad.species[i] ~ sum_expr[i])
+        end
+    end
+    rn_raw = if isempty(new_obs)
+        Catalyst.ReactionSystem(new_rxs, t_iv, new_sps, ad.parameters;
+                                name = :sellke_lowered,
+                                combinatoric_ratelaws = ad.combinatoric_ratelaws)
+    else
+        Catalyst.ReactionSystem(new_rxs, t_iv, new_sps, ad.parameters;
+                                name = :sellke_lowered,
+                                observed = new_obs,
+                                combinatoric_ratelaws = ad.combinatoric_ratelaws)
+    end
     rn_low = Catalyst.complete(rn_raw)
     u0_pairs = Pair{Any, eltype(u0_new)}[new_sps[i] => u0_new[i] for i in eachindex(new_sps)]
 
@@ -1350,11 +1401,11 @@ function _lower_to_markov_system(prob::SellkeProblem;
     )
 end
 
-@inline function _project_expanded_state!(xd_orig::Vector{Float64}, xd_exp::AbstractVector,
+@inline function _project_expanded_state!(xd_orig::AbstractVector, xd_exp::AbstractVector,
                                           stage_to_orig::Vector{Int})
-    fill!(xd_orig, 0.0)
+    fill!(xd_orig, zero(eltype(xd_orig)))
     @inbounds for i in eachindex(stage_to_orig)
-        xd_orig[stage_to_orig[i]] += Float64(xd_exp[i])
+        xd_orig[stage_to_orig[i]] += xd_exp[i]
     end
     return xd_orig
 end
@@ -1390,7 +1441,8 @@ function SciMLBase.ODEProblem(prob::SellkeProblem;
                               continuous_flow::Union{Nothing, ContinuousFlow} = nothing,
                               allow_heterogeneity::Bool = false,
                               kwargs...)
-    tr = _analyze_conversion_traits(prob; continuous_flow = continuous_flow)
+    eff_cf = _resolve_problem_flow(prob, continuous_flow)
+    tr = _analyze_conversion_traits(prob; continuous_flow = eff_cf)
     _validate_conversion_common(prob, tr, "ODEProblem";
                                 exact_target = false,
                                 expand_erlang = expand_erlang,
@@ -1403,12 +1455,12 @@ function SciMLBase.ODEProblem(prob::SellkeProblem;
                                   approximate = approximate,
                                   max_stages = max_stages, for_fluid = true)
 
-    if continuous_flow === nothing
+    if eff_cf === nothing
         return SciMLBase.ODEProblem(low.rn, low.u0_pairs, prob.tspan, low.p_pairs; kwargs...)
     end
 
     # Coupled mean-field ODE combining reaction drift with ContinuousFlow
-    if low.expanded && continuous_flow.jump_affect! !== nothing
+    if low.expanded && eff_cf.jump_affect! !== nothing
         throw(ArgumentError("Cannot combine `ContinuousFlow` with `jump_affect!` and `expand_erlang = true` because Erlang stage expansion renumbers reactions; use `SellkeHybrid(...)` directly."))
     end
     prob_low = low.expanded ? SellkeProblem(low.rn, low.u0_pairs, prob.tspan, low.p_pairs) : prob
@@ -1417,7 +1469,7 @@ function SciMLBase.ODEProblem(prob::SellkeProblem;
     cp = _get_cached_propensities(rep_low)
     n_sp = length(ad_low.species)
     n_rx = length(ad_low.reactions)
-    n_xc = length(continuous_flow.u0)
+    n_xc = length(eff_cf.u0)
     is_exp = low.expanded
     stage_to_orig = low.stage_to_orig
     n_orig = low.n_orig
@@ -1425,7 +1477,7 @@ function SciMLBase.ODEProblem(prob::SellkeProblem;
     # Precompute stoichiometry and driven group IDs for hazard_multiplier
     nets = [rx.net for rx in ad_low.reactions]
     rx_gid = zeros(Int, n_rx)
-    if continuous_flow.hazard_multiplier !== nothing
+    if eff_cf.hazard_multiplier !== nothing
         dp = _get_cached_driven_plan(rep_low, prob.exit_grouping)
         for (g_id, grp) in enumerate(dp.groups)
             for r_idx in grp.rx_idxs
@@ -1434,9 +1486,9 @@ function SciMLBase.ODEProblem(prob::SellkeProblem;
         end
     end
 
-    u0_full = vcat(Float64.(low.u0_vec), copy(continuous_flow.u0))
-    hm = continuous_flow.hazard_multiplier
-    cf_f! = continuous_flow.f!
+    u0_full = vcat(Float64.(low.u0_vec), copy(eff_cf.u0))
+    hm = eff_cf.hazard_multiplier
+    cf_f! = eff_cf.f!
 
     function _coupled_ode_rhs!(du, u, p, t)
         xd = @view u[1:n_sp]
@@ -1447,7 +1499,7 @@ function SciMLBase.ODEProblem(prob::SellkeProblem;
         rates_local = Vector{eltype(u)}(undef, n_rx)
         cp(rates_local, xd, t)
         xd_cf = if is_exp
-            xd_o = zeros(Float64, n_orig)
+            xd_o = zeros(eltype(u), n_orig)
             _project_expanded_state!(xd_o, xd, stage_to_orig)
             xd_o
         else
@@ -1456,7 +1508,7 @@ function SciMLBase.ODEProblem(prob::SellkeProblem;
         @inbounds for r in 1:n_rx
             rate_r = rates_local[r]
             if hm !== nothing && rx_gid[r] > 0
-                rate_r *= Float64(hm(xc, xd_cf, rx_gid[r], t))
+                rate_r *= hm(xc, xd_cf, rx_gid[r], t)
             end
             for (si, dn) in nets[r]
                 dxd[si] += dn * rate_r

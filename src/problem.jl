@@ -301,25 +301,85 @@ end
 
 function _eval_observed_series(sol::SellkeSolution, name::Symbol)
     adapted = sol.report.structural.adapted
-    # 1. Check Catalyst @observables on adapted.system
+    # 1. Check Catalyst @observables on adapted.system (supporting chained observables + cached evaluator + epochs)
     obs_eqs = try
         ModelingToolkitBase.observed(adapted.system)
     catch
         Any[]
     end
-    for eq in obs_eqs
+    for (eq_idx, eq) in enumerate(obs_eqs)
         if _species_symbol(eq.lhs) === name
-            ev = _compile_hazard_functions(adapted, Any[eq.rhs], sol.report.param_values)
+            # Expand any references to earlier observables (chained `@observables`)
+            rhs_expanded = eq.rhs
+            if eq_idx > 1
+                sub_obs = Dict{Any, Any}(obs_eqs[j].lhs => obs_eqs[j].rhs for j in 1:(eq_idx - 1))
+                for _ in 1:(eq_idx - 1)
+                    next_rhs = Symbolics.substitute(rhs_expanded, sub_obs)
+                    isequal(next_rhs, rhs_expanded) && break
+                    rhs_expanded = next_rhs
+                end
+            end
+            cache_key = (:__obs__, name)
+            ivs = (sol.alg isa SellkeHybrid || sol.alg isa SellkeDiscrete) ? sol.alg.interventions : ScheduledIntervention[]
+            has_param_ivs = any(iv -> !isempty(iv.updates), ivs)
+
             out = Vector{Float64}(undef, length(sol.t))
             buf = Vector{Float64}(undef, 1)
             u_f = Vector{Float64}(undef, length(adapted.species))
-            @inbounds for k in eachindex(sol.t)
-                uk = sol.u[k]
-                for i in eachindex(uk)
-                    u_f[i] = Float64(uk[i])
+
+            if !has_param_ivs
+                c = sol.report.cache
+                ev = Base.@lock c.lock begin
+                    cached = get(c.obs_evals, name, nothing)
+                    if cached === nothing
+                        cached = _compile_hazard_functions(adapted, Any[rhs_expanded], sol.report.param_values; cache_key = nothing)
+                        c.obs_evals[name] = cached
+                    end
+                    cached
                 end
-                ev.eval!(buf, u_f, sol.t[k])
-                out[k] = buf[1]
+                @inbounds for k in eachindex(sol.t)
+                    uk = sol.u[k]
+                    for i in eachindex(uk)
+                        u_f[i] = Float64(uk[i])
+                    end
+                    ev.eval!(buf, u_f, sol.t[k])
+                    out[k] = buf[1]
+                end
+            else
+                # Advance epoch parameter values across intervention timestamps
+                cur_p = copy(sol.report.param_values)
+                iv_idx = 1
+                while iv_idx <= length(ivs) && ivs[iv_idx].time <= sol.t[1] + 1e-13
+                    for (psym, pval) in ivs[iv_idx].updates
+                        pi = findfirst(==(psym), adapted.parameter_names)
+                        pi !== nothing && (cur_p[adapted.parameters[pi]] = pval)
+                    end
+                    iv_idx += 1
+                end
+                ev = _compile_hazard_functions(adapted, Any[rhs_expanded], cur_p; cache_key = nothing)
+                @inbounds for k in eachindex(sol.t)
+                    tk = sol.t[k]
+                    changed_p = false
+                    while iv_idx <= length(ivs) && ivs[iv_idx].time <= tk + 1e-13
+                        for (psym, pval) in ivs[iv_idx].updates
+                            pi = findfirst(==(psym), adapted.parameter_names)
+                            if pi !== nothing
+                                cur_p[adapted.parameters[pi]] = pval
+                                changed_p = true
+                            end
+                        end
+                        iv_idx += 1
+                    end
+                    if changed_p
+                        ev = _compile_hazard_functions(adapted, Any[rhs_expanded], cur_p; cache_key = nothing)
+                    end
+                    uk = sol.u[k]
+                    for i in eachindex(uk)
+                        u_f[i] = Float64(uk[i])
+                    end
+                    ev.eval!(buf, u_f, tk)
+                    out[k] = buf[1]
+                end
             end
             return out
         end
@@ -433,23 +493,70 @@ function _has_problem_interventions(prob::SellkeProblem)::Bool
     end
 end
 
+function _resolve_problem_flow(prob::SellkeProblem,
+                               explicit_cf = nothing;
+                               compile_dsl::Bool = true)
+    meta = prob.report.structural.adapted.system_metadata
+    has_dsl_flow = meta !== nothing && meta.flow_spec !== nothing
+    if explicit_cf !== nothing
+        if has_dsl_flow
+            throw(ArgumentError("Cannot combine an explicit `continuous_flow` with a declarative `@flow` block on the same model; remove one of them."))
+        end
+        if prob.continuous_flow !== nothing && prob.continuous_flow !== explicit_cf
+            throw(ArgumentError("Cannot specify `continuous_flow` on both `SellkeProblem` and the solver/converter simultaneously; pass it in one place or use `remake(prob; continuous_flow = ...)`."))
+        end
+        return explicit_cf
+    end
+    if prob.continuous_flow !== nothing
+        has_dsl_flow &&
+            throw(ArgumentError("Cannot combine `SellkeProblem(...; continuous_flow = ...)` with a declarative `@flow` block on the same model."))
+        return prob.continuous_flow
+    end
+    if has_dsl_flow && compile_dsl
+        cf, _ = _compile_flow_spec(prob.report, prob.exit_grouping)
+        return cf
+    end
+    return nothing
+end
+
 function _resolve_problem_interventions(prob::SellkeProblem,
                                         alg_ivs::Vector{ScheduledIntervention})::Vector{ScheduledIntervention}
-    !isempty(alg_ivs) && return alg_ivs
+    has_prob_ivs = _has_problem_interventions(prob)
+    if !isempty(alg_ivs)
+        if has_prob_ivs
+            throw(ArgumentError("Cannot specify `interventions` on both `SellkeProblem` (or embedded `@interventions`) and the solver algorithm simultaneously; pass them in one place or use `remake(prob; interventions = nothing)`."))
+        end
+        return alg_ivs
+    end
     ivs = prob.interventions
     ivs === nothing && return ScheduledIntervention[]
-    if ivs isa InterventionProgram
+    adapted = prob.report.structural.adapted
+    compiled = if ivs isa InterventionProgram
         isempty(ivs.atoms) && return ScheduledIntervention[]
-        adapted = prob.report.structural.adapted
         p_sym = _param_symbol_dict(adapted, prob.report.param_values)
-        return compile_interventions(ivs, p_sym)
+        compile_interventions(ivs, p_sym)
     elseif ivs isa ScheduledIntervention
-        return ScheduledIntervention[ivs]
+        ScheduledIntervention[ivs]
     elseif ivs isa AbstractVector{<:ScheduledIntervention}
-        return sort(collect(ScheduledIntervention, ivs); by = iv -> iv.time)
+        sort(collect(ScheduledIntervention, ivs); by = iv -> iv.time)
     else
         throw(ArgumentError("Unsupported `interventions` type `$(typeof(ivs))`; expected `InterventionProgram` or `Vector{ScheduledIntervention}`."))
     end
+    # Upfront validation of every compiled intervention epoch against declared param_bounds!
+    meta = adapted.system_metadata
+    if meta !== nothing && !isempty(meta.param_bounds)
+        for iv in compiled
+            for (psym, pval) in iv.updates
+                if haskey(meta.param_bounds, psym)
+                    lo, hi = meta.param_bounds[psym]
+                    if pval < lo || pval > hi
+                        throw(DomainError(pval, "ScheduledIntervention at t=$(iv.time) sets `:$psym` = $pval outside declared bounds [$lo, $hi]."))
+                    end
+                end
+            end
+        end
+    end
+    return compiled
 end
 
 function _select_auto_alg(report::CompilationReport)
@@ -539,7 +646,7 @@ function SciMLBase.solve(prob::SellkeProblem, alg = SellkeAuto();
     elseif resolved_alg isa SellkeHybrid
         save_tree_eff &&
             throw(ArgumentError("`save_transmission_tree = true` is not yet supported on `SellkeHybrid`; use `SellkeIndividual()`."))
-        eff_cf = resolved_alg.continuous_flow !== nothing ? resolved_alg.continuous_flow : prob.continuous_flow
+        eff_cf = _resolve_problem_flow(prob, resolved_alg.continuous_flow; compile_dsl = false)
         eff_ivs = _resolve_problem_interventions(prob, resolved_alg.interventions)
         eff_alg = (eff_cf === resolved_alg.continuous_flow && eff_ivs === resolved_alg.interventions) ?
                   resolved_alg :
@@ -555,6 +662,8 @@ function SciMLBase.solve(prob::SellkeProblem, alg = SellkeAuto();
                               res.severity, res.final_pressure, tape, prob.report,
                               nothing, res.hybrid_metadata, obs_mode)
     elseif resolved_alg isa SellkeNetwork
+        (_has_problem_flow(prob) || _has_problem_interventions(prob)) &&
+            throw(ArgumentError("`SellkeNetwork` does not support `@flow`/`continuous_flow` or `interventions`; use `SellkeHybrid(...)` or well-mixed `SellkeDiscrete(...)`."))
         res = _simulate_network(prob.report, prob.u0, prob.tspan, resolved_alg;
                                 noise = tape, saveat = saveat_eff, save_events = save_events_eff,
                                 save_transmission_tree = save_tree_eff,
@@ -622,6 +731,10 @@ function final_size(prob::SellkeProblem;
                     noise::Union{Nothing, SellkeNoise} = nothing,
                     seed::Union{Nothing, Integer} = nothing,
                     replicate::Union{Nothing, Integer} = nothing)
+    _has_problem_flow(prob) &&
+        throw(ArgumentError("`final_size(prob)` does not support `@flow` / `continuous_flow` models; simulate trajectories with `solve(prob, SellkeHybrid(...))`."))
+    _has_problem_interventions(prob) &&
+        throw(ArgumentError("`final_size(prob)` is time-free and does not support time-scheduled `interventions`; simulate trajectories with `solve(prob)` (or clear via `remake(prob; interventions = nothing)`)."))
     tape = if noise !== nothing
         noise
     elseif seed !== nothing || replicate !== nothing

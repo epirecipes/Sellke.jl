@@ -74,11 +74,14 @@ mutable struct _ReportCache
     has_nonexp::Union{Nothing, Bool}
     age_cdf_tables::Dict{Any, Any}
     discrete_plans::Dict{Any, Any}
+    iv_epoch_reports::Dict{Any, Any}
+    obs_evals::Dict{Symbol, Any}
 end
 
 _ReportCache() = _ReportCache(ReentrantLock(), nothing, nothing, nothing, nothing, nothing,
                               Dict{Symbol, Any}(), nothing, nothing,
-                              Dict{Any, Any}(), Dict{Any, Any}())
+                              Dict{Any, Any}(), Dict{Any, Any}(),
+                              Dict{Any, Any}(), Dict{Symbol, Any}())
 
 """
     CompilationReport
@@ -403,7 +406,7 @@ function _classify_structure_impl(adapted::AdaptedSystem;
     flow_tags = Set{Symbol}()
     if adapted.system_metadata !== nothing
         for (k, v) in adapted.system_metadata.reaction_specs
-            if hasproperty(v, :rx_tag) && typeof(v) !== Nothing && nameof(typeof(v)) === :ThresholdSpec
+            if v isa ThresholdSpec
                 push!(thresh_tags, v.rx_tag)
             end
         end
@@ -621,16 +624,19 @@ contract (`:counts`, `:labelled`, `:coupled`) without silent downgrading.
 function classify_params(sc::StructuralClassification, pmap;
                          equivalence::Symbol = :counts,
                          allow_assumed::Bool = false,
-                         allow_shed_species::Bool = false)
+                         allow_shed_species::Bool = false,
+                         keep_params::AbstractSet{Symbol} = Set{Symbol}())
     return Base.@lock _SYMBOLICS_LOCK _classify_params_impl(
         sc, pmap; equivalence = equivalence,
-        allow_assumed = allow_assumed, allow_shed_species = allow_shed_species)
+        allow_assumed = allow_assumed, allow_shed_species = allow_shed_species,
+        keep_params = keep_params)
 end
 
 function _classify_params_impl(sc::StructuralClassification, pmap;
                                equivalence::Symbol = :counts,
                                allow_assumed::Bool = false,
-                               allow_shed_species::Bool = false)
+                               allow_shed_species::Bool = false,
+                               keep_params::AbstractSet{Symbol} = Set{Symbol}())
     if !(equivalence in (:counts, :labelled, :coupled))
         throw(ArgumentError("Invalid equivalence contract `:$equivalence`; expected `:counts`, `:labelled`, or `:coupled`."))
     end
@@ -644,7 +650,17 @@ function _classify_params_impl(sc::StructuralClassification, pmap;
     sp_names = adapted.species_names
     n_rx = length(adapted.reactions)
 
-    # Prune zero-rate reactions after parameter substitution
+    # Identify symbolic parameters protected from zero-pruning (e.g., targeted by interventions)
+    keep_param_syms = Any[]
+    if !isempty(keep_params)
+        for (p_sym, p_nm) in zip(adapted.parameters, adapted.parameter_names)
+            if p_nm in keep_params
+                push!(keep_param_syms, p_sym)
+            end
+        end
+    end
+
+    # Prune zero-rate reactions after parameter substitution (unless protected by keep_params)
     pruned = Symbol[]
     active = Int[]
     sub_props = Vector{Any}(undef, n_rx)
@@ -652,7 +668,10 @@ function _classify_params_impl(sc::StructuralClassification, pmap;
     for r in 1:n_rx
         sp_expr = Symbolics.substitute(adapted.reactions[r].propensity_expr, pdict)
         sub_props[r] = sp_expr
-        if _is_symbolically_zero(sp_expr)
+        is_kept = !isempty(keep_param_syms) && let vars = Symbolics.get_variables(adapted.reactions[r].propensity_expr)
+            any(v -> any(kp -> isequal(v, kp), keep_param_syms), vars)
+        end
+        if !is_kept && _is_symbolically_zero(sp_expr)
             push!(pruned, adapted.reactions[r].id)
             sub_hs[r] = 0
         else
@@ -680,7 +699,7 @@ function _classify_params_impl(sc::StructuralClassification, pmap;
     flow_tags = Set{Symbol}()
     if adapted.system_metadata !== nothing
         for (_, v) in adapted.system_metadata.reaction_specs
-            if hasproperty(v, :rx_tag) && typeof(v) !== Nothing && nameof(typeof(v)) === :ThresholdSpec
+            if v isa ThresholdSpec
                 push!(thresh_tags, v.rx_tag)
             end
         end
@@ -819,11 +838,10 @@ function _classify_params_impl(sc::StructuralClassification, pmap;
             end
         end
         for (_, v) in adapted.system_metadata.reaction_specs
-            tname = nameof(typeof(v))
-            if tname === :ThresholdSpec && (v.rx_tag in active_tags)
+            if v isa ThresholdSpec && (v.rx_tag in active_tags)
                 l1_ok = false
                 push!(reasons, "L1: driven reaction `$(v.source) --> $(v.dest === nothing ? :∅ : v.dest)` uses generalized threshold distribution `$(v.label)`.")
-            elseif tname === :PassageSpec && (v.rx_tag in active_tags) && hasproperty(v, :time_dependent) && v.time_dependent
+            elseif v isa PassageSpec && (v.rx_tag in active_tags) && v.time_dependent
                 l1_ok = false
                 push!(reasons, "L1: autonomous dwell `$(v.label)` depends explicitly on enabling time `t`.")
             end

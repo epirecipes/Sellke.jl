@@ -300,6 +300,16 @@ function _check_param_overlap(a1::InterventionAtom, a2::InterventionAtom, policy
             a1.id, a2.id, a1.target, ov,
             "overlapping ScaleEffect and AddEffect do not commute. Pass `conflict_policy = :latest_wins` or split spans."
         ))
+    elseif e1 isa FloorEffect && e2 isa CapEffect && e1.limit > e2.limit
+        throw(InterventionConflictError(
+            a1.id, a2.id, a1.target, ov,
+            "FloorEffect($(e1.limit)) exceeds CapEffect($(e2.limit)) (empty feasible interval)."
+        ))
+    elseif e1 isa CapEffect && e2 isa FloorEffect && e2.limit > e1.limit
+        throw(InterventionConflictError(
+            a1.id, a2.id, a1.target, ov,
+            "FloorEffect($(e2.limit)) exceeds CapEffect($(e1.limit)) (empty feasible interval)."
+        ))
     end
     return nothing
 end
@@ -319,6 +329,14 @@ struct InterventionProgram
         conflict_policy in (:algebra, :latest_wins) ||
             throw(ArgumentError("Unsupported conflict_policy `:$conflict_policy`; expected `:algebra` or `:latest_wins`."))
         vec = collect(InterventionAtom, atoms)
+        seen_ids = Set{Symbol}()
+        for a in vec
+            if a.id !== :anon
+                a.id in seen_ids &&
+                    throw(ArgumentError("Duplicate InterventionAtom id `:$(a.id)` in InterventionProgram."))
+                push!(seen_ids, a.id)
+            end
+        end
         for i in 1:length(vec)
             for j in (i + 1):length(vec)
                 _check_param_overlap(vec[i], vec[j], conflict_policy)
@@ -339,13 +357,18 @@ Compose two `InterventionProgram`s, verifying algebraic conflict-freeness across
 """
 function compose_interventions(p1::InterventionProgram, p2::InterventionProgram;
                                conflict_policy::Union{Nothing, Symbol} = nothing)
-    pol = conflict_policy !== nothing ? conflict_policy :
-          (p1.conflict_policy === :latest_wins || p2.conflict_policy === :latest_wins ? :latest_wins : :algebra)
+    pol = if conflict_policy !== nothing
+        conflict_policy
+    elseif p1.conflict_policy === p2.conflict_policy
+        p1.conflict_policy
+    else
+        throw(ArgumentError("Cannot compose InterventionPrograms with mismatched conflict policies (`:$(p1.conflict_policy)` vs `:$(p2.conflict_policy)`) without an explicit `conflict_policy = ...` keyword."))
+    end
     return InterventionProgram(vcat(p1.atoms, p2.atoms); conflict_policy = pol)
 end
 
 """
-    @interventions begin
+    @interventions [policy] begin
         lockdown    = scale_param(:β, 0.5; during = (10.0, 30.0))
         antiviral   = set_param(:μ_I, 4.0; during = (15.0, 35.0), carry_autonomous = true)
         vaccination = transfer_pop(:S => :R, 50; at = 15.0)
@@ -353,12 +376,26 @@ end
 
 Declarative block macro for building a validated `InterventionProgram` (matching
 `CategoricalInterventions.jl`'s `@interventions` style). Each `name = call(...)`
-assignment sets `id = :name`.
+assignment sets `id = :name`. Optionally pass `:latest_wins` (or `conflict_policy = :latest_wins`)
+before the `begin ... end` block.
 """
 macro interventions(block)
     block isa Expr && block.head === :block ||
         error("@interventions expects a `begin ... end` block.")
     return _build_interventions_expr(Any[a for a in block.args])
+end
+
+macro interventions(policy_arg, block)
+    block isa Expr && block.head === :block ||
+        error("@interventions expects a `begin ... end` block as its last argument.")
+    pol = if policy_arg isa QuoteNode
+        policy_arg
+    elseif policy_arg isa Expr && policy_arg.head === :(=) && policy_arg.args[1] === :conflict_policy
+        policy_arg.args[2]
+    else
+        esc(policy_arg)
+    end
+    return _build_interventions_expr(Any[a for a in block.args]; conflict_policy = pol)
 end
 
 """
@@ -440,7 +477,10 @@ function _apply_param_atoms_to_value(base_val::Float64, atoms::Vector{Interventi
     for a in atoms
         if a.effect isa FloorEffect
             v = max(v, a.effect.limit)
-        elseif a.effect isa CapEffect
+        end
+    end
+    for a in atoms
+        if a.effect isa CapEffect
             v = min(v, a.effect.limit)
         end
     end
@@ -485,13 +525,22 @@ function compile_interventions(prog::InterventionProgram,
     end
 
     out = ScheduledIntervention[]
+    grouped_atoms = Dict{Symbol, Vector{InterventionAtom}}()
+    empty_atoms = InterventionAtom[]
     for tk in all_ts
         ups = Pair{Symbol, Float64}[]
         if haskey(epoch_by_t, tk)
             act = epoch_by_t[tk]
+            empty!(grouped_atoms)
+            for a in act
+                v_list = get!(grouped_atoms, a.target) do
+                    InterventionAtom[]
+                end
+                push!(v_list, a)
+            end
             for tp in touched_params
-                tp_atoms = InterventionAtom[a for a in act if a.target === tp]
-                new_val = _apply_param_atoms_to_value(base_p_sym[tp], tp_atoms, prog.conflict_policy)
+                tp_atoms = get(grouped_atoms, tp, empty_atoms)
+                new_val = _apply_param_atoms_to_value(Float64(base_p_sym[tp]), tp_atoms, prog.conflict_policy)
                 push!(ups, tp => new_val)
             end
         end
@@ -533,6 +582,8 @@ function lift_interventions(prog::InterventionProgram,
             eff = a.effect
             if eff isa TransferEffect
                 dests = get(target_map, eff.to, Symbol[eff.to])
+                (length(dests) == K || length(dests) == 1) ||
+                    throw(ArgumentError("lift_interventions: TransferEffect `:$(a.target) => :$(eff.to)` maps source to $K target(s) but destination to $(length(dests)) target(s) (expected 1 or $K)."))
                 d_new = length(dests) == K ? dests[idx] : dests[1]
                 amt = split_counts ? div(eff.amount, K) + (idx <= rem(eff.amount, K) ? 1 : 0) : eff.amount
                 eff = TransferEffect(d_new, amt, eff.strict)

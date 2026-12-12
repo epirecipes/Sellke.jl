@@ -24,14 +24,15 @@ function _make_strat_param(nm::Symbol)
     end
 end
 
-function _remap_param_dict(p_sym::AbstractDict, split_map::Dict{Symbol, Symbol})::Dict{Symbol, Float64}
-    out = Dict{Symbol, Float64}()
+function _remap_param_dict(p_sym::AbstractDict, split_map::Dict{Symbol, Symbol})
+    T = valtype(p_sym)
+    out = Dict{Symbol, T}()
     for (k, v) in p_sym
-        out[k] = Float64(v)
+        out[k] = v
     end
     for (orig_p, new_p) in split_map
         if haskey(p_sym, new_p)
-            out[orig_p] = Float64(p_sym[new_p])
+            out[orig_p] = p_sym[new_p]
         end
     end
     return out
@@ -112,6 +113,7 @@ a base `InterventionProgram` onto the stratified system.
 function stratify(rn::ReactionSystem, strata::Pair{Symbol, <:AbstractVector};
                   mixing = nothing,
                   split_params::AbstractVector{Symbol} = Symbol[],
+                  split_counts::Bool = true,
                   name::Union{Nothing, Symbol} = nothing)
     axis_name, raw_labels = strata
     labels = Symbol[Symbol(l) for l in raw_labels]
@@ -195,6 +197,12 @@ function stratify(rn::ReactionSystem, strata::Pair{Symbol, <:AbstractVector};
                 mix_mat[s, i] = Float64(v)
             else
                 mix_mat[s, i] = v
+                for mv in Symbolics.get_variables(v)
+                    mv_u = Symbolics.unwrap(mv)
+                    if !any(p -> isequal(Symbolics.unwrap(p), mv_u), new_ps)
+                        push!(new_ps, mv)
+                    end
+                end
             end
         end
     else
@@ -238,7 +246,19 @@ function stratify(rn::ReactionSystem, strata::Pair{Symbol, <:AbstractVector};
         return old_misc
     end
 
-    for rx in adapted.reactions
+    # Pre-index ThresholdSpec tags & (source, dest) pairs to detect unsafe cross-stratum expansion
+    thresh_tags = Set{Symbol}()
+    thresh_pairs = Set{Tuple{Symbol, Union{Symbol, Nothing}}}()
+    if meta !== nothing
+        for (_, v) in meta.reaction_specs
+            if v isa ThresholdSpec
+                push!(thresh_tags, v.rx_tag)
+                v.source !== :_ && push!(thresh_pairs, (v.source, v.dest))
+            end
+        end
+    end
+
+    for (r_idx, rx) in enumerate(adapted.reactions)
         # Detect cross-stratum bimolecular infection:
         # (a) Mass-action `S + I --> 2I` or `S + I --> E + I`: 1 net-consumed substrate (stoich 1) + 1 catalyst (stoich 1)
         consumed_entries = [p for p in rx.net if p.second < 0]
@@ -248,18 +268,44 @@ function stratify(rn::ReactionSystem, strata::Pair{Symbol, <:AbstractVector};
                        length(rx.substrates) == 2 &&
                        consumed_entries[1].first != rx.catalysts[1].first
 
+        rvars = Symbolics.get_variables(rx.rate_expr)
+        if is_bimol_cat && K > 1
+            if any(sp -> any(v -> isequal(v, sp), rvars), adapted.species)
+                throw(ArgumentError("Cannot unambiguously stratify bimolecular reaction `$(rx.id)` whose rate expression `$(rx.rate_expr)` depends on species counts (e.g. frequency-dependent denominator `S + I + R`). Use a constant population parameter `N` or construct the stratified model with `@for`."))
+            end
+        end
+
         # (b) Rate-expression cross-stratum infection: `β * I / N, S --> I` (1 substrate S, rate depends on 1 other species I)
         rate_dep_other = Int[]
+        rate_dep_src = false
         if !is_bimol_cat && length(consumed_entries) == 1 && consumed_entries[1].second == -1 &&
            length(rx.substrates) == 1 && rx.substrates[1].first == consumed_entries[1].first
-            rvars = Symbolics.get_variables(rx.rate_expr)
+            src_i = consumed_entries[1].first
             for (si, sp) in enumerate(adapted.species)
-                if si != consumed_entries[1].first && any(v -> isequal(v, sp), rvars)
-                    push!(rate_dep_other, si)
+                if any(v -> isequal(v, sp), rvars)
+                    if si == src_i
+                        rate_dep_src = true
+                    else
+                        push!(rate_dep_other, si)
+                    end
                 end
+            end
+            if K > 1 && (length(rate_dep_other) > 1 || (length(rate_dep_other) == 1 && rate_dep_src))
+                throw(ArgumentError("Cannot unambiguously stratify reaction `$(rx.id)` whose rate expression `$(rx.rate_expr)` depends on multiple species (e.g. a frequency-dependent denominator `S + I + R`). Use a constant population parameter `N` or construct the stratified model with `@for`."))
             end
         end
         is_rate_donor = length(rate_dep_other) == 1
+
+        # Reject cross-stratum ThresholdSpec expansion across K > 1 donor strata
+        if K > 1 && (is_bimol_cat || is_rate_donor) && (!isempty(thresh_tags) || !isempty(thresh_pairs))
+            r_tag = _extract_rx_sellke_tag(rx.misc)
+            src_sym = adapted.species_names[consumed_entries[1].first]
+            pos_net_tmp = [p for p in rx.net if p.second > 0]
+            dst_sym = length(pos_net_tmp) == 1 ? adapted.species_names[pos_net_tmp[1].first] : nothing
+            if (r_tag !== nothing && r_tag in thresh_tags) || ((src_sym, dst_sym) in thresh_pairs)
+                throw(ArgumentError("Cannot stratify cross-stratum reaction `$(rx.id)` with `[threshold = ...]` across K=$K donor strata: splitting into $K separate reactions would assign independent threshold clocks per donor instead of one combined force-of-infection clock. Use `@for` with a summed FOI expression on one reaction per stratum."))
+            end
+        end
 
         if is_bimol_cat
             src_idx = consumed_entries[1].first
@@ -347,7 +393,11 @@ function stratify(rn::ReactionSystem, strata::Pair{Symbol, <:AbstractVector};
             if v isa PassageSpec
                 for s in 1:K
                     nt = get(old_to_new_tags, (v.rx_tag, s), nothing)
-                    nt === nothing && continue
+                    if nt === nothing
+                        # Support untagged `with_sellke` PassageSpecs matched by (source, dest)
+                        v.source === :_ && continue
+                        nt = Symbol(k, :_, labels[s])
+                    end
                     new_src = Symbol(v.source, :_, labels[s])
                     new_dst = v.dest === nothing ? nothing : Symbol(v.dest, :_, labels[s])
                     new_psyms = Symbol[get(split_maps[s], p, p) for p in v.param_syms]
@@ -359,7 +409,10 @@ function stratify(rn::ReactionSystem, strata::Pair{Symbol, <:AbstractVector};
             elseif v isa ThresholdSpec
                 for s in 1:K
                     nt = get(old_to_new_tags, (v.rx_tag, s), nothing)
-                    nt === nothing && continue
+                    if nt === nothing
+                        v.source === :_ && continue
+                        nt = Symbol(k, :_, labels[s])
+                    end
                     new_src = Symbol(v.source, :_, labels[s])
                     new_dst = v.dest === nothing ? nothing : Symbol(v.dest, :_, labels[s])
                     new_psyms = Symbol[get(split_maps[s], p, p) for p in v.param_syms]
@@ -372,6 +425,10 @@ function stratify(rn::ReactionSystem, strata::Pair{Symbol, <:AbstractVector};
                     for ot in v.rx_tags
                         nt = get(old_to_new_tags, (ot, s), nothing)
                         nt !== nothing && push!(new_tags, nt)
+                    end
+                    if isempty(new_tags) && v.source !== :_
+                        # Support untagged `with_sellke` BranchSpecs matched by (source, dests)
+                        new_tags = Symbol[Symbol(ot, :_, labels[s]) for ot in v.rx_tags]
                     end
                     length(new_tags) == length(v.rx_tags) || continue
                     new_src = Symbol(v.source, :_, labels[s])
@@ -388,10 +445,12 @@ function stratify(rn::ReactionSystem, strata::Pair{Symbol, <:AbstractVector};
 
         for (sp_sym, v) in meta.species_specs
             for s in 1:K
-                new_sp = Symbol(sp_sym, :_, labels[s])
                 if v isa InfectivityKernel
-                    new_sp_specs[new_sp] = _wrap_stratum_kernel(v, new_sp, split_maps[s])
+                    new_target = Symbol(v.species, :_, labels[s])
+                    new_key = Symbol(:infectivity_kernel_, new_target)
+                    new_sp_specs[new_key] = _wrap_stratum_kernel(v, new_target, split_maps[s])
                 elseif v isa SpeciesSellkeSpec
+                    new_sp = Symbol(sp_sym, :_, labels[s])
                     new_sus = _wrap_stratum_fn(v.susceptibility, split_maps[s], false)
                     new_inf = _wrap_stratum_fn(v.infectivity, split_maps[s], false)
                     new_ik = v.infectivity_kernel === nothing ? nothing :
@@ -400,6 +459,7 @@ function stratify(rn::ReactionSystem, strata::Pair{Symbol, <:AbstractVector};
                     new_sp_specs[new_sp] = SpeciesSellkeSpec(new_sus, new_inf, v.is_counter,
                                                              new_psyms, new_ik)
                 else
+                    new_sp = Symbol(sp_sym, :_, labels[s])
                     new_sp_specs[new_sp] = v
                 end
             end
@@ -417,10 +477,19 @@ function stratify(rn::ReactionSystem, strata::Pair{Symbol, <:AbstractVector};
 
         new_desc = isempty(meta.description) ? "" :
                    "$(meta.description) [stratified by $axis_name ∈ ($(join(string.(labels), ", ")))]"
-        # Lift embedded InterventionProgram automatically if present!
+        # Lift embedded InterventionProgram automatically (reusing precomputed mapping, default split_counts=true)
         new_ivs = if meta.interventions isa InterventionProgram
-            smap = stratify_map(rn, strata; split_params = split_params)
-            lift_interventions(meta.interventions, smap)
+            smap = Dict{Symbol, Vector{Symbol}}()
+            for i in 1:n_sp
+                smap[adapted.species_names[i]] = Symbol[sp_name_mat[i, k] for k in 1:K]
+            end
+            for j in 1:n_p
+                pnm = adapted.parameter_names[j]
+                if pnm in split_set
+                    smap[pnm] = Symbol[split_maps[k][pnm] for k in 1:K]
+                end
+            end
+            lift_interventions(meta.interventions, smap; split_counts = split_counts)
         else
             meta.interventions
         end
@@ -428,10 +497,57 @@ function stratify(rn::ReactionSystem, strata::Pair{Symbol, <:AbstractVector};
                                         nothing, new_bounds, new_desc, new_ivs)
     end
 
+    # 5. Lift @observables (substituting each base species -> total across strata) and defaults
+    orig_obs = try
+        ModelingToolkitBase.observed(rn)
+    catch
+        Any[]
+    end
+    new_obs = Symbolics.Equation[]
+    if !isempty(orig_obs)
+        agg_sub = Dict{Any, Any}(adapted.species[i] => sum(sp_mat[i, :]) for i in 1:n_sp)
+        split_param_syms = Set{Any}(adapted.parameters[j] for j in 1:n_p if adapted.parameter_names[j] in split_set)
+        for eq in orig_obs
+            rhs_vars = Symbolics.get_variables(eq.rhs)
+            if any(v -> any(sp -> isequal(Symbolics.unwrap(v), Symbolics.unwrap(sp)), split_param_syms), rhs_vars)
+                continue
+            end
+            push!(new_obs, eq.lhs ~ Symbolics.substitute(eq.rhs, agg_sub))
+        end
+    end
+
+    orig_defs = try
+        ModelingToolkitBase.defaults(rn)
+    catch
+        Dict{Any, Any}()
+    end
+    new_defs = Dict{Any, Any}()
+    if !isempty(orig_defs)
+        for (dk, dv) in orig_defs
+            dk_u = Symbolics.unwrap(dk)
+            for j in 1:n_p
+                if isequal(dk_u, Symbolics.unwrap(adapted.parameters[j]))
+                    if adapted.parameter_names[j] in split_set
+                        for k in 1:K
+                            new_defs[p_mat[j, k]] = dv
+                        end
+                    else
+                        new_defs[adapted.parameters[j]] = dv
+                    end
+                    break
+                end
+            end
+        end
+    end
+
     sys_name = name === nothing ? Symbol(nameof(rn), :_, axis_name) : name
-    rn_raw = Catalyst.ReactionSystem(new_rxs, iv, new_sps, new_ps;
-                                     name = sys_name,
-                                     combinatoric_ratelaws = adapted.combinatoric_ratelaws)
+    rs_kw = Dict{Symbol, Any}(
+        :name => sys_name,
+        :combinatoric_ratelaws => adapted.combinatoric_ratelaws,
+    )
+    !isempty(new_obs) && (rs_kw[:observed] = new_obs)
+    !isempty(new_defs) && (rs_kw[:defaults] = new_defs)
+    rn_raw = Catalyst.ReactionSystem(new_rxs, iv, new_sps, new_ps; rs_kw...)
     rn_done = Catalyst.complete(rn_raw)
     return new_meta === nothing ? rn_done : set_sellke_metadata(rn_done, new_meta)
 end

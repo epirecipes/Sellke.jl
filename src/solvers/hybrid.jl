@@ -510,15 +510,18 @@ end
 # ---------------------------------------------------------------------------
 
 function _compile_flow_spec(report::CompilationReport, exit_grouping::Symbol;
-                            p_sym_dict::Union{Nothing, Dict{Symbol, Float64}} = nothing)
+                            p_vec_override = nothing)
     adapted = report.structural.adapted
     meta = adapted.system_metadata
     fspec = meta === nothing ? nothing : meta.flow_spec
     fspec === nothing && return (nothing, nothing)
 
-    p_sym = p_sym_dict !== nothing ? p_sym_dict : _param_symbol_dict(adapted, report.param_values)
+    p_vec = p_vec_override !== nothing ? p_vec_override :
+            Float64[report.param_values[p] for p in adapted.parameters]
+    p_sym = _param_symbol_dict(adapted, report.param_values)
     u0_xc = Float64[Float64(fn(p_sym)) for fn in fspec.u0_fns]
     rhs_sp_idxs = Vector{Vector{Int}}(undef, length(fspec.rhs_species))
+    rhs_p_idxs = Vector{Vector{Int}}(undef, length(fspec.rhs_species))
     for i in eachindex(fspec.rhs_species)
         rhs_sp_idxs[i] = Int[
             let si = findfirst(==(s), adapted.species_names)
@@ -526,11 +529,18 @@ function _compile_flow_spec(report::CompilationReport, exit_grouping::Symbol;
                 si
             end for s in fspec.rhs_species[i]
         ]
+        p_names_i = i <= length(fspec.rhs_params) ? fspec.rhs_params[i] : Symbol[]
+        rhs_p_idxs[i] = Int[
+            let pi = findfirst(==(pn), adapted.parameter_names)
+                pi === nothing && error("@flow RHS references unknown parameter `:$pn`.")
+                pi
+            end for pn in p_names_i
+        ]
     end
     rhs_fns = fspec.rhs_fns
     f! = function (dxc, xc, xd, t)
         @inbounds for i in eachindex(rhs_fns)
-            dxc[i] = Float64(rhs_fns[i](xc, xd, rhs_sp_idxs[i], p_sym, t))
+            dxc[i] = rhs_fns[i](xc, xd, rhs_sp_idxs[i], p_vec, rhs_p_idxs[i], t)
         end
         return nothing
     end
@@ -539,8 +549,10 @@ function _compile_flow_spec(report::CompilationReport, exit_grouping::Symbol;
     nG = length(plan.groups)
     mult_fns = Vector{Any}(nothing, nG)
     mult_sp_idxs = Vector{Vector{Int}}(undef, nG)
+    mult_p_idxs = Vector{Vector{Int}}(undef, nG)
     for g_id in 1:nG
         mult_sp_idxs[g_id] = Int[]
+        mult_p_idxs[g_id] = Int[]
         for r_idx in plan.groups[g_id].rx_idxs
             m = adapted.reactions[r_idx].misc
             if m isa NamedTuple && haskey(m, :sellke_rx) && haskey(fspec.rx_multipliers, m.sellke_rx)
@@ -552,6 +564,13 @@ function _compile_flow_spec(report::CompilationReport, exit_grouping::Symbol;
                         si
                     end for s in fspec.rx_mult_species[tag]
                 ]
+                mp = get(fspec.rx_mult_params, tag, Symbol[])
+                mult_p_idxs[g_id] = Int[
+                    let pi = findfirst(==(pn), adapted.parameter_names)
+                        pi === nothing && error("@flow reaction multiplier references unknown parameter `:$pn`.")
+                        pi
+                    end for pn in mp
+                ]
                 break
             end
         end
@@ -559,13 +578,13 @@ function _compile_flow_spec(report::CompilationReport, exit_grouping::Symbol;
     hm = if any(!isnothing, mult_fns)
         function (xc, xd, g_id, t)
             fn = @inbounds mult_fns[g_id]
-            fn === nothing && return 1.0
-            return Float64(fn(xc, xd, @inbounds(mult_sp_idxs[g_id]), p_sym, t))
+            fn === nothing && return one(eltype(xc))
+            return fn(xc, xd, @inbounds(mult_sp_idxs[g_id]), p_vec, @inbounds(mult_p_idxs[g_id]), t)
         end
     else
         nothing
     end
-    return (ContinuousFlow(u0_xc, f!; hazard_multiplier = hm), p_sym)
+    return (ContinuousFlow(u0_xc, f!; hazard_multiplier = hm), p_vec)
 end
 
 # ---------------------------------------------------------------------------
@@ -1064,7 +1083,8 @@ end
                 end
             end
             if CF !== Nothing && cflow.hazard_multiplier !== nothing
-                m = Float64(cflow.hazard_multiplier(xc_cur, u, g_id, t_cur))
+                xd_hm = (has_het_inf || K !== Nothing) ? u_eff : u
+                m = Float64(cflow.hazard_multiplier(xc_cur, xd_hm, g_id, t_cur))
                 if !isfinite(m) || m < -const_tol
                     throw(DomainError(m, "Invalid ContinuousFlow hazard_multiplier $m for group $g_id at t=$t_cur."))
                 end
@@ -1496,18 +1516,22 @@ function _step_chv!(
             chv_budget_seq += 1
             chv_budget_new = draw_exp(noise, LANE_CHANNEL, 900_001, 0, chv_budget_seq)
         end
-        # Check whether a generalized threshold group hit before t_limit
+        # Check whether a generalized threshold group hit strictly before t_limit
         hit_g = 0
         if n_th > 0
-            best_v = y_end[1] - t_limit
-            @inbounds for k in 1:n_th
-                gk = thresh_gids[k]
-                rq = rem_Q[gk]
-                if isfinite(rq)
-                    v = y_end[1 + n_xc + k] - rq
-                    if v > best_v && v >= -1e-9
-                        best_v = v
-                        hit_g = gk
+            tol_t = max(inv_alg.abstol, inv_alg.reltol * max(1.0, abs(t_limit)))
+            if y_end[1] < t_limit - tol_t
+                best_ratio = -Inf
+                @inbounds for k in 1:n_th
+                    gk = thresh_gids[k]
+                    rq = rem_Q[gk]
+                    if isfinite(rq)
+                        v = y_end[1 + n_xc + k] - rq
+                        scale_q = max(1.0, abs(rq))
+                        if v >= -1e-9 * scale_q && (v / scale_q) > best_ratio
+                            best_ratio = v / scale_q
+                            hit_g = gk
+                        end
                     end
                 end
             end
@@ -1798,7 +1822,9 @@ function _hybrid_inner_loop!(
         t = st.t
         t_auto = isempty(event_heap) ? Inf : first(event_heap).time
         t_iv = st.iv_cursor <= length(ivs) ? ivs[st.iv_cursor].time : Inf
-        t_limit = min(t_end, t_auto, t_iv)
+        t_save = (n_xc > 0 && save_grid !== nothing && st.save_cursor <= length(save_grid)) ?
+                 save_grid[st.save_cursor] : Inf
+        t_limit = min(t_end, t_auto, t_iv, t_save > t ? t_save : Inf)
 
         t_cross = t_limit
         event_kind = :limit
@@ -2084,7 +2110,10 @@ function _hybrid_inner_loop!(
                 elseif use_pools
                     dest_c = driven_to_class_vec[dest]
                     if dest_c != 0
-                        _insert_reentrant!(pools[dest_c], Λ, groups_by_class[dest_c], noise)
+                        p_dc = pools[dest_c]
+                        if !is_aggregate_inverter || p_dc.track_active_list || any(!isnothing, p_dc.group_thresh_dists)
+                            _insert_reentrant!(p_dc, Λ, groups_by_class[dest_c], noise)
+                        end
                     end
                 end
             end
@@ -2108,7 +2137,10 @@ function _hybrid_inner_loop!(
             if dest !== nothing
                 dest_c = driven_to_class_vec[dest]
                 if use_pools && dest_c != 0
-                    _insert_reentrant!(pools[dest_c], Λ, groups_by_class[dest_c], noise)
+                    p_dc = pools[dest_c]
+                    if !is_aggregate_inverter || p_dc.track_active_list || any(!isnothing, p_dc.group_thresh_dists)
+                        _insert_reentrant!(p_dc, Λ, groups_by_class[dest_c], noise)
+                    end
                 elseif is_auto[dest]
                     st.entry_agent_seq += 1
                     eid = pack_entity_id(20000, st.entry_agent_seq)
@@ -2141,7 +2173,7 @@ function _hybrid_inner_loop!(
             end
 
         else
-            # event_kind === :limit -> scheduled intervention, autonomous event, or t_end
+            # event_kind === :limit -> scheduled intervention, autonomous event, saveat xc snapshot, or t_end
             if st.iv_cursor <= length(ivs) && t >= ivs[st.iv_cursor].time - 1e-13 && ivs[st.iv_cursor].time <= t_auto
                 if n_xc > 0
                     push!(xc_ts, t)
@@ -2200,10 +2232,23 @@ function _hybrid_inner_loop!(
                     elseif use_pools
                         dest_c = driven_to_class_vec[dest]
                         if dest_c != 0
-                            _insert_reentrant!(pools[dest_c], Λ, groups_by_class[dest_c], noise)
+                            p_dc = pools[dest_c]
+                            if !is_aggregate_inverter || p_dc.track_active_list || any(!isnothing, p_dc.group_thresh_dists)
+                                _insert_reentrant!(p_dc, Λ, groups_by_class[dest_c], noise)
+                            end
                         end
                     end
                 end
+            elseif n_xc > 0 && save_grid !== nothing && st.save_cursor <= length(save_grid) &&
+                   t >= save_grid[st.save_cursor] - 1e-13 && save_grid[st.save_cursor] < t_end - 1e-13
+                push!(xc_ts, t)
+                push!(xc_vals, copy(xc))
+                while st.save_cursor <= length(save_grid) && save_grid[st.save_cursor] <= t + 1e-13
+                    push!(ts, save_grid[st.save_cursor])
+                    push!(us, copy(u))
+                    st.save_cursor += 1
+                end
+                continue
             else
                 if n_xc > 0 && (isempty(xc_ts) || xc_ts[end] < t)
                     push!(xc_ts, t)
@@ -2256,23 +2301,44 @@ function _hybrid_inner_loop!(
     return false
 end
 
-function _find_rx_dist(spec::Union{Nothing, CompiledAutonomousExit}, rx_idx::Int)::Union{Nothing, UnivariateDistribution}
+function _find_rx_dist_at(spec::Union{Nothing, CompiledAutonomousExit}, rx_idx::Int,
+                          t_enter::Float64)::Union{Nothing, UnivariateDistribution}
     spec === nothing && return nothing
     pol = spec.policy
     if pol === :markov || pol === :competing
         @inbounds for k in eachindex(spec.rx_idxs)
-            spec.rx_idxs[k] == rx_idx && return spec.dists[k]
+            if spec.rx_idxs[k] == rx_idx
+                if spec.has_time_dep && spec.rx_time_dep[k]
+                    return _eval_dist_at(spec.dist_fns[k], spec.p_sym, t_enter, true)
+                end
+                return spec.dists[k]
+            end
         end
     elseif pol === :branching
         @inbounds for k in eachindex(spec.branch_rx_idxs)
-            spec.branch_rx_idxs[k] == rx_idx && return spec.branch_dists[k]
+            if spec.branch_rx_idxs[k] == rx_idx
+                if spec.has_time_dep && spec.branch_time_dep[k]
+                    return _eval_dist_at(spec.branch_dist_fns[k], spec.p_sym, t_enter, true)
+                end
+                return spec.branch_dists[k]
+            end
         end
     elseif pol === :composite
         @inbounds for k in eachindex(spec.branch_rx_idxs)
-            spec.branch_rx_idxs[k] == rx_idx && return spec.branch_dists[k]
+            if spec.branch_rx_idxs[k] == rx_idx
+                if spec.has_time_dep && spec.branch_time_dep[k]
+                    return _eval_dist_at(spec.branch_dist_fns[k], spec.p_sym, t_enter, true)
+                end
+                return spec.branch_dists[k]
+            end
         end
         @inbounds for k in eachindex(spec.ext_rx_idxs)
-            spec.ext_rx_idxs[k] == rx_idx && return spec.ext_dists[k]
+            if spec.ext_rx_idxs[k] == rx_idx
+                if spec.has_time_dep && spec.ext_time_dep[k]
+                    return _eval_dist_at(spec.ext_dist_fns[k], spec.p_sym, t_enter, true)
+                end
+                return spec.ext_dists[k]
+            end
         end
     end
     return nothing
@@ -2281,32 +2347,186 @@ end
 function _carry_event_heap(event_heap::BinaryMinHeap{_AutoEvent},
                            old_specs::Vector{Union{Nothing, CompiledAutonomousExit}},
                            new_specs::Vector{Union{Nothing, CompiledAutonomousExit}},
-                           t_iv::Float64;
+                           t_iv::Float64,
+                           noise::SellkeNoise,
+                           iv_seq::Int;
                            dt::Union{Nothing, Float64} = nothing,
                            dwell_rounding::Symbol = :ceil)::BinaryMinHeap{_AutoEvent}
     vt = event_heap.valtree
-    out = Vector{_AutoEvent}(undef, length(vt))
+    out = _AutoEvent[]
+    sizehint!(out, length(vt))
     @inbounds for i in eachindex(vt)
         ev = vt[i]
-        d_old = _find_rx_dist(old_specs[ev.src_u], ev.rx_idx)
-        d_new = _find_rx_dist(new_specs[ev.src_u], ev.rx_idx)
-        if d_old !== nothing && d_new !== nothing && d_old != d_new
-            a = max(0.0, t_iv - ev.enter_time)
-            τ_old = max(a, ev.time - ev.enter_time)
-            τ_new = carry_conditional_residual(d_old, d_new, a, τ_old)
-            t_new = if dt === nothing
-                ev.enter_time + τ_new
-            else
-                rem_new = max(0.0, τ_new - a)
-                t_iv + (rem_new == 0.0 ? dt : _quantize_dwell_to_grid(rem_new, dt, dwell_rounding))
+        old_sp = old_specs[ev.src_u]
+        new_sp = new_specs[ev.src_u]
+        if new_sp === nothing || new_sp.policy === :absorbing
+            # All autonomous exits for this compartment were switched off -> drop event
+            continue
+        end
+        t_birth = ev.enter_time - ev.init_age
+        a = max(0.0, t_iv - t_birth)
+        τ_old = max(a, ev.time - t_birth)
+        rem_old = max(0.0, τ_old - a)
+
+        if old_sp !== nothing && old_sp.policy === :markov && new_sp.policy === :markov
+            if new_sp.total_rate <= 0.0
+                continue
             end
-            out[i] = _AutoEvent(t_new, ev.seq, ev.entity_id, ev.src_u, ev.dest_v,
-                                ev.rx_idx, ev.hop_step, ev.infectivity, ev.enter_time, ev.init_age)
+            rem_new = rem_old * (old_sp.total_rate / new_sp.total_rate)
+            chosen_k = if length(new_sp.rx_idxs) == 1
+                1
+            else
+                draw_categorical(noise, new_sp.rates, ev.entity_id, iv_seq, 1)
+            end
+            new_dest = _dest_to_int(new_sp.dest_idxs[chosen_k])
+            new_rx = new_sp.rx_idxs[chosen_k]
+            t_new = dt === nothing ? (t_iv + rem_new) :
+                    (t_iv + (rem_new == 0.0 ? dt : _quantize_dwell_to_grid(rem_new, dt, dwell_rounding)))
+            push!(out, _AutoEvent(t_new, ev.seq, ev.entity_id, ev.src_u, new_dest,
+                                  new_rx, ev.hop_step, ev.infectivity, ev.enter_time, ev.init_age))
+        elseif old_sp !== nothing && old_sp.policy === :competing && new_sp.policy === :competing &&
+               (length(old_sp.rx_idxs) > 1 || length(new_sp.rx_idxs) > 1)
+            # Exact competing-risk quantile carry: carry winner + conditionally resample/carry all competitors
+            best_τ = Inf
+            best_dest = 0
+            best_rx = 0
+            for (kn, rx_k) in enumerate(new_sp.rx_idxs)
+                d_new_k = (new_sp.has_time_dep && new_sp.rx_time_dep[kn]) ?
+                          _eval_dist_at(new_sp.dist_fns[kn], new_sp.p_sym, ev.enter_time, true) :
+                          new_sp.dists[kn]
+                ko = findfirst(==(rx_k), old_sp.rx_idxs)
+                τ_cand = if rx_k == ev.rx_idx && ko !== nothing
+                    d_old_k = (old_sp.has_time_dep && old_sp.rx_time_dep[ko]) ?
+                              _eval_dist_at(old_sp.dist_fns[ko], old_sp.p_sym, ev.enter_time, true) :
+                              old_sp.dists[ko]
+                    carry_conditional_residual(d_old_k, d_new_k, a, τ_old)
+                elseif ko !== nothing
+                    d_old_k = (old_sp.has_time_dep && old_sp.rx_time_dep[ko]) ?
+                              _eval_dist_at(old_sp.dist_fns[ko], old_sp.p_sym, ev.enter_time, true) :
+                              old_sp.dists[ko]
+                    # Losing clock survived past τ_old: conditionally draw τ_k_old | τ_k_old > τ_old
+                    lc_surv = Float64(Distributions.logccdf(d_old_k, τ_old))
+                    if isfinite(lc_surv)
+                        rem_loser = sample_conditional_residual(noise, d_old_k, τ_old, LANE_CARRY, ev.entity_id, kn, iv_seq)
+                        τ_k_old = τ_old + rem_loser
+                        carry_conditional_residual(d_old_k, d_new_k, a, τ_k_old)
+                    else
+                        Inf
+                    end
+                else
+                    # Brand-new competing exit enabled at t_iv
+                    a + draw_dwell(noise, LANE_CARRY, d_new_k, ev.entity_id, kn, iv_seq)
+                end
+                if τ_cand < best_τ
+                    best_τ = τ_cand
+                    best_dest = _dest_to_int(new_sp.dest_idxs[kn])
+                    best_rx = rx_k
+                end
+            end
+            if isfinite(best_τ)
+                t_new = if dt === nothing
+                    t_birth + best_τ
+                else
+                    rem_new = max(0.0, best_τ - a)
+                    t_iv + (rem_new == 0.0 ? dt : _quantize_dwell_to_grid(rem_new, dt, dwell_rounding))
+                end
+                push!(out, _AutoEvent(t_new, ev.seq, ev.entity_id, ev.src_u, best_dest,
+                                      best_rx, ev.hop_step, ev.infectivity, ev.enter_time, ev.init_age))
+            end
+        elseif old_sp !== nothing && old_sp.policy === :composite && new_sp.policy === :composite
+            # Carry the active event + conditionally resample/carry external competing clocks
+            best_τ = Inf
+            best_dest = 0
+            best_rx = 0
+            d_old_win = _find_rx_dist_at(old_sp, ev.rx_idx, ev.enter_time)
+            d_new_win = _find_rx_dist_at(new_sp, ev.rx_idx, ev.enter_time)
+            if d_old_win !== nothing && d_new_win !== nothing
+                best_τ = carry_conditional_residual(d_old_win, d_new_win, a, τ_old)
+                best_dest = ev.dest_v
+                best_rx = ev.rx_idx
+            end
+            for (kn, rx_k) in enumerate(new_sp.ext_rx_idxs)
+                rx_k == ev.rx_idx && continue
+                d_new_k = (new_sp.has_time_dep && new_sp.ext_time_dep[kn]) ?
+                          _eval_dist_at(new_sp.ext_dist_fns[kn], new_sp.p_sym, ev.enter_time, true) :
+                          new_sp.ext_dists[kn]
+                ko = findfirst(==(rx_k), old_sp.ext_rx_idxs)
+                τ_cand = if ko !== nothing
+                    d_old_k = (old_sp.has_time_dep && old_sp.ext_time_dep[ko]) ?
+                              _eval_dist_at(old_sp.ext_dist_fns[ko], old_sp.p_sym, ev.enter_time, true) :
+                              old_sp.ext_dists[ko]
+                    lc_surv = Float64(Distributions.logccdf(d_old_k, τ_old))
+                    if isfinite(lc_surv)
+                        rem_l = sample_conditional_residual(noise, d_old_k, τ_old, LANE_CARRY, ev.entity_id, 100 + kn, iv_seq)
+                        carry_conditional_residual(d_old_k, d_new_k, a, τ_old + rem_l)
+                    else
+                        Inf
+                    end
+                else
+                    a + draw_dwell(noise, LANE_CARRY, d_new_k, ev.entity_id, 100 + kn, iv_seq)
+                end
+                if τ_cand < best_τ
+                    best_τ = τ_cand
+                    best_dest = _dest_to_int(new_sp.ext_dest_idxs[kn])
+                    best_rx = rx_k
+                end
+            end
+            if isfinite(best_τ)
+                t_new = if dt === nothing
+                    t_birth + best_τ
+                else
+                    rem_new = max(0.0, best_τ - a)
+                    t_iv + (rem_new == 0.0 ? dt : _quantize_dwell_to_grid(rem_new, dt, dwell_rounding))
+                end
+                push!(out, _AutoEvent(t_new, ev.seq, ev.entity_id, ev.src_u, best_dest,
+                                      best_rx, ev.hop_step, ev.infectivity, ev.enter_time, ev.init_age))
+            end
         else
-            out[i] = ev
+            # Single-exit :competing or :branching (branch chosen at entry)
+            d_old = _find_rx_dist_at(old_sp, ev.rx_idx, ev.enter_time)
+            d_new = _find_rx_dist_at(new_sp, ev.rx_idx, ev.enter_time)
+            if d_new === nothing
+                # Reaction disabled -> drop scheduled exit
+                continue
+            elseif d_old !== nothing && d_old != d_new
+                τ_new = carry_conditional_residual(d_old, d_new, a, τ_old)
+                t_new = if dt === nothing
+                    t_birth + τ_new
+                else
+                    rem_new = max(0.0, τ_new - a)
+                    t_iv + (rem_new == 0.0 ? dt : _quantize_dwell_to_grid(rem_new, dt, dwell_rounding))
+                end
+                push!(out, _AutoEvent(t_new, ev.seq, ev.entity_id, ev.src_u, ev.dest_v,
+                                      ev.rx_idx, ev.hop_step, ev.infectivity, ev.enter_time, ev.init_age))
+            else
+                push!(out, ev)
+            end
         end
     end
     return BinaryMinHeap(out)
+end
+
+function _get_cached_iv_epoch_report(base_report::CompilationReport,
+                                     pvals::Dict{Any, Float64},
+                                     keep_params::Set{Symbol})::CompilationReport
+    adapted = base_report.structural.adapted
+    key_tuple = (
+        :__iv_epoch__,
+        Tuple(pvals[p] for p in adapted.parameters),
+        Tuple(sort!(collect(keep_params))),
+    )
+    c = base_report.cache
+    Base.@lock c.lock begin
+        cached = get(c.iv_epoch_reports, key_tuple, nothing)
+        cached !== nothing && return cached::CompilationReport
+    end
+    rep = classify_params(base_report.structural, pvals;
+                          equivalence = base_report.equivalence,
+                          keep_params = keep_params)
+    Base.@lock c.lock begin
+        c.iv_epoch_reports[key_tuple] = rep
+    end
+    return rep
 end
 
 function _simulate_hybrid(report::CompilationReport,
@@ -2337,6 +2557,9 @@ function _simulate_hybrid(report::CompilationReport,
     if inv_alg isa AnalyticInversion && cflow !== nothing
         throw(ArgumentError("AnalyticInversion does not integrate a `ContinuousFlow`; use `CalendarTimeInversion()`, `CHVInversion()`, or `ThinningInversion()`."))
     end
+    if inv_alg isa AnalyticInversion && any(iv -> !isempty(iv.updates), alg.interventions)
+        throw(ArgumentError("AnalyticInversion uses a fixed closed-form cumulative hazard closure and does not support parameter-updating `ScheduledIntervention`s; use `CalendarTimeInversion()`, `QuadratureInversion()`, `CHVInversion()`, or `ThinningInversion()`."))
+    end
     if report.level === :rtc || report.level === :unsupported
         throw(ArgumentError("SellkeHybrid requires a `:final_size` or `:trajectory` model; got `:$(report.level)`."))
     end
@@ -2349,16 +2572,22 @@ function _simulate_hybrid(report::CompilationReport,
     length(u0) == n_sp || throw(ArgumentError("u0 length mismatch."))
     all(>=(0), u0) || throw(ArgumentError("Initial species counts must be non-negative integers."))
 
-    # Partition interventions: apply iv.time <= t0 BEFORE initial compilation
+    # Partition interventions: apply parameter updates for iv.time <= t0 BEFORE initial compilation;
+    # apply StatePulses strictly at iv.time == t0 AFTER initial founders are sampled (skip iv.time < t0 pulses)
     ivs_init = isempty(alg.interventions) ? ScheduledIntervention[] :
                ScheduledIntervention[iv for iv in alg.interventions if iv.time <= t0]
+    ivs_t0_pulses = isempty(ivs_init) ? StatePulse[] :
+                    StatePulse[p for iv in ivs_init if iv.time == t0 for p in iv.state_pulses]
     ivs = isempty(alg.interventions) ? ScheduledIntervention[] :
           ScheduledIntervention[iv for iv in alg.interventions if t0 < iv.time <= t_end]
     n_ivs_applied = length(ivs_init)
 
-    u0_work = copy(u0)
-    if !isempty(ivs_init)
-        _apply_init_state_pulses!(u0_work, ivs_init, adapted, t0)
+    # Protect all intervention-targeted parameters from zero-rate pruning so 0 -> positive works!
+    iv_touched_params = Set{Symbol}()
+    for iv in alg.interventions
+        for (psym, _) in iv.updates
+            push!(iv_touched_params, psym)
+        end
     end
 
     active_report = report
@@ -2372,13 +2601,15 @@ function _simulate_hybrid(report::CompilationReport,
                 cur_pvals[adapted.parameters[p_idx]] = pval
             end
         end
-        active_report = classify_params(sc, cur_pvals; equivalence = report.equivalence)
+        active_report = _get_cached_iv_epoch_report(report, cur_pvals, iv_touched_params)
+    elseif !isempty(iv_touched_params) && !isempty(report.pruned_reactions)
+        active_report = _get_cached_iv_epoch_report(report, report.param_values, iv_touched_params)
     end
 
     # Auto-compile declarative @flow if cflow wasn't supplied explicitly on alg
-    flow_p_sym = nothing
+    flow_p_vec = nothing
     if cflow === nothing && adapted.system_metadata !== nothing && adapted.system_metadata.flow_spec !== nothing
-        cflow, flow_p_sym = _compile_flow_spec(active_report, exit_grouping)
+        cflow, flow_p_vec = _compile_flow_spec(active_report, exit_grouping)
     end
     if inv_alg isa QuadratureInversion && cflow !== nothing
         throw(ArgumentError("QuadratureInversion is restricted strictly to `xc`-free hazards (ADR-007); cannot be combined with a `ContinuousFlow` or `@flow`. Use `CalendarTimeInversion()` or `CHVInversion()`."))
@@ -2431,12 +2662,12 @@ function _simulate_hybrid(report::CompilationReport,
     xc_vals = Vector{Float64}[copy(xc)]
 
     # Discrete state u, raw counts u_counts, effective infectivity u_eff, and severity
-    u = copy(u0_work)
+    u = copy(u0)
     u_counts = Vector{Float64}(undef, n_sp)
     u_eff = Vector{Float64}(undef, n_sp)
     raw_sev = zeros(Float64, n_sp)
     @inbounds for i in 1:n_sp
-        fv = Float64(u0_work[i])
+        fv = Float64(u0[i])
         u_counts[i] = fv
         u_eff[i] = fv
     end
@@ -2458,12 +2689,13 @@ function _simulate_hybrid(report::CompilationReport,
         Float64[draw_exp(noise, LANE_CHANNEL, entry_rxs[k], 0, 1) for k in 1:nE]
     entry_fire_idx = isempty(entry_rxs) ? Int[] : ones(Int, nE)
 
-    transfer_srcs = _collect_transfer_source_species(ivs, adapted)
+    all_pulse_ivs = isempty(ivs_t0_pulses) ? ivs : vcat(ScheduledIntervention[ScheduledIntervention(t0, Pair{Symbol, Float64}[], false, ivs_t0_pulses)], ivs)
+    transfer_srcs = _collect_transfer_source_species(all_pulse_ivs, adapted)
     use_pools_outer = !is_aggregate_inverter || has_thresh
     pools = if !use_pools_outer
         _DrivenClassPool[]
     else
-        _init_driven_pools(active_driven, groups, groups_by_class, u0_work, sus_dists, noise, report.equivalence;
+        _init_driven_pools(active_driven, groups, groups_by_class, u0, sus_dists, noise, report.equivalence;
                            track_active_for_thresh = is_aggregate_inverter && has_thresh,
                            force_per_agent_species = transfer_srcs)
     end
@@ -2477,7 +2709,7 @@ function _simulate_hybrid(report::CompilationReport,
     for u_idx in auto_init_order
         spec = auto_exits_vec[u_idx]
         has_k = kernel_vec !== nothing && kernel_vec[u_idx] !== nothing
-        for occ_idx in 1:u0_work[u_idx]
+        for occ_idx in 1:u0[u_idx]
             founder_seq += 1
             eid = pack_entity_id(0, founder_seq)
             d_inf = has_het_inf ? inf_dists[u_idx] : nothing
@@ -2488,7 +2720,7 @@ function _simulate_hybrid(report::CompilationReport,
             sampled_age = 0.0
             if spec !== nothing && spec.policy !== :absorbing
                 τ, u_next, rx_idx, sampled_age = _sample_initial_autonomous_hop_with_age(
-                    noise, spec, initial_condition, adapted.species_names[u_idx], occ_idx, eid
+                    noise, spec, initial_condition, adapted.species_names[u_idx], occ_idx, eid, t0
                 )
                 if isfinite(τ)
                     ev_seq += 1
@@ -2503,6 +2735,20 @@ function _simulate_hybrid(report::CompilationReport,
                 _add_active_infective!(active_inf_pool, eid, u_idx, t0, sampled_age, ι)
             end
         end
+    end
+
+    chv_budget = inv_alg isa CHVInversion ? draw_exp(noise, LANE_CHANNEL, 900_001, 0, 1) : 0.0
+    st = _HybridLoopCounters(t0, ev_seq, 1, 1, 0, 0, 0, 0,
+                             chv_budget, 1, SciMLBase.ReturnCode.Success)
+
+    # Apply any t == t0 StatePulses AFTER founders so InitialHistory / :equilibrium stay exact!
+    if !isempty(ivs_t0_pulses)
+        _, event_heap = _apply_hybrid_state_pulses!(
+            ivs_t0_pulses, t0, adapted, plan, auto_exits_vec,
+            inf_dists, has_het_inf, kernel_vec, active_inf_pool,
+            pools, use_pools_outer, Λ, event_heap,
+            u, u_counts, u_eff, noise, st
+        )
     end
 
     # Prepare saveat schedule
@@ -2527,6 +2773,7 @@ function _simulate_hybrid(report::CompilationReport,
             save_cursor += 1
         end
     end
+    st.save_cursor = save_cursor
 
     ev_times = save_events ? Float64[] : nothing
     ev_rxs   = save_events ? Int[]     : nothing
@@ -2556,10 +2803,6 @@ function _simulate_hybrid(report::CompilationReport,
         (nothing, Float64[], Float64[], Float64[], Float64[])
     end
 
-    chv_budget = inv_alg isa CHVInversion ? draw_exp(noise, LANE_CHANNEL, 900_001, 0, 1) : 0.0
-    st = _HybridLoopCounters(t0, ev_seq, save_cursor, 1, 0, 0, 0, 0,
-                             chv_budget, 1, SciMLBase.ReturnCode.Success)
-
     driven_h_exprs = nothing
     entry_p_exprs = nothing
     entry_key = isempty(entry_rxs) ? nothing : Int[-r for r in entry_rxs]
@@ -2578,58 +2821,78 @@ function _simulate_hybrid(report::CompilationReport,
         )
         paused_iv || break
 
-        # Apply ScheduledIntervention and update runtime-parameter evaluators, autonomous exits & state pulses
-        iv = ivs[st.iv_cursor]
-        st.iv_cursor += 1
-        n_ivs_applied += 1
-        if !isempty(iv.updates)
-            if cur_pvals === nothing
-                cur_pvals = copy(active_report.param_values)
-            end
-            if driven_h_exprs === nothing
-                driven_h_exprs = Any[sc.per_capita_hazards[r] for r in driven_rx_list]
-                entry_p_exprs = Any[adapted.reactions[r].propensity_expr for r in entry_rxs]
-            end
-            for (psym, pval) in iv.updates
-                p_idx = findfirst(==(psym), adapted.parameter_names)
-                p_idx === nothing && throw(ArgumentError("ScheduledIntervention parameter `:$psym` not found in system."))
-                cur_pvals[adapted.parameters[p_idx]] = pval
-                if flow_p_sym !== nothing
-                    flow_p_sym[psym] = pval
+        # Drain ALL ScheduledInterventions at st.t (handles multiple simultaneous interventions, including at t_end)
+        while st.iv_cursor <= length(ivs) && ivs[st.iv_cursor].time <= st.t + 1e-13
+            iv = ivs[st.iv_cursor]
+            st.iv_cursor += 1
+            n_ivs_applied += 1
+            if !isempty(iv.updates)
+                if cur_pvals === nothing
+                    cur_pvals = copy(active_report.param_values)
+                end
+                if driven_h_exprs === nothing
+                    driven_h_exprs = Any[sc.per_capita_hazards[r] for r in driven_rx_list]
+                    entry_p_exprs = Any[adapted.reactions[r].propensity_expr for r in entry_rxs]
+                end
+                for (psym, pval) in iv.updates
+                    p_idx = findfirst(==(psym), adapted.parameter_names)
+                    p_idx === nothing && throw(ArgumentError("ScheduledIntervention parameter `:$psym` not found in system."))
+                    cur_pvals[adapted.parameters[p_idx]] = pval
+                    if flow_p_vec !== nothing
+                        flow_p_vec[p_idx] = pval
+                    end
+                end
+                # Cache-backed runtime-parameter RGF rebind (zero LLVM recompilation!)
+                driven_h_eval = _compile_hazard_functions(adapted, driven_h_exprs, cur_pvals; cache_key = driven_rx_list)
+                entry_eval = _compile_hazard_functions(adapted, entry_p_exprs, cur_pvals; cache_key = entry_key)
+                # Cached epoch classification with keep_params (zero lock contention on repeated ensembles!)
+                old_auto_exits_vec = auto_exits_vec
+                iv_rep = _get_cached_iv_epoch_report(report, cur_pvals, iv_touched_params)
+                auto_exits_vec = _get_cached_auto_exits_vec(iv_rep)
+                if iv.carry_autonomous && !isempty(event_heap)
+                    event_heap = _carry_event_heap(event_heap, old_auto_exits_vec, auto_exits_vec, st.t, noise, n_ivs_applied)
+                end
+                # If an autonomous compartment switched from absorbing/inactive -> active, schedule exits for current occupants
+                for u_idx in sc.autonomous
+                    u[u_idx] > 0 || continue
+                    old_sp = old_auto_exits_vec[u_idx]
+                    new_sp = auto_exits_vec[u_idx]
+                    if (old_sp === nothing || old_sp.policy === :absorbing) &&
+                       (new_sp !== nothing && new_sp.policy !== :absorbing)
+                        for k_occ in 1:u[u_idx]
+                            st.entry_agent_seq += 1
+                            eid = pack_entity_id(35000, st.entry_agent_seq)
+                            τ_act, u_next, rx_next = _sample_autonomous_hop_at(noise, new_sp, eid, 1, st.t)
+                            if isfinite(τ_act)
+                                st.ev_seq += 1
+                                push!(event_heap, _AutoEvent(st.t + τ_act, st.ev_seq, eid, u_idx, u_next, rx_next, 1, 1.0, st.t))
+                            end
+                        end
+                    end
+                end
+                if has_het_inf
+                    iv_plan = _get_cached_driven_plan(iv_rep, exit_grouping)
+                    driven_het_base_eval = iv_plan.driven_het_base_eval
+                else
+                    driven_het_base_eval = driven_h_eval
+                end
+                k_new = _get_cached_infectivity_kernels(iv_rep)
+                kernel_vec = k_new === nothing ? nothing : _kernels_to_vec(k_new, n_sp)
+                if kernel_vec !== nothing && active_inf_pool === nothing
+                    active_inf_pool = _ActiveInfectivePool()
                 end
             end
-            # Cache-backed runtime-parameter RGF rebind (zero LLVM recompilation!)
-            driven_h_eval = _compile_hazard_functions(adapted, driven_h_exprs, cur_pvals; cache_key = driven_rx_list)
-            entry_eval = _compile_hazard_functions(adapted, entry_p_exprs, cur_pvals; cache_key = entry_key)
-            # Also recompile autonomous exits & infectivity kernels with updated parameters
-            old_auto_exits_vec = auto_exits_vec
-            iv_rep = classify_params(sc, cur_pvals; equivalence = report.equivalence)
-            auto_exits_vec = _get_cached_auto_exits_vec(iv_rep)
-            if iv.carry_autonomous && !isempty(event_heap)
-                event_heap = _carry_event_heap(event_heap, old_auto_exits_vec, auto_exits_vec, st.t)
-            end
-            if has_het_inf
-                iv_plan = _get_cached_driven_plan(iv_rep, exit_grouping)
-                driven_het_base_eval = iv_plan.driven_het_base_eval
-            else
-                driven_het_base_eval = driven_h_eval
-            end
-            k_new = _compile_infectivity_kernels(adapted, cur_pvals)
-            kernel_vec = isempty(k_new) ? nothing : _kernels_to_vec(k_new, n_sp)
-            if kernel_vec !== nothing && active_inf_pool === nothing
-                active_inf_pool = _ActiveInfectivePool()
-            end
-        end
-        if !isempty(iv.state_pulses)
-            pulse_changed, event_heap = _apply_hybrid_state_pulses!(
-                iv.state_pulses, st.t, adapted, plan, auto_exits_vec,
-                inf_dists, has_het_inf, kernel_vec, active_inf_pool,
-                pools, use_pools_outer, Λ, event_heap,
-                u, u_counts, u_eff, noise, st
-            )
-            if pulse_changed && save_grid === nothing
-                push!(ts, st.t)
-                push!(us, copy(u))
+            if !isempty(iv.state_pulses)
+                pulse_changed, event_heap = _apply_hybrid_state_pulses!(
+                    iv.state_pulses, st.t, adapted, plan, auto_exits_vec,
+                    inf_dists, has_het_inf, kernel_vec, active_inf_pool,
+                    pools, use_pools_outer, Λ, event_heap,
+                    u, u_counts, u_eff, noise, st
+                )
+                if pulse_changed && save_grid === nothing
+                    push!(ts, st.t)
+                    push!(us, copy(u))
+                end
             end
         end
     end

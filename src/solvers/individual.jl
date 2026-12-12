@@ -195,16 +195,31 @@ function _build_driven_exit_groups(report::CompilationReport, exit_grouping::Sym
                 push!(buckets, (:other, [r], nothing))
             end
         end
-        for r in flow_only_rxs
+        fspec_meta = adapted.system_metadata !== nothing ? adapted.system_metadata.flow_spec : nothing
+        function _rx_is_infection_kind(r::Int)::Symbol
             rx = adapted.reactions[r]
             role = _extract_rx_sellke_role(rx.misc)
+            if role === :infection || role === :transmission
+                return :infection
+            elseif role !== nothing && (role in non_inf_roles)
+                return :other
+            end
             vars = Symbolics.get_variables(sc.per_capita_hazards[r])
             dep_other = any(si != d_sp && any(v -> isequal(v, sp), vars) for (si, sp) in enumerate(adapted.species))
-            fkind = (role === :infection || role === :transmission || (role === nothing && dep_other)) ? :infection : :other
-            push!(buckets, (fkind, [r], nothing))
+            if !dep_other && fspec_meta !== nothing
+                m = rx.misc
+                if m isa NamedTuple && haskey(m, :sellke_rx) && haskey(fspec_meta.rx_mult_species, m.sellke_rx)
+                    src_nm = adapted.species_names[d_sp]
+                    dep_other = any(s -> s !== src_nm, fspec_meta.rx_mult_species[m.sellke_rx])
+                end
+            end
+            return dep_other ? :infection : :other
+        end
+        for r in flow_only_rxs
+            push!(buckets, (_rx_is_infection_kind(r), [r], nothing))
         end
         for r in thresh_rxs
-            push!(buckets, (:threshold, [r], thresh_map[r]))
+            push!(buckets, (_rx_is_infection_kind(r), [r], thresh_map[r]))
         end
 
         for (g_loc, (kind, rlist, tdist)) in enumerate(buckets)
@@ -460,7 +475,8 @@ function _init_driven_pools(active_driven::Vector{Int},
                 for g_loc in 1:n_loc
                     td = g_thresh[g_loc]
                     q = if td !== nothing
-                        draw_from_dist(noise, LANE_DWELL, td, c_idx, g_loc - 1, ag)
+                        m_draw = draw_from_dist(noise, LANE_THRESH, td, pack_entity_id(c_idx, ag), g_loc - 1, 1)
+                        g_is_inf[g_loc] ? (α > 0.0 ? m_draw / α : Inf) : m_draw
                     else
                         e = draw_exp(noise, LANE_Q_IND, c_idx, g_loc - 1, ag)
                         g_is_inf[g_loc] ? (α > 0.0 ? e / α : Inf) : e
@@ -565,7 +581,8 @@ function _insert_reentrant!(pool::_DrivenClassPool, Λ::Vector{Float64},
         @inbounds for g_loc in eachindex(pool.group_heaps)
             td = pool.group_thresh_dists[g_loc]
             q = if td !== nothing
-                Λ[gids[g_loc]] + draw_from_dist(tape, LANE_DWELL, td, pool.class_idx, g_loc - 1, ag)
+                m_draw = draw_from_dist(tape, LANE_THRESH, td, pack_entity_id(pool.class_idx, ag), g_loc - 1, 1)
+                Λ[gids[g_loc]] + (pool.group_is_inf[g_loc] ? (α > 0.0 ? m_draw / α : Inf) : m_draw)
             else
                 e = draw_exp(tape, LANE_REENTRY, pool.class_idx, g_loc - 1, ag)
                 pool.group_is_inf[g_loc] ? (α > 0.0 ? Λ[gids[g_loc]] + e / α : Inf) : (Λ[gids[g_loc]] + e)
@@ -1469,7 +1486,7 @@ function _simulate_individual(report::CompilationReport,
             end
             if spec !== nothing && spec.policy !== :absorbing
                 τ, u_next, rx_idx, sampled_age = _sample_initial_autonomous_hop_with_age(
-                    noise, spec, initial_condition, adapted.species_names[u_idx], occ_idx, eid
+                    noise, spec, initial_condition, adapted.species_names[u_idx], occ_idx, eid, t0
                 )
                 if isfinite(τ)
                     ev_seq += 1

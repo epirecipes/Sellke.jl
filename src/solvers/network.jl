@@ -56,6 +56,9 @@ function _extract_network_infection_params(report::CompilationReport)
     if _get_cached_infectivity_kernels(report) !== nothing
         throw(ArgumentError("SellkeNetwork does not support `@infectivity` age-of-infection renewal kernels; use `SellkeHybrid()` or `SellkeDiscrete()`."))
     end
+    if !isempty(_compile_driven_thresholds(report))
+        throw(ArgumentError("SellkeNetwork does not support generalized `[threshold = Dist]` clocks; use `SellkeIndividual()` or `SellkeHybrid()`."))
+    end
 
     active_driven = [d for d in sc.driven if any(r -> sc.reaction_sources[r] == d, report.active_reactions)]
     length(active_driven) == 1 ||
@@ -352,7 +355,7 @@ function _simulate_network_graph(report::CompilationReport,
         if spec !== nothing && spec.policy !== :absorbing
             occ = get(occ_counter, c, 0) + 1
             occ_counter[c] = occ
-            τ, dest, rx_idx = sample_initial_autonomous_hop(noise, spec, initial_condition, sps[c], occ, eid)
+            τ, dest, rx_idx = sample_initial_autonomous_hop(noise, spec, initial_condition, sps[c], occ, eid, t0)
             if isfinite(τ)
                 ev_seq += 1
                 push!(event_heap, _NetAutoEvent(t0 + τ, ev_seq, j, c, _dest_to_int(dest), rx_idx, 1, ι))
@@ -639,7 +642,7 @@ function _simulate_network_graph(report::CompilationReport,
                     active_tree_nid[i_star] = nid
                 end
                 if spec !== nothing && spec.policy !== :absorbing
-                    τ, u_next, rx_next = _sample_autonomous_hop_int(noise, spec, eid, 1)
+                    τ, u_next, rx_next = _sample_autonomous_hop_at(noise, spec, eid, 1, t)
                     if isfinite(τ)
                         ev_seq += 1
                         push!(event_heap, _NetAutoEvent(t + τ, ev_seq, i_star, dest, u_next, rx_next, 1, ι_new))
@@ -737,7 +740,7 @@ function _simulate_network_graph(report::CompilationReport,
                 end
                 if spec !== nothing && spec.policy !== :absorbing
                     next_hop = ev.hop_step + 1
-                    τ, u_next, rx_next = _sample_autonomous_hop_int(noise, spec, eid, next_hop)
+                    τ, u_next, rx_next = _sample_autonomous_hop_at(noise, spec, eid, next_hop, t)
                     if isfinite(τ)
                         ev_seq += 1
                         push!(event_heap, _NetAutoEvent(t + τ, ev_seq, j, dest, u_next, rx_next, next_hop, ι_new))
@@ -955,7 +958,7 @@ function _simulate_households(report::CompilationReport,
         if spec !== nothing && spec.policy !== :absorbing
             occ = get(occ_counter, c, 0) + 1
             occ_counter[c] = occ
-            τ, dest, rx_idx = sample_initial_autonomous_hop(noise, spec, initial_condition, sps[c], occ, eid)
+            τ, dest, rx_idx = sample_initial_autonomous_hop(noise, spec, initial_condition, sps[c], occ, eid, t0)
             if isfinite(τ)
                 ev_seq += 1
                 push!(event_heap, _NetAutoEvent(t0 + τ, ev_seq, j, c, _dest_to_int(dest), rx_idx, 1, ι))
@@ -1148,7 +1151,7 @@ function _simulate_households(report::CompilationReport,
                 end
                 spec = auto_exits_vec[dest]
                 if spec !== nothing && spec.policy !== :absorbing
-                    τ, u_next, rx_next = _sample_autonomous_hop_int(noise, spec, eid, 1)
+                    τ, u_next, rx_next = _sample_autonomous_hop_at(noise, spec, eid, 1, t)
                     if isfinite(τ)
                         ev_seq += 1
                         push!(event_heap, _NetAutoEvent(t + τ, ev_seq, i_star, dest, u_next, rx_next, 1, ι_new))
@@ -1199,7 +1202,7 @@ function _simulate_households(report::CompilationReport,
                 spec = auto_exits_vec[dest]
                 if spec !== nothing && spec.policy !== :absorbing
                     next_hop = ev.hop_step + 1
-                    τ, u_next, rx_next = _sample_autonomous_hop_int(noise, spec, eid, next_hop)
+                    τ, u_next, rx_next = _sample_autonomous_hop_at(noise, spec, eid, next_hop, t)
                     if isfinite(τ)
                         ev_seq += 1
                         push!(event_heap, _NetAutoEvent(t + τ, ev_seq, j, dest, u_next, rx_next, next_hop, ι_new))

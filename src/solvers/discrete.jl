@@ -501,14 +501,19 @@ function _simulate_discrete_wellmixed(report::CompilationReport,
     dwell_rounding = alg.dwell_rounding
     rebase_every = alg.rebase_interval > 0 ? alg.rebase_interval : typemax(Int)
 
-    # Apply any ScheduledIntervention with iv.time <= t0 before initial compilation
+    # Apply parameter updates for iv.time <= t0 BEFORE initial compilation;
+    # apply StatePulses strictly at iv.time == t0 AFTER founders (skip iv.time < t0 pulses)
     ivs_init = isempty(alg.interventions) ? ScheduledIntervention[] :
                ScheduledIntervention[iv for iv in alg.interventions if iv.time <= t0]
+    ivs_t0_pulses = isempty(ivs_init) ? StatePulse[] :
+                    StatePulse[p for iv in ivs_init if iv.time == t0 for p in iv.state_pulses]
     ivs = isempty(alg.interventions) ? ScheduledIntervention[] :
           ScheduledIntervention[iv for iv in alg.interventions if t0 < iv.time <= t_end]
-    u0_work = copy(u0)
-    if !isempty(ivs_init)
-        _apply_init_state_pulses!(u0_work, ivs_init, adapted, t0)
+    iv_touched_params = Set{Symbol}()
+    for iv in alg.interventions
+        for (psym, _) in iv.updates
+            push!(iv_touched_params, psym)
+        end
     end
     active_report = report
     cur_pvals = nothing
@@ -521,7 +526,9 @@ function _simulate_discrete_wellmixed(report::CompilationReport,
                 cur_pvals[adapted.parameters[p_idx]] = pval
             end
         end
-        active_report = classify_params(sc, cur_pvals; equivalence = report.equivalence)
+        active_report = _get_cached_iv_epoch_report(report, cur_pvals, iv_touched_params)
+    elseif !isempty(iv_touched_params) && !isempty(report.pruned_reactions)
+        active_report = _get_cached_iv_epoch_report(report, report.param_values, iv_touched_params)
     end
 
     auto_exits_vec = _get_cached_auto_exits_vec(active_report)
@@ -551,11 +558,11 @@ function _simulate_discrete_wellmixed(report::CompilationReport,
     entry_rates = Vector{Float64}(undef, length(entry_rxs))
 
     # State vectors
-    u = copy(u0_work)
+    u = copy(u0)
     u_counts = Vector{Float64}(undef, n_sp)
     u_eff = Vector{Float64}(undef, n_sp)
     @inbounds for i in 1:n_sp
-        fv = Float64(u0_work[i])
+        fv = Float64(u0[i])
         u_counts[i] = fv
         u_eff[i] = fv
     end
@@ -576,20 +583,21 @@ function _simulate_discrete_wellmixed(report::CompilationReport,
     total_Λ = zeros(Float64, nG)
     ΔΛ = zeros(Float64, nG)
     Λ_old = zeros(Float64, nG)
-    transfer_srcs = _collect_transfer_source_species(ivs, adapted)
-    pools = _init_driven_pools(active_driven, groups, groups_by_class, u0_work, sus_dists, noise, report.equivalence;
+    all_pulse_ivs = isempty(ivs_t0_pulses) ? ivs : vcat(ScheduledIntervention[ScheduledIntervention(t0, Pair{Symbol, Float64}[], false, ivs_t0_pulses)], ivs)
+    transfer_srcs = _collect_transfer_source_species(all_pulse_ivs, adapted)
+    pools = _init_driven_pools(active_driven, groups, groups_by_class, u0, sus_dists, noise, report.equivalence;
                                force_per_agent_species = transfer_srcs)
 
     # Optional TransmissionTree tracking (allocated only when requested)
     tree = nothing
     if save_transmission_tree
-        ok_lin, rx_donor_sp, why = _analyze_donor_linearity(report, groups)
+        ok_lin, rx_donor_sp, why = _analyze_donor_linearity(active_report, groups)
         if ok_lin
             in_inf_sub = _compute_infectious_subsystem(sc, auto_exits_vec, groups, entry_rxs, rx_donor_sp)
             fenwick_pools = Dict{Int, _FenwickPool}()
             for u_idx in sc.autonomous
                 if in_inf_sub[u_idx]
-                    fenwick_pools[u_idx] = _FenwickPool(max(16, u0_work[u_idx] + 16))
+                    fenwick_pools[u_idx] = _FenwickPool(max(16, u0[u_idx] + 16))
                 end
             end
             tree = _TreeTracker(
@@ -605,12 +613,12 @@ function _simulate_discrete_wellmixed(report::CompilationReport,
     event_heap = BinaryMinHeap{_AutoEvent}()
     ev_seq = 0
     founder_seq = 0
-    auto_init_order = (report.level === :final_size && report.level1 !== nothing) ?
-                      report.level1.autonomous : sc.autonomous
+    auto_init_order = (active_report.level === :final_size && active_report.level1 !== nothing) ?
+                      active_report.level1.autonomous : sc.autonomous
     for u_idx in auto_init_order
         spec = auto_exits_vec[u_idx]
         has_k = kernels !== nothing && haskey(kernels, u_idx)
-        for occ_idx in 1:u0_work[u_idx]
+        for occ_idx in 1:u0[u_idx]
             founder_seq += 1
             eid = pack_entity_id(0, founder_seq)
             d_inf = has_het_inf ? inf_dists[u_idx] : nothing
@@ -633,16 +641,16 @@ function _simulate_discrete_wellmixed(report::CompilationReport,
             end
             if spec !== nothing && spec.policy !== :absorbing
                 τ_disc, d_int, rx_idx = if initial_condition === :fresh
-                    _sample_discrete_hop_int(noise, spec, eid, 1, dt, hazard_mode, dwell_rounding)
+                    _sample_discrete_hop_int(noise, spec, eid, 1, dt, hazard_mode, dwell_rounding, t0)
                 else
                     τ_raw, u_next_r, rx_r, sampled_age = _sample_initial_autonomous_hop_with_age(
-                        noise, spec, initial_condition, species_names[u_idx], occ_idx, eid
+                        noise, spec, initial_condition, species_names[u_idx], occ_idx, eid, t0
                     )
                     (_quantize_dwell_to_grid(τ_raw, dt, dwell_rounding), _dest_to_int(u_next_r), rx_r)
                 end
                 if isfinite(τ_disc)
                     ev_seq += 1
-                    push!(event_heap, _AutoEvent(t0 + τ_disc, ev_seq, eid, u_idx, d_int, rx_idx, 1, ι, t0))
+                    push!(event_heap, _AutoEvent(t0 + τ_disc, ev_seq, eid, u_idx, d_int, rx_idx, 1, ι, t0, sampled_age))
                 end
             elseif initial_condition isa InitialHistory &&
                    haskey(initial_condition.ages, species_names[u_idx]) &&
@@ -653,6 +661,166 @@ function _simulate_discrete_wellmixed(report::CompilationReport,
                 active_inf_map[eid] = _ActiveInfective(eid, u_idx, t0, sampled_age, ι)
             end
         end
+    end
+
+    # Helper to execute StatePulses cleanly while maintaining pools, event_heap, u_eff, kernels, and TransmissionTree
+    entry_agent_seq = 0
+    function _exec_discrete_pulses!(pulses::Vector{StatePulse}, t_cur::Float64)
+        for p in pulses
+            if p.kind === :transfer
+                src = findfirst(==(p.source), adapted.species_names)
+                dst = findfirst(==(p.dest), adapted.species_names)
+                src === nothing && throw(ArgumentError("StatePulse references unknown source species `:$(p.source)`."))
+                dst === nothing && throw(ArgumentError("StatePulse references unknown destination species `:$(p.dest)`."))
+                avail = u[src]
+                n_move = if p.strict
+                    avail >= p.amount ? p.amount :
+                        throw(DomainError(p.amount, "Strict transfer_pop(:$(p.source) => :$(p.dest), $(p.amount)) at t=$t_cur exceeds available count $avail."))
+                else
+                    min(p.amount, avail)
+                end
+                (n_move <= 0 || src == dst) && continue
+                u[src] -= n_move
+                u_counts[src] = Float64(u[src])
+                if is_auto[src]
+                    entry_agent_seq += 1
+                    removed, event_heap = _remove_auto_events_random!(event_heap, src, n_move, noise, entry_agent_seq)
+                    has_k_src = kernels !== nothing && haskey(kernels, src)
+                    for ev in removed
+                        if has_het_inf && inf_dists[src] !== nothing && !has_k_src
+                            u_eff[src] = u[src] == 0 ? 0.0 : max(0.0, u_eff[src] - ev.infectivity)
+                        end
+                        if has_k_src && active_inf_map !== nothing
+                            delete!(active_inf_map, ev.entity_id)
+                        end
+                        if tree !== nothing
+                            ev_nid = get(tree.node_of_eid, ev.entity_id, 0)
+                            if ev_nid > 0
+                                if haskey(tree.fenwick_pools, src)
+                                    _fenwick_remove!(tree.fenwick_pools[src], ev_nid)
+                                end
+                                tree.t_rec_time[ev_nid] = t_cur
+                                delete!(tree.node_of_eid, ev.entity_id)
+                            end
+                        end
+                    end
+                    if (!has_het_inf || inf_dists[src] === nothing) && !has_k_src
+                        u_eff[src] = Float64(u[src])
+                    end
+                else
+                    src_c = driven_to_class_vec[src]
+                    if src_c != 0
+                        for _ in 1:n_move
+                            entry_agent_seq += 1
+                            _pop_random_active!(pools[src_c], noise, entry_agent_seq)
+                        end
+                    end
+                    u_eff[src] = Float64(u[src])
+                end
+                u[dst] += n_move
+                u_counts[dst] = Float64(u[dst])
+                if is_auto[dst]
+                    spec = auto_exits_vec[dst]
+                    has_k_dst = kernels !== nothing && haskey(kernels, dst)
+                    for _ in 1:n_move
+                        entry_agent_seq += 1
+                        eid = pack_entity_id(30000, entry_agent_seq)
+                        d_inf = has_het_inf ? inf_dists[dst] : nothing
+                        ι = d_inf === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_INF, d_inf, eid, dst, 1)
+                        if d_inf !== nothing && !has_k_dst
+                            u_eff[dst] += ι
+                        elseif !has_k_dst
+                            u_eff[dst] += 1.0
+                        end
+                        if has_k_dst && active_inf_map !== nothing
+                            active_inf_map[eid] = _ActiveInfective(eid, dst, t_cur, 0.0, ι)
+                        end
+                        if tree !== nothing && tree.in_inf_subsystem[dst]
+                            nid = length(tree.t_node_ids) + 1
+                            push!(tree.t_node_ids, nid)
+                            push!(tree.t_infector, 0)
+                            push!(tree.t_inf_time, t_cur)
+                            push!(tree.t_rec_time, Inf)
+                            push!(tree.t_comp, species_names[dst])
+                            push!(tree.t_donor_comp, nothing)
+                            push!(tree.t_eids, eid)
+                            tree.node_of_eid[eid] = nid
+                            _fenwick_insert!(tree.fenwick_pools[dst], nid, ι)
+                        end
+                        if spec !== nothing && spec.policy !== :absorbing
+                            τ_d, u_next, rx_next = _sample_discrete_hop_int(noise, spec, eid, 1, dt, hazard_mode, dwell_rounding, t_cur)
+                            if isfinite(τ_d)
+                                ev_seq += 1
+                                push!(event_heap, _AutoEvent(t_cur + τ_d, ev_seq, eid, dst, u_next, rx_next, 1, ι, t_cur))
+                            end
+                        end
+                    end
+                else
+                    dst_c = driven_to_class_vec[dst]
+                    if dst_c != 0
+                        for _ in 1:n_move
+                            _insert_reentrant!(pools[dst_c], Λ, groups_by_class[dst_c], noise)
+                        end
+                    end
+                    u_eff[dst] = Float64(u[dst])
+                end
+            elseif p.kind === :add
+                dst = findfirst(==(p.dest), adapted.species_names)
+                dst === nothing && throw(ArgumentError("StatePulse references unknown destination species `:$(p.dest)`."))
+                n_add = p.amount
+                n_add <= 0 && continue
+                u[dst] += n_add
+                u_counts[dst] = Float64(u[dst])
+                if is_auto[dst]
+                    spec = auto_exits_vec[dst]
+                    has_k_dst = kernels !== nothing && haskey(kernels, dst)
+                    for _ in 1:n_add
+                        entry_agent_seq += 1
+                        eid = pack_entity_id(30000, entry_agent_seq)
+                        d_inf = has_het_inf ? inf_dists[dst] : nothing
+                        ι = d_inf === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_INF, d_inf, eid, dst, 1)
+                        if d_inf !== nothing && !has_k_dst
+                            u_eff[dst] += ι
+                        elseif !has_k_dst
+                            u_eff[dst] += 1.0
+                        end
+                        if has_k_dst && active_inf_map !== nothing
+                            active_inf_map[eid] = _ActiveInfective(eid, dst, t_cur, 0.0, ι)
+                        end
+                        if tree !== nothing && tree.in_inf_subsystem[dst]
+                            nid = length(tree.t_node_ids) + 1
+                            push!(tree.t_node_ids, nid)
+                            push!(tree.t_infector, 0)
+                            push!(tree.t_inf_time, t_cur)
+                            push!(tree.t_rec_time, Inf)
+                            push!(tree.t_comp, species_names[dst])
+                            push!(tree.t_donor_comp, nothing)
+                            push!(tree.t_eids, eid)
+                            tree.node_of_eid[eid] = nid
+                            _fenwick_insert!(tree.fenwick_pools[dst], nid, ι)
+                        end
+                        if spec !== nothing && spec.policy !== :absorbing
+                            τ_d, u_next, rx_next = _sample_discrete_hop_int(noise, spec, eid, 1, dt, hazard_mode, dwell_rounding, t_cur)
+                            if isfinite(τ_d)
+                                ev_seq += 1
+                                push!(event_heap, _AutoEvent(t_cur + τ_d, ev_seq, eid, dst, u_next, rx_next, 1, ι, t_cur))
+                            end
+                        end
+                    end
+                else
+                    dst_c = driven_to_class_vec[dst]
+                    if dst_c != 0
+                        for _ in 1:n_add
+                            _insert_reentrant!(pools[dst_c], Λ, groups_by_class[dst_c], noise)
+                        end
+                    end
+                    u_eff[dst] = Float64(u[dst])
+                end
+            end
+        end
+    end
+    if !isempty(ivs_t0_pulses)
+        _exec_discrete_pulses!(ivs_t0_pulses, t0)
     end
 
     use_l1_B = (active_report.level === :final_size && active_report.level1 !== nothing &&
@@ -706,7 +874,6 @@ function _simulate_discrete_wellmixed(report::CompilationReport,
     n_events = 0
     rebase_count = 0
     min_margin = Inf
-    entry_agent_seq = 0
     retcode = SciMLBase.ReturnCode.Success
     has_entries = !isempty(entry_rxs)
 
@@ -912,6 +1079,7 @@ function _simulate_discrete_wellmixed(report::CompilationReport,
                     empty!(crossed_list)
                     for (ag, (score, g_loc, g_id)) in crossed_map
                         @inbounds mask[ag] = false
+                        _pool_track_remove!(pool, ag)
                         push!(crossed_list, (score, ag, g_loc, g_id))
                     end
                     sort!(crossed_list)  # deterministic ordering across all competing winners
@@ -1170,11 +1338,28 @@ function _simulate_discrete_wellmixed(report::CompilationReport,
                 driven_h_eval = _compile_hazard_functions(adapted, driven_h_exprs, cur_pvals; cache_key = driven_rx_list)
                 entry_eval = _compile_hazard_functions(adapted, entry_p_exprs, cur_pvals; cache_key = entry_key)
                 old_auto_exits_vec = auto_exits_vec
-                iv_rep = classify_params(sc, cur_pvals; equivalence = report.equivalence)
+                iv_rep = _get_cached_iv_epoch_report(report, cur_pvals, iv_touched_params)
                 auto_exits_vec = _get_cached_auto_exits_vec(iv_rep)
                 if iv.carry_autonomous && !isempty(event_heap)
-                    event_heap = _carry_event_heap(event_heap, old_auto_exits_vec, auto_exits_vec, t;
+                    event_heap = _carry_event_heap(event_heap, old_auto_exits_vec, auto_exits_vec, t, noise, iv_cursor;
                                                    dt = dt, dwell_rounding = dwell_rounding)
+                end
+                for u_idx in sc.autonomous
+                    u[u_idx] > 0 || continue
+                    old_sp = old_auto_exits_vec[u_idx]
+                    new_sp = auto_exits_vec[u_idx]
+                    if (old_sp === nothing || old_sp.policy === :absorbing) &&
+                       (new_sp !== nothing && new_sp.policy !== :absorbing)
+                        for _ in 1:u[u_idx]
+                            entry_agent_seq += 1
+                            eid = pack_entity_id(35000, entry_agent_seq)
+                            τ_d, u_next, rx_next = _sample_discrete_hop_int(noise, new_sp, eid, 1, dt, hazard_mode, dwell_rounding, t)
+                            if isfinite(τ_d)
+                                ev_seq += 1
+                                push!(event_heap, _AutoEvent(t + τ_d, ev_seq, eid, u_idx, u_next, rx_next, 1, 1.0, t))
+                            end
+                        end
+                    end
                 end
                 if has_het_inf
                     iv_plan = _get_cached_driven_plan(iv_rep, exit_grouping)
@@ -1185,129 +1370,14 @@ function _simulate_discrete_wellmixed(report::CompilationReport,
                 if hazard_mode === :probability
                     prob_info = _build_discrete_prob_info(adapted, sc, driven_rx_list, cur_pvals)
                 end
-                k_new = _compile_infectivity_kernels(adapted, cur_pvals)
-                kernels = isempty(k_new) ? nothing : k_new
+                k_new = _get_cached_infectivity_kernels(iv_rep)
+                kernels = k_new
                 if kernels !== nothing && active_inf_map === nothing
                     active_inf_map = Dict{UInt64, _ActiveInfective}()
                 end
             end
-            for p in iv.state_pulses
-                if p.kind === :transfer
-                    src = findfirst(==(p.source), adapted.species_names)
-                    dst = findfirst(==(p.dest), adapted.species_names)
-                    src === nothing && throw(ArgumentError("StatePulse references unknown source species `:$(p.source)`."))
-                    dst === nothing && throw(ArgumentError("StatePulse references unknown destination species `:$(p.dest)`."))
-                    avail = u[src]
-                    n_move = if p.strict
-                        avail >= p.amount ? p.amount :
-                            throw(DomainError(p.amount, "Strict transfer_pop(:$(p.source) => :$(p.dest), $(p.amount)) at t=$t exceeds available count $avail."))
-                    else
-                        min(p.amount, avail)
-                    end
-                    (n_move <= 0 || src == dst) && continue
-                    u[src] -= n_move
-                    u_counts[src] = Float64(u[src])
-                    if is_auto[src]
-                        entry_agent_seq += 1
-                        removed, event_heap = _remove_auto_events_random!(event_heap, src, n_move, noise, entry_agent_seq)
-                        has_k_src = kernels !== nothing && haskey(kernels, src)
-                        for ev in removed
-                            if has_het_inf && inf_dists[src] !== nothing && !has_k_src
-                                u_eff[src] = u[src] == 0 ? 0.0 : max(0.0, u_eff[src] - ev.infectivity)
-                            end
-                            if has_k_src && active_inf_map !== nothing
-                                delete!(active_inf_map, ev.entity_id)
-                            end
-                        end
-                        if (!has_het_inf || inf_dists[src] === nothing) && !has_k_src
-                            u_eff[src] = Float64(u[src])
-                        end
-                    else
-                        src_c = driven_to_class_vec[src]
-                        if src_c != 0
-                            for _ in 1:n_move
-                                entry_agent_seq += 1
-                                _pop_random_active!(pools[src_c], noise, entry_agent_seq)
-                            end
-                        end
-                        u_eff[src] = Float64(u[src])
-                    end
-                    u[dst] += n_move
-                    u_counts[dst] = Float64(u[dst])
-                    if is_auto[dst]
-                        spec = auto_exits_vec[dst]
-                        has_k_dst = kernels !== nothing && haskey(kernels, dst)
-                        for _ in 1:n_move
-                            entry_agent_seq += 1
-                            eid = pack_entity_id(30000, entry_agent_seq)
-                            d_inf = has_het_inf ? inf_dists[dst] : nothing
-                            ι = d_inf === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_INF, d_inf, eid, dst, 1)
-                            if d_inf !== nothing && !has_k_dst
-                                u_eff[dst] += ι
-                            elseif !has_k_dst
-                                u_eff[dst] += 1.0
-                            end
-                            if has_k_dst && active_inf_map !== nothing
-                                active_inf_map[eid] = _ActiveInfective(eid, dst, t, 0.0, ι)
-                            end
-                            if spec !== nothing && spec.policy !== :absorbing
-                                τ_d, u_next, rx_next = _sample_discrete_hop_int(noise, spec, eid, 1, dt, hazard_mode, dwell_rounding, t)
-                                if isfinite(τ_d)
-                                    ev_seq += 1
-                                    push!(event_heap, _AutoEvent(t + τ_d, ev_seq, eid, dst, u_next, rx_next, 1, ι, t))
-                                end
-                            end
-                        end
-                    else
-                        dst_c = driven_to_class_vec[dst]
-                        if dst_c != 0
-                            for _ in 1:n_move
-                                _insert_reentrant!(pools[dst_c], Λ, groups_by_class[dst_c], noise)
-                            end
-                        end
-                        u_eff[dst] = Float64(u[dst])
-                    end
-                elseif p.kind === :add
-                    dst = findfirst(==(p.dest), adapted.species_names)
-                    dst === nothing && throw(ArgumentError("StatePulse references unknown destination species `:$(p.dest)`."))
-                    n_add = p.amount
-                    n_add <= 0 && continue
-                    u[dst] += n_add
-                    u_counts[dst] = Float64(u[dst])
-                    if is_auto[dst]
-                        spec = auto_exits_vec[dst]
-                        has_k_dst = kernels !== nothing && haskey(kernels, dst)
-                        for _ in 1:n_add
-                            entry_agent_seq += 1
-                            eid = pack_entity_id(30000, entry_agent_seq)
-                            d_inf = has_het_inf ? inf_dists[dst] : nothing
-                            ι = d_inf === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_INF, d_inf, eid, dst, 1)
-                            if d_inf !== nothing && !has_k_dst
-                                u_eff[dst] += ι
-                            elseif !has_k_dst
-                                u_eff[dst] += 1.0
-                            end
-                            if has_k_dst && active_inf_map !== nothing
-                                active_inf_map[eid] = _ActiveInfective(eid, dst, t, 0.0, ι)
-                            end
-                            if spec !== nothing && spec.policy !== :absorbing
-                                τ_d, u_next, rx_next = _sample_discrete_hop_int(noise, spec, eid, 1, dt, hazard_mode, dwell_rounding, t)
-                                if isfinite(τ_d)
-                                    ev_seq += 1
-                                    push!(event_heap, _AutoEvent(t + τ_d, ev_seq, eid, dst, u_next, rx_next, 1, ι, t))
-                                end
-                            end
-                        end
-                    else
-                        dst_c = driven_to_class_vec[dst]
-                        if dst_c != 0
-                            for _ in 1:n_add
-                                _insert_reentrant!(pools[dst_c], Λ, groups_by_class[dst_c], noise)
-                            end
-                        end
-                        u_eff[dst] = Float64(u[dst])
-                    end
-                end
+            if !isempty(iv.state_pulses)
+                _exec_discrete_pulses!(iv.state_pulses, t)
             end
         end
 
@@ -1493,7 +1563,7 @@ function _simulate_discrete_network_graph(report::CompilationReport,
             occ = get(occ_counter, c, 0) + 1
             occ_counter[c] = occ
             τ_disc, d_int, rx_idx = if initial_condition === :fresh
-                _sample_discrete_hop_int(noise, spec, eid, 1, dt, hazard_mode, dwell_rounding)
+                _sample_discrete_hop_int(noise, spec, eid, 1, dt, hazard_mode, dwell_rounding, t0)
             else
                 τ_raw, dest_r, rx_r = sample_initial_autonomous_hop(noise, spec, initial_condition, sps[c], occ, eid)
                 (_quantize_dwell_to_grid(τ_raw, dt, dwell_rounding), _dest_to_int(dest_r), rx_r)
@@ -1688,7 +1758,7 @@ function _simulate_discrete_network_graph(report::CompilationReport,
                     push!(pending_tree_nids, (i_star, nid))
                 end
                 if spec !== nothing && spec.policy !== :absorbing
-                    τ_d, u_next, rx_next = _sample_discrete_hop_int(noise, spec, eid, 1, dt, hazard_mode, dwell_rounding)
+                    τ_d, u_next, rx_next = _sample_discrete_hop_int(noise, spec, eid, 1, dt, hazard_mode, dwell_rounding, t_next)
                     if isfinite(τ_d)
                         ev_seq += 1
                         push!(pending_auto_events, _NetAutoEvent(t_next + τ_d, ev_seq, i_star, dest, u_next, rx_next, 1, ι_new))
@@ -1745,7 +1815,7 @@ function _simulate_discrete_network_graph(report::CompilationReport,
                 end
                 if spec !== nothing && spec.policy !== :absorbing
                     next_hop = ev.hop_step + 1
-                    τ_d, u_next, rx_next = _sample_discrete_hop_int(noise, spec, eid, next_hop, dt, hazard_mode, dwell_rounding)
+                    τ_d, u_next, rx_next = _sample_discrete_hop_int(noise, spec, eid, next_hop, dt, hazard_mode, dwell_rounding, t_next)
                     if isfinite(τ_d)
                         ev_seq += 1
                         push!(pending_auto_events, _NetAutoEvent(t_next + τ_d, ev_seq, j, dest, u_next, rx_next, next_hop, ι_new))
@@ -2067,7 +2137,7 @@ function _simulate_discrete_households(report::CompilationReport,
             occ = get(occ_counter, c, 0) + 1
             occ_counter[c] = occ
             τ_disc, d_int, rx_idx = if initial_condition === :fresh
-                _sample_discrete_hop_int(noise, spec, eid, 1, dt, hazard_mode, dwell_rounding)
+                _sample_discrete_hop_int(noise, spec, eid, 1, dt, hazard_mode, dwell_rounding, t0)
             else
                 τ_raw, dest_r, rx_r = sample_initial_autonomous_hop(noise, spec, initial_condition, sps[c], occ, eid)
                 (_quantize_dwell_to_grid(τ_raw, dt, dwell_rounding), _dest_to_int(dest_r), rx_r)
@@ -2330,7 +2400,7 @@ function _simulate_discrete_households(report::CompilationReport,
                 spec = auto_exits_vec[dest]
                 if spec !== nothing && spec.policy !== :absorbing
                     next_hop = ev.hop_step + 1
-                    τ_d, u_next, rx_next = _sample_discrete_hop_int(noise, spec, eid, next_hop, dt, hazard_mode, dwell_rounding)
+                    τ_d, u_next, rx_next = _sample_discrete_hop_int(noise, spec, eid, next_hop, dt, hazard_mode, dwell_rounding, t_next)
                     if isfinite(τ_d)
                         ev_seq += 1
                         push!(pending_auto_events, _NetAutoEvent(t_next + τ_d, ev_seq, j, dest, u_next, rx_next, next_hop, ι_new))
@@ -2389,7 +2459,7 @@ function _simulate_discrete_households(report::CompilationReport,
                 end
                 spec = auto_exits_vec[inf_dest]
                 if spec !== nothing && spec.policy !== :absorbing
-                    τ_d, u_next, rx_next = _sample_discrete_hop_int(noise, spec, eid, 1, dt, hazard_mode, dwell_rounding)
+                    τ_d, u_next, rx_next = _sample_discrete_hop_int(noise, spec, eid, 1, dt, hazard_mode, dwell_rounding, t_next)
                     if isfinite(τ_d)
                         ev_seq += 1
                         push!(pending_auto_events, _NetAutoEvent(t_next + τ_d, ev_seq, i_star, inf_dest, u_next, rx_next, 1, ι_new))
@@ -2473,7 +2543,13 @@ function _simulate_discrete(report::CompilationReport,
                                             maxevents = maxevents,
                                             initial_condition = initial_condition,
                                             exit_grouping = exit_grouping)
-    elseif c isa NetworkContact
+    end
+    # Structured discrete-time engines (NetworkContact, SpatialKernel, MultiLayer, Households)
+    !isempty(alg.interventions) &&
+        throw(ArgumentError("`SellkeDiscrete` with structured contact `$(typeof(c))` does not yet support `interventions` / `StatePulse`s; use well-mixed `SellkeDiscrete()` or `SellkeHybrid()`."))
+    !isempty(_compile_driven_thresholds(report)) &&
+        throw(ArgumentError("`SellkeDiscrete` with structured contact `$(typeof(c))` does not yet support generalized `[threshold = Dist]` clocks; use well-mixed `SellkeIndividual()` or `SellkeHybrid()`."))
+    if c isa NetworkContact
         return _simulate_discrete_network_graph(report, u0, tspan, c, alg;
                                                 noise = noise, saveat = saveat,
                                                 save_events = save_events,

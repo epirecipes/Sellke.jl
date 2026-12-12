@@ -181,32 +181,76 @@ function gamma_mean_sd(μ::Real, σ::Real)
     return gamma_mean_cv(μ, σ / μ)
 end
 
+@inline function _primal_f64(x::Real)::Float64
+    if x isa Float64
+        return x
+    elseif x isa AbstractFloat || x isa Integer || x isa Rational
+        return Float64(x)
+    elseif hasproperty(x, :value)
+        return _primal_f64(getproperty(x, :value))
+    elseif hasproperty(x, :val)
+        return _primal_f64(getproperty(x, :val))
+    else
+        return Float64(x)
+    end
+end
+
 """
     weibull_mean_cv(μ, cv) -> Weibull
 
 Construct a `Distributions.Weibull(shape, scale)` with exact mean `μ > 0` and
 coefficient of variation `cv = σ / μ > 0`, solving
 `log Γ(1 + 2/k) - 2 log Γ(1 + 1/k) = log(1 + cv^2)` for shape `k > 0`.
+Supports generic `Real` (including `ForwardDiff.Dual`) via implicit Newton steps.
 """
 function weibull_mean_cv(μ::Real, cv::Real)
-    μf = Float64(μ)
-    cvf = Float64(cv)
-    (isfinite(μf) && μf > 0.0) || throw(DomainError(μ, "weibull_mean_cv requires mean μ > 0."))
-    (isfinite(cvf) && cvf > 0.0) || throw(DomainError(cv, "weibull_mean_cv requires cv > 0."))
-    target = log1p(cvf * cvf)
-    # f(k) = log Γ(1 + 2/k) - 2 log Γ(1 + 1/k) - log(1 + cv^2) is strictly decreasing in k > 0
-    f(k) = SpecialFunctions.loggamma(1.0 + 2.0 / k) - 2.0 * SpecialFunctions.loggamma(1.0 + 1.0 / k) - target
-    lo = 0.05
-    while f(lo) < 0.0 && lo > 1e-6
-        lo *= 0.5
+    μ0 = _primal_f64(μ)
+    cv0 = _primal_f64(cv)
+    (isfinite(μ0) && μ0 > 0.0) || throw(DomainError(μ, "weibull_mean_cv requires mean μ > 0."))
+    (isfinite(cv0) && cv0 > 0.0) || throw(DomainError(cv, "weibull_mean_cv requires cv > 0."))
+    k0 = if cv0 < 1e-4
+        # Asymptotic expansion avoids loggamma cancellation at large k:
+        # cv^2 = (π^2 / 6) / k^2 + O(1/k^3)
+        π / (sqrt(6.0) * cv0)
+    else
+        target0 = log1p(cv0 * cv0)
+        f0(k) = SpecialFunctions.loggamma(1.0 + 2.0 / k) - 2.0 * SpecialFunctions.loggamma(1.0 + 1.0 / k) - target0
+        lo = 0.05
+        while f0(lo) < 0.0 && lo > 1e-6
+            lo *= 0.5
+        end
+        hi = max(2.0, 2.0 / cv0)
+        while f0(hi) > 0.0 && hi < 1e9
+            hi *= 2.0
+        end
+        Roots.find_zero(f0, (lo, hi), Roots.Brent(); xatol = 1e-13, xrtol = 1e-13)
     end
-    hi = max(2.0, 2.0 / cvf)
-    while f(hi) > 0.0 && hi < 1e9
-        hi *= 2.0
+    T = promote_type(typeof(μ), typeof(cv), Float64)
+    if T === Float64
+        λ0 = μ0 / exp(SpecialFunctions.loggamma(1.0 + 1.0 / k0))
+        return Weibull(k0, λ0)
     end
-    k = Roots.find_zero(f, (lo, hi), Roots.Brent(); xatol = 1e-13, xrtol = 1e-13)
-    λ = μf / SpecialFunctions.gamma(1.0 + 1.0 / k)
-    return Weibull(k, λ)
+    # Generic Real / Dual path: propagate exact implicit derivative ∂k/∂cv via 2 Newton steps
+    μT = convert(T, μ)
+    cvT = convert(T, cv)
+    kT = convert(T, k0)
+    if cv0 < 1e-4
+        kT = convert(T, π / sqrt(6.0)) / cvT
+    else
+        targetT = log1p(cvT * cvT)
+        oneT = one(T)
+        twoT = convert(T, 2.0)
+        for _ in 1:2
+            invk = oneT / kT
+            u1 = oneT + invk
+            u2 = oneT + twoT * invk
+            fv = SpecialFunctions.loggamma(u2) - twoT * SpecialFunctions.loggamma(u1) - targetT
+            df = (twoT * invk * invk) * (SpecialFunctions.digamma(u1) - SpecialFunctions.digamma(u2))
+            kT = kT - fv / df
+        end
+    end
+    λT = μT / exp(SpecialFunctions.loggamma(one(T) + one(T) / kT))
+    return Weibull(kT, λT)
 end
 
 """
@@ -216,8 +260,10 @@ Construct a `Distributions.Weibull(shape, scale)` with exact mean `μ > 0` and
 standard deviation `σ > 0` (matching `AlgebraicABMs.jl` `weibullpar(mean, sd)`).
 """
 function weibull_mean_sd(μ::Real, σ::Real)
-    (isfinite(Float64(μ)) && μ > 0) || throw(DomainError(μ, "weibull_mean_sd requires mean μ > 0."))
-    (isfinite(Float64(σ)) && σ > 0) || throw(DomainError(σ, "weibull_mean_sd requires sd σ > 0."))
+    μ0 = _primal_f64(μ)
+    σ0 = _primal_f64(σ)
+    (isfinite(μ0) && μ0 > 0.0) || throw(DomainError(μ, "weibull_mean_sd requires mean μ > 0."))
+    (isfinite(σ0) && σ0 > 0.0) || throw(DomainError(σ, "weibull_mean_sd requires sd σ > 0."))
     return weibull_mean_cv(μ, σ / μ)
 end
 
@@ -731,14 +777,14 @@ function carry_conditional_residual(d_old::UnivariateDistribution, d_new::Univar
         if dv_old <= a || dv_old <= 0.0
             return a
         end
-        if d_new isa Exponential
-            return a + (dv_old - a)
-        end
-        # Preserve relative remaining fraction via median-consistent conditional survival
+        # Preserve relative remaining fraction via conditional survival in d_new
         u_rem = clamp((dv_old - a) / dv_old, 1e-15, 1.0 - 1e-15)
         e_rem = -log(u_rem)
+        if d_new isa Exponential
+            return a + Float64(Distributions.scale(d_new)) * e_rem
+        end
         lc_new_a = Float64(Distributions.logccdf(d_new, a))
-        !isfinite(lc_new_a) && return a
+        !isfinite(lc_new_a) && return max(a, τ_old)
         τ_new = _inv_logccdf_safe(d_new, lc_new_a - e_rem)
         return max(a, τ_new)
     end
@@ -746,7 +792,7 @@ function carry_conditional_residual(d_old::UnivariateDistribution, d_new::Univar
     lc_old_a = Float64(Distributions.logccdf(d_old, a))
     lc_old_t = Float64(Distributions.logccdf(d_old, τ_old))
     if !isfinite(lc_old_a) || !isfinite(lc_old_t)
-        return a
+        return max(a, τ_old)
     end
     e_rem = max(0.0, lc_old_a - lc_old_t)
     if d_new isa Exponential
@@ -754,10 +800,38 @@ function carry_conditional_residual(d_old::UnivariateDistribution, d_new::Univar
     end
     lc_new_a = Float64(Distributions.logccdf(d_new, a))
     if !isfinite(lc_new_a)
-        return a
+        return max(a, τ_old)
     end
     τ_new = _inv_logccdf_safe(d_new, lc_new_a - e_rem)
     return max(a, τ_new)
+end
+
+function _bracket_logccdf_root(d::UnivariateDistribution, target_lc::Float64)::Float64
+    target_lc >= 0.0 && return Float64(Distributions.minimum(d))
+    lo = max(0.0, Float64(Distributions.minimum(d)))
+    hi = max(lo + 1.0, _dist_scale_hint(d))
+    cap = _dist_upper_cap(d)
+    for _ in 1:80
+        lc_hi = Float64(Distributions.logccdf(d, hi))
+        if lc_hi <= target_lc || hi >= cap
+            break
+        end
+        lo = hi
+        hi = min(cap, hi * 2.0)
+    end
+    for _ in 1:80
+        mid = 0.5 * (lo + hi)
+        if mid == lo || mid == hi || (hi - lo) <= 1e-13 * max(1.0, abs(mid))
+            break
+        end
+        lc_m = Float64(Distributions.logccdf(d, mid))
+        if lc_m > target_lc
+            lo = mid
+        else
+            hi = mid
+        end
+    end
+    return 0.5 * (lo + hi)
 end
 
 function _inv_logccdf_safe(d::UnivariateDistribution, target_lc::Float64)::Float64
@@ -769,12 +843,10 @@ function _inv_logccdf_safe(d::UnivariateDistribution, target_lc::Float64)::Float
     val = try
         Float64(Distributions.invlogccdf(d, target_lc))
     catch
-        p = clamp(-expm1(target_lc), 0.0, 1.0)
-        Float64(Distributions.quantile(d, p))
+        NaN
     end
     if !isfinite(val)
-        p = clamp(-expm1(target_lc), 0.0, 1.0)
-        val = Float64(Distributions.quantile(d, p))
+        val = _bracket_logccdf_root(d, target_lc)
     end
     return val
 end
@@ -1088,9 +1160,9 @@ Shared verbatim between `SellkeFinalSize` and `SellkeIndividual`.
 """
 function _sample_initial_autonomous_hop_with_age(noise::SellkeNoise, spec::CompiledAutonomousExit,
                                                  ic, comp_name::Symbol, occ_idx::Int,
-                                                 entity_id::UInt64)
+                                                 entity_id::UInt64, t0::Float64 = 0.0)
     if ic === :fresh || spec.policy === :absorbing || spec.policy === :markov
-        τ, dest, rx = sample_autonomous_hop(noise, spec, entity_id, 1)
+        τ, dest, rx = _sample_autonomous_hop_at(noise, spec, entity_id, 1, t0)
         return (τ, dest, rx, 0.0)
     elseif ic isa InitialHistory
         ages_vec = get(ic.ages, comp_name, nothing)
@@ -1187,8 +1259,8 @@ end
 
 function sample_initial_autonomous_hop(noise::SellkeNoise, spec::CompiledAutonomousExit,
                                        ic, comp_name::Symbol, occ_idx::Int,
-                                       entity_id::UInt64)
-    τ, dest, rx, _ = _sample_initial_autonomous_hop_with_age(noise, spec, ic, comp_name, occ_idx, entity_id)
+                                       entity_id::UInt64, t0::Float64 = 0.0)
+    τ, dest, rx, _ = _sample_initial_autonomous_hop_with_age(noise, spec, ic, comp_name, occ_idx, entity_id, t0)
     return (τ, dest, rx)
 end
 
@@ -1705,7 +1777,8 @@ function with_sellke(rn::ReactionSystem;
                     PassageSpec(val.rx_tag === :direct ? tag : val.rx_tag,
                                 val.source === :_ ? src : val.source,
                                 val.dest === nothing ? dst : val.dest,
-                                val.dist_fn, val.param_syms, val.explicit_mean_rate, val.label)
+                                val.dist_fn, val.param_syms, val.explicit_mean_rate, val.label,
+                                val.time_dependent)
                 elseif val isa UnivariateDistribution
                     PassageSpec(val; rx_tag = tag, source = src, dest = dst)
                 else
@@ -1755,5 +1828,11 @@ function with_sellke(rn::ReactionSystem;
         end
     end
 
-    return set_sellke_metadata(rn, SellkeSystemMetadata(rx_specs, sp_specs, all_notes))
+    return set_sellke_metadata(rn, SellkeSystemMetadata(
+        rx_specs, sp_specs, all_notes,
+        existing === nothing ? nothing : existing.flow_spec,
+        existing === nothing ? Dict{Symbol, Tuple{Float64, Float64}}() : copy(existing.param_bounds),
+        existing === nothing ? "" : existing.description,
+        existing === nothing ? nothing : existing.interventions,
+    ))
 end

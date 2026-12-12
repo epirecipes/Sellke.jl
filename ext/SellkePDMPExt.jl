@@ -31,7 +31,8 @@ function _to_pdmp_problem_impl(prob::Sellke.SellkeProblem;
     (isfinite(phantom_rate) && phantom_rate >= 0.0) ||
         throw(ArgumentError("`phantom_rate` must be finite and >= 0; got $phantom_rate."))
 
-    tr = Sellke._analyze_conversion_traits(prob; continuous_flow = continuous_flow)
+    eff_cf = Sellke._resolve_problem_flow(prob, continuous_flow)
+    tr = Sellke._analyze_conversion_traits(prob; continuous_flow = eff_cf)
     Sellke._validate_conversion_common(prob, tr, "PDMPProblem";
                                        exact_target = true,
                                        expand_erlang = expand_erlang,
@@ -43,7 +44,7 @@ function _to_pdmp_problem_impl(prob::Sellke.SellkeProblem;
     low = Sellke._lower_to_markov_system(prob; expand_erlang = expand_erlang,
                                          approximate = approximate,
                                          max_stages = max_stages, for_fluid = false)
-    if low.expanded && continuous_flow !== nothing && continuous_flow.jump_affect! !== nothing
+    if low.expanded && eff_cf !== nothing && eff_cf.jump_affect! !== nothing
         throw(ArgumentError("Cannot combine `ContinuousFlow` with `jump_affect!` and `expand_erlang = true` because Erlang stage expansion renumbers reactions; use `SellkeHybrid(...)` directly."))
     end
     prob_low = low.expanded ?
@@ -69,7 +70,7 @@ function _to_pdmp_problem_impl(prob::Sellke.SellkeProblem;
     end
 
     rx_gid = zeros(Int, n_rx)
-    hm = continuous_flow === nothing ? nothing : continuous_flow.hazard_multiplier
+    hm = eff_cf === nothing ? nothing : eff_cf.hazard_multiplier
     if hm !== nothing
         dp = Sellke._get_cached_driven_plan(rep_low, prob.exit_grouping)
         for (g_id, grp) in enumerate(dp.groups)
@@ -79,18 +80,18 @@ function _to_pdmp_problem_impl(prob::Sellke.SellkeProblem;
         end
     end
 
-    xc0 = continuous_flow === nothing ? [0.0] : copy(continuous_flow.u0)
+    xc0 = eff_cf === nothing ? [0.0] : copy(eff_cf.u0)
     xd0 = copy(low.u0_vec)
 
     function F!(dxc, xc, xd, parms, t)
-        if continuous_flow === nothing
+        if eff_cf === nothing
             fill!(dxc, 0.0)
         elseif is_exp
             xd_o = zeros(Float64, n_orig)
             Sellke._project_expanded_state!(xd_o, xd, stage_to_orig)
-            continuous_flow.f!(dxc, xc, xd_o, t)
+            eff_cf.f!(dxc, xc, xd_o, t)
         else
-            continuous_flow.f!(dxc, xc, xd, t)
+            eff_cf.f!(dxc, xc, xd, t)
         end
         return nothing
     end

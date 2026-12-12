@@ -26,15 +26,27 @@ hazard-multiplier closures `rx_multipliers` keyed by `rx_tag`.
 struct FlowSpec
     var_names::Vector{Symbol}
     u0_fns::Vector{Any}                        # p_sym -> Float64
-    rhs_fns::Vector{Any}                       # (xc, xd, sp_idx, p_sym, t) -> Float64
+    rhs_fns::Vector{Any}                       # (xc, xd, sp_idx, p_vec, p_idx, t) -> Real
     rhs_species::Vector{Vector{Symbol}}        # species referenced by each RHS
-    rx_multipliers::Dict{Symbol, Any}          # rx_tag => (xc, xd, sp_idx, p_sym, t) -> Float64
+    rhs_params::Vector{Vector{Symbol}}         # parameters referenced by each RHS
+    rx_multipliers::Dict{Symbol, Any}          # rx_tag => (xc, xd, sp_idx, p_vec, p_idx, t) -> Real
     rx_mult_species::Dict{Symbol, Vector{Symbol}}
+    rx_mult_params::Dict{Symbol, Vector{Symbol}}
 end
 
 FlowSpec(var_names::Vector{Symbol}, u0_fns::Vector{Any}, rhs_fns::Vector{Any},
          rhs_species::Vector{Vector{Symbol}}) =
-    FlowSpec(var_names, u0_fns, rhs_fns, rhs_species, Dict{Symbol, Any}(), Dict{Symbol, Vector{Symbol}}())
+    FlowSpec(var_names, u0_fns, rhs_fns, rhs_species,
+             [Symbol[] for _ in eachindex(var_names)],
+             Dict{Symbol, Any}(), Dict{Symbol, Vector{Symbol}}(), Dict{Symbol, Vector{Symbol}}())
+
+FlowSpec(var_names::Vector{Symbol}, u0_fns::Vector{Any}, rhs_fns::Vector{Any},
+         rhs_species::Vector{Vector{Symbol}},
+         rx_multipliers::Dict{Symbol, Any},
+         rx_mult_species::Dict{Symbol, Vector{Symbol}}) =
+    FlowSpec(var_names, u0_fns, rhs_fns, rhs_species,
+             [Symbol[] for _ in eachindex(var_names)],
+             rx_multipliers, rx_mult_species, Dict{Symbol, Vector{Symbol}}())
 
 """
     SellkeSystemMetadata
@@ -112,11 +124,22 @@ function sellke_extend(rs1::ReactionSystem, rs2::ReactionSystem)
         flow_spec = m1.flow_spec !== nothing ? m1.flow_spec : m2.flow_spec
         pbounds = copy(m2.param_bounds)
         for (k, v) in m1.param_bounds
+            if haskey(pbounds, k) && pbounds[k] != v
+                throw(ArgumentError("Conflicting parameter bounds for `:$k` during sellke_extend: $(pbounds[k]) vs $v."))
+            end
             pbounds[k] = v
         end
         desc = isempty(m1.description) ? m2.description :
                isempty(m2.description) ? m1.description : "$(m2.description); $(m1.description)"
-        ivs = m1.interventions !== nothing ? m1.interventions : m2.interventions
+        ivs = if m1.interventions !== nothing && m2.interventions !== nothing
+            if m1.interventions isa InterventionProgram && m2.interventions isa InterventionProgram
+                compose_interventions(m2.interventions, m1.interventions)
+            else
+                error("Conflicting non-InterventionProgram interventions during sellke_extend.")
+            end
+        else
+            m1.interventions !== nothing ? m1.interventions : m2.interventions
+        end
         return set_sellke_metadata(merged_sys,
             SellkeSystemMetadata(rx_specs, sp_specs, notes, flow_spec, pbounds, desc, ivs))
     end

@@ -202,6 +202,70 @@ function _parse_reaction_arrow(rx_ex)
     end
 end
 
+function _parse_stoich_side!(d::Dict{Symbol, Int}, ex)
+    if ex === :∅ || ex === 0 || ex === :nothing
+        return d
+    elseif ex isa Symbol
+        d[ex] = get(d, ex, 0) + 1
+    elseif ex isa Expr && ex.head === :call && ex.args[1] === :+
+        for i in 2:length(ex.args)
+            _parse_stoich_side!(d, ex.args[i])
+        end
+    elseif ex isa Expr && ex.head === :call && ex.args[1] === :* && length(ex.args) == 3 &&
+           ex.args[2] isa Integer && ex.args[3] isa Symbol
+        d[ex.args[3]] = get(d, ex.args[3], 0) + Int(ex.args[2])
+    elseif ex isa Expr && ex.head === :call && ex.args[1] === :* && length(ex.args) == 3 &&
+           ex.args[3] isa Integer && ex.args[2] isa Symbol
+        d[ex.args[2]] = get(d, ex.args[2], 0) + Int(ex.args[3])
+    else
+        return nothing
+    end
+    return d
+end
+
+function _split_unidirectional_arrow(rx_ex)
+    if rx_ex isa Expr && rx_ex.head === :(-->)
+        return (rx_ex.args[1], rx_ex.args[2])
+    elseif rx_ex isa Expr && rx_ex.head === :call && rx_ex.args[1] in (:(-->), :⟶, :→)
+        return (rx_ex.args[2], rx_ex.args[3])
+    end
+    return nothing
+end
+
+function _parse_threshold_arrow(rx_ex)
+    sides = _split_unidirectional_arrow(rx_ex)
+    sides === nothing &&
+        error("@sellke_network: `[threshold = ...]` / `(rate, ~ Dist)` requires a unidirectional `-->` reaction; got `$rx_ex`.")
+    lhs_d = _parse_stoich_side!(Dict{Symbol, Int}(), sides[1])
+    rhs_d = _parse_stoich_side!(Dict{Symbol, Int}(), sides[2])
+    (lhs_d === nothing || rhs_d === nothing) &&
+        error("@sellke_network: cannot parse stoichiometry of thresholded reaction `$rx_ex`.")
+    all_sp = union(keys(lhs_d), keys(rhs_d))
+    neg = Symbol[]
+    pos = Symbol[]
+    for sp in all_sp
+        dn = get(rhs_d, sp, 0) - get(lhs_d, sp, 0)
+        if dn == -1
+            push!(neg, sp)
+        elseif dn < -1
+            error("@sellke_network: `[threshold = ...]` / `(rate, ~ Dist)` requires single-individual net consumption; got `$rx_ex`.")
+        elseif dn >= 1
+            push!(pos, sp)
+        end
+    end
+    length(neg) == 1 ||
+        error("@sellke_network: `[threshold = ...]` / `(rate, ~ Dist)` requires a single net-consumed source species; got `$rx_ex`.")
+    dest_sym = (length(pos) == 1 && (get(rhs_d, pos[1], 0) - get(lhs_d, pos[1], 0)) == 1) ? pos[1] : nothing
+    return (neg[1], dest_sym)
+end
+
+function _is_zero_source_arrow(rx_ex)::Bool
+    sides = _split_unidirectional_arrow(rx_ex)
+    sides === nothing && return false
+    lhs = sides[1]
+    return lhs === :∅ || lhs === 0 || lhs === :nothing
+end
+
 function _is_reaction_arrow(ex)::Bool
     return (ex isa Expr && (ex.head === :(-->) || ex.head === :(=>))) ||
            (ex isa Expr && ex.head === :call && ex.args[1] in (:(-->), :⟶, :→, :(=>), :⇒, :(<-->), :⟷, :↔, :(<--), :⟵, :←))
@@ -223,6 +287,25 @@ function _unwrap_block_items(raw_args)
     return items
 end
 
+function _flatten_decl_items(raw_args)
+    items = Any[]
+    function _push!(x)
+        x isa LineNumberNode && return nothing
+        if x isa Expr && (x.head === :block || x.head === :tuple)
+            for xa in x.args
+                _push!(xa)
+            end
+        else
+            push!(items, x)
+        end
+        return nothing
+    end
+    for a in raw_args
+        _push!(a)
+    end
+    return items
+end
+
 function _extract_species_sym(a)
     if a isa Symbol
         return a
@@ -240,7 +323,7 @@ function _collect_species_names_from_block!(sp_set::Set{Symbol}, stmts)
     for st in stmts
         st isa LineNumberNode && continue
         if st isa Expr && st.head === :macrocall && st.args[1] == Symbol("@species")
-            for a in _unwrap_block_items(st.args[3:end])
+            for a in _flatten_decl_items(st.args[3:end])
                 s = _extract_species_sym(a)
                 s !== nothing && push!(sp_set, s)
             end
@@ -253,7 +336,7 @@ function _collect_declared_params!(p_set::Set{Symbol}, stmts)
     for st in stmts
         st isa LineNumberNode && continue
         if st isa Expr && st.head === :macrocall && st.args[1] == Symbol("@parameters")
-            for a in _unwrap_block_items(st.args[3:end])
+            for a in _flatten_decl_items(st.args[3:end])
                 if a isa Symbol
                     push!(p_set, a)
                 elseif a isa Expr && a.head === :(=)
@@ -362,6 +445,61 @@ function _parse_for_spec(spec)
     end
 end
 
+function _try_eval_const_index(ex)
+    if ex isa Integer
+        return ex
+    elseif ex isa QuoteNode && ex.value isa Symbol
+        return ex.value
+    elseif ex isa Expr && ex.head === :call && length(ex.args) == 3
+        op = ex.args[1]
+        a = _try_eval_const_index(ex.args[2])
+        b = _try_eval_const_index(ex.args[3])
+        if a isa Integer && b isa Integer
+            op === :+ && return a + b
+            op === :- && return a - b
+            op === :* && return a * b
+            op === :div && b != 0 && return div(a, b)
+            op === :mod && b != 0 && return mod(a, b)
+        end
+    elseif ex isa Expr && ex.head === :call && length(ex.args) == 2 && ex.args[1] === :-
+        a = _try_eval_const_index(ex.args[2])
+        a isa Integer && return -a
+    end
+    return nothing
+end
+
+function _try_eval_const_cond(ex)
+    if ex isa Bool
+        return ex
+    elseif ex isa Expr && ex.head === :call && length(ex.args) == 3
+        op = ex.args[1]
+        a = _try_eval_const_index(ex.args[2])
+        b = _try_eval_const_index(ex.args[3])
+        if a !== nothing && b !== nothing
+            op === :(==) && return a == b
+            op === :(!=) && return a != b
+            if a isa Integer && b isa Integer
+                op === :(<)  && return a < b
+                op === :(<=) && return a <= b
+                op === :(>)  && return a > b
+                op === :(>=) && return a >= b
+            end
+        end
+    elseif ex isa Expr && ex.head === :(&&) && length(ex.args) == 2
+        a = _try_eval_const_cond(ex.args[1])
+        b = _try_eval_const_cond(ex.args[2])
+        (a isa Bool && b isa Bool) && return a && b
+    elseif ex isa Expr && ex.head === :(||) && length(ex.args) == 2
+        a = _try_eval_const_cond(ex.args[1])
+        b = _try_eval_const_cond(ex.args[2])
+        (a isa Bool && b isa Bool) && return a || b
+    elseif ex isa Expr && ex.head === :call && ex.args[1] === :! && length(ex.args) == 2
+        a = _try_eval_const_cond(ex.args[2])
+        a isa Bool && return !a
+    end
+    return nothing
+end
+
 function _subst_for_env(ex, env::Dict{Symbol, Any})
     if ex isa Symbol
         if haskey(env, ex)
@@ -370,20 +508,32 @@ function _subst_for_env(ex, env::Dict{Symbol, Any})
         end
         return ex
     elseif ex isa Expr
-        if ex.head === :ref && ex.args[1] isa Symbol &&
-           any(a -> a isa Symbol && haskey(env, a), ex.args[2:end])
-            # Indexed species/parameter: S[i] -> S_1, β[i, j] -> β_1_2, I[g] -> I_child
-            parts = Any[ex.args[1]]
-            for a in ex.args[2:end]
-                if a isa Symbol && haskey(env, a)
-                    push!(parts, :_, env[a])
-                elseif a isa Integer || a isa Symbol
-                    push!(parts, :_, a)
+        if ex.head === :ref && ex.args[1] isa Symbol
+            sub_idxs = Any[_subst_for_env(a, env) for a in ex.args[2:end]]
+            resolved = Any[]
+            all_concrete = true
+            any_bound = false
+            for (orig_a, sub_a) in zip(ex.args[2:end], sub_idxs)
+                if sub_a != orig_a
+                    any_bound = true
+                end
+                cv = _try_eval_const_index(sub_a)
+                if cv !== nothing
+                    push!(resolved, cv)
                 else
-                    error("@for: unsupported index `$a` in `$(ex)`.")
+                    all_concrete = false
+                    break
                 end
             end
-            return Symbol(parts...)
+            if all_concrete && any_bound
+                parts = Any[ex.args[1]]
+                for rv in resolved
+                    push!(parts, :_, rv)
+                end
+                return Symbol(parts...)
+            else
+                return Expr(:ref, ex.args[1], sub_idxs...)
+            end
         elseif ex.head === :quote || ex.head === :inert
             return ex
         else
@@ -397,7 +547,6 @@ function _expand_for_stmts(stmts::Vector{Any})::Vector{Any}
     out = Any[]
     for st in stmts
         if st isa Expr && st.head === :macrocall && st.args[1] == Symbol("@for")
-            # Collect iterator specs and body block
             raw = Any[a for a in st.args[3:end] if !(a isa LineNumberNode)]
             length(raw) >= 2 || error("@for requires iterator spec(s) and a `begin ... end` body.")
             body = raw[end]
@@ -412,7 +561,6 @@ function _expand_for_stmts(stmts::Vector{Any})::Vector{Any}
                 end
             end
             iters = [_parse_for_spec(s) for s in spec_exprs]
-            # Recursive Cartesian product expansion
             function _unroll(idx::Int, env::Dict{Symbol, Any})
                 if idx > length(iters)
                     for bst in body.args
@@ -420,6 +568,21 @@ function _expand_for_stmts(stmts::Vector{Any})::Vector{Any}
                         expanded = _subst_for_env(bst, env)
                         if expanded isa Expr && expanded.head === :macrocall && expanded.args[1] == Symbol("@for")
                             append!(out, _expand_for_stmts(Any[expanded]))
+                        elseif expanded isa Expr && expanded.head === :if && length(expanded.args) >= 2
+                            cv = _try_eval_const_cond(expanded.args[1])
+                            if cv === true
+                                b_true = expanded.args[2]
+                                st_list = (b_true isa Expr && b_true.head === :block) ? Any[a for a in b_true.args if !(a isa LineNumberNode)] : Any[b_true]
+                                append!(out, _expand_for_stmts(st_list))
+                            elseif cv === false
+                                if length(expanded.args) == 3
+                                    b_false = expanded.args[3]
+                                    st_list = (b_false isa Expr && b_false.head === :block) ? Any[a for a in b_false.args if !(a isa LineNumberNode)] : Any[b_false]
+                                    append!(out, _expand_for_stmts(st_list))
+                                end
+                            else
+                                push!(out, expanded)
+                            end
                         else
                             push!(out, expanded)
                         end
@@ -536,7 +699,8 @@ function _build_flow_closure(expr, flow_vars::Vector{Symbol}, sp_syms::Vector{Sy
     xc_s = gensym(:xc)
     xd_s = gensym(:xd)
     spidx_s = gensym(:sp_idx)
-    pdict = gensym(:p_sym)
+    pvec_s = gensym(:p_vec)
+    pidx_s = gensym(:p_idx)
     targ = esc(:t)
     bound = Set{Symbol}(flow_vars)
     union!(bound, sp_syms)
@@ -548,16 +712,30 @@ function _build_flow_closure(expr, flow_vars::Vector{Symbol}, sp_syms::Vector{Sy
         push!(bindings, Expr(:(=), esc(fv), :($xc_s[$i])))
     end
     for (i, sp) in enumerate(sp_syms)
-        push!(bindings, Expr(:(=), esc(sp), :(Float64($xd_s[$spidx_s[$i]]))))
+        push!(bindings, Expr(:(=), esc(sp), :($xd_s[$spidx_s[$i]])))
     end
-    for p in param_syms
-        push!(bindings, Expr(:(=), esc(p), :($pdict[$(QuoteNode(p))])))
+    for (i, p) in enumerate(param_syms)
+        push!(bindings, Expr(:(=), esc(p), :($pvec_s[$pidx_s[$i]])))
     end
-    body = isempty(bindings) ? :(Float64($qexpr)) : Expr(:let, Expr(:block, bindings...), :(Float64($qexpr)))
-    return Expr(:->, Expr(:tuple, xc_s, xd_s, spidx_s, pdict, targ), body)
+    body = isempty(bindings) ? qexpr : Expr(:let, Expr(:block, bindings...), qexpr)
+    return Expr(:->, Expr(:tuple, xc_s, xd_s, spidx_s, pvec_s, pidx_s, targ), body)
 end
 
-function _build_interventions_expr(raw_stmts::Vector{Any})
+const _INTERVENTION_ATOM_CTORS = Set{Symbol}([
+    :scale_param, :set_param, :add_param, :cap_param, :floor_param,
+    :transfer_pop, :pulse_pop,
+])
+
+function _qualify_iv_call(call::Expr)
+    out = copy(call)
+    if out.head === :call && out.args[1] isa Symbol && (out.args[1] in _INTERVENTION_ATOM_CTORS)
+        out.args = Any[GlobalRef(Sellke, out.args[1]), (esc(a) for a in out.args[2:end])...]
+        return out
+    end
+    return esc(out)
+end
+
+function _build_interventions_expr(raw_stmts::Vector{Any}; conflict_policy = QuoteNode(:algebra))
     atom_exprs = Any[]
     for line in raw_stmts
         line isa LineNumberNode && continue
@@ -572,12 +750,17 @@ function _build_interventions_expr(raw_stmts::Vector{Any})
             else
                 call.args = Any[call.args[1], Expr(:parameters, kw), call.args[2:end]...]
             end
-            push!(atom_exprs, esc(call))
+            push!(atom_exprs, _qualify_iv_call(call))
+        elseif line isa Expr && line.head === :call
+            push!(atom_exprs, _qualify_iv_call(line))
         else
             push!(atom_exprs, esc(line))
         end
     end
-    return :($(GlobalRef(Sellke, :InterventionProgram))([$(atom_exprs...)]))
+    return :($(GlobalRef(Sellke, :InterventionProgram))(
+        $(GlobalRef(Sellke, :InterventionAtom))[$(atom_exprs...)];
+        conflict_policy = $conflict_policy
+    ))
 end
 
 function _merge_misc_bracket(meta_ex, tag::Symbol, role::Union{Nothing, Symbol})
@@ -620,11 +803,22 @@ function _parse_sellke_block(block_ex::Expr)
     stmts = _expand_for_stmts(Any[a for a in block_ex.args])
 
     declared_species = _collect_species_names_from_block!(Set{Symbol}(), stmts)
-    # Also scan reaction arrows to know all species referenced by @flow RHS expressions
+    # Also scan reaction arrows and @branch blocks to know all species referenced by @flow / ~ Dist
     all_known_species = copy(declared_species)
     for st in stmts
         if st isa Expr && st.head === :tuple && (length(st.args) == 2 || length(st.args) == 3) && _is_reaction_arrow(st.args[2])
             _collect_species_from_reaction_expr!(all_known_species, st.args[2])
+        elseif st isa Expr && st.head === :macrocall && st.args[1] == Symbol("@branch")
+            bargs = [a for a in st.args[3:end] if !(a isa LineNumberNode)]
+            if length(bargs) == 2 && bargs[1] isa Symbol && bargs[2] isa Expr && bargs[2].head === :block
+                push!(all_known_species, bargs[1])
+                for line in bargs[2].args
+                    line isa LineNumberNode && continue
+                    if line isa Expr && line.head === :tuple && length(line.args) == 3 && _is_reaction_arrow(line.args[3])
+                        _collect_species_from_reaction_expr!(all_known_species, line.args[3])
+                    end
+                end
+            end
         end
     end
     declared_params = _collect_declared_params!(Set{Symbol}(), stmts)
@@ -655,6 +849,7 @@ function _parse_sellke_block(block_ex::Expr)
     sp_spec_exprs = Any[]     # vector of :(sp => SpeciesSellkeSpec(...))
     flow_mult_exprs = Any[]   # vector of :(tag => mult_fn)
     flow_mult_sp_exprs = Any[]# vector of :(tag => Symbol[...])
+    flow_mult_p_exprs = Any[] # vector of :(tag => Symbol[...])
     param_bound_exprs = Any[] # vector of :(:p => (Float64(lo), Float64(hi)))
     desc_str = ""
     embedded_iv_expr = nothing
@@ -681,24 +876,48 @@ function _parse_sellke_block(block_ex::Expr)
             continue
         end
 
-        # Embedded @interventions begin ... end
+        # Embedded @interventions [policy] begin ... end
         if st isa Expr && st.head === :macrocall && st.args[1] == Symbol("@interventions")
-            raw_iv = _unwrap_block_items(st.args[3:end])
-            embedded_iv_expr = _build_interventions_expr(raw_iv)
+            iv_args = [a for a in st.args[3:end] if !(a isa LineNumberNode)]
+            pol_ex = QuoteNode(:algebra)
+            block_ex_iv = iv_args[end]
+            if length(iv_args) == 2
+                opt = iv_args[1]
+                pol_ex = if opt isa Expr && opt.head === :(=) && opt.args[1] === :conflict_policy
+                    opt.args[2]
+                else
+                    opt
+                end
+            elseif length(iv_args) != 1
+                error("@interventions expects `begin ... end` or `@interventions :latest_wins begin ... end`.")
+            end
+            raw_iv = _unwrap_block_items(Any[block_ex_iv])
+            embedded_iv_expr = _build_interventions_expr(raw_iv; conflict_policy = pol_ex)
             continue
         end
 
         # 0. Collect @parameters lines (extracting optional `[bounds = (lo, hi)]`)
         if st isa Expr && st.head === :macrocall && st.args[1] == Symbol("@parameters")
             param_ln = st.args[2]
-            raw_pitems = _unwrap_block_items(st.args[3:end])
+            raw_pitems = _flatten_decl_items(st.args[3:end])
             pidx = 1
             while pidx <= length(raw_pitems)
                 a = raw_pitems[pidx]
                 p_head = nothing
                 p_default = nothing
                 p_meta = Any[]
-                if a isa Expr && a.head === :(=)
+                if a isa Expr && a.head === :tuple && length(a.args) == 2 &&
+                   a.args[2] isa Expr && a.args[2].head === :vect
+                    a1 = a.args[1]
+                    if a1 isa Expr && a1.head === :(=)
+                        p_head = a1.args[1]
+                        p_default = a1.args[2]
+                    else
+                        p_head = a1
+                    end
+                    append!(p_meta, a.args[2].args)
+                    pidx += 1
+                elseif a isa Expr && a.head === :(=)
                     lhs_p = a.args[1]
                     rhs_p = a.args[2]
                     if rhs_p isa Expr && rhs_p.head === :ref
@@ -737,7 +956,11 @@ function _parse_sellke_block(block_ex::Expr)
                         (bex isa Expr && bex.head === :tuple && length(bex.args) == 2) ||
                             error("@parameters: `[bounds = (lo, hi)]` requires a 2-tuple; got `$bex`.")
                         push!(param_bound_exprs,
-                              :($(QuoteNode(p_sym)) => (Float64($(esc(bex.args[1]))), Float64($(esc(bex.args[2]))))))
+                              :($(QuoteNode(p_sym)) => let _lo = Float64($(esc(bex.args[1]))), _hi = Float64($(esc(bex.args[2])))
+                                  (!isnan(_lo) && !isnan(_hi) && _lo <= _hi) ||
+                                      throw(ArgumentError("Invalid parameter bounds [$_lo, $_hi] for `$($(QuoteNode(p_sym)))`: requires non-NaN lo <= hi."))
+                                  (_lo, _hi)
+                              end))
                     else
                         push!(kept_pmeta, m)
                     end
@@ -756,24 +979,25 @@ function _parse_sellke_block(block_ex::Expr)
         # 1. Handle @species lines with [susceptibility = ..., infectivity = ..., sellke_species = :counter]
         if st isa Expr && st.head === :macrocall && st.args[1] == Symbol("@species")
             species_ln = st.args[2]
-            raw_items = Any[]
-            for a in st.args[3:end]
-                if a isa Expr && a.head === :block
-                    for ba in a.args
-                        ba isa LineNumberNode && continue
-                        push!(raw_items, ba)
-                    end
-                else
-                    push!(raw_items, a)
-                end
-            end
+            raw_items = _flatten_decl_items(st.args[3:end])
             idx = 1
             while idx <= length(raw_items)
                 a = raw_items[idx]
                 sp_head = nothing
                 meta_entries = Any[]
                 default_val_ex = nothing
-                if a isa Expr && a.head === :(=)
+                if a isa Expr && a.head === :tuple && length(a.args) == 2 &&
+                   a.args[2] isa Expr && a.args[2].head === :vect
+                    a1 = a.args[1]
+                    if a1 isa Expr && a1.head === :(=)
+                        sp_head = a1.args[1]
+                        default_val_ex = a1.args[2]
+                    else
+                        sp_head = a1
+                    end
+                    append!(meta_entries, a.args[2].args)
+                    idx += 1
+                elseif a isa Expr && a.head === :(=)
                     lhs_s = a.args[1]
                     rhs_s = a.args[2]
                     if rhs_s isa Expr && rhs_s.head === :ref
@@ -1010,8 +1234,8 @@ function _parse_sellke_block(block_ex::Expr)
                 tag = Symbol(:sellke_rx_, rx_counter)
 
                 r_params = Set{Symbol}()
-                _collect_free_symbols!(r_params, dist_ex, declared_species, declared_params)
-                mr_ex !== nothing && _collect_free_symbols!(r_params, mr_ex, declared_species, declared_params)
+                _collect_free_symbols!(r_params, dist_ex, union(all_known_species, flow_var_set), declared_params)
+                mr_ex !== nothing && _collect_free_symbols!(r_params, mr_ex, union(all_known_species, flow_var_set), declared_params)
                 union!(harvested_params, r_params)
                 r_pvec = sort!(collect(r_params))
 
@@ -1045,8 +1269,7 @@ function _parse_sellke_block(block_ex::Expr)
                     )))
                 continue
             elseif threshold_ex !== nothing
-                src_sym, dest_sym = _parse_reaction_arrow(rx_ex)
-                src_sym === nothing && error("@sellke_network: `[threshold = ...]` / `(rate, ~ Dist)` requires a single source species; got `$rx_ex`.")
+                src_sym, dest_sym = _parse_threshold_arrow(rx_ex)
                 rx_counter = Threads.atomic_add!(_SELLKE_DSL_TAG_COUNTER, 1) + 1
                 tag = Symbol(:sellke_thresh_rx_, rx_counter)
 
@@ -1065,6 +1288,7 @@ function _parse_sellke_block(block_ex::Expr)
                     mult_fn_ex = _build_flow_closure(rate_ex, flow_var_names, f_sp, f_pvec)
                     push!(flow_mult_exprs, :($(QuoteNode(tag)) => $mult_fn_ex))
                     push!(flow_mult_sp_exprs, :($(QuoteNode(tag)) => $f_sp))
+                    push!(flow_mult_p_exprs, :($(QuoteNode(tag)) => $f_pvec))
                     cat_rate_ex = 1.0
                 end
 
@@ -1084,6 +1308,9 @@ function _parse_sellke_block(block_ex::Expr)
                    (rx_ex isa Expr && rx_ex.head === :call && rx_ex.args[1] in (:(=>), :⇒))
                     error("@sellke_network: reactions whose rate references `@flow` variable(s) must use mass-action `-->` arrows (not `=>`); got `$rx_ex`.")
                 end
+                if _is_zero_source_arrow(rx_ex)
+                    error("@sellke_network: `@flow`-dependent reaction rates are not supported on zero-source entry reactions (`∅ --> X`); got `$rx_ex`.")
+                end
                 rx_counter = Threads.atomic_add!(_SELLKE_DSL_TAG_COUNTER, 1) + 1
                 tag = Symbol(:sellke_flow_rx_, rx_counter)
                 f_sp = sort!(collect(_collect_referenced_subset!(Set{Symbol}(), rate_ex, all_known_species)))
@@ -1094,6 +1321,7 @@ function _parse_sellke_block(block_ex::Expr)
                 mult_fn_ex = _build_flow_closure(rate_ex, flow_var_names, f_sp, f_pvec)
                 push!(flow_mult_exprs, :($(QuoteNode(tag)) => $mult_fn_ex))
                 push!(flow_mult_sp_exprs, :($(QuoteNode(tag)) => $f_sp))
+                push!(flow_mult_p_exprs, :($(QuoteNode(tag)) => $f_pvec))
                 new_meta = _merge_misc_bracket(meta_ex, tag, role)
                 push!(catalyst_stmts, Expr(:tuple, 1.0, rx_ex, new_meta))
                 continue
@@ -1116,6 +1344,7 @@ function _parse_sellke_block(block_ex::Expr)
         u0_fn_exprs = Any[]
         rhs_fn_exprs = Any[]
         rhs_sp_exprs = Any[]
+        rhs_p_exprs = Any[]
         bound_all = union(all_known_species, flow_var_set)
         for (_, u0_ex, rhs_ex) in flow_entries
             u0_p = Set{Symbol}()
@@ -1127,16 +1356,20 @@ function _parse_sellke_block(block_ex::Expr)
             r_p = Set{Symbol}()
             _collect_free_symbols!(r_p, rhs_ex, bound_all, declared_params)
             union!(harvested_params, r_p)
-            push!(rhs_fn_exprs, _build_flow_closure(rhs_ex, flow_var_names, r_sp, sort!(collect(r_p))))
+            r_pvec = sort!(collect(r_p))
+            push!(rhs_fn_exprs, _build_flow_closure(rhs_ex, flow_var_names, r_sp, r_pvec))
             push!(rhs_sp_exprs, r_sp)
+            push!(rhs_p_exprs, r_pvec)
         end
         flow_spec_ex = :($(GlobalRef(Sellke, :FlowSpec))(
             $flow_var_names,
             Any[$(u0_fn_exprs...)],
             Any[$(rhs_fn_exprs...)],
             Vector{Symbol}[$(rhs_sp_exprs...)],
+            Vector{Symbol}[$(rhs_p_exprs...)],
             Dict{Symbol, Any}($(flow_mult_exprs...)),
-            Dict{Symbol, Vector{Symbol}}($(flow_mult_sp_exprs...))
+            Dict{Symbol, Vector{Symbol}}($(flow_mult_sp_exprs...)),
+            Dict{Symbol, Vector{Symbol}}($(flow_mult_p_exprs...))
         ))
     end
 
