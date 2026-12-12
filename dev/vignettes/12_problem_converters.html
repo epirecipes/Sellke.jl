@@ -2584,9 +2584,9 @@ Markov SIR mean newly infected (M=1000): JumpProblem = 147.68, SellkeFinalSize =
 <span id="cb9-26"><a href="#cb9-26" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;  SellkeFinalSize (time-free) : &quot;</span>, <span class="fu">round</span>(<span class="fl">1000</span> <span class="op">*</span> t_fs <span class="op">/</span> n_reps; digits <span class="op">=</span> <span class="fl">3</span>), <span class="st">&quot; ms/rep&quot;</span>)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <div class="cell-output cell-output-stdout">
 <pre><code>N = 2000 (30 reps):
-  JumpProblem (SortingDirect) : 0.179 ms/rep
-  SellkeOrderStat (full path) : 0.435 ms/rep
-  SellkeFinalSize (time-free) : 0.186 ms/rep</code></pre>
+  JumpProblem (SortingDirect) : 0.156 ms/rep
+  SellkeOrderStat (full path) : 0.358 ms/rep
+  SellkeFinalSize (time-free) : 0.147 ms/rep</code></pre>
 </div>
 </div>
 </section>
@@ -2767,7 +2767,7 @@ Weibull moment-matched Erlang ODE dim: 7 (vs Markov surrogate dim 3)</code></pre
 <span id="cb19-27"><a href="#cb19-27" aria-hidden="true" tabindex="-1"></a>        <span class="st">&quot; ms -&gt; final (S, I, R) = &quot;</span>, sol_10m.u[<span class="kw">end</span>])</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <div class="cell-output cell-output-stdout">
 <pre><code>Reed–Frost mean Z (M=1000): DiscreteProblem/ChainBinomial = 75.66, SellkeDiscrete = 75.64
-N = 10,000,000 (120 steps) solved in 0.092 ms -&gt; final (S, I, R) = [1545893, 1898, 8452209]</code></pre>
+N = 10,000,000 (120 steps) solved in 0.101 ms -&gt; final (S, I, R) = [1545893, 1898, 8452209]</code></pre>
 </div>
 </div>
 </section>

@@ -2628,7 +2628,7 @@ Damselfly (CHVInversion) -&gt; final (A, L)=[11, 117], food=0.0013, events=3751<
 <span id="cb15-25"><a href="#cb15-25" aria-hidden="true" tabindex="-1"></a>sol_bng <span class="op">=</span> <span class="fu">solve</span>(prob_bng, <span class="fu">SellkeHybrid</span>(<span class="fu">CalendarTimeInversion</span>(); continuous_flow <span class="op">=</span> cflow_bng))</span>
 <span id="cb15-26"><a href="#cb15-26" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Blythe–Nisbet–Gurney Damselfly (cv=0.3) -&gt; final (A, L)=</span><span class="sc">$</span>(sol_bng.u[<span class="kw">end</span>])<span class="st">, food=</span><span class="sc">$</span>(<span class="fu">round</span>(sol_bng.hybrid_metadata.xc[<span class="kw">end</span>][<span class="fl">1</span>]; digits<span class="op">=</span><span class="fl">4</span>))<span class="st">, events=</span><span class="sc">$</span>(sol_bng.n_events)<span class="st">&quot;</span>)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <div class="cell-output cell-output-stdout">
-<pre><code>Blythe–Nisbet–Gurney Damselfly (cv=0.3) -&gt; final (A, L)=[15, 118], food=0.0013, events=4640</code></pre>
+<pre><code>Blythe–Nisbet–Gurney Damselfly (cv=0.3) -&gt; final (A, L)=[12, 121], food=0.0013, events=4571</code></pre>
 </div>
 </div>
 </section>
