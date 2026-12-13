@@ -123,11 +123,14 @@ function _get_cached_network_params(report::CompilationReport)::_NetworkInfParam
 end
 
 function _select_initial_infected_nodes(N::Int, u0::Vector{Int}, s_sp::Int,
-                                        auto_list::Vector{Int}, explicit::Vector{Int})
+                                        auto_list::Vector{Int}, explicit::Vector{Int},
+                                        counter_indices::Vector{Int} = Int[])
     # Build node_init_comp::Vector{Int} (species index for each node 1..N)
-    total_pop = sum(u0)
+    counter_set = isempty(counter_indices) ? nothing : Set(counter_indices)
+    total_pop = counter_set === nothing ? sum(u0) :
+                sum(u0[i] for i in eachindex(u0) if !(i in counter_set); init = 0)
     total_pop == N ||
-        throw(ArgumentError("Sum of u0 ($total_pop) must equal contact structure population size N=$N."))
+        throw(ArgumentError("Sum of non-counter u0 ($total_pop) must equal contact structure population size N=$N."))
     node_comp = fill(s_sp, N)
     non_s = Int[]
     for u_idx in auto_list
@@ -176,6 +179,18 @@ function _compute_network_inf_subsystem(sc::StructuralClassification,
                 push!(rev_adj[d], u_idx)
             end
         end
+        for r_idx in spec.branch_rx_idxs
+            d = sc.reaction_dests[r_idx]
+            if d !== nothing && d != u_idx
+                push!(rev_adj[d], u_idx)
+            end
+        end
+        for r_idx in spec.ext_rx_idxs
+            d = sc.reaction_dests[r_idx]
+            if d !== nothing && d != u_idx
+                push!(rev_adj[d], u_idx)
+            end
+        end
     end
     head = 1
     while head <= length(queue)
@@ -207,7 +222,8 @@ function _simulate_network_graph(report::CompilationReport,
                                  save_transmission_tree::Bool = false,
                                  maxevents::Int = 10_000_000,
                                  initial_condition = :fresh,
-                                 β_global::Float64 = 0.0)
+                                 β_global::Float64 = 0.0,
+                                 normalize_κ::Bool = false)
     sc = report.structural
     adapted = sc.adapted
     validate_initial_history(initial_condition, adapted, u0)
@@ -219,12 +235,17 @@ function _simulate_network_graph(report::CompilationReport,
 
     nparams = _get_cached_network_params(report)
     s_sp = nparams.s_sp
-    κ_vec = nparams.κ_vec
+    κ_vec = if normalize_κ
+        mk = maximum(nparams.κ_vec; init = 0.0)
+        mk > 0.0 ? (nparams.κ_vec ./ mk) : nparams.κ_vec
+    else
+        nparams.κ_vec
+    end
     rx_for_comp = nparams.rx_for_comp
     is_auto = nparams.is_auto
     auto_exits_vec = _get_cached_auto_exits_vec(report)
     sus_dists, inf_dists = _get_cached_het_dists(report)
-    node_comp = _select_initial_infected_nodes(N, u0, s_sp, sc.autonomous, explicit_init)
+    node_comp = _select_initial_infected_nodes(N, u0, s_sp, sc.autonomous, explicit_init, sc.counter_indices)
     in_inf_sub = _compute_network_inf_subsystem(sc, auto_exits_vec, nparams.κ_by_comp)
 
     has_global = β_global > 0.0
@@ -271,7 +292,7 @@ function _simulate_network_graph(report::CompilationReport,
 
     # Global infectious node tracking (used only when has_global)
     A_glob = 0.0
-    I_glob_tot = 0.0
+    I_glob_tot_ref = Ref(0.0)
     inf_nodes = Int[]
     inf_node_pos = zeros(Int, N)
     inf_node_w = zeros(Float64, N)
@@ -280,7 +301,7 @@ function _simulate_network_graph(report::CompilationReport,
         has_global || return
         w_old = inf_node_w[j]
         inf_node_w[j] = w_new
-        I_glob_tot = max(0.0, I_glob_tot - w_old + w_new)
+        I_glob_tot_ref[] = max(0.0, I_glob_tot_ref[] - w_old + w_new)
         pos = inf_node_pos[j]
         if w_new > 0.0 && pos == 0
             push!(inf_nodes, j)
@@ -295,7 +316,7 @@ function _simulate_network_graph(report::CompilationReport,
             inf_node_pos[j] = 0
         end
         if isempty(inf_nodes)
-            I_glob_tot = 0.0
+            I_glob_tot_ref[] = 0.0
         end
     end
 
@@ -431,13 +452,7 @@ function _simulate_network_graph(report::CompilationReport,
     end
 
     u = copy(u0)
-    save_grid = if saveat === nothing
-        nothing
-    else
-        grid = sort!(Float64[Float64(x) for x in saveat])
-        filter!(x -> t0 <= x <= t_end, grid)
-        grid
-    end
+    save_grid = _build_save_grid(saveat, t0, t_end)
     save_cursor = 1
 
     ts = Float64[]
@@ -462,7 +477,7 @@ function _simulate_network_graph(report::CompilationReport,
 
     while t < t_end
         t_auto = isempty(event_heap) ? Inf : first(event_heap).time
-        λ_glob = has_global ? bg_per_N * I_glob_tot : 0.0
+        λ_glob = has_global ? bg_per_N * I_glob_tot_ref[] : 0.0
 
         t_inf = Inf
         i_star = 0
@@ -818,7 +833,7 @@ function _simulate_households(report::CompilationReport,
     is_auto = nparams.is_auto
     auto_exits_vec = _get_cached_auto_exits_vec(report)
     sus_dists, inf_dists = _get_cached_het_dists(report)
-    node_comp = _select_initial_infected_nodes(N, u0, s_sp, sc.autonomous, explicit_init)
+    node_comp = _select_initial_infected_nodes(N, u0, s_sp, sc.autonomous, explicit_init, sc.counter_indices)
 
     # Sorted deterministic infectious compartment list & relative infectivity weights
     inf_comps = sort!(collect(keys(rx_for_comp)))
@@ -1010,13 +1025,7 @@ function _simulate_households(report::CompilationReport,
     end
 
     u = copy(u0)
-    save_grid = if saveat === nothing
-        nothing
-    else
-        grid = sort!(Float64[Float64(x) for x in saveat])
-        filter!(x -> t0 <= x <= t_end, grid)
-        grid
-    end
+    save_grid = _build_save_grid(saveat, t0, t_end)
     save_cursor = 1
 
     ts = Float64[]
@@ -1318,12 +1327,16 @@ function _simulate_network(report::CompilationReport,
                                     save_transmission_tree = save_transmission_tree,
                                     maxevents = maxevents, initial_condition = initial_condition)
     elseif c isa MultiLayer
-        net = _multilayer_to_network(c; include_global = false)
-        return _simulate_network_graph(report, u0, tspan, net, alg.initial_infected;
+        net = c._cached_net[]
+        if net === nothing
+            net = _multilayer_to_network(c; include_global = false)
+            c._cached_net[] = net
+        end
+        return _simulate_network_graph(report, u0, tspan, net::NetworkContact, alg.initial_infected;
                                        noise = noise, saveat = saveat, save_events = save_events,
                                        save_transmission_tree = save_transmission_tree,
                                        maxevents = maxevents, initial_condition = initial_condition,
-                                       β_global = c.β_global)
+                                       β_global = c.β_global, normalize_κ = true)
     else
         throw(ArgumentError("Unsupported contact structure `$(typeof(c))` for SellkeNetwork."))
     end

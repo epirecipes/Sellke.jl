@@ -39,8 +39,8 @@ struct PoissonReporting{T1 <: Real, T2 <: Real} <: AbstractObservationModel
     ρ::T1
     background::T2
     function PoissonReporting(ρ::T1; background::T2 = 0.0) where {T1 <: Real, T2 <: Real}
-        ρ >= 0 || throw(DomainError(ρ, "PoissonReporting requires ρ >= 0; got $ρ."))
-        background >= 0 || throw(DomainError(background, "PoissonReporting requires background >= 0; got $background."))
+        (isfinite(_primal_f64(ρ)) && _primal_f64(ρ) >= 0.0) || throw(DomainError(ρ, "PoissonReporting requires finite ρ >= 0; got $ρ."))
+        (isfinite(_primal_f64(background)) && _primal_f64(background) >= 0.0) || throw(DomainError(background, "PoissonReporting requires finite background >= 0; got $background."))
         return new{T1, T2}(ρ, background)
     end
 end
@@ -57,9 +57,9 @@ struct NegativeBinomialReporting{T1 <: Real, T2 <: Real, T3 <: Real} <: Abstract
     ϕ::T2
     background::T3
     function NegativeBinomialReporting(ρ::T1, ϕ::T2; background::T3 = 0.0) where {T1 <: Real, T2 <: Real, T3 <: Real}
-        ρ >= 0 || throw(DomainError(ρ, "NegativeBinomialReporting requires ρ >= 0; got $ρ."))
-        ϕ > 0 || throw(DomainError(ϕ, "NegativeBinomialReporting requires dispersion ϕ > 0; got $ϕ."))
-        background >= 0 || throw(DomainError(background, "NegativeBinomialReporting requires background >= 0; got $background."))
+        (isfinite(_primal_f64(ρ)) && _primal_f64(ρ) >= 0.0) || throw(DomainError(ρ, "NegativeBinomialReporting requires finite ρ >= 0; got $ρ."))
+        (isfinite(_primal_f64(ϕ)) && _primal_f64(ϕ) > 0.0) || throw(DomainError(ϕ, "NegativeBinomialReporting requires finite dispersion ϕ > 0; got $ϕ."))
+        (isfinite(_primal_f64(background)) && _primal_f64(background) >= 0.0) || throw(DomainError(background, "NegativeBinomialReporting requires finite background >= 0; got $background."))
         return new{T1, T2, T3}(ρ, ϕ, background)
     end
 end
@@ -135,11 +135,13 @@ struct DelayedReporting{B <: Union{PoissonReporting, NegativeBinomialReporting},
             throw(ArgumentError("DelayedReporting requires a `PoissonReporting` or `NegativeBinomialReporting` base (got `$(typeof(base))`): `BinomialReporting` / `PrevalenceSurvey` with reporting lags do not factor into an exact convolution likelihood."))
         end
         isempty(delay_weights) && throw(ArgumentError("DelayedReporting requires non-empty `delay_weights`."))
-        all(w -> isfinite(w) && w >= 0, delay_weights) ||
+        all(w -> isfinite(_primal_f64(w)) && _primal_f64(w) >= 0.0, delay_weights) ||
             throw(DomainError(delay_weights, "DelayedReporting weights must be finite and non-negative."))
-        s = sum(delay_weights)
-        s > 0 || throw(DomainError(s, "DelayedReporting weights must have positive sum."))
-        wn = [w / s for w in delay_weights]
+        m = maximum(_primal_f64, delay_weights)
+        m > 0.0 || throw(DomainError(m, "DelayedReporting weights must have positive sum."))
+        scaled = [w / m for w in delay_weights]
+        s = sum(scaled)
+        wn = [w / s for w in scaled]
         if base isa DelayedReporting
             w_comb = _full_discrete_convolve(base.delay_weights, wn)
             return new{typeof(base.base), eltype(w_comb)}(base.base, w_comb)
@@ -289,7 +291,7 @@ end
 
 @inline function _logpmf_binomial(y::Real, n::Real, p::Real)
     T = promote_type(typeof(y), typeof(n), typeof(p), Float64)
-    if !isfinite(y) || !isinteger(y) || !isfinite(n) || n < 0
+    if !isfinite(y) || !isinteger(y) || !isfinite(n) || !isinteger(n) || n < 0
         return convert(T, -Inf)
     end
     yf, nf, pf = convert(T, y), convert(T, n), convert(T, p)
@@ -358,8 +360,11 @@ function _draw_from_base(obs::BinomialReporting, sig::Vector{Float64}, rng::Abst
     counts = Vector{Int}(undef, length(sig))
     expected = Vector{Float64}(undef, length(sig))
     for k in eachindex(sig)
-        nk = max(0, round(Int, sig[k]))
-        expected[k] = ρ * sig[k]
+        sk = sig[k]
+        (isfinite(sk) && isinteger(sk) && sk >= 0) ||
+            throw(DomainError(sk, "BinomialReporting requires non-negative integer trial counts; got $sk at index $k."))
+        nk = Int(sk)
+        expected[k] = ρ * sk
         counts[k] = nk == 0 ? 0 : rand(rng, Binomial(nk, ρ))
     end
     return counts, expected

@@ -539,25 +539,34 @@ end
 
 function _get_param_propensity_rgf(adapted::AdaptedSystem)
     c = adapted._rgf_cache
+    # Fast path without acquiring _SYMBOLICS_LOCK
     Base.@lock c.lock begin
         if c.prop_rgf! !== nothing
             return (c.prop_rgf!, c.has_params)
         end
-        Base.@lock _SYMBOLICS_LOCK begin
-            prop_exprs = Any[rx.propensity_expr for rx in adapted.reactions]
-            if isempty(adapted.parameters)
-                _, eval! = Symbolics.build_function(prop_exprs, adapted.species, adapted.iv;
-                                                    expression = Val(false))
-                c.prop_rgf! = eval!
-                c.has_params = false
-            else
-                _, eval! = Symbolics.build_function(prop_exprs, adapted.species, adapted.parameters,
-                                                    adapted.iv; expression = Val(false))
-                c.prop_rgf! = eval!
-                c.has_params = true
+    end
+    # Enforce single global lock order: _SYMBOLICS_LOCK -> c.lock (prevents deadlock)
+    Base.@lock _SYMBOLICS_LOCK begin
+        Base.@lock c.lock begin
+            if c.prop_rgf! !== nothing
+                return (c.prop_rgf!, c.has_params)
             end
         end
-        return (c.prop_rgf!, c.has_params)
+        prop_exprs = Any[rx.propensity_expr for rx in adapted.reactions]
+        if isempty(adapted.parameters)
+            _, eval! = Symbolics.build_function(prop_exprs, adapted.species, adapted.iv;
+                                                expression = Val(false))
+            has_p = false
+        else
+            _, eval! = Symbolics.build_function(prop_exprs, adapted.species, adapted.parameters,
+                                                adapted.iv; expression = Val(false))
+            has_p = true
+        end
+        Base.@lock c.lock begin
+            c.prop_rgf! = eval!
+            c.has_params = has_p
+            return (c.prop_rgf!, c.has_params)
+        end
     end
 end
 

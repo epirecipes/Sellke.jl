@@ -955,11 +955,46 @@ Sellke metadata), expanding integer `Gamma`/`Erlang` dwells into exact linear ch
 when `expand_erlang = true` or replacing general non-exponential dwells when
 `approximate ∈ (:markov_surrogate, :erlang)`.
 """
+function _het_mean_scale_for_rx(ad::AdaptedSystem, sc::StructuralClassification,
+                                r_idx::Int, sus_means::Vector{Float64},
+                                inf_means::Vector{Float64},
+                                has_inf_het::AbstractVector{Bool})
+    rx = ad.reactions[r_idx]
+    scale = 1.0
+    src = sc.reaction_sources[r_idx]
+    if src !== nothing && sus_means[src] != 1.0
+        scale *= sus_means[src]
+    end
+    # Check infectious donor multipliers (catalysts or linear rate-expression donors)
+    cat_set = Set{Int}(si for (si, _) in rx.catalysts)
+    subs_needed = Dict{Any, Any}()
+    for si in eachindex(ad.species)
+        has_inf_het[si] || continue
+        inf_means[si] == 1.0 && continue
+        if si in cat_set
+            scale *= inf_means[si]
+        else
+            # Check if rate_expr depends on species si (rate-expression donor like β * I / (S + I + R))
+            rvars = Symbolics.get_variables(rx.rate_expr)
+            if any(v -> isequal(v, ad.species[si]), rvars)
+                ok_f, _ = _extract_donor_factor(rx.rate_expr, ad.species[si])
+                if ok_f
+                    scale *= inf_means[si]
+                else
+                    subs_needed[ad.species[si]] = inf_means[si] * ad.species[si]
+                end
+            end
+        end
+    end
+    return (scale = scale, subs = subs_needed)
+end
+
 function _lower_to_markov_system(prob::SellkeProblem;
                                  expand_erlang::Bool = false,
                                  approximate::Symbol = :none,
                                  max_stages::Int = 50,
-                                 for_fluid::Bool = false)
+                                 for_fluid::Bool = false,
+                                 apply_het_means::Bool = false)
     rep = prob.report
     sc = rep.structural
     ad = sc.adapted
@@ -967,9 +1002,35 @@ function _lower_to_markov_system(prob::SellkeProblem;
     has_nonexp = _get_cached_has_nonexp(rep)
     thresh_map = _compile_driven_thresholds(rep)
 
+    # Optionally compute finite positive mean multipliers for heterogeneity averaging
+    sus_means = ones(Float64, n_sp)
+    inf_means = ones(Float64, n_sp)
+    has_inf_het = falses(n_sp)
+    any_nonunit_het = false
+    if apply_het_means
+        sus_dists, inf_dists = _get_cached_het_dists(rep)
+        for i in 1:n_sp
+            if sus_dists[i] !== nothing
+                m = try Float64(mean(sus_dists[i])) catch; NaN end
+                (isfinite(m) && m > 0.0) ||
+                    throw(ArgumentError("Cannot average `[susceptibility]` on `$(ad.species_names[i])`: requires finite positive mean (got $m)."))
+                sus_means[i] = m
+                m != 1.0 && (any_nonunit_het = true)
+            end
+            if inf_dists[i] !== nothing
+                m = try Float64(mean(inf_dists[i])) catch; NaN end
+                (isfinite(m) && m > 0.0) ||
+                    throw(ArgumentError("Cannot average `[infectivity]` on `$(ad.species_names[i])`: requires finite positive mean (got $m)."))
+                inf_means[i] = m
+                has_inf_het[i] = true
+                m != 1.0 && (any_nonunit_het = true)
+            end
+        end
+    end
+
     p_pairs = Pair{Any, Float64}[p => rep.param_values[p] for p in ad.parameters]
 
-    if !has_nonexp && isempty(thresh_map)
+    if !has_nonexp && isempty(thresh_map) && !any_nonunit_het
         u0_vals = for_fluid ? Float64.(prob.u0) : copy(prob.u0)
         u0_pairs = Pair{Any, eltype(u0_vals)}[ad.species[i] => u0_vals[i] for i in 1:n_sp]
         return (
@@ -981,6 +1042,7 @@ function _lower_to_markov_system(prob::SellkeProblem;
             species_names = copy(ad.species_names),
             stage_map = Dict{Symbol, Vector{Symbol}}(),
             stage_to_orig = collect(1:n_sp),
+            orig_rx_idxs = collect(1:length(ad.reactions)),
             n_orig = n_sp,
             expanded = false,
         )
@@ -1127,17 +1189,20 @@ function _lower_to_markov_system(prob::SellkeProblem;
     sp_sub_map = Dict{Any, Any}(ad.species[i] => sum_expr[i] for i in 1:n_sp if length(stage_syms[i]) > 1)
 
     new_rxs = Catalyst.Reaction[]
+    orig_rx_idxs = Int[]
 
     # Helper to push a first-order move/exit reaction from `src_sp` to optional original destination `dest_idx`
     function _push_first_order!(rate_val::Float64, src_sp, dest_idx::Union{Int, Nothing})
         rate_val <= 0.0 && return nothing
         if dest_idx === nothing
             push!(new_rxs, Catalyst.Reaction(rate_val, [src_sp], nothing, [1], nothing))
+            push!(orig_rx_idxs, 0)
         else
             for (p_b, dst_sp) in entry_branches[dest_idx]
                 r_b = rate_val * p_b
                 r_b <= 0.0 && continue
                 push!(new_rxs, Catalyst.Reaction(r_b, [src_sp], [dst_sp], [1], [1]))
+                push!(orig_rx_idxs, 0)
             end
         end
         return nothing
@@ -1171,8 +1236,19 @@ function _lower_to_markov_system(prob::SellkeProblem;
             (isfinite(m_td) && m_td > 0.0) ||
                 throw(ArgumentError("Cannot lower driven threshold `$td` on reaction `$(rx.id)`: requires finite positive mean (got $m_td)."))
             inv_m = inv(m_td)
-            base_rate_expr = inv_m * rx.rate_expr
-            base_prop_expr = inv_m * rx.propensity_expr
+            base_rate_expr = inv_m * base_rate_expr
+            base_prop_expr = inv_m * base_prop_expr
+        end
+        if any_nonunit_het
+            hs = _het_mean_scale_for_rx(ad, sc, r_idx, sus_means, inf_means, has_inf_het)
+            if !isempty(hs.subs)
+                base_rate_expr = Symbolics.substitute(base_rate_expr, hs.subs)
+                base_prop_expr = Symbolics.substitute(base_prop_expr, hs.subs)
+            end
+            if hs.scale != 1.0
+                base_rate_expr = hs.scale * base_rate_expr
+                base_prop_expr = hs.scale * base_prop_expr
+            end
         end
 
         # Identify which substrates are catalysts (net >= 0) vs consumed (net < 0)
@@ -1268,6 +1344,7 @@ function _lower_to_markov_system(prob::SellkeProblem;
                     r_sub_s_arg = isempty(r_subs) ? nothing : r_sub_s
                     r_rate = br_prob == 1.0 ? base_rate_expr : br_prob * base_rate_expr
                     push!(new_rxs, Catalyst.Reaction(r_rate, r_subs_arg, r_prods, r_sub_s_arg, r_prod_s))
+                    push!(orig_rx_idxs, r_idx)
                 end
             end
         else
@@ -1309,6 +1386,7 @@ function _lower_to_markov_system(prob::SellkeProblem;
                     isempty(r_prods) ? nothing : r_prod_s;
                     only_use_rate = true,
                 ))
+                push!(orig_rx_idxs, r_idx)
             end
         end
     end
@@ -1329,6 +1407,7 @@ function _lower_to_markov_system(prob::SellkeProblem;
             # Stage-to-stage progression
             for j in 1:(k - 1)
                 push!(new_rxs, Catalyst.Reaction(pl.stage_rate, [syms[j]], [syms[j + 1]], [1], [1]))
+                push!(orig_rx_idxs, 0)
             end
             # Terminal stage exits
             for b in eachindex(pl.terminal_dests)
@@ -1348,6 +1427,7 @@ function _lower_to_markov_system(prob::SellkeProblem;
                 offset += br.k
                 for j in 1:(br.k - 1)
                     push!(new_rxs, Catalyst.Reaction(br.rate, [b_syms[j]], [b_syms[j + 1]], [1], [1]))
+                    push!(orig_rx_idxs, 0)
                 end
                 _push_first_order!(br.rate, b_syms[br.k], br.dest)
                 for j in 1:br.k
@@ -1396,6 +1476,7 @@ function _lower_to_markov_system(prob::SellkeProblem;
         species_names = new_sp_names,
         stage_map = stage_map,
         stage_to_orig = stage_to_orig,
+        orig_rx_idxs = orig_rx_idxs,
         n_orig = n_sp,
         expanded = true,
     )
@@ -1453,7 +1534,8 @@ function SciMLBase.ODEProblem(prob::SellkeProblem;
 
     low = _lower_to_markov_system(prob; expand_erlang = expand_erlang,
                                   approximate = approximate,
-                                  max_stages = max_stages, for_fluid = true)
+                                  max_stages = max_stages, for_fluid = true,
+                                  apply_het_means = allow_heterogeneity && tr.has_heterogeneity)
 
     if eff_cf === nothing
         return SciMLBase.ODEProblem(low.rn, low.u0_pairs, prob.tspan, low.p_pairs; kwargs...)
@@ -1474,14 +1556,21 @@ function SciMLBase.ODEProblem(prob::SellkeProblem;
     stage_to_orig = low.stage_to_orig
     n_orig = low.n_orig
 
-    # Precompute stoichiometry and driven group IDs for hazard_multiplier
+    # Precompute stoichiometry and map driven group IDs from ORIGINAL prob.report via low.orig_rx_idxs!
     nets = [rx.net for rx in ad_low.reactions]
     rx_gid = zeros(Int, n_rx)
     if eff_cf.hazard_multiplier !== nothing
-        dp = _get_cached_driven_plan(rep_low, prob.exit_grouping)
-        for (g_id, grp) in enumerate(dp.groups)
-            for r_idx in grp.rx_idxs
-                rx_gid[r_idx] = g_id
+        dp_orig = _get_cached_driven_plan(prob.report, prob.exit_grouping)
+        orig_to_gid = Dict{Int, Int}()
+        for (g_id, grp) in enumerate(dp_orig.groups)
+            for r_orig in grp.rx_idxs
+                orig_to_gid[r_orig] = g_id
+            end
+        end
+        for r_low in 1:n_rx
+            ro = low.orig_rx_idxs[r_low]
+            if ro > 0 && haskey(orig_to_gid, ro)
+                rx_gid[r_low] = orig_to_gid[ro]
             end
         end
     end
@@ -1489,6 +1578,8 @@ function SciMLBase.ODEProblem(prob::SellkeProblem;
     u0_full = vcat(Float64.(low.u0_vec), copy(eff_cf.u0))
     hm = eff_cf.hazard_multiplier
     cf_f! = eff_cf.f!
+    rates_f64 = Vector{Float64}(undef, n_rx)
+    xd_o_f64 = is_exp ? Vector{Float64}(undef, n_orig) : Float64[]
 
     function _coupled_ode_rhs!(du, u, p, t)
         xd = @view u[1:n_sp]
@@ -1496,10 +1587,10 @@ function SciMLBase.ODEProblem(prob::SellkeProblem;
         dxd = @view du[1:n_sp]
         dxc = @view du[(n_sp + 1):(n_sp + n_xc)]
         fill!(dxd, zero(eltype(du)))
-        rates_local = Vector{eltype(u)}(undef, n_rx)
+        rates_local = eltype(u) === Float64 ? rates_f64 : Vector{eltype(u)}(undef, n_rx)
         cp(rates_local, xd, t)
         xd_cf = if is_exp
-            xd_o = zeros(eltype(u), n_orig)
+            xd_o = eltype(u) === Float64 ? xd_o_f64 : zeros(eltype(u), n_orig)
             _project_expanded_state!(xd_o, xd, stage_to_orig)
             xd_o
         else
@@ -1557,7 +1648,8 @@ function SciMLBase.SDEProblem(prob::SellkeProblem;
 
     low = _lower_to_markov_system(prob; expand_erlang = expand_erlang,
                                   approximate = approximate,
-                                  max_stages = max_stages, for_fluid = true)
+                                  max_stages = max_stages, for_fluid = true,
+                                  apply_het_means = allow_heterogeneity && tr.has_heterogeneity)
     return SciMLBase.SDEProblem(low.rn, low.u0_pairs, prob.tspan, low.p_pairs; kwargs...)
 end
 
@@ -1836,10 +1928,11 @@ function _get_cached_discrete_template(prob::SellkeProblem, hm::Symbol, expand_e
             _build_all_discrete_prob_info(ad_low, sc_low, rep_low.param_values) :
             _DiscreteProbRxInfo[]
         max_out = max(1, maximum(length, out_rxs))
+        first_stage_idx = Int[findfirst(==(i), low.stage_to_orig)::Int for i in 1:low.n_orig]
         tpl = (cp = cp, n_sp = n_sp, n_rx = n_rx, out_rxs = out_rxs, entry_rxs = entry_rxs,
                nets = nets, prob_info = prob_info, max_out = max_out,
                species_names = copy(ad_low.species_names), expanded = low.expanded,
-               u0_low = copy(low.u0_vec))
+               first_stage_idx = first_stage_idx)
         c.discrete_plans[key] = tpl
         return tpl
     end
@@ -1894,15 +1987,16 @@ function SciMLBase.DiscreteProblem(prob::SellkeProblem;
                                 allow_continuous_flow = false,
                                 require_single_substrate = true)
 
-    # Note: if u0 changed via remake on an Erlang-expanded model, recompute u0_vec cleanly
+    # Lightweight O(n_sp) u0 expansion using cached first_stage_idx (zero ReactionSystem rebuild!)
     tpl = _get_cached_discrete_template(prob, hm, expand_erlang, approximate, max_stages)
     u0_vec = if !tpl.expanded
         copy(prob.u0)
     else
-        low_u0 = _lower_to_markov_system(prob; expand_erlang = expand_erlang,
-                                         approximate = approximate,
-                                         max_stages = max_stages, for_fluid = false)
-        copy(low_u0.u0_vec)
+        uv = zeros(Int, tpl.n_sp)
+        @inbounds for i in eachindex(prob.u0)
+            uv[tpl.first_stage_idx[i]] = prob.u0[i]
+        end
+        uv
     end
     use_rng = rng === nothing ? Random.Xoshiro(prob.noise.seed ⊻ (prob.noise.replicate * 0x9e3779b97f4a7c15)) : rng
 
@@ -2005,13 +2099,8 @@ function SciMLBase.solve(dprob::SciMLBase.DiscreteProblem, alg::SellkeChainBinom
     f_step = dprob.f
 
     save_all = saveat === nothing
-    save_times = if saveat isa AbstractVector
-        sort(Float64.(saveat))
-    elseif saveat isa Real
-        collect(t0:Float64(saveat):t1)
-    else
-        Float64[]
-    end
+    save_grid_cb = _build_save_grid(saveat, t0, t1)
+    save_times = save_grid_cb === nothing ? Float64[] : save_grid_cb
     ts = Float64[]
     us = Vector{typeof(u_cur)}()
     next_save_idx = 1

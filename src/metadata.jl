@@ -92,6 +92,25 @@ end
 Extends `rs2` with `rs1` via `ModelingToolkitBase.extend` and merges any system-level
 `SellkeSystemMetadata` from both systems (detecting conflicting keys as hard errors).
 """
+function _sellke_spec_equal(a, b)::Bool
+    a === b && return true
+    typeof(a) === typeof(b) || return false
+    a == b && return true
+    # Structural comparison fallback for specs carrying equivalent closures/labels
+    if hasproperty(a, :label) && hasproperty(a, :source) && hasproperty(a, :param_syms)
+        same_basic = (getproperty(a, :label) == getproperty(b, :label)) &&
+                     (getproperty(a, :source) == getproperty(b, :source)) &&
+                     (getproperty(a, :param_syms) == getproperty(b, :param_syms))
+        if hasproperty(a, :dest)
+            return same_basic && (getproperty(a, :dest) == getproperty(b, :dest))
+        elseif hasproperty(a, :dests)
+            return same_basic && (getproperty(a, :dests) == getproperty(b, :dests))
+        end
+        return same_basic
+    end
+    return false
+end
+
 function sellke_extend(rs1::ReactionSystem, rs2::ReactionSystem)
     merged_sys = ModelingToolkitBase.extend(rs1, rs2)
     m1 = get_sellke_metadata(rs1)
@@ -105,14 +124,14 @@ function sellke_extend(rs1::ReactionSystem, rs2::ReactionSystem)
     else
         rx_specs = copy(m2.reaction_specs)
         for (k, v) in m1.reaction_specs
-            if haskey(rx_specs, k) && rx_specs[k] != v
+            if haskey(rx_specs, k) && !_sellke_spec_equal(rx_specs[k], v)
                 error("Conflicting Sellke reaction metadata for key `$k` during sellke_extend.")
             end
             rx_specs[k] = v
         end
         sp_specs = copy(m2.species_specs)
         for (k, v) in m1.species_specs
-            if haskey(sp_specs, k) && sp_specs[k] != v
+            if haskey(sp_specs, k) && !_sellke_spec_equal(sp_specs[k], v)
                 error("Conflicting Sellke species metadata for key `$k` during sellke_extend.")
             end
             sp_specs[k] = v

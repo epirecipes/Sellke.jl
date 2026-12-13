@@ -401,7 +401,10 @@ function _simulate_order_stat(report::CompilationReport,
     end
 
     if !adapted.is_autonomous || any(rx -> rx.time_dependent, adapted.reactions)
-        throw(ArgumentError("SellkeOrderStat supports autonomous models only; time-dependent hazards require Milestone 3 (SellkeHybrid)."))
+        throw(ArgumentError("SellkeOrderStat supports autonomous models only; use `SellkeHybrid()` for time-dependent hazards."))
+    end
+    if _has_infectivity_kernels(adapted)
+        throw(ArgumentError("SellkeOrderStat does not support age-of-infection `@infectivity` kernels; use `SellkeHybrid()` / `SellkeRenewal()` or `SellkeDiscrete()`."))
     end
     if report.level === :rtc || report.level === :unsupported
         throw(ArgumentError("SellkeOrderStat requires a `:final_size` or `:trajectory` model; got `:$(report.level)`."))
@@ -483,7 +486,7 @@ function _simulate_order_stat(report::CompilationReport,
             end
             if spec !== nothing && spec.policy !== :absorbing
                 τ, u_next, rx_idx = sample_initial_autonomous_hop(
-                    noise, spec, initial_condition, adapted.species_names[u_idx], occ_idx, eid
+                    noise, spec, initial_condition, adapted.species_names[u_idx], occ_idx, eid, t0
                 )
                 if isfinite(τ)
                     ev_seq += 1
@@ -493,13 +496,7 @@ function _simulate_order_stat(report::CompilationReport,
         end
     end
 
-    save_grid = if saveat === nothing
-        nothing
-    else
-        grid = sort!(Float64[Float64(x) for x in saveat])
-        filter!(x -> t0 <= x <= t_end, grid)
-        grid
-    end
+    save_grid = _build_save_grid(saveat, t0, t_end)
     save_cursor = 1
 
     ts = Float64[]

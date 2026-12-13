@@ -257,6 +257,9 @@ function final_size(report::CompilationReport, u0map;
                     replicate::Integer = 1,
                     initial_condition = :fresh)
     validate_initial_condition(initial_condition)
+    if _has_infectivity_kernels(report.structural.adapted)
+        throw(ArgumentError("`final_size` does not support age-of-infection `@infectivity` kernels; simulate with `SellkeHybrid()` or `SellkeDiscrete()`."))
+    end
     if report.level !== :final_size || report.level1 === nothing
         throw(ArgumentError("SellkeFinalSize requires a model classified at `:final_size` (L1.0–L1.7); got `:$(report.level)`. Reasons: $(join(report.reasons, "; "))"))
     end
@@ -354,7 +357,8 @@ function final_size(report::CompilationReport, u0map;
                 eid = is_het[a] ? pack_entity_id(a, het_pairs[a][k][2]) : pack_entity_id(a, k)
                 u_entry = _choose_entry_compartment(tape, @view(l1.P[a, :]), l1.autonomous, eid)
                 _accumulate_autonomous_case!(ΔΛ, raw_sev, eff_sev, u_entry, eid,
-                                             l1, inf_pos, auto_exits, inf_dists, tape)
+                                             l1, inf_pos, auto_exits, inf_dists, tape;
+                                             auto_pos = auto_pos)
                 @inbounds for b in 1:nD
                     Λ[b] += ΔΛ[b]
                 end

@@ -72,24 +72,32 @@ function _to_pdmp_problem_impl(prob::Sellke.SellkeProblem;
     rx_gid = zeros(Int, n_rx)
     hm = eff_cf === nothing ? nothing : eff_cf.hazard_multiplier
     if hm !== nothing
-        dp = Sellke._get_cached_driven_plan(rep_low, prob.exit_grouping)
-        for (g_id, grp) in enumerate(dp.groups)
-            for r_idx in grp.rx_idxs
-                rx_gid[r_idx] = g_id
+        dp_orig = Sellke._get_cached_driven_plan(prob.report, prob.exit_grouping)
+        orig_to_gid = Dict{Int, Int}()
+        for (g_id, grp) in enumerate(dp_orig.groups)
+            for r_orig in grp.rx_idxs
+                orig_to_gid[r_orig] = g_id
+            end
+        end
+        for r_low in 1:n_rx
+            ro = low.orig_rx_idxs[r_low]
+            if ro > 0 && haskey(orig_to_gid, ro)
+                rx_gid[r_low] = orig_to_gid[ro]
             end
         end
     end
 
     xc0 = eff_cf === nothing ? [0.0] : copy(eff_cf.u0)
     xd0 = copy(low.u0_vec)
+    xd_o_F = is_exp ? zeros(Float64, n_orig) : Float64[]
+    xd_o_R = is_exp ? zeros(Float64, n_orig) : Float64[]
 
     function F!(dxc, xc, xd, parms, t)
         if eff_cf === nothing
             fill!(dxc, 0.0)
         elseif is_exp
-            xd_o = zeros(Float64, n_orig)
-            Sellke._project_expanded_state!(xd_o, xd, stage_to_orig)
-            eff_cf.f!(dxc, xc, xd_o, t)
+            Sellke._project_expanded_state!(xd_o_F, xd, stage_to_orig)
+            eff_cf.f!(dxc, xc, xd_o_F, t)
         else
             eff_cf.f!(dxc, xc, xd, t)
         end
@@ -97,12 +105,11 @@ function _to_pdmp_problem_impl(prob::Sellke.SellkeProblem;
     end
 
     function R(rate, xc, xd, parms, t, issum::Bool)
-        # Write directly into caller-provided `rate` slice: zero allocation & 100% thread-safe!
+        # Write directly into caller-provided `rate` slice: zero allocation!
         cp(@view(rate[1:n_rx]), xd, t)
         xd_cf = if is_exp && (hm !== nothing || upper_bound !== nothing)
-            xd_o = zeros(Float64, n_orig)
-            Sellke._project_expanded_state!(xd_o, xd, stage_to_orig)
-            xd_o
+            Sellke._project_expanded_state!(xd_o_R, xd, stage_to_orig)
+            xd_o_R
         else
             xd
         end
@@ -126,7 +133,7 @@ function _to_pdmp_problem_impl(prob::Sellke.SellkeProblem;
         return issum ? tot : 0.0
     end
 
-    ja! = continuous_flow === nothing ? nothing : continuous_flow.jump_affect!
+    ja! = eff_cf === nothing ? nothing : eff_cf.jump_affect!
     if ja! === nothing
         return PiecewiseDeterministicMarkovProcesses.PDMPProblem(F!, R, nu, xc0, xd0, nothing, prob.tspan)
     else

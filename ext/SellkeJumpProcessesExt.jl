@@ -9,11 +9,15 @@ using Symbolics
 function _compile_scalar_propensity(ad::Sellke.AdaptedSystem, rx::Sellke.AdaptedReaction,
                                     p_vec::Vector{Float64})
     if isempty(ad.parameters)
-        fn = Symbolics.build_function(rx.propensity_expr, ad.species, ad.iv; expression = Val(false))
+        fn = Base.@lock Sellke._SYMBOLICS_LOCK begin
+            Symbolics.build_function(rx.propensity_expr, ad.species, ad.iv; expression = Val(false))
+        end
         return (u, t) -> Float64(fn(u, t))
     else
-        fn = Symbolics.build_function(rx.propensity_expr, ad.species, ad.parameters, ad.iv;
-                                      expression = Val(false))
+        fn = Base.@lock Sellke._SYMBOLICS_LOCK begin
+            Symbolics.build_function(rx.propensity_expr, ad.species, ad.parameters, ad.iv;
+                                     expression = Val(false))
+        end
         return (u, t) -> Float64(fn(u, p_vec, t))
     end
 end
@@ -68,16 +72,24 @@ function _build_jump_problem(prob::Sellke.SellkeProblem,
 
     rx_gid = zeros(Int, n_rx)
     if eff_cf.hazard_multiplier !== nothing
-        dp = Sellke._get_cached_driven_plan(rep_low, prob.exit_grouping)
-        for (g_id, grp) in enumerate(dp.groups)
-            for r_idx in grp.rx_idxs
-                rx_gid[r_idx] = g_id
+        dp_orig = Sellke._get_cached_driven_plan(prob.report, prob.exit_grouping)
+        orig_to_gid = Dict{Int, Int}()
+        for (g_id, grp) in enumerate(dp_orig.groups)
+            for r_orig in grp.rx_idxs
+                orig_to_gid[r_orig] = g_id
+            end
+        end
+        for r_low in 1:n_rx
+            ro = low.orig_rx_idxs[r_low]
+            if ro > 0 && haskey(orig_to_gid, ro)
+                rx_gid[r_low] = orig_to_gid[ro]
             end
         end
     end
 
     u0_full = vcat(Float64.(low.u0_vec), copy(eff_cf.u0))
     cf_f! = eff_cf.f!
+    xd_o_ode = is_exp ? zeros(Float64, n_orig) : Float64[]
     function _pdmp_ode!(du, u, p, t)
         @inbounds for i in 1:n_sp
             du[i] = 0.0
@@ -86,7 +98,7 @@ function _build_jump_problem(prob::Sellke.SellkeProblem,
         xc = @view u[(n_sp + 1):(n_sp + n_xc)]
         dxc = @view du[(n_sp + 1):(n_sp + n_xc)]
         if is_exp
-            xd_o = zeros(Float64, n_orig)
+            xd_o = eltype(u) === Float64 ? xd_o_ode : zeros(eltype(u), n_orig)
             Sellke._project_expanded_state!(xd_o, xd, stage_to_orig)
             cf_f!(dxc, xc, xd_o, t)
         else
@@ -103,15 +115,16 @@ function _build_jump_problem(prob::Sellke.SellkeProblem,
         rx_r = ad_low.reactions[r_idx]
         net_r = rx_r.net
         gid_r = rx_gid[r_idx]
-        # Per-reaction scalar propensity: O(1) per jump AND 100% thread-safe (zero shared buffer!)
+        # Per-reaction scalar propensity: O(1) per jump!
         prop_r = _compile_scalar_propensity(ad_low, rx_r, p_vec)
+        xd_o_r = (is_exp && hm !== nothing && gid_r > 0) ? zeros(Float64, n_orig) : Float64[]
         rate_fn = (u, p, t) -> begin
             xd = @view u[1:n_sp]
             rv = max(0.0, prop_r(xd, t))
             if hm !== nothing && gid_r > 0
                 xc = @view u[(n_sp + 1):(n_sp + n_xc)]
                 if is_exp
-                    xd_o = zeros(Float64, n_orig)
+                    xd_o = eltype(u) === Float64 ? xd_o_r : zeros(eltype(u), n_orig)
                     Sellke._project_expanded_state!(xd_o, xd, stage_to_orig)
                     rv *= Float64(hm(xc, xd_o, gid_r, t))
                 else

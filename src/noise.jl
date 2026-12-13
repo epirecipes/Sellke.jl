@@ -98,8 +98,8 @@ end
 """
     uniform53(w::UInt64) -> Float64
 
-Convert a 64-bit unsigned word to a strictly open-interval uniform in `(0, 1)` using
-all 53 IEEE-754 mantissa bits without rounding to `1.0`:
+Convert a 64-bit unsigned word to a strictly open-interval uniform in `(0, 1)` on the
+52-bit midpoint grid without rounding to `0.0` or `1.0`:
 `((w >> 12) + 0.5) * 2^-52 ∈ [2^-53, 1 - 2^-53]`.
 Exact (zero rounding error), symmetric (`uniform53(w) + uniform53(~w) == 1.0`),
 and strictly inside `(0, 1)`.

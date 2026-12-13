@@ -192,7 +192,11 @@ struct MultiLayer <: AbstractContactStructure
     layers::Vector{NamedTuple{(:groups, :β, :freq_dep), Tuple{Vector{Vector{Int}}, Float64, Bool}}}
     node_groups::Vector{Vector{Tuple{Int, Int}}}  # for each node i: list of (layer_idx, group_idx)
     β_global::Float64
+    _cached_net::Base.RefValue{Any}
 end
+
+MultiLayer(N::Int, layers, node_groups, β_global::Float64) =
+    MultiLayer(N, layers, node_groups, β_global, Ref{Any}(nothing))
 
 function MultiLayer(N::Int, raw_layers; β_global::Real = 0.0)
     N >= 1 || throw(ArgumentError("MultiLayer requires N >= 1."))
@@ -236,6 +240,7 @@ function SpatialKernel(coords::AbstractMatrix{<:Real}, kernel::Function;
                        cutoff::Real = Inf, normalize::Bool = false)
     C = Float64.(coords)
     d, N = size(C)
+    d >= 1 || throw(ArgumentError("SpatialKernel requires coordinate dimension d >= 1; got 0."))
     N >= 1 || throw(ArgumentError("SpatialKernel requires at least 1 individual."))
     all(isfinite, C) || throw(ArgumentError("SpatialKernel coordinates must be finite."))
     cut = Float64(cutoff)

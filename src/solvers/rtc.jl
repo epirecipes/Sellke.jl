@@ -321,6 +321,22 @@ function _rtc_inner_loop!(cp::CompiledPropensities{F},
     return retcode, n_events
 end
 
+function _build_save_grid(saveat, t0::Float64, t_end::Float64)::Union{Nothing, Vector{Float64}}
+    saveat === nothing && return nothing
+    if saveat isa Real
+        step = Float64(saveat)
+        (isfinite(step) && step > 0.0) ||
+            throw(ArgumentError("Scalar `saveat` must be finite and > 0; got $saveat."))
+        isfinite(t_end) ||
+            throw(ArgumentError("Scalar `saveat = $saveat` requires a finite `tspan[2]` (got $t_end)."))
+        return collect(t0:step:t_end)
+    else
+        grid = sort!(Float64[Float64(x) for x in saveat])
+        filter!(x -> t0 <= x <= t_end, grid)
+        return grid
+    end
+end
+
 function simulate_rtc(report::CompilationReport, u0map, tspan::Tuple{<:Real, <:Real};
                       seed::Integer = 1,
                       replicate::Integer = 1,
@@ -333,8 +349,11 @@ function simulate_rtc(report::CompilationReport, u0map, tspan::Tuple{<:Real, <:R
     if _get_cached_has_nonexp(report)
         throw(ArgumentError("SellkeRTC supports pure-jump Markov networks only and never silently runs non-exponential Sellke dwell metadata on a Markovian surrogate (ADR-002). Use SellkeIndividual() or SellkeFinalSize() instead."))
     end
+    if _has_infectivity_kernels(adapted)
+        throw(ArgumentError("SellkeRTC does not support age-of-infection `@infectivity` kernels; use `SellkeHybrid()` or `SellkeDiscrete()`."))
+    end
     if !adapted.is_autonomous || any(rx -> rx.time_dependent, adapted.reactions)
-        throw(ArgumentError("SellkeRTC supports autonomous pure-jump Markov networks only; time-dependent hazards require Milestone 3."))
+        throw(ArgumentError("SellkeRTC supports autonomous pure-jump Markov networks only; use `SellkeHybrid()` for time-dependent hazards."))
     end
     if report.level == :unsupported
         throw(ArgumentError("Cannot simulate unsupported model under contract `:$(report.equivalence)`: $(join(report.reasons, "; "))"))
@@ -376,13 +395,7 @@ function simulate_rtc(report::CompilationReport, u0map, tspan::Tuple{<:Real, <:R
     end
 
     # Prepare saveat schedule (if requested)
-    save_grid = if saveat === nothing
-        nothing
-    else
-        grid = sort!(Float64[Float64(x) for x in saveat])
-        filter!(x -> t0 <= x <= t_end, grid)
-        grid
-    end
+    save_grid = _build_save_grid(saveat, t0, t_end)
     save_cursor = 1
 
     ts = Float64[]

@@ -398,7 +398,7 @@ function stratify(rn::ReactionSystem, strata::Pair{Symbol, <:AbstractVector};
                         v.source === :_ && continue
                         nt = Symbol(k, :_, labels[s])
                     end
-                    new_src = Symbol(v.source, :_, labels[s])
+                    new_src = v.source === :_ ? :_ : Symbol(v.source, :_, labels[s])
                     new_dst = v.dest === nothing ? nothing : Symbol(v.dest, :_, labels[s])
                     new_psyms = Symbol[get(split_maps[s], p, p) for p in v.param_syms]
                     new_dfn = _wrap_stratum_fn(v.dist_fn, split_maps[s], v.time_dependent)
@@ -413,7 +413,7 @@ function stratify(rn::ReactionSystem, strata::Pair{Symbol, <:AbstractVector};
                         v.source === :_ && continue
                         nt = Symbol(k, :_, labels[s])
                     end
-                    new_src = Symbol(v.source, :_, labels[s])
+                    new_src = v.source === :_ ? :_ : Symbol(v.source, :_, labels[s])
                     new_dst = v.dest === nothing ? nothing : Symbol(v.dest, :_, labels[s])
                     new_psyms = Symbol[get(split_maps[s], p, p) for p in v.param_syms]
                     new_dfn = _wrap_stratum_fn(v.dist_fn, split_maps[s], false)
@@ -516,11 +516,7 @@ function stratify(rn::ReactionSystem, strata::Pair{Symbol, <:AbstractVector};
         end
     end
 
-    orig_defs = try
-        ModelingToolkitBase.defaults(rn)
-    catch
-        Dict{Any, Any}()
-    end
+    orig_defs = _system_defaults_dict(rn)
     new_defs = Dict{Any, Any}()
     if !isempty(orig_defs)
         for (dk, dv) in orig_defs

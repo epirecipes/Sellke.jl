@@ -13,6 +13,9 @@ function Sellke._integrate_ode_step(rhs!, y0::Vector{Float64}, t0::Float64, t1::
                                     abstol::Float64, reltol::Float64;
                                     stop_cond = nothing)
     t1 <= t0 && return (t = t0, y = copy(y0), hit = false, status = :endpoint)
+    if stop_cond !== nothing && stop_cond(y0, t0) >= 0.0
+        return (t = t0, y = copy(y0), hit = true, status = :hit)
+    end
     hit_ref = Ref(false)
     f_ode = (du, u, p, t) -> rhs!(du, u, t)
     prob = SciMLBase.ODEProblem(f_ode, copy(y0), (t0, t1))

@@ -79,10 +79,20 @@ function _compile_hazard_functions(adapted::AdaptedSystem, exprs::Vector{Any},
     p_vec = Float64[param_values[p] for p in adapted.parameters]
     if cache_key !== nothing
         c = adapted._rgf_cache
-        rgf!, has_params = Base.@lock c.lock begin
-            cached = get(c.hazard_rgfs, cache_key, nothing)
-            if cached !== nothing
-                cached
+        cached_fast = Base.@lock c.lock begin
+            get(c.hazard_rgfs, cache_key, nothing)
+        end
+        if cached_fast !== nothing
+            rgf!, has_params = cached_fast
+            return _CompiledHazards(_ParamBoundPropEval(rgf!, p_vec, has_params))
+        end
+        # Global lock order: _SYMBOLICS_LOCK -> c.lock
+        rgf!, has_params = Base.@lock _SYMBOLICS_LOCK begin
+            cached2 = Base.@lock c.lock begin
+                get(c.hazard_rgfs, cache_key, nothing)
+            end
+            if cached2 !== nothing
+                cached2
             else
                 pair = if isempty(adapted.parameters)
                     _, fn! = Symbolics.build_function(exprs, adapted.species, adapted.iv;
@@ -93,20 +103,24 @@ function _compile_hazard_functions(adapted::AdaptedSystem, exprs::Vector{Any},
                                                       adapted.iv; expression = Val(false))
                     (fn!, true)
                 end
-                c.hazard_rgfs[copy(cache_key)] = pair
+                Base.@lock c.lock begin
+                    c.hazard_rgfs[copy(cache_key)] = pair
+                end
                 pair
             end
         end
         return _CompiledHazards(_ParamBoundPropEval(rgf!, p_vec, has_params))
     end
-    if isempty(adapted.parameters)
-        _, fn! = Symbolics.build_function(exprs, adapted.species, adapted.iv;
-                                          expression = Val(false))
-        return _CompiledHazards(_ParamBoundPropEval(fn!, p_vec, false))
-    else
-        _, fn! = Symbolics.build_function(exprs, adapted.species, adapted.parameters,
-                                          adapted.iv; expression = Val(false))
-        return _CompiledHazards(_ParamBoundPropEval(fn!, p_vec, true))
+    Base.@lock _SYMBOLICS_LOCK begin
+        if isempty(adapted.parameters)
+            _, fn! = Symbolics.build_function(exprs, adapted.species, adapted.iv;
+                                              expression = Val(false))
+            return _CompiledHazards(_ParamBoundPropEval(fn!, p_vec, false))
+        else
+            _, fn! = Symbolics.build_function(exprs, adapted.species, adapted.parameters,
+                                              adapted.iv; expression = Val(false))
+            return _CompiledHazards(_ParamBoundPropEval(fn!, p_vec, true))
+        end
     end
 end
 
@@ -272,6 +286,47 @@ struct _DrivenPlan
     driven_het_base_eval::_CompiledHazards
 end
 
+function _extract_donor_factor(h_ex, donor_sym)
+    ok_lin, coeff_ex = _linear_factor_in(h_ex, donor_sym)
+    ok_lin && return (true, coeff_ex)
+    ex_u = Symbolics.unwrap(h_ex)
+    if Symbolics.iscall(ex_u)
+        op = Symbolics.operation(ex_u)
+        args = Symbolics.arguments(ex_u)
+        if op === (/) && length(args) == 2
+            ok_num, c_num = _linear_factor_in(args[1], donor_sym)
+            ok_num && return (true, c_num / args[2])
+        elseif op === (*)
+            hit_idx = 0
+            hit_coeff = nothing
+            for j in eachindex(args)
+                aj = args[j]
+                if isequal(Symbolics.unwrap(aj), Symbolics.unwrap(donor_sym))
+                    hit_idx != 0 && return (false, nothing)
+                    hit_idx = j
+                    hit_coeff = 1
+                else
+                    ok_j, cj = _linear_factor_in(aj, donor_sym)
+                    if ok_j
+                        hit_idx != 0 && return (false, nothing)
+                        hit_idx = j
+                        hit_coeff = cj
+                    end
+                end
+            end
+            if hit_idx != 0
+                acc = hit_coeff
+                for j in eachindex(args)
+                    j == hit_idx && continue
+                    acc = acc * args[j]
+                end
+                return (true, acc)
+            end
+        end
+    end
+    return (false, nothing)
+end
+
 function _build_driven_plan(report::CompilationReport, exit_grouping::Symbol)::_DrivenPlan
     sc = report.structural
     adapted = sc.adapted
@@ -304,14 +359,27 @@ function _build_driven_plan(report::CompilationReport, exit_grouping::Symbol)::_
     entry_eval = _compile_hazard_functions(adapted, entry_p_exprs, report.param_values;
                                            cache_key = entry_key)
 
-    # Heterogeneity-aware hazard evaluation plan: keep true counts in denominators
-    # and non-infection exits while applying infectivity weights u_eff to donor factors.
+    # Heterogeneity- & @infectivity-kernel-aware hazard evaluation plan: keep true counts
+    # in denominators and non-infection exits while applying effective infectivity u_eff
+    # only to donor factors.
     _, inf_dists = _get_cached_het_dists(report)
-    has_het_inf = any(!isnothing, inf_dists)
+    weighted_donor = BitVector(inf_dists[si] !== nothing for si in 1:n_sp)
+    if adapted.system_metadata !== nothing
+        for (k_sym, v) in adapted.system_metadata.species_specs
+            if v isa InfectivityKernel
+                si = findfirst(==(v.species), adapted.species_names)
+                si !== nothing && (weighted_donor[si] = true)
+            elseif v isa SpeciesSellkeSpec && v.infectivity_kernel !== nothing
+                si = findfirst(==(k_sym), adapted.species_names)
+                si !== nothing && (weighted_donor[si] = true)
+            end
+        end
+    end
+    has_weighted_donor = any(weighted_donor)
     n_drx = length(driven_rx_list)
     het_rx_mode = zeros(Int, n_drx)
     driven_het_base_eval = driven_h_eval
-    if has_het_inf && n_drx > 0
+    if has_weighted_donor && n_drx > 0
         het_base_exprs = Vector{Any}(undef, n_drx)
         need_base = false
         for k in 1:n_drx
@@ -325,7 +393,7 @@ function _build_driven_plan(report::CompilationReport, exit_grouping::Symbol)::_
                 het_subs = Int[]
                 if !rx.only_use_rate
                     for (si, st) in rx.substrates
-                        if si != src_sp && st == 1 && inf_dists[si] !== nothing
+                        if si != src_sp && st == 1 && weighted_donor[si]
                             push!(het_subs, si)
                         end
                     end
@@ -351,8 +419,25 @@ function _build_driven_plan(report::CompilationReport, exit_grouping::Symbol)::_
                     het_base_exprs[k] = base_ex
                     need_base = true
                 else
-                    het_rx_mode[k] = -1
-                    het_base_exprs[k] = sc.per_capita_hazards[r_idx]
+                    # Also check single-substrate linear-in-donor rate expressions (e.g. `β * I / (S + I + R), S --> I`)
+                    h_ex = sc.per_capita_hazards[r_idx]
+                    h_vars = Symbolics.get_variables(h_ex)
+                    w_in_h = [si for si in 1:n_sp if weighted_donor[si] && any(v -> isequal(v, adapted.species[si]), h_vars)]
+                    if length(w_in_h) == 1
+                        c_sp = w_in_h[1]
+                        ok_lin, coeff_ex = _extract_donor_factor(h_ex, adapted.species[c_sp])
+                        if ok_lin
+                            het_rx_mode[k] = c_sp
+                            het_base_exprs[k] = coeff_ex
+                            need_base = true
+                        else
+                            het_rx_mode[k] = -1
+                            het_base_exprs[k] = h_ex
+                        end
+                    else
+                        het_rx_mode[k] = -1
+                        het_base_exprs[k] = h_ex
+                    end
                 end
             end
         end
@@ -555,10 +640,11 @@ function _pop_group_individual!(pool::_DrivenClassPool, g_loc::Int, tape::Sellke
     end
 end
 
-function _pop_random_active!(pool::_DrivenClassPool, tape::SellkeNoise, draw_seq::Int)::UInt64
+function _pop_random_active!(pool::_DrivenClassPool, tape::SellkeNoise, draw_seq::Int,
+                             sub_id::Int = 0)::UInt64
     n_act = length(pool.active_agents)
     n_act > 0 || error("Cannot pop random active individual from empty pool.")
-    idx = min(n_act, 1 + floor(Int, draw_uniform(tape, LANE_DONOR, pool.class_idx, 0, draw_seq) * n_act))
+    idx = min(n_act, 1 + floor(Int, draw_uniform(tape, LANE_DONOR, pool.class_idx, sub_id, draw_seq) * n_act))
     @inbounds ag = pool.active_agents[idx]
     @inbounds pool.active_mask[ag] = false
     _pool_track_remove!(pool, ag)
@@ -710,12 +796,24 @@ function _compute_infectious_subsystem(sc::StructuralClassification,
             end
         end
     end
-    # Reverse autonomous adjacency: dest -> autonomous predecessors
+    # Reverse autonomous adjacency: dest -> autonomous predecessors (all exit policies!)
     rev_adj = [Int[] for _ in 1:n_sp]
     for u_idx in sc.autonomous
         spec = auto_exits_vec[u_idx]
         spec === nothing && continue
         for r_idx in spec.rx_idxs
+            d = sc.reaction_dests[r_idx]
+            if d !== nothing && d != u_idx
+                push!(rev_adj[d], u_idx)
+            end
+        end
+        for r_idx in spec.branch_rx_idxs
+            d = sc.reaction_dests[r_idx]
+            if d !== nothing && d != u_idx
+                push!(rev_adj[d], u_idx)
+            end
+        end
+        for r_idx in spec.ext_rx_idxs
             d = sc.reaction_dests[r_idx]
             if d !== nothing && d != u_idx
                 push!(rev_adj[d], u_idx)
@@ -1357,7 +1455,10 @@ function _simulate_individual(report::CompilationReport,
     validate_initial_history(initial_condition, adapted, u0)
 
     if !adapted.is_autonomous || any(rx -> rx.time_dependent, adapted.reactions)
-        throw(ArgumentError("SellkeIndividual supports autonomous models only; time-dependent hazards require Milestone 3 (SellkeHybrid)."))
+        throw(ArgumentError("SellkeIndividual supports autonomous models only; use `SellkeHybrid()` for time-dependent hazards."))
+    end
+    if _has_infectivity_kernels(adapted)
+        throw(ArgumentError("SellkeIndividual does not support age-of-infection `@infectivity` kernels; use `SellkeHybrid()` / `SellkeRenewal()` or `SellkeDiscrete()`."))
     end
     if report.level === :rtc || report.level === :unsupported
         throw(ArgumentError("SellkeIndividual requires a `:final_size` or `:trajectory` model; got `:$(report.level)`. Use SellkeRTC() for `:rtc` count-level models. Reasons: $(join(report.reasons, "; "))"))
@@ -1428,8 +1529,10 @@ function _simulate_individual(report::CompilationReport,
     if exit_grouping === :combined
         for c_idx in 1:nD
             d_sp = active_driven[c_idx]
-            if sus_dists[d_sp] !== nothing && !any(gid -> groups[gid].is_infection_group, groups_by_class[c_idx])
-                throw(ArgumentError("Cannot use `exit_grouping = :combined` on species `$(adapted.species_names[d_sp])` with `[susceptibility = ...]` heterogeneity when non-infection competing exits exist; use `exit_grouping = :role`."))
+            if sus_dists[d_sp] !== nothing
+                if any(gid -> !groups[gid].is_infection_group, groups_by_class[c_idx])
+                    throw(ArgumentError("Cannot use `exit_grouping = :combined` on species `$(adapted.species_names[d_sp])` with `[susceptibility = ...]` heterogeneity when non-infection competing exits exist; use `exit_grouping = :role`."))
+                end
             end
         end
     end
@@ -1503,13 +1606,7 @@ function _simulate_individual(report::CompilationReport,
     l1_arg = use_l1_B ? report.level1 : nothing
 
     # Prepare saveat schedule
-    save_grid = if saveat === nothing
-        nothing
-    else
-        grid = sort!(Float64[Float64(x) for x in saveat])
-        filter!(x -> t0 <= x <= t_end, grid)
-        grid
-    end
+    save_grid = _build_save_grid(saveat, t0, t_end)
     save_cursor = 1
 
     ts = Float64[]

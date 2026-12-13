@@ -370,28 +370,50 @@ end
 # Non-Markovian Individual-Labelled Path Log-Likelihood (AD / ForwardDiff-safe)
 # ---------------------------------------------------------------------------
 
+@inline _dual_abs_le(x::Float64, tol::Float64)::Bool = abs(x) <= tol
+
+@inline function _dual_abs_le(x::Real, tol::Float64)::Bool
+    abs(_primal_f64(x)) <= tol || return false
+    if hasproperty(x, :partials)
+        ps = getproperty(x, :partials)
+        for p in ps
+            abs(_primal_f64(p)) <= tol || return false
+        end
+    elseif hasproperty(x, :der)
+        abs(_primal_f64(getproperty(x, :der))) <= tol || return false
+    end
+    return true
+end
+
 function _gamma_logq_ad(a::Real, z::Real)
     T = promote_type(typeof(a), typeof(z), Float64)
     aa = T(a)
     zz = T(z)
     zz <= 0 && return zero(T)
-    if zz < aa + one(T)
+    a_primal = _primal_f64(aa)
+    if _primal_f64(zz) < a_primal + 1.0
         # Series for P(a, z), then log1p(-P)
         ap = aa
         term = inv(aa)
         sum_s = term
-        for _ in 1:400
+        for i in 1:400
             ap += one(T)
             term *= zz / ap
             sum_s += term
-            abs(term) <= 1e-15 * abs(sum_s) && break
+            tol_s = 1e-15 * max(1.0, abs(_primal_f64(sum_s)))
+            if i >= 2 && _dual_abs_le(term, tol_s)
+                break
+            end
         end
         log_pref = -zz + aa * log(zz) - SpecialFunctions.loggamma(aa)
         p_val = exp(log_pref) * sum_s
         return p_val >= one(T) ? T(-Inf) : log1p(-p_val)
     else
         # Modified Lentz continued fraction for Q(a, z) directly in log space (tail-safe!)
+        # For integer a = k, primal del_i == 1 for all i >= k while ∂(del_i)/∂a != 0;
+        # checking _dual_abs_le(del - 1, 1e-15) ensures BOTH primal and AD partials converge!
         tiny = 1e-300
+        min_iters = max(2, ceil(Int, a_primal) + 2)
         b = zz + one(T) - aa
         c = T(1.0 / tiny)
         d = inv(b)
@@ -400,17 +422,19 @@ function _gamma_logq_ad(a::Real, z::Real)
             an = -T(i) * (T(i) - aa)
             b += T(2)
             d = an * d + b
-            if abs(d) < tiny
+            if abs(_primal_f64(d)) < tiny
                 d = T(tiny)
             end
             c = b + an / c
-            if abs(c) < tiny
+            if abs(_primal_f64(c)) < tiny
                 c = T(tiny)
             end
             d = inv(d)
             del = d * c
             h *= del
-            abs(del - one(T)) <= 1e-15 && break
+            if i >= min_iters && _dual_abs_le(del - one(T), 1e-15)
+                break
+            end
         end
         return -zz + aa * log(zz) - SpecialFunctions.loggamma(aa) + log(h)
     end
@@ -430,7 +454,7 @@ end
         x <= 0.0 && return (k == 1 && x == 0.0 ? -log(T(λ)) : T(-Inf))
         z = x / λ
         return log(k) - log(λ) + (k - one(T)) * log(z) - z^k
-    elseif d isa Gamma
+    elseif d isa Gamma || d isa Erlang
         k = Distributions.shape(d)
         θ = Distributions.scale(d)
         T = promote_type(typeof(k), typeof(θ), Float64)
@@ -465,10 +489,10 @@ end
         k = Distributions.shape(d)
         λ = Distributions.scale(d)
         return -(x / λ)^k
-    elseif d isa Gamma
+    elseif d isa Gamma || d isa Erlang
         k = Distributions.shape(d)
         θ = Distributions.scale(d)
-        if k isa Float64 && θ isa Float64
+        if (k isa Float64 || k isa Int) && θ isa Float64
             return Distributions.logccdf(d, x)
         end
         return _gamma_logq_ad(k, x / θ)
@@ -478,15 +502,27 @@ end
         if μ isa Float64 && σ isa Float64
             return Distributions.logccdf(d, x)
         end
-        z = (log(x) - μ) / (σ * sqrt(2.0))
-        if z > 0
+        T = promote_type(typeof(μ), typeof(σ), Float64)
+        z = (log(T(x)) - μ) / (σ * T(sqrt(2.0)))
+        if _primal_f64(z) > 20.0
+            # Asymptotic expansion of log(0.5 * erfc(z)) for z > 20: accurate to < 1e-17
+            # in both value and ForwardDiff derivatives, with zero Float64 underflow!
+            inv2z2 = inv(T(2.0) * z * z)
+            s = one(T)
+            term = one(T)
+            for m in 1:8
+                term *= -T(2 * m - 1) * inv2z2
+                s += term
+            end
+            return -z * z - log(T(2.0 * sqrt(π)) * z) + log(s)
+        elseif _primal_f64(z) > 0.0
             try
-                return SpecialFunctions.logerfc(z) - log(2.0)
+                return SpecialFunctions.logerfc(z) - T(log(2.0))
             catch e
                 e isa MethodError || rethrow()
             end
         end
-        return log(0.5 * SpecialFunctions.erfc(z))
+        return log(T(0.5) * SpecialFunctions.erfc(z))
     elseif d isa Dirac
         v = d.value
         T = promote_type(typeof(v), Float64)
@@ -580,15 +616,19 @@ function _build_auto_spec_indices(adapted::AdaptedSystem)
 end
 
 function _eval_auto_spec_generic(adapted::AdaptedSystem, sc::StructuralClassification,
-                                 base_spec::CompiledAutonomousExit,
+                                 u_idx::Int,
                                  p_sym::Dict{Symbol, T}, p_vec::Vector{T},
                                  rgf!, has_params::Bool,
                                  u_unit::Vector{T}, r_buf::Vector{T},
                                  t_enter::Float64,
                                  meta_idx = _build_auto_spec_indices(adapted)) where {T <: Real}
-    u_idx = base_spec.species_idx
     u_sym = adapted.species_names[u_idx]
-    pol = base_spec.policy
+    out_rxs = Int[r for r in eachindex(adapted.reactions) if sc.reaction_sources[r] == u_idx]
+    isempty(out_rxs) && return (
+        policy = :absorbing, rx_idxs = Int[], dists = Union{Nothing, UnivariateDistribution}[],
+        branch_rx_idxs = Int[], branch_probs = T[], branch_dists = Union{Nothing, UnivariateDistribution}[],
+        ext_rx_idxs = Int[], ext_dists = Union{Nothing, UnivariateDistribution}[]
+    )
 
     # Evaluate unit-occupancy Markov rates via precompiled RGF (preserves Dual type T!)
     fill!(u_unit, zero(T))
@@ -599,22 +639,17 @@ function _eval_auto_spec_generic(adapted::AdaptedSystem, sc::StructuralClassific
         rgf!(r_buf, u_unit, t_enter)
     end
 
-    @inline function _exp_or_zero(r_val)
-        return r_val > 0 ? Exponential(inv(r_val)) : nothing
-    end
-
-    if pol === :markov
-        dists = Union{Nothing, UnivariateDistribution}[_exp_or_zero(r_buf[r_idx]) for r_idx in base_spec.rx_idxs]
-        return (policy = :competing, rx_idxs = base_spec.rx_idxs, dists = dists,
-                branch_rx_idxs = Int[], branch_probs = T[], branch_dists = Union{Nothing, UnivariateDistribution}[],
-                ext_rx_idxs = Int[], ext_dists = Union{Nothing, UnivariateDistribution}[])
-    end
+    invalid_spec() = (
+        policy = :invalid, rx_idxs = Int[], dists = Union{Nothing, UnivariateDistribution}[],
+        branch_rx_idxs = Int[], branch_probs = T[], branch_dists = Union{Nothing, UnivariateDistribution}[],
+        ext_rx_idxs = Int[], ext_dists = Union{Nothing, UnivariateDistribution}[]
+    )
 
     passage_by_tag = meta_idx.passage_by_tag
     passage_by_pair = meta_idx.passage_by_pair
     bspec = get(meta_idx.branch_by_src, u_sym, nothing)
 
-    function _dist_for_rx(r_idx::Int)
+    function _dist_for_rx_checked(r_idx::Int)
         rx = adapted.reactions[r_idx]
         tag = _extract_rx_sellke_tag(rx.misc)
         d_idx = sc.reaction_dests[r_idx]
@@ -624,78 +659,128 @@ function _eval_auto_spec_generic(adapted::AdaptedSystem, sc::StructuralClassific
             pspec = get(passage_by_pair, (u_sym, d_sym), nothing)
         end
         if pspec !== nothing
-            return _eval_dist_at(pspec.dist_fn, p_sym, t_enter, pspec.time_dependent)
+            return (true, _eval_dist_at(pspec.dist_fn, p_sym, t_enter, pspec.time_dependent))
         end
-        return _exp_or_zero(r_buf[r_idx])
+        rv = r_buf[r_idx]
+        if !isfinite(_primal_f64(rv)) || _primal_f64(rv) < 0.0
+            return (false, nothing)
+        end
+        return (true, _primal_f64(rv) > 0.0 ? Exponential(inv(rv)) : nothing)
     end
 
-    if pol === :competing
-        dists = Union{Nothing, UnivariateDistribution}[_dist_for_rx(r_idx) for r_idx in base_spec.rx_idxs]
-        return (policy = :competing, rx_idxs = base_spec.rx_idxs, dists = dists,
-                branch_rx_idxs = Int[], branch_probs = T[], branch_dists = Union{Nothing, UnivariateDistribution}[],
-                ext_rx_idxs = Int[], ext_dists = Union{Nothing, UnivariateDistribution}[])
-    elseif pol === :branching || pol === :composite
-        if bspec !== nothing
-            b_w = T[]
-            b_d = Union{Nothing, UnivariateDistribution}[]
-            for r_idx in base_spec.branch_rx_idxs
-                tag = _extract_rx_sellke_tag(adapted.reactions[r_idx].misc)
-                bi = tag !== nothing ? findfirst(==(tag), bspec.rx_tags) : nothing
-                if bi === nothing
-                    d_idx = sc.reaction_dests[r_idx]
-                    d_sym = d_idx === nothing ? nothing : adapted.species_names[d_idx]
-                    bi = findfirst(==(d_sym), bspec.dests)
-                end
-                bi === nothing && error("Branch reaction tag/destination mismatch in `loglikelihood_sellke_path`.")
-                push!(b_w, T(_eval_scalar(bspec.weight_fns[bi], p_sym)))
-                push!(b_d, _eval_dist(bspec.dist_fns[bi], p_sym))
+    if bspec !== nothing
+        # Partition ALL structurally outgoing reactions into @branch internal vs external competing exits
+        branch_rxs = Int[]
+        branch_bi = Int[]
+        ext_rxs = Int[]
+        for r_idx in out_rxs
+            tag = _extract_rx_sellke_tag(adapted.reactions[r_idx].misc)
+            bi = tag !== nothing ? findfirst(==(tag), bspec.rx_tags) : nothing
+            if bi === nothing
+                d_idx = sc.reaction_dests[r_idx]
+                d_sym = d_idx === nothing ? nothing : adapted.species_names[d_idx]
+                bi = findfirst(==(d_sym), bspec.dests)
             end
-            b_probs = b_w ./ sum(b_w)
-            ext_d = Union{Nothing, UnivariateDistribution}[_dist_for_rx(r_idx) for r_idx in base_spec.ext_rx_idxs]
-            return (policy = pol, rx_idxs = Int[], dists = Union{Nothing, UnivariateDistribution}[],
-                    branch_rx_idxs = base_spec.branch_rx_idxs, branch_probs = b_probs, branch_dists = b_d,
-                    ext_rx_idxs = base_spec.ext_rx_idxs, ext_dists = ext_d)
-        else
-            # [misc = (dwell = ...)] shared-sojourn branching tier
-            mspec = _extract_misc_dwell_spec(adapted.reactions[base_spec.branch_rx_idxs[1]].misc)
-            m_rates = T[r_buf[r_idx] for r_idx in base_spec.branch_rx_idxs]
-            tot_r = sum(m_rates)
-            if !(tot_r > 0)
-                b_probs = fill(zero(T), length(m_rates))
-                b_d = Union{Nothing, UnivariateDistribution}[nothing for _ in base_spec.branch_rx_idxs]
-                return (policy = :branching, rx_idxs = Int[], dists = Union{Nothing, UnivariateDistribution}[],
-                        branch_rx_idxs = base_spec.branch_rx_idxs, branch_probs = b_probs, branch_dists = b_d,
+            if bi !== nothing
+                push!(branch_rxs, r_idx)
+                push!(branch_bi, bi)
+            else
+                push!(ext_rxs, r_idx)
+            end
+        end
+        b_w = T[]
+        b_d = Union{Nothing, UnivariateDistribution}[]
+        for bi in branch_bi
+            wf = bspec.weight_fns[bi]
+            wv = wf isa Number ? T(wf) : T(wf(p_sym))
+            (!isfinite(_primal_f64(wv)) || _primal_f64(wv) < 0.0) && return invalid_spec()
+            push!(b_w, wv)
+            push!(b_d, _eval_dist(bspec.dist_fns[bi], p_sym))
+        end
+        ext_d = Union{Nothing, UnivariateDistribution}[]
+        for r_idx in ext_rxs
+            ok_d, d_val = _dist_for_rx_checked(r_idx)
+            ok_d || return invalid_spec()
+            push!(ext_d, d_val)
+        end
+        w_sum = sum(b_w; init = zero(T))
+        if _primal_f64(w_sum) <= 0.0
+            if isempty(ext_rxs)
+                return (policy = :absorbing, rx_idxs = Int[], dists = Union{Nothing, UnivariateDistribution}[],
+                        branch_rx_idxs = Int[], branch_probs = T[], branch_dists = Union{Nothing, UnivariateDistribution}[],
+                        ext_rx_idxs = Int[], ext_dists = Union{Nothing, UnivariateDistribution}[])
+            else
+                return (policy = :competing, rx_idxs = ext_rxs, dists = ext_d,
+                        branch_rx_idxs = Int[], branch_probs = T[], branch_dists = Union{Nothing, UnivariateDistribution}[],
                         ext_rx_idxs = Int[], ext_dists = Union{Nothing, UnivariateDistribution}[])
             end
-            b_probs = m_rates ./ tot_r
-            mean_d = inv(tot_r)
-            shared_d = if mspec.dwell === :gamma
-                Gamma(mspec.shape, mean_d / mspec.shape)
-            elseif mspec.dwell === :weibull
-                Weibull(mspec.shape, mean_d / SpecialFunctions.gamma(1.0 + 1.0 / mspec.shape))
-            elseif mspec.dwell === :lognormal
-                s2 = log1p(mspec.cv * mspec.cv)
-                LogNormal(log(mean_d) - 0.5 * s2, sqrt(s2))
-            elseif mspec.dwell === :fixed
-                Dirac(mean_d)
-            else
-                Exponential(mean_d)
-            end
-            b_d = Union{Nothing, UnivariateDistribution}[shared_d for _ in base_spec.branch_rx_idxs]
-            return (policy = :branching, rx_idxs = Int[], dists = Union{Nothing, UnivariateDistribution}[],
-                    branch_rx_idxs = base_spec.branch_rx_idxs, branch_probs = b_probs, branch_dists = b_d,
+        end
+        b_probs = b_w ./ w_sum
+        pol = isempty(ext_rxs) ? :branching : :composite
+        return (policy = pol, rx_idxs = Int[], dists = Union{Nothing, UnivariateDistribution}[],
+                branch_rx_idxs = branch_rxs, branch_probs = b_probs, branch_dists = b_d,
+                ext_rx_idxs = ext_rxs, ext_dists = ext_d)
+    end
+
+    # Check [misc = (dwell = ...)] shared-sojourn branching tier on ALL structurally outgoing reactions
+    mspec = nothing
+    for r_idx in out_rxs
+        ms = _extract_misc_dwell_spec(adapted.reactions[r_idx].misc)
+        if ms !== nothing
+            mspec = ms
+            break
+        end
+    end
+    if mspec !== nothing
+        m_rates = Vector{T}(undef, length(out_rxs))
+        for (i, r_idx) in enumerate(out_rxs)
+            rv = r_buf[r_idx]
+            (!isfinite(_primal_f64(rv)) || _primal_f64(rv) < 0.0) && return invalid_spec()
+            m_rates[i] = rv
+        end
+        tot_r = sum(m_rates; init = zero(T))
+        if _primal_f64(tot_r) <= 0.0
+            return (policy = :absorbing, rx_idxs = Int[], dists = Union{Nothing, UnivariateDistribution}[],
+                    branch_rx_idxs = Int[], branch_probs = T[], branch_dists = Union{Nothing, UnivariateDistribution}[],
                     ext_rx_idxs = Int[], ext_dists = Union{Nothing, UnivariateDistribution}[])
         end
-    else
-        return (policy = :absorbing, rx_idxs = Int[], dists = Union{Nothing, UnivariateDistribution}[],
-                branch_rx_idxs = Int[], branch_probs = T[], branch_dists = Union{Nothing, UnivariateDistribution}[],
+        b_probs = m_rates ./ tot_r
+        mean_d = inv(tot_r)
+        shared_d = if mspec.dwell === :gamma
+            Gamma(mspec.shape, mean_d / mspec.shape)
+        elseif mspec.dwell === :weibull
+            Weibull(mspec.shape, mean_d / SpecialFunctions.gamma(1.0 + 1.0 / mspec.shape))
+        elseif mspec.dwell === :lognormal
+            s2 = log1p(mspec.cv * mspec.cv)
+            LogNormal(log(mean_d) - 0.5 * s2, sqrt(s2))
+        elseif mspec.dwell === :fixed
+            Dirac(mean_d)
+        else
+            Exponential(mean_d)
+        end
+        b_d = Union{Nothing, UnivariateDistribution}[shared_d for _ in out_rxs]
+        return (policy = :branching, rx_idxs = Int[], dists = Union{Nothing, UnivariateDistribution}[],
+                branch_rx_idxs = out_rxs, branch_probs = b_probs, branch_dists = b_d,
                 ext_rx_idxs = Int[], ext_dists = Union{Nothing, UnivariateDistribution}[])
     end
+
+    # General :markov / :competing over ALL structurally outgoing reactions
+    dists = Union{Nothing, UnivariateDistribution}[]
+    for r_idx in out_rxs
+        ok_d, d_val = _dist_for_rx_checked(r_idx)
+        ok_d || return invalid_spec()
+        push!(dists, d_val)
+    end
+    return (policy = :competing, rx_idxs = out_rxs, dists = dists,
+            branch_rx_idxs = Int[], branch_probs = T[], branch_dists = Union{Nothing, UnivariateDistribution}[],
+            ext_rx_idxs = Int[], ext_dists = Union{Nothing, UnivariateDistribution}[])
 end
 
 function _score_autonomous_exit(gspec, rx_idx::Int, τ::Float64, init_age::Float64, ::Type{T}) where {T <: Real}
     pol = gspec.policy
-    if pol === :competing
+    if pol === :invalid
+        return T(-Inf)
+    elseif pol === :competing
         m = findfirst(==(rx_idx), gspec.rx_idxs)
         m === nothing && return T(-Inf)
         ll = T(_logpdf_ad(gspec.dists[m], τ))
@@ -711,6 +796,7 @@ function _score_autonomous_exit(gspec, rx_idx::Int, τ::Float64, init_age::Float
     elseif pol === :branching
         k = findfirst(==(rx_idx), gspec.branch_rx_idxs)
         k === nothing && return T(-Inf)
+        _primal_f64(gspec.branch_probs[k]) > 0.0 || return T(-Inf)
         ll = log(gspec.branch_probs[k]) + T(_logpdf_ad(gspec.branch_dists[k], τ))
         if init_age > 0.0
             lcs_a = T[T(_logccdf_ad(d, init_age)) for d in gspec.branch_dists]
@@ -721,6 +807,7 @@ function _score_autonomous_exit(gspec, rx_idx::Int, τ::Float64, init_age::Float
         k_int = findfirst(==(rx_idx), gspec.branch_rx_idxs)
         ll = zero(T)
         if k_int !== nothing
+            _primal_f64(gspec.branch_probs[k_int]) > 0.0 || return T(-Inf)
             ll += log(gspec.branch_probs[k_int]) + T(_logpdf_ad(gspec.branch_dists[k_int], τ))
             for e in eachindex(gspec.ext_dists)
                 ll += T(_logccdf_ad(gspec.ext_dists[e], τ))
@@ -752,7 +839,9 @@ end
 
 function _score_autonomous_censored(gspec, τ_c::Float64, init_age::Float64, ::Type{T}) where {T <: Real}
     pol = gspec.policy
-    if pol === :competing
+    if pol === :invalid
+        return T(-Inf)
+    elseif pol === :competing
         ll = zero(T)
         for j in eachindex(gspec.dists)
             ll += T(_logccdf_ad(gspec.dists[j], τ_c))
@@ -867,16 +956,32 @@ function loglikelihood_sellke_path(sol::SellkeSolution, pmap = nothing)
         end
     end
 
-    # Pre-evaluate static autonomous specs in generic type T (hoisting metadata indices once)
+    # Pre-evaluate static autonomous specs in generic type T over ALL structurally outgoing reactions
     meta_idx = _build_auto_spec_indices(adapted)
-    auto_exits_vec = _get_cached_auto_exits_vec(sol.report)
+    auto_has_td = falses(n_sp)
+    for u_idx in sc.autonomous
+        u_sym = adapted.species_names[u_idx]
+        for r_idx in 1:n_rx
+            sc.reaction_sources[r_idx] == u_idx || continue
+            tag = _extract_rx_sellke_tag(adapted.reactions[r_idx].misc)
+            d_idx = sc.reaction_dests[r_idx]
+            d_sym = d_idx === nothing ? nothing : adapted.species_names[d_idx]
+            pspec = tag !== nothing ? get(meta_idx.passage_by_tag, tag, nothing) : nothing
+            if pspec === nothing
+                pspec = get(meta_idx.passage_by_pair, (u_sym, d_sym), nothing)
+            end
+            if pspec !== nothing && pspec.time_dependent
+                auto_has_td[u_idx] = true
+                break
+            end
+        end
+    end
     generic_auto_specs = Vector{Any}(undef, n_sp)
     fill!(generic_auto_specs, nothing)
     for u_idx in sc.autonomous
-        bspec = auto_exits_vec[u_idx]
-        if bspec !== nothing && !bspec.has_time_dep
+        if !auto_has_td[u_idx]
             generic_auto_specs[u_idx] = _eval_auto_spec_generic(
-                adapted, sc, bspec, p_sym, p_vec, rgf!, has_params, u_unit, r_unit, 0.0, meta_idx
+                adapted, sc, u_idx, p_sym, p_vec, rgf!, has_params, u_unit, r_unit, 0.0, meta_idx
             )
         end
     end
@@ -911,7 +1016,9 @@ function loglikelihood_sellke_path(sol::SellkeSolution, pmap = nothing)
                 r_sum = zero(T)
                 @inbounds for r in non_auto_rxs
                     rv = rates[r]
-                    if rv > 0
+                    if !isfinite(_primal_f64(rv)) || _primal_f64(rv) < 0.0
+                        return T(-Inf)
+                    elseif _primal_f64(rv) > 0.0
                         r_sum += rv
                     end
                 end
@@ -924,7 +1031,9 @@ function loglikelihood_sellke_path(sol::SellkeSolution, pmap = nothing)
                 s = zero(T)
                 for rj in grouped_map[rk]
                     rv = rates[rj]
-                    if rv > 0
+                    if !isfinite(_primal_f64(rv)) || _primal_f64(rv) < 0.0
+                        return T(-Inf)
+                    elseif _primal_f64(rv) > 0.0
                         s += rv
                     end
                 end
@@ -932,16 +1041,15 @@ function loglikelihood_sellke_path(sol::SellkeSolution, pmap = nothing)
             else
                 rates[rk]
             end
-            ark > 0 || return T(-Inf)
+            _primal_f64(ark) > 0.0 || return T(-Inf)
             ll += log(ark)
         else
             src = sc.reaction_sources[rk]
-            bspec = auto_exits_vec[src]
             t_ent = ev_enter[k]
             init_a = ev_age[k]
             τ = tk - t_ent
-            gspec = if bspec.has_time_dep
-                _eval_auto_spec_generic(adapted, sc, bspec, p_sym, p_vec, rgf!, has_params,
+            gspec = if auto_has_td[src]
+                _eval_auto_spec_generic(adapted, sc, src, p_sym, p_vec, rgf!, has_params,
                                         u_unit, r_unit, t_ent + init_a, meta_idx)
             else
                 generic_auto_specs[src]
@@ -968,7 +1076,9 @@ function loglikelihood_sellke_path(sol::SellkeSolution, pmap = nothing)
         r_sum = zero(T)
         @inbounds for r in non_auto_rxs
             rv = rates[r]
-            if rv > 0
+            if !isfinite(_primal_f64(rv)) || _primal_f64(rv) < 0.0
+                return T(-Inf)
+            elseif _primal_f64(rv) > 0.0
                 r_sum += rv
             end
         end
@@ -978,15 +1088,14 @@ function loglikelihood_sellke_path(sol::SellkeSolution, pmap = nothing)
     # Right-censored autonomous occupants still active at t_end
     if isfinite(t_end)
         for (src_u, t_ent, init_a) in ledger.censored_sojourns
-            bspec = auto_exits_vec[src_u]
-            (bspec === nothing || bspec.policy === :absorbing) && continue
             τ_c = t_end - t_ent
-            gspec = if bspec.has_time_dep
-                _eval_auto_spec_generic(adapted, sc, bspec, p_sym, p_vec, rgf!, has_params,
+            gspec = if auto_has_td[src_u]
+                _eval_auto_spec_generic(adapted, sc, src_u, p_sym, p_vec, rgf!, has_params,
                                         u_unit, r_unit, t_ent + init_a, meta_idx)
             else
                 generic_auto_specs[src_u]
             end
+            gspec === nothing && continue
             ll += _score_autonomous_censored(gspec, τ_c, init_a, T)
         end
     end

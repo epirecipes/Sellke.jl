@@ -757,7 +757,8 @@ updated total sojourn `τ_new >= a`:
 - Exact deterministic cutoff `max(a, d_new.value)` when `d_new isa Dirac`.
 """
 function carry_conditional_residual(d_old::UnivariateDistribution, d_new::UnivariateDistribution,
-                                    elapsed_age::Real, old_total_dwell::Real)::Float64
+                                    elapsed_age::Real, old_total_dwell::Real;
+                                    u_carry::Union{Nothing, Real} = nothing)::Float64
     a = Float64(elapsed_age)
     τ_old = Float64(old_total_dwell)
     a >= 0.0 || throw(DomainError(a, "elapsed_age must be >= 0."))
@@ -772,19 +773,24 @@ function carry_conditional_residual(d_old::UnivariateDistribution, d_new::Univar
         return max(a, dv)
     end
     if d_old isa Dirac
-        # Deterministic old clock carried into continuous new clock: map linearly by elapsed fraction
         dv_old = Float64(d_old.value)
         if dv_old <= a || dv_old <= 0.0
             return a
         end
-        # Preserve relative remaining fraction via conditional survival in d_new
-        u_rem = clamp((dv_old - a) / dv_old, 1e-15, 1.0 - 1e-15)
+        # Use randomized quantile `u_carry` when supplied (exact conditional draw); else elapsed fraction
+        u_rem = if u_carry !== nothing
+            clamp(Float64(u_carry), 1e-15, 1.0 - 1e-15)
+        else
+            clamp((dv_old - a) / dv_old, 1e-15, 1.0 - 1e-15)
+        end
         e_rem = -log(u_rem)
         if d_new isa Exponential
             return a + Float64(Distributions.scale(d_new)) * e_rem
         end
         lc_new_a = Float64(Distributions.logccdf(d_new, a))
-        !isfinite(lc_new_a) && return max(a, τ_old)
+        if !isfinite(lc_new_a)
+            return a >= Float64(Distributions.maximum(d_new)) ? a : max(a, τ_old)
+        end
         τ_new = _inv_logccdf_safe(d_new, lc_new_a - e_rem)
         return max(a, τ_new)
     end
@@ -800,7 +806,8 @@ function carry_conditional_residual(d_old::UnivariateDistribution, d_new::Univar
     end
     lc_new_a = Float64(Distributions.logccdf(d_new, a))
     if !isfinite(lc_new_a)
-        return max(a, τ_old)
+        # If elapsed age already exceeds finite upper support of d_new, exit immediately at age a
+        return a >= Float64(Distributions.maximum(d_new)) ? a : max(a, τ_old)
     end
     τ_new = _inv_logccdf_safe(d_new, lc_new_a - e_rem)
     return max(a, τ_new)
@@ -1098,7 +1105,7 @@ function _integrate_exp_surv(d::UnivariateDistribution, r::Float64)::Float64
 end
 
 function _sample_given_age(noise::SellkeNoise, spec::CompiledAutonomousExit, age::Float64,
-                           entity_id::UInt64)
+                           entity_id::UInt64, t0::Float64 = 0.0)
     pol = spec.policy
     if pol === :absorbing
         return (Inf, nothing, 0)
@@ -1110,7 +1117,10 @@ function _sample_given_age(noise::SellkeNoise, spec::CompiledAutonomousExit, age
         best_τ = Inf
         best_k = 1
         @inbounds for k in eachindex(spec.dists)
-            τk = sample_conditional_residual(noise, spec.dists[k], age, LANE_DWELL, entity_id, k, 1)
+            dk = (spec.has_time_dep && spec.dist_time_dep[k]) ?
+                 _eval_dist_at(spec.dist_fns[k], spec.p_sym, t0, true) :
+                 spec.dists[k]
+            τk = sample_conditional_residual(noise, dk, age, LANE_DWELL, entity_id, k, 1)
             if τk < best_τ
                 best_τ = τk
                 best_k = k
@@ -1137,7 +1147,10 @@ function _sample_given_age(noise::SellkeNoise, spec::CompiledAutonomousExit, age
         best_dest = spec.branch_dest_idxs[k_int]
         best_rx = spec.branch_rx_idxs[k_int]
         @inbounds for e in eachindex(spec.ext_dists)
-            τe = sample_conditional_residual(noise, spec.ext_dists[e], age, LANE_DWELL, entity_id, 1000 + e, 1)
+            de = (spec.has_time_dep && spec.ext_time_dep[e]) ?
+                 _eval_dist_at(spec.ext_dist_fns[e], spec.p_sym, t0, true) :
+                 spec.ext_dists[e]
+            τe = sample_conditional_residual(noise, de, age, LANE_DWELL, entity_id, 1000 + e, 1)
             if τe < best_τ
                 best_τ = τe
                 best_dest = spec.ext_dest_idxs[e]
@@ -1173,31 +1186,34 @@ function _sample_initial_autonomous_hop_with_age(noise::SellkeNoise, spec::Compi
                 throw(ArgumentError("InitialHistory for `$comp_name` provided $(length(ages_vec)) ages, but compartment has at least $occ_idx initial occupants."))
             ages_vec[occ_idx]
         end
-        τ, dest, rx = _sample_given_age(noise, spec, age, entity_id)
+        τ, dest, rx = _sample_given_age(noise, spec, age, entity_id, t0)
         return (τ, dest, rx, age)
     elseif ic === :equilibrium || ic isa GrowthAge
         r = ic === :equilibrium ? 0.0 : ic.r
         pol = spec.policy
         if pol === :competing
-            if length(spec.dists) == 1
-                a = _sample_euler_lotka_single(noise, spec.dists[1], r, entity_id, 0)
+            dists_t0 = spec.has_time_dep ?
+                       UnivariateDistribution[spec.dist_time_dep[k] ? _eval_dist_at(spec.dist_fns[k], spec.p_sym, t0, true) : spec.dists[k] for k in eachindex(spec.dists)] :
+                       spec.dists
+            if length(dists_t0) == 1
+                a = _sample_euler_lotka_single(noise, dists_t0[1], r, entity_id, 0)
             else
-                t_cap = minimum(_dist_upper_cap(d) for d in spec.dists)
-                s_hint = minimum(_dist_scale_hint(d) for d in spec.dists)
+                t_cap = minimum(_dist_upper_cap(d) for d in dists_t0)
+                s_hint = minimum(_dist_scale_hint(d) for d in dists_t0)
                 if r > 0.0
                     s_hint = min(s_hint, 1.0 / r)
                 end
                 surv_prod = a -> begin
                     p = exp(-r * a)
-                    for d in spec.dists
+                    for d in dists_t0
                         p *= Float64(Distributions.ccdf(d, a))
                     end
                     p
                 end
                 a = _sample_age_from_density(noise, surv_prod, t_cap, s_hint, entity_id, 0;
-                                             cache_key = (:el_comp, Tuple(spec.dists), r))
+                                             cache_key = (:el_comp, Tuple(dists_t0), r))
             end
-            τ, dest, rx = _sample_given_age(noise, spec, a, entity_id)
+            τ, dest, rx = _sample_given_age(noise, spec, a, entity_id, t0)
             return (τ, dest, rx, a)
         elseif pol === :branching
             w = [spec.branch_probs[k] * _integrate_exp_surv(spec.branch_dists[k], r)
@@ -1207,17 +1223,20 @@ function _sample_initial_autonomous_hop_with_age(noise::SellkeNoise, spec::Compi
             τ = sample_conditional_residual(noise, spec.branch_dists[k], a, LANE_DWELL, entity_id, 0, 1)
             return (τ, spec.branch_dest_idxs[k], spec.branch_rx_idxs[k], a)
         elseif pol === :composite
-            cap_ext = minimum(_dist_upper_cap(d) for d in spec.ext_dists)
+            ext_t0 = spec.has_time_dep ?
+                     UnivariateDistribution[spec.ext_time_dep[e] ? _eval_dist_at(spec.ext_dist_fns[e], spec.p_sym, t0, true) : spec.ext_dists[e] for e in eachindex(spec.ext_dists)] :
+                     spec.ext_dists
+            cap_ext = minimum(_dist_upper_cap(d) for d in ext_t0)
             cap_int = maximum(_dist_upper_cap(d) for d in spec.branch_dists)
             t_cap = min(cap_ext, cap_int)
-            s_hint = min(minimum(_dist_scale_hint(d) for d in spec.ext_dists),
+            s_hint = min(minimum(_dist_scale_hint(d) for d in ext_t0),
                          minimum(_dist_scale_hint(d) for d in spec.branch_dists))
             if r > 0.0
                 s_hint = min(s_hint, 1.0 / r)
             end
             surv_comp = a -> begin
                 s_ext = 1.0
-                for d in spec.ext_dists
+                for d in ext_t0
                     s_ext *= Float64(Distributions.ccdf(d, a))
                 end
                 s_ext == 0.0 && return 0.0
@@ -1228,8 +1247,8 @@ function _sample_initial_autonomous_hop_with_age(noise::SellkeNoise, spec::Compi
                 exp(-r * a) * s_ext * s_int
             end
             a = _sample_age_from_density(noise, surv_comp, t_cap, s_hint, entity_id, 0;
-                                         cache_key = (:el_composite, Tuple(spec.ext_dists), Tuple(spec.branch_dists), Tuple(spec.branch_probs), r))
-            τ, dest, rx = _sample_given_age(noise, spec, a, entity_id)
+                                         cache_key = (:el_composite, Tuple(ext_t0), Tuple(spec.branch_dists), Tuple(spec.branch_probs), r))
+            τ, dest, rx = _sample_given_age(noise, spec, a, entity_id, t0)
             return (τ, dest, rx, a)
         else
             τ, dest, rx = sample_autonomous_hop(noise, spec, entity_id, 1)
@@ -1250,7 +1269,7 @@ function _sample_initial_autonomous_hop_with_age(noise::SellkeNoise, spec::Compi
             _sample_age_from_density(noise, x -> Float64(ic.source(x)), ic.max_age, s_hint, entity_id, 0;
                                      cache_key = (:age_fn, ic.source, ic.max_age, s_hint))
         end
-        τ, dest, rx = _sample_given_age(noise, spec, a, entity_id)
+        τ, dest, rx = _sample_given_age(noise, spec, a, entity_id, t0)
         return (τ, dest, rx, a)
     else
         throw(ArgumentError("Unsupported initial condition `$ic`."))
@@ -1463,8 +1482,28 @@ function compile_autonomous_exits(report::CompilationReport)::Dict{Int, Compiled
     # Build symbolic parameter substitution for Markovian autonomous per-capita rates
     subs_map = Dict{Any, Any}(p => v for (p, v) in report.param_values)
 
+    # Compile exits for Pass-2 active autonomous compartments (union of sc.autonomous and any
+    # Pass-1 driven compartments whose driven exits were zero-pruned in Pass 2)
+    auto_comp_list = copy(sc.autonomous)
+    if report.level1 !== nothing
+        for u_i in report.level1.autonomous
+            (u_i in auto_comp_list) || push!(auto_comp_list, u_i)
+        end
+    else
+        counter_set = Set(sc.counter_indices)
+        for u_i in eachindex(adapted.species)
+            (u_i in counter_set || u_i in auto_comp_list) && continue
+            is_dr_now = any(report.active_reactions) do r_idx
+                sc.reaction_sources[r_idx] == u_i &&
+                    (!sc.linear_in_source[r_idx] ||
+                     _depends_on_any_species(Symbolics.substitute(sc.per_capita_hazards[r_idx], subs_map), adapted.species))
+            end
+            is_dr_now || push!(auto_comp_list, u_i)
+        end
+    end
+
     result = Dict{Int, CompiledAutonomousExit}()
-    for u_idx in sc.autonomous
+    for u_idx in auto_comp_list
         u_sym = sps_names[u_idx]
         # Gather active outgoing reactions from u_idx
         out_rxs = Int[]
@@ -1523,6 +1562,14 @@ function compile_autonomous_exits(report::CompilationReport)::Dict{Int, Compiled
                     end
                 end
                 r_match === nothing && continue
+                # Reject conflicting PassageSpec attached directly to a @branch reaction (ADR-001)
+                rtag_m = _extract_rx_sellke_tag(adapted.reactions[r_match].misc)
+                d_idx_m = sc.reaction_dests[r_match]
+                d_sym_m = d_idx_m === nothing ? nothing : sps_names[d_idx_m]
+                if (rtag_m !== nothing && haskey(passage_by_tag, rtag_m)) ||
+                   haskey(passage_by_rx_pair, (u_sym, d_sym_m))
+                    throw(ArgumentError("Conflicting multi-tier Sellke specification on compartment `$u_sym`: reaction `$(adapted.reactions[r_match].id)` has both `@branch` and `PassageSpec` (ADR-001)."))
+                end
                 push!(matched_rxs, r_match)
                 w = _eval_scalar(bspec.weight_fns[bi], p_sym)
                 d = _eval_dist(bspec.dist_fns[bi], p_sym)
@@ -1534,53 +1581,79 @@ function compile_autonomous_exits(report::CompilationReport)::Dict{Int, Compiled
                 end
             end
 
-            isempty(b_rx_idxs) && throw(ArgumentError("`@branch $u_sym` matched no active outgoing reactions."))
-            b_probs = b_weights ./ sum(b_weights)
-
             # Check for remaining external competing exits from u_idx (ADR-003 composite)
-            ext_rxs = [r_idx for r_idx in out_rxs if !(r_idx in matched_rxs)]
-            if isempty(ext_rxs)
-                result[u_idx] = CompiledAutonomousExit(
-                    u_idx, :branching, Int[], Union{Int,Nothing}[], Float64[], UnivariateDistribution[], 0.0,
-                    b_rx_idxs, b_dest_idxs, b_probs, b_dists,
-                    Int[], Union{Int,Nothing}[], UnivariateDistribution[]
-                )
-            else
-                ext_dests = Union{Int, Nothing}[]
-                ext_dists = UnivariateDistribution[]
-                ext_fns = Any[]
-                ext_td = Bool[]
-                any_ext_td = false
-                for r_idx in ext_rxs
-                    d_idx = sc.reaction_dests[r_idx]
-                    d_sym = d_idx === nothing ? nothing : sps_names[d_idx]
-                    tag = _extract_rx_sellke_tag(adapted.reactions[r_idx].misc)
-                    pspec = tag !== nothing ? get(passage_by_tag, tag, nothing) : nothing
-                    if pspec === nothing
-                        pspec = get(passage_by_rx_pair, (u_sym, d_sym), nothing)
-                    end
-                    if pspec !== nothing
-                        push!(ext_dists, _eval_dist_at(pspec.dist_fn, p_sym, 0.0, pspec.time_dependent))
-                        push!(ext_fns, pspec.dist_fn)
-                        push!(ext_td, pspec.time_dependent)
-                        any_ext_td |= pspec.time_dependent
-                    else
-                        h_val = _extract_const_float(Symbolics.substitute(sc.per_capita_hazards[r_idx], subs_map))
-                        (h_val !== nothing && h_val > 0.0) ||
-                            throw(ArgumentError("Cannot evaluate external competing exit rate for reaction $(adapted.reactions[r_idx].id)."))
+            raw_ext_rxs = [r_idx for r_idx in out_rxs if !(r_idx in matched_rxs)]
+            ext_rxs = Int[]
+            ext_dests = Union{Int, Nothing}[]
+            ext_dists = UnivariateDistribution[]
+            ext_fns = Any[]
+            ext_td = Bool[]
+            any_ext_td = false
+            for r_idx in raw_ext_rxs
+                d_idx = sc.reaction_dests[r_idx]
+                d_sym = d_idx === nothing ? nothing : sps_names[d_idx]
+                tag = _extract_rx_sellke_tag(adapted.reactions[r_idx].misc)
+                pspec = tag !== nothing ? get(passage_by_tag, tag, nothing) : nothing
+                if pspec === nothing
+                    pspec = get(passage_by_rx_pair, (u_sym, d_sym), nothing)
+                end
+                if pspec !== nothing
+                    push!(ext_rxs, r_idx)
+                    push!(ext_dests, d_idx)
+                    push!(ext_dists, _eval_dist_at(pspec.dist_fn, p_sym, 0.0, pspec.time_dependent))
+                    push!(ext_fns, pspec.dist_fn)
+                    push!(ext_td, pspec.time_dependent)
+                    any_ext_td |= pspec.time_dependent
+                else
+                    h_val = _extract_const_float(Symbolics.substitute(sc.per_capita_hazards[r_idx], subs_map))
+                    (h_val !== nothing && h_val >= 0.0) ||
+                        throw(ArgumentError("Cannot evaluate external competing exit rate for reaction $(adapted.reactions[r_idx].id)."))
+                    if h_val > 0.0
                         d_e = Exponential(1.0 / h_val)
+                        push!(ext_rxs, r_idx)
+                        push!(ext_dests, d_idx)
                         push!(ext_dists, d_e)
                         push!(ext_fns, d_e)
                         push!(ext_td, false)
                     end
-                    push!(ext_dests, d_idx)
                 end
-                result[u_idx] = CompiledAutonomousExit(
-                    u_idx, :composite, Int[], Union{Int,Nothing}[], Float64[], UnivariateDistribution[], 0.0,
-                    b_rx_idxs, b_dest_idxs, b_probs, b_dists,
-                    ext_rxs, ext_dests, ext_dists,
-                    any_ext_td, Any[], Bool[], ext_fns, ext_td, any_ext_td ? copy(p_sym) : Dict{Symbol, Float64}()
-                )
+            end
+
+            if isempty(b_rx_idxs)
+                # All branch weights are zero (e.g. switched off by intervention): degrade cleanly
+                if isempty(ext_rxs)
+                    result[u_idx] = CompiledAutonomousExit(
+                        u_idx, :absorbing, Int[], Union{Int,Nothing}[], Float64[], UnivariateDistribution[], 0.0,
+                        Int[], Union{Int,Nothing}[], Float64[], UnivariateDistribution[],
+                        Int[], Union{Int,Nothing}[], UnivariateDistribution[]
+                    )
+                else
+                    ext_rates = Float64[d isa Exponential ? inv(Float64(Distributions.scale(d))) : 0.0 for d in ext_dists]
+                    all_exp_ext = all(d -> d isa Exponential, ext_dists) && !any_ext_td
+                    result[u_idx] = CompiledAutonomousExit(
+                        u_idx, all_exp_ext ? :markov : :competing,
+                        ext_rxs, ext_dests, ext_rates, ext_dists, sum(ext_rates),
+                        Int[], Union{Int,Nothing}[], Float64[], UnivariateDistribution[],
+                        Int[], Union{Int,Nothing}[], UnivariateDistribution[],
+                        any_ext_td, ext_fns, ext_td, Any[], Bool[], any_ext_td ? copy(p_sym) : Dict{Symbol, Float64}()
+                    )
+                end
+            else
+                b_probs = b_weights ./ sum(b_weights)
+                if isempty(ext_rxs)
+                    result[u_idx] = CompiledAutonomousExit(
+                        u_idx, :branching, Int[], Union{Int,Nothing}[], Float64[], UnivariateDistribution[], 0.0,
+                        b_rx_idxs, b_dest_idxs, b_probs, b_dists,
+                        Int[], Union{Int,Nothing}[], UnivariateDistribution[]
+                    )
+                else
+                    result[u_idx] = CompiledAutonomousExit(
+                        u_idx, :composite, Int[], Union{Int,Nothing}[], Float64[], UnivariateDistribution[], 0.0,
+                        b_rx_idxs, b_dest_idxs, b_probs, b_dists,
+                        ext_rxs, ext_dests, ext_dists,
+                        any_ext_td, Any[], Bool[], ext_fns, ext_td, any_ext_td ? copy(p_sym) : Dict{Symbol, Float64}()
+                    )
+                end
             end
         else
             # No @branch on u_idx: check optional `[misc = (dwell = ...)]` tier first (ADR-001/ADR-003)
@@ -1759,6 +1832,7 @@ function with_sellke(rn::ReactionSystem;
     end
 
     rn_sp_names = Set{Symbol}(_species_symbol(s) for s in Catalyst.species(rn))
+    new_exit_sources = Set{Symbol}()
 
     if exits !== nothing
         for (k, val) in exits
@@ -1788,6 +1862,7 @@ function with_sellke(rn::ReactionSystem;
                     throw(ArgumentError("Duplicate exit specification for `$src --> $dst`."))
                 end
                 rx_specs[tag] = ps
+                push!(new_exit_sources, src)
             elseif k isa Symbol && val isa PassageSpec
                 if val.source !== :_ && !(val.source in rn_sp_names)
                     throw(ArgumentError("`with_sellke`: unknown source species `$(val.source)`."))
@@ -1796,6 +1871,7 @@ function with_sellke(rn::ReactionSystem;
                     throw(ArgumentError("Conflicting multi-tier Sellke specification for compartment `$(val.source)` (ADR-001)."))
                 end
                 rx_specs[k] = val
+                val.source !== :_ && push!(new_exit_sources, val.source)
             else
                 throw(ArgumentError("Unsupported `exits` entry `$k => $val`. Use `(:Src => :Dest) => dist_or_fn`."))
             end
@@ -1806,8 +1882,8 @@ function with_sellke(rn::ReactionSystem;
     for b in blist
         (b.source in rn_sp_names) ||
             throw(ArgumentError("`with_sellke`: unknown `@branch` source species `$(b.source)`."))
-        if b.source in existing_compartments
-            throw(ArgumentError("Conflicting multi-tier Sellke specification for compartment `$(b.source)`: compartment already has `$(existing_policy[b.source])` metadata attached (ADR-001)."))
+        if b.source in existing_compartments || b.source in new_exit_sources
+            throw(ArgumentError("Conflicting multi-tier Sellke specification for compartment `$(b.source)`: cannot combine `exits` and `branches` for the same compartment (ADR-001)."))
         end
         bkey = Symbol(:branch_, b.source)
         if haskey(rx_specs, bkey)

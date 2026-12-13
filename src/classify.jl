@@ -663,6 +663,7 @@ function _classify_params_impl(sc::StructuralClassification, pmap;
     # Prune zero-rate reactions after parameter substitution (unless protected by keep_params)
     pruned = Symbol[]
     active = Int[]
+    kept_zero_rxs = Set{Int}()
     sub_props = Vector{Any}(undef, n_rx)
     sub_hs    = Vector{Any}(undef, n_rx)
     for r in 1:n_rx
@@ -671,11 +672,13 @@ function _classify_params_impl(sc::StructuralClassification, pmap;
         is_kept = !isempty(keep_param_syms) && let vars = Symbolics.get_variables(adapted.reactions[r].propensity_expr)
             any(v -> any(kp -> isequal(v, kp), keep_param_syms), vars)
         end
-        if !is_kept && _is_symbolically_zero(sp_expr)
+        is_zero_r = _is_symbolically_zero(sp_expr)
+        if !is_kept && is_zero_r
             push!(pruned, adapted.reactions[r].id)
             sub_hs[r] = 0
         else
             push!(active, r)
+            is_kept && is_zero_r && push!(kept_zero_rxs, r)
             sub_hs[r] = Symbolics.substitute(sc.per_capita_hazards[r], pdict)
         end
     end
@@ -722,7 +725,7 @@ function _classify_params_impl(sc::StructuralClassification, pmap;
                 is_dr = true
                 break
             end
-            if !sc.linear_in_source[r] || _depends_on_any_species(sub_hs[r], sps)
+            if !sc.linear_in_source[r] || _depends_on_any_species(r in kept_zero_rxs ? sc.per_capita_hazards[r] : sub_hs[r], sps)
                 is_dr = true
                 break
             end
@@ -736,12 +739,12 @@ function _classify_params_impl(sc::StructuralClassification, pmap;
 
     driven_set = Set(active_driven)
     auto_set   = Set(active_auto)
-    # Recompute classic on active reactions
+    # Recompute classic on active reactions (including @flow species dependencies)
     ext_drivers = Set{Int}()
     for r in active
         src = sc.reaction_sources[r]
         (src !== nothing && src in driven_set) || continue
-        vars = Symbolics.get_variables(sub_hs[r])
+        vars = Symbolics.get_variables(r in kept_zero_rxs ? sc.per_capita_hazards[r] : sub_hs[r])
         for (si, sp) in enumerate(sps)
             if any(v -> isequal(v, sp), vars)
                 is_self_cat = any(c -> c.first == src, adapted.reactions[r].catalysts)
@@ -751,10 +754,30 @@ function _classify_params_impl(sc::StructuralClassification, pmap;
             end
         end
     end
+    if adapted.system_metadata !== nothing && adapted.system_metadata.flow_spec !== nothing
+        fspec = adapted.system_metadata.flow_spec
+        sp_idx_map = Dict(nm => i for (i, nm) in enumerate(sp_names))
+        for sp_list in values(fspec.rx_mult_species)
+            for s in sp_list
+                si = get(sp_idx_map, s, 0)
+                si > 0 && push!(ext_drivers, si)
+            end
+        end
+        for sp_list in fspec.rhs_species
+            for s in sp_list
+                si = get(sp_idx_map, s, 0)
+                si > 0 && push!(ext_drivers, si)
+            end
+        end
+    end
     classic_active = isempty(intersect(ext_drivers, driven_set))
 
     # --- Evaluate L1.1 through L1.7 ---
     l1_ok = isempty(reasons)
+    if !isempty(kept_zero_rxs)
+        l1_ok = false
+        push!(reasons, "L1: intervention-protected zero-rate reaction(s) require time-scheduled trajectory execution.")
+    end
 
     # L1.1: No active :entry reactions (unless proved shed-species extension enabled);
     # no spontaneous (species-independent) exits from D
@@ -776,11 +799,35 @@ function _classify_params_impl(sc::StructuralClassification, pmap;
                     if ok_lin
                         ρ_val = _extract_const_float(coeff_ex)
                         if ρ_val !== nothing && isfinite(ρ_val) && ρ_val > 0.0
-                            # Verify all active exits of `dst` are constant sink exits `dst --> ∅`
+                            # Verify all active exits of `dst` are constant exponential sink exits `dst --> ∅`
+                            # and shedder `u_sh` does not carry [infectivity] heterogeneity (entry reactions use raw counts)
                             dst_outs = [rr for rr in active if sc.reaction_sources[rr] == dst]
-                            all_sink = !isempty(dst_outs) && all(rr -> sc.reaction_dests[rr] === nothing &&
-                                        !adapted.reactions[rr].time_dependent &&
-                                        !_depends_on_any_species(sub_hs[rr], sps), dst_outs)
+                            dst_sym = sp_names[dst]
+                            u_sh_sym = sp_names[u_sh]
+                            dst_nonexp = any(dst_outs) do rr
+                                m = adapted.reactions[rr].misc
+                                (m isa NamedTuple && haskey(m, :dwell) && m.dwell !== :exponential) && return true
+                                if adapted.system_metadata !== nothing
+                                    rtag = (m isa NamedTuple && haskey(m, :sellke_rx)) ? m.sellke_rx : nothing
+                                    for (_, v) in adapted.system_metadata.reaction_specs
+                                        if v isa PassageSpec && ((rtag !== nothing && v.rx_tag === rtag) || (v.source === dst_sym && v.dest === nothing))
+                                            return true
+                                        elseif v isa BranchSpec && v.source === dst_sym
+                                            return true
+                                        end
+                                    end
+                                end
+                                return false
+                            end
+                            shedder_has_het_inf = adapted.system_metadata !== nothing &&
+                                haskey(adapted.system_metadata.species_specs, u_sh_sym) &&
+                                let sv = adapted.system_metadata.species_specs[u_sh_sym]
+                                    sv isa SpeciesSellkeSpec && sv.infectivity !== nothing
+                                end
+                            all_sink = !isempty(dst_outs) && !dst_nonexp && !shedder_has_het_inf &&
+                                       all(rr -> sc.reaction_dests[rr] === nothing &&
+                                           !adapted.reactions[rr].time_dependent &&
+                                           !_depends_on_any_species(sub_hs[rr], sps), dst_outs)
                             if all_sink
                                 proved_shed = true
                                 push!(shed_entry_records, (u_sh, dst, ρ_val))
@@ -823,12 +870,19 @@ function _classify_params_impl(sc::StructuralClassification, pmap;
         end
     end
 
-    # L1: Disqualify Level-1 final-size if active ThresholdSpec, enabling-time-dependent PassageSpec, or @flow is present
+    # L1: Disqualify Level-1 final-size if @infectivity kernel, active ThresholdSpec, enabling-time-dependent PassageSpec, or @flow is present
     if adapted.system_metadata !== nothing
         if adapted.system_metadata.flow_spec !== nothing
             l1_ok = false
             fnames = join(string.(adapted.system_metadata.flow_spec.var_names), ", ")
             push!(reasons, "L1: model includes declarative `@flow` continuous state variable(s) ($fnames).")
+        end
+        for (_, v) in adapted.system_metadata.species_specs
+            if v isa InfectivityKernel || (v isa SpeciesSellkeSpec && v.infectivity_kernel !== nothing)
+                l1_ok = false
+                push!(reasons, "L1: model uses age-of-infection `@infectivity` kernel (requires `SellkeHybrid` / `SellkeRenewal` or `SellkeDiscrete`).")
+                break
+            end
         end
         active_tags = Set{Symbol}()
         for r in active
@@ -857,6 +911,9 @@ function _classify_params_impl(sc::StructuralClassification, pmap;
 
     # K_mats[a] is nU × (nU + 1): rows = U, cols = U ∪ {∅}
     K_mats = [zeros(Float64, nU, nU + 1) for _ in 1:nD]
+    # Hoist propensity evaluator & probe buffer outside reaction loop
+    probe_cp = compile_propensities(adapted, pdict)
+    probe_buf = Vector{Float64}(undef, n_rx)
 
     for r in active
         src = sc.reaction_sources[r]
@@ -920,8 +977,6 @@ function _classify_params_impl(sc::StructuralClassification, pmap;
         lin_u_ok || continue
 
         # Diagnostic probe cross-check (reuses cached Pass-1 runtime-parameter propensity RGF)
-        probe_cp = compile_propensities(adapted, pdict)
-        probe_buf = Vector{Float64}(undef, n_rx)
         if !_diagnostic_linearity_probe(probe_cp, r, length(sps), src, active_auto, kappas, probe_buf)
             l1_ok = false
             push!(reasons, "L1.4: diagnostic linearity probe disagreed with symbolic coefficients for `$(rx.id)`.")
@@ -1063,13 +1118,15 @@ function classify(rn::ReactionSystem, pmap;
                   counter_species::AbstractVector{Symbol} = Symbol[],
                   declared_normalizers::AbstractVector{<:AbstractVector{<:Integer}} = Vector{Int}[],
                   allow_assumed::Bool = false,
-                  allow_shed_species::Bool = false)
+                  allow_shed_species::Bool = false,
+                  keep_params::AbstractSet{Symbol} = Set{Symbol}())
     adapted = adapt_reaction_system(rn)
     sc = classify_structure(adapted; counter_species = counter_species,
                             declared_normalizers = declared_normalizers)
     return classify_params(sc, pmap; equivalence = equivalence,
                            allow_assumed = allow_assumed,
-                           allow_shed_species = allow_shed_species)
+                           allow_shed_species = allow_shed_species,
+                           keep_params = keep_params)
 end
 
 const analyze_sellke = classify

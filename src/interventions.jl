@@ -572,7 +572,7 @@ mapped stratum).
 """
 function lift_interventions(prog::InterventionProgram,
                             target_map::AbstractDict{Symbol, <:AbstractVector{Symbol}};
-                            split_counts::Bool = false)
+                            split_counts::Bool = true)
     lifted = InterventionAtom[]
     for a in prog.atoms
         targets = get(target_map, a.target, Symbol[a.target])

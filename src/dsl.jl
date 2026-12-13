@@ -543,6 +543,36 @@ function _subst_for_env(ex, env::Dict{Symbol, Any})
     return ex
 end
 
+function _expand_if_stmt(ex::Expr)::Vector{Any}
+    cond_ex = ex.args[1]
+    if cond_ex isa Expr && cond_ex.head === :block
+        c_args = Any[a for a in cond_ex.args if !(a isa LineNumberNode)]
+        if length(c_args) == 1
+            cond_ex = c_args[1]
+        end
+    end
+    cv = _try_eval_const_cond(cond_ex)
+    if cv === true
+        b_true = ex.args[2]
+        st_list = (b_true isa Expr && b_true.head === :block) ?
+                  Any[a for a in b_true.args if !(a isa LineNumberNode)] : Any[b_true]
+        return _expand_for_stmts(st_list)
+    elseif cv === false
+        if length(ex.args) == 3
+            b_false = ex.args[3]
+            if b_false isa Expr && (b_false.head === :elseif || b_false.head === :if)
+                return _expand_if_stmt(b_false)
+            end
+            st_list = (b_false isa Expr && b_false.head === :block) ?
+                      Any[a for a in b_false.args if !(a isa LineNumberNode)] : Any[b_false]
+            return _expand_for_stmts(st_list)
+        end
+        return Any[]
+    else
+        return Any[ex]
+    end
+end
+
 function _expand_for_stmts(stmts::Vector{Any})::Vector{Any}
     out = Any[]
     for st in stmts
@@ -568,21 +598,8 @@ function _expand_for_stmts(stmts::Vector{Any})::Vector{Any}
                         expanded = _subst_for_env(bst, env)
                         if expanded isa Expr && expanded.head === :macrocall && expanded.args[1] == Symbol("@for")
                             append!(out, _expand_for_stmts(Any[expanded]))
-                        elseif expanded isa Expr && expanded.head === :if && length(expanded.args) >= 2
-                            cv = _try_eval_const_cond(expanded.args[1])
-                            if cv === true
-                                b_true = expanded.args[2]
-                                st_list = (b_true isa Expr && b_true.head === :block) ? Any[a for a in b_true.args if !(a isa LineNumberNode)] : Any[b_true]
-                                append!(out, _expand_for_stmts(st_list))
-                            elseif cv === false
-                                if length(expanded.args) == 3
-                                    b_false = expanded.args[3]
-                                    st_list = (b_false isa Expr && b_false.head === :block) ? Any[a for a in b_false.args if !(a isa LineNumberNode)] : Any[b_false]
-                                    append!(out, _expand_for_stmts(st_list))
-                                end
-                            else
-                                push!(out, expanded)
-                            end
+                        elseif expanded isa Expr && (expanded.head === :if || expanded.head === :elseif) && length(expanded.args) >= 2
+                            append!(out, _expand_if_stmt(expanded))
                         else
                             push!(out, expanded)
                         end
@@ -597,6 +614,8 @@ function _expand_for_stmts(stmts::Vector{Any})::Vector{Any}
                 delete!(env, var)
             end
             _unroll(1, Dict{Symbol, Any}())
+        elseif st isa Expr && (st.head === :if || st.head === :elseif) && length(st.args) >= 2
+            append!(out, _expand_if_stmt(st))
         else
             push!(out, st)
         end
@@ -883,16 +902,20 @@ function _parse_sellke_block(block_ex::Expr)
             block_ex_iv = iv_args[end]
             if length(iv_args) == 2
                 opt = iv_args[1]
-                pol_ex = if opt isa Expr && opt.head === :(=) && opt.args[1] === :conflict_policy
-                    opt.args[2]
-                else
+                pol_ex = if opt isa QuoteNode
                     opt
+                elseif opt isa Expr && opt.head === :(=) && opt.args[1] === :conflict_policy
+                    opt.args[2] isa QuoteNode ? opt.args[2] : esc(opt.args[2])
+                else
+                    esc(opt)
                 end
             elseif length(iv_args) != 1
                 error("@interventions expects `begin ... end` or `@interventions :latest_wins begin ... end`.")
             end
             raw_iv = _unwrap_block_items(Any[block_ex_iv])
-            embedded_iv_expr = _build_interventions_expr(raw_iv; conflict_policy = pol_ex)
+            new_iv_ex = _build_interventions_expr(raw_iv; conflict_policy = pol_ex)
+            embedded_iv_expr = embedded_iv_expr === nothing ? new_iv_ex :
+                               :($(GlobalRef(Sellke, :compose_interventions))($embedded_iv_expr, $new_iv_ex))
             continue
         end
 
@@ -965,12 +988,13 @@ function _parse_sellke_block(block_ex::Expr)
                         push!(kept_pmeta, m)
                     end
                 end
-                base_p = p_default === nothing ? p_head : Expr(:(=), p_head, p_default)
                 if isempty(kept_pmeta)
+                    base_p = p_default === nothing ? p_head : Expr(:(=), p_head, p_default)
                     push!(all_param_items, base_p)
+                elseif p_default === nothing
+                    push!(all_param_items, Expr(:ref, p_head, kept_pmeta...))
                 else
-                    push!(all_param_items, base_p)
-                    push!(all_param_items, Expr(:vect, kept_pmeta...))
+                    push!(all_param_items, Expr(:(=), p_head, Expr(:ref, p_default, kept_pmeta...)))
                 end
             end
             continue
@@ -1068,11 +1092,13 @@ function _parse_sellke_block(block_ex::Expr)
                             param_syms = $sp_pvec
                         )))
                 end
-                sp_emit = default_val_ex === nothing ? sp_head : Expr(:(=), sp_head, default_val_ex)
                 if isempty(kept_meta)
+                    sp_emit = default_val_ex === nothing ? sp_head : Expr(:(=), sp_head, default_val_ex)
                     push!(all_species_items, sp_emit)
+                elseif default_val_ex === nothing
+                    push!(all_species_items, Expr(:ref, sp_head, kept_meta...))
                 else
-                    push!(all_species_items, Expr(:ref, sp_emit, kept_meta...))
+                    push!(all_species_items, Expr(:(=), sp_head, Expr(:ref, default_val_ex, kept_meta...)))
                 end
             end
             continue
@@ -1090,7 +1116,7 @@ function _parse_sellke_block(block_ex::Expr)
                 error("@sellke_network: `@infectivity` requires symbol species and age variable; got `$(eq_ex.args[1])`.")
             rhs_ex = eq_ex.args[2]
             k_params = Set{Symbol}()
-            bound_k = union(declared_species, Set([age_sym]))
+            bound_k = union(all_known_species, Set([age_sym]))
             _collect_free_symbols!(k_params, rhs_ex, bound_k, declared_params)
             union!(harvested_params, k_params)
             k_pvec = sort!(collect(k_params))
@@ -1100,8 +1126,9 @@ function _parse_sellke_block(block_ex::Expr)
             for ps in k_pvec
                 push!(bindings, Expr(:(=), esc(ps), :($pdict_sym[$(QuoteNode(ps))])))
             end
+            k_bound_set = union(Set{Symbol}(k_pvec), Set{Symbol}([age_sym]))
             kfn_ex = Expr(:->, Expr(:tuple, pdict_sym, tau_sym),
-                          Expr(:let, Expr(:block, bindings...), esc(rhs_ex)))
+                          Expr(:let, Expr(:block, bindings...), _qualify_dist_calls(rhs_ex, k_bound_set)))
             push!(sp_spec_exprs,
                 :($(QuoteNode(Symbol(:infectivity_kernel_, sp_sym))) => $(GlobalRef(Sellke, :InfectivityKernel))(
                     $(QuoteNode(sp_sym)), $kfn_ex, $k_pvec, $(string(eq_ex))
@@ -1137,6 +1164,9 @@ function _parse_sellke_block(block_ex::Expr)
                 w_ex, d_raw, rx_ex = bst.args[1], bst.args[2], bst.args[3]
                 is_t, d_ex, mr_ex = _extract_tilde_and_meanrate(d_raw)
                 is_t || error("@sellke_network: `@branch $src_sym` line must specify `~ Dist` in second position; got `$d_raw`.")
+                if _expr_uses_symbol(d_ex, :t) || _expr_uses_symbol(w_ex, :t)
+                    error("@sellke_network: enabling-time-dependent `t` expressions inside `@branch $src_sym` are not yet supported; use standalone `~ Dist(t)` exits.")
+                end
                 s_parsed, dest_parsed = _parse_reaction_arrow(rx_ex)
                 s_parsed === src_sym ||
                     error("@sellke_network: `@branch $src_sym` reaction source `$s_parsed` does not match `$src_sym`.")
@@ -1305,8 +1335,8 @@ function _parse_sellke_block(block_ex::Expr)
                 continue
             elseif has_flow_dep
                 if (rx_ex isa Expr && rx_ex.head === :(=>)) ||
-                   (rx_ex isa Expr && rx_ex.head === :call && rx_ex.args[1] in (:(=>), :⇒))
-                    error("@sellke_network: reactions whose rate references `@flow` variable(s) must use mass-action `-->` arrows (not `=>`); got `$rx_ex`.")
+                   (rx_ex isa Expr && rx_ex.head === :call && rx_ex.args[1] in (:(=>), :⇒, :(<-->), :⟷, :↔))
+                    error("@sellke_network: reactions whose rate references `@flow` variable(s) must use unidirectional mass-action `-->` arrows (not `=>` or `<-->`); got `$rx_ex`.")
                 end
                 if _is_zero_source_arrow(rx_ex)
                     error("@sellke_network: `@flow`-dependent reaction rates are not supported on zero-source entry reactions (`∅ --> X`); got `$rx_ex`.")
@@ -1430,7 +1460,7 @@ Strict superset of `Catalyst.@reaction_network` adding:
 - Non-exponential passage times (`~ Dist`, enabling-time `~ Dist(t)`)
 - Generalized physiological delays (`(rate, ~ Dist), A --> B` or `[threshold = Dist]`)
 - Declarative continuous ODE flows (`@flow f(t) = u0 => rhs`)
-- Compile-time indexed loops (`@for i in 1:K begin ... end`)
+- Compile-time indexed loops with literal bounds (`@for i in 1:3 begin ... end`, `@for g in (:child, :adult) begin ... end`)
 - Explicit branching-then-sojourn (`@branch`)
 - Species heterogeneity (`[susceptibility = Dist]`, `[infectivity = Dist]`, `[sellke_species = :counter]`)
 - Age-of-infection kernels (`@infectivity I(τ) = ...`)
