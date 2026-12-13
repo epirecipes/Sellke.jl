@@ -2,6 +2,15 @@
 
 Chronological log of planning, literature synthesis, architecture decisions, and implementation progress for **Sellke.jl** (newest first).
 
+## 2026-12-13 (Research Roadmap & `epirecipes/EpiPapers.jl` Private Manuscript Repo)
+
+- Created private companion manuscript repository [`epirecipes/EpiPapers.jl`](https://github.com/epirecipes/EpiPapers.jl) mirroring `evorecipes/PhyloPapers.jl` (`Project.toml`, `src/EpiPapers.jl`, `test/runtests.jl`, `README.md`, `papers/`).
+- Recorded future theoretical research agenda in [`lab/wiki/research/future-theory.md`](research/future-theory.md) (explicitly deferring DSA expansion inside `Sellke.jl` to later integration with `epirecipes/DiscreteDynamicSurvivalAnalysis.jl` and `epirecipes/DynamicSurvivalAnalysis`), covering:
+  - Truly deterministic & QMC Sellke trajectories (harmonic/midpoint quantile thresholds, stratified sojourn quantiles, continuum measure-valued Sellke).
+  - Replacing the hazard/survival map with the Laplace transform $\mathcal{L}_A(H)$ (exact closures for Gamma/IG/Tweedie frailty & vaccination, unification with configuration-model PGFs, Bernstein's theorem separating static frailty from multi-hit cooperative infection, bivariate $(A,B)$ correlated traits, and identifiability/deconvolution).
+  - Four-level Rao–Blackwellized rare-event Sellke importance sampling (stopping-time order-statistic IS, exact $O(k^2)$ analytic RB over all thresholds $\mathbf{Q}$ via order-statistic recursion, Esscher dwell tilting, and `beta_interval` parameter RB).
+  - Epistemic–aleatoric global sensitivity analysis (per-lane Philox Sobol' decomposition) and prospective/retrospective coupled counterfactuals.
+
 ## 2026-12-13 (Code Review v7 Hardening — All 56 Fixes & Optimizations: 2 Critical, 20 High, 17 Medium, 9 Low, 8 Performance)
 
 - **Triangulated 3-model code review v7** across Gemini 4 Carbon, Claude Code CLI (Opus 5.5, max effort), and Codex CLI (GPT-6.3 Astra, high effort) (`lab/reviews/code-review-v7-{gemini4-carbon,claude-opus55,codex-gpt63astra,combined}.md`), deduplicated into **56 verified findings** (2 Critical, 20 High, 17 Medium, 9 Low, 8 Performance) and implemented across 21 source/extension files:
