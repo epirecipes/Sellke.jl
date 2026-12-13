@@ -41,11 +41,16 @@ struct _AutoEvent
     infectivity::Float64      # ι_i contributed to u_eff[src_u] while in src_u
     enter_time::Float64       # time individual entered src_u (for exact severity & carry)
     init_age::Float64         # initial age a_i >= 0 if pre-existing at t0; 0.0 for newly entered
+    raw_time::Float64         # exact unquantized latent exit time (equals `time` in continuous time)
 end
 
 _AutoEvent(time::Float64, seq::Int, entity_id::UInt64, src_u::Int, dest_v::Int,
            rx_idx::Int, hop_step::Int, infectivity::Float64, enter_time::Float64) =
-    _AutoEvent(time, seq, entity_id, src_u, dest_v, rx_idx, hop_step, infectivity, enter_time, 0.0)
+    _AutoEvent(time, seq, entity_id, src_u, dest_v, rx_idx, hop_step, infectivity, enter_time, 0.0, time)
+
+_AutoEvent(time::Float64, seq::Int, entity_id::UInt64, src_u::Int, dest_v::Int,
+           rx_idx::Int, hop_step::Int, infectivity::Float64, enter_time::Float64, init_age::Float64) =
+    _AutoEvent(time, seq, entity_id, src_u, dest_v, rx_idx, hop_step, infectivity, enter_time, init_age, time)
 
 Base.isless(a::_AutoEvent, b::_AutoEvent) =
     a.time != b.time ? (a.time < b.time) : (a.seq < b.seq)
@@ -69,6 +74,8 @@ end
 struct _CompiledHazards{F}
     eval!::F
 end
+
+@inline (ch::_CompiledHazards)(out, u, t) = ch.eval!(out, u, t)
 
 function _compile_hazard_functions(adapted::AdaptedSystem, exprs::Vector{Any},
                                    param_values::Dict{Any, Float64};
@@ -780,29 +787,58 @@ function _analyze_donor_linearity(report::CompilationReport, groups::Vector{_Dri
 
     # For each infection-group reaction r, determine if its per-capita hazard is
     # linear in a single autonomous species c (or zero autonomous species = import).
+    # For kept-zero reactions (e.g. β = 0 at t0 activated later by an intervention),
+    # inspect the unsubstituted per-capita hazard so donor tracking stays active!
     rx_donor_sp = Dict{Int, Int}()  # r_idx => donor_sp (0 = external import)
-    for grp in groups
-        grp.is_infection_group || continue
-        for r_idx in grp.rx_idxs
-            h_sub = Symbolics.substitute(sc.per_capita_hazards[r_idx], subs_map)
-            vars = Symbolics.get_variables(h_sub)
-            auto_deps = [si for (si, sp) in enumerate(sps) if (si in auto_set) && any(v -> isequal(v, sp), vars)]
-            if isempty(auto_deps)
-                rx_donor_sp[r_idx] = 0
-            elseif length(auto_deps) == 1
-                c_sp = auto_deps[1]
-                ok_lin, _ = _linear_factor_in(h_sub, sps[c_sp])
-                if ok_lin
-                    rx_donor_sp[r_idx] = c_sp
+    Base.@lock _SYMBOLICS_LOCK begin
+        for grp in groups
+            grp.is_infection_group || continue
+            for r_idx in grp.rx_idxs
+                h_sub = Symbolics.substitute(sc.per_capita_hazards[r_idx], subs_map)
+                h_chk = _is_symbolically_zero(h_sub) ? sc.per_capita_hazards[r_idx] : h_sub
+                vars = Symbolics.get_variables(h_chk)
+                auto_deps = [si for (si, sp) in enumerate(sps) if (si in auto_set) && any(v -> isequal(v, sp), vars)]
+                if isempty(auto_deps)
+                    rx_donor_sp[r_idx] = 0
+                elseif length(auto_deps) == 1
+                    c_sp = auto_deps[1]
+                    ok_lin, _ = _linear_factor_in(h_chk, sps[c_sp])
+                    if ok_lin
+                        rx_donor_sp[r_idx] = c_sp
+                    else
+                        return (false, rx_donor_sp, "Reaction `$(adapted.reactions[r_idx].id)` has nonlinear dependence on donor species `$(adapted.species_names[c_sp])`.")
+                    end
                 else
-                    return (false, rx_donor_sp, "Reaction `$(adapted.reactions[r_idx].id)` has nonlinear dependence on donor species `$(adapted.species_names[c_sp])`.")
+                    return (false, rx_donor_sp, "Reaction `$(adapted.reactions[r_idx].id)` mixes multiple donor species $(adapted.species_names[auto_deps]) inside a single reaction.")
                 end
-            else
-                return (false, rx_donor_sp, "Reaction `$(adapted.reactions[r_idx].id)` mixes multiple donor species $(adapted.species_names[auto_deps]) inside a single reaction.")
             end
         end
     end
     return (true, rx_donor_sp, "")
+end
+
+function _get_cached_donor_linearity(report::CompilationReport, groups::Vector{_DrivenExitGroup},
+                                     exit_grouping::Symbol)
+    c = report.cache
+    cached = Base.@lock c.lock begin
+        get(c.donor_linearity, exit_grouping, nothing)
+    end
+    cached !== nothing && return cached::Tuple{Bool, Dict{Int, Int}, String}
+    # Global lock order: _SYMBOLICS_LOCK -> c.lock
+    return Base.@lock _SYMBOLICS_LOCK begin
+        cached2 = Base.@lock c.lock begin
+            get(c.donor_linearity, exit_grouping, nothing)
+        end
+        if cached2 !== nothing
+            cached2::Tuple{Bool, Dict{Int, Int}, String}
+        else
+            res = _analyze_donor_linearity(report, groups)
+            Base.@lock c.lock begin
+                c.donor_linearity[exit_grouping] = res
+            end
+            res
+        end
+    end
 end
 
 function _compute_infectious_subsystem(sc::StructuralClassification,
@@ -1597,7 +1633,7 @@ function _simulate_individual(report::CompilationReport,
     # Optional TransmissionTree tracking (allocated only when requested!)
     tree = nothing
     if save_transmission_tree
-        ok_lin, rx_donor_sp, why = _analyze_donor_linearity(report, groups)
+        ok_lin, rx_donor_sp, why = _get_cached_donor_linearity(report, groups, exit_grouping)
         if ok_lin
             in_inf_sub = _compute_infectious_subsystem(sc, auto_exits_vec, groups, entry_rxs, rx_donor_sp)
             fenwick_pools = Dict{Int, _FenwickPool}()

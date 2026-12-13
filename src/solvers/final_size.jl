@@ -452,11 +452,13 @@ function _extract_unit_beta_scale(rn::ReactionSystem, pmap, param::Symbol;
     driven_set_sym = Set(r1.level1.classes)
     auto_set_sym = Set(r1.level1.autonomous)
     Base.@lock _SYMBOLICS_LOCK begin
-        for r in r1.active_reactions
+        for r in eachindex(adapted.reactions)
             src = sc.reaction_sources[r]
             if src !== nothing && (src in driven_set_sym)
-                # Driven infection hazard must factor strictly linearly as `b_sym * expr_independent_of_b`
+                # Driven infection hazard must either be identically zero (with β symbolic)
+                # or factor strictly linearly as `b_sym * expr_independent_of_b`
                 h_other = Symbolics.substitute(sc.per_capita_hazards[r], other_pdict)
+                _is_symbolically_zero(h_other) && continue
                 ok_lin, _ = _linear_factor_in(h_other, b_sym)
                 ok_lin || throw(ArgumentError(
                     "Infection hazard for reaction `$(adapted.reactions[r].id)` does not scale symbolically linearly with parameter `:$param` (got `$h_other`)."
@@ -464,6 +466,7 @@ function _extract_unit_beta_scale(rn::ReactionSystem, pmap, param::Symbol;
             elseif src !== nothing && (src in auto_set_sym)
                 # Autonomous progression & clearance rates must be symbolically independent of `b_sym`
                 h_other = Symbolics.substitute(sc.per_capita_hazards[r], other_pdict)
+                _is_symbolically_zero(h_other) && continue
                 if _depends_on_var(h_other, b_sym)
                     throw(ArgumentError(
                         "Autonomous exit rate for reaction `$(adapted.reactions[r].id)` must be independent of scaling parameter `:$param`."
@@ -472,6 +475,7 @@ function _extract_unit_beta_scale(rn::ReactionSystem, pmap, param::Symbol;
             else
                 # Entry / shedding reactions must be symbolically independent of `b_sym`
                 p_other = Symbolics.substitute(adapted.reactions[r].propensity_expr, other_pdict)
+                _is_symbolically_zero(p_other) && continue
                 if _depends_on_var(p_other, b_sym)
                     throw(ArgumentError(
                         "Environmental shedding/entry rate for reaction `$(adapted.reactions[r].id)` must be independent of scaling parameter `:$param`."

@@ -962,8 +962,9 @@ function _het_mean_scale_for_rx(ad::AdaptedSystem, sc::StructuralClassification,
     rx = ad.reactions[r_idx]
     scale = 1.0
     src = sc.reaction_sources[r_idx]
-    if src !== nothing && sus_means[src] != 1.0
-        # Apply [susceptibility] mean ONLY to infection reactions (matching `_rx_is_infection_kind`)
+    # Determine once whether `r_idx` is a driven infection reaction (matching `_rx_is_infection_kind` & `individual.jl:421`)
+    is_inf_rx = false
+    if src !== nothing && !(src in sc.autonomous)
         non_inf_roles = (:vaccination, :mortality, :death, :birth, :waning, :demography, :other)
         role = _extract_rx_sellke_role(rx.misc)
         is_inf_rx = if role === :infection || role === :transmission
@@ -982,27 +983,30 @@ function _het_mean_scale_for_rx(ad::AdaptedSystem, sc::StructuralClassification,
             end
             dep_other
         end
-        if is_inf_rx
-            scale *= sus_means[src]
-        end
     end
-    # Check infectious donor multipliers (catalysts or linear rate-expression donors)
-    cat_set = Set{Int}(si for (si, _) in rx.catalysts)
+    if is_inf_rx && sus_means[src] != 1.0
+        scale *= sus_means[src]
+    end
+    # Apply [infectivity] donor multipliers ONLY to infection reactions and never to self-exits (`si != src`)
     subs_needed = Dict{Any, Any}()
-    for si in eachindex(ad.species)
-        has_inf_het[si] || continue
-        inf_means[si] == 1.0 && continue
-        if si in cat_set
-            scale *= inf_means[si]
-        else
-            # Check if rate_expr depends on species si (rate-expression donor like β * I / (S + I + R))
-            rvars = Symbolics.get_variables(rx.rate_expr)
-            if any(v -> isequal(v, ad.species[si]), rvars)
-                ok_f, _ = _extract_donor_factor(rx.rate_expr, ad.species[si])
-                if ok_f
-                    scale *= inf_means[si]
-                else
-                    subs_needed[ad.species[si]] = inf_means[si] * ad.species[si]
+    if is_inf_rx
+        cat_set = Set{Int}(si for (si, _) in rx.catalysts)
+        for si in eachindex(ad.species)
+            si == src && continue
+            has_inf_het[si] || continue
+            inf_means[si] == 1.0 && continue
+            if si in cat_set
+                scale *= inf_means[si]
+            else
+                # Check if rate_expr depends on species si (rate-expression donor like β * I / (S + I + R))
+                rvars = Symbolics.get_variables(rx.rate_expr)
+                if any(v -> isequal(v, ad.species[si]), rvars)
+                    ok_f, _ = _extract_donor_factor(rx.rate_expr, ad.species[si])
+                    if ok_f
+                        scale *= inf_means[si]
+                    else
+                        subs_needed[ad.species[si]] = inf_means[si] * ad.species[si]
+                    end
                 end
             end
         end
@@ -1016,6 +1020,22 @@ function _lower_to_markov_system(prob::SellkeProblem;
                                  max_stages::Int = 50,
                                  for_fluid::Bool = false,
                                  apply_het_means::Bool = false)
+    Base.@lock _SYMBOLICS_LOCK begin
+        return _lower_to_markov_system_impl(prob;
+                                            expand_erlang = expand_erlang,
+                                            approximate = approximate,
+                                            max_stages = max_stages,
+                                            for_fluid = for_fluid,
+                                            apply_het_means = apply_het_means)
+    end
+end
+
+function _lower_to_markov_system_impl(prob::SellkeProblem;
+                                      expand_erlang::Bool = false,
+                                      approximate::Symbol = :none,
+                                      max_stages::Int = 50,
+                                      for_fluid::Bool = false,
+                                      apply_het_means::Bool = false)
     rep = prob.report
     sc = rep.structural
     ad = sc.adapted

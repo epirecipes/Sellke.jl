@@ -2,6 +2,29 @@
 
 Chronological log of planning, literature synthesis, architecture decisions, and implementation progress for **Sellke.jl** (newest first).
 
+## 2026-12-13 (Code Review v5 Hardening — 0 Critical, All High/Medium/Low/Perf Fixes & Fuzz Stress)
+
+- **Triangulated 3-model code review v5 + `--threads=4` property-based fuzz suite** across Gemini 4 Carbon, Codex CLI (GPT-6.2 Astra), and Claude Code CLI (Opus 5.5 — reported 0 findings across all severities) (`lab/reviews/code-review-v5-{gemini4-carbon,codex-gpt62astra,claude-opus55,combined}.md`): **0 Critical** findings across all three reviewers and the fuzz suite; implemented and verified all 6 High, 7 Medium, 3 Low, and 5 Performance findings:
+  - **High fixes (`R5-H1`–`R5-H6`):**
+    - `R5-H1`: Made `_CompiledHazards` callable (`src/solvers/individual.jl`), fixed `.eval!` call sites in generic Dual `_CalTimeRHS`/`_CHVRHS` (`src/solvers/hybrid.jl`), and added `elseif kt isa Vector{Any}` support for models with `> 8` `@infectivity` kernels under stiff/ForwardDiff `OrdinaryDiffEq` solvers.
+    - `R5-H2`: Fixed multi-strain `Households` `:probability` donor weights (`src/solvers/discrete.jl`) guarding `step_I_* > 0.0` before multiplying by `Inf` rates (`p_l == 1.0` / `p_g == 1.0`), eliminating `Inf * 0.0 = NaN` fallback to extinct strains.
+    - `R5-H3` & `R5-P5`: Fixed `_analyze_donor_linearity` (`src/solvers/individual.jl`) to fall back to unsubstituted `sc.per_capita_hazards` on kept-zero (`β = 0 -> positive`) reactions so `TransmissionTree` attributes secondary infections to real donors, and cached results in `report.cache.donor_linearity` (**~5× speedup** on `SellkeIndividual SIR + Tree`: `0.079 ms`, `191.8 KiB`).
+    - `R5-H4`: Hardened `_extract_unit_beta_scale` (`src/solvers/final_size.jl`) to symbolically certify ALL structural reactions (skipping only expressions identically zero with `β` still symbolic), closing hidden routes vanishing at `β ∈ {1, 2, 3}`.
+    - `R5-H5` & `R5-L3`: Hardened `ext/SellkeReproductiveNumbersExt.jl` to verify Catalyst surrogate rates for EVERY exit in multi-exit all-`Exponential` competing risks, reject zero-weight `@branch` (`0/0 = NaN`) compartments, and serialize `Symbolics.substitute` under `Sellke._SYMBOLICS_LOCK`.
+    - `R5-H6`: Added `raw_time::Float64` to `isbits` `_AutoEvent` (`src/solvers/individual.jl`, `src/solvers/discrete.jl`) so discrete competing-risk / `@branch` / `:composite` `carry_autonomous` (`src/solvers/hybrid.jl`) transports winners and conditions losing clocks on exact latent winning times rather than rounded step boundaries.
+  - **Medium, Low & Performance fixes (`R5-M1`–`R5-M7`, `R5-L1`–`R5-L2`, `R5-P1`–`R5-P4`):**
+    - `R5-M1`, `R5-M2`, `R5-P2`: Replaced the 64-point midpoint rule in `_gamma_logq_ad` (`src/diagnostics.jl`) with 24-point Gauss–Laguerre quadrature (`< 1e-15` accuracy across the entire `q <= 1e-250` right tail, seamless across `a = 400.0`), added $O(1)$ exact second-order Taylor terms for nested-Dual Hessians (`a > 400`), and skipped the 4 `gamma_inc` calls for `df_da` on scale-only AD.
+    - `R5-M3`: Kept discrete step counts in `Float64` (`_quantize_dwell_to_grid`, `_sample_discrete_hop_with_raw`, `_carry_event_heap`), eliminating `InexactError` on tiny probabilities (`p = 1e-20`) or zeroed non-exponential dwell scales.
+    - `R5-M4`: Unconditionally enforced `:ceil` quantization/de-quantization on `:markov` (`:exp_survival`) under `carry_autonomous` and non-`:fresh` initial conditions regardless of `dwell_rounding`.
+    - `R5-M5` & `R5-M7`: Restricted `[infectivity]` mean scaling in `_het_mean_scale_for_rx` to infection reactions (`si != src`), serialized `_lower_to_markov_system` under `_SYMBOLICS_LOCK` (`src/convert.jl`), switched `sellke_residuals` to `_get_cached_driven_plan`, cached `_get_cached_discrete_prob_info` per intervention epoch (`R5-P3`), and checked `c.obs_evals` before chained `@observables` substitution (`R5-P4`, `src/problem.jl`).
+    - `R5-M6` & `R5-P1`: Added `(src, dst)` pair matching for untagged `with_sellke` metadata across Pass-2 guards in `src/classify.jl` and replaced the quadratic `reaction_specs` scan in L1.7 with `_build_auto_spec_indices`.
+    - `R5-L1` & `R5-L2`: Normalized branch-carry survival weights in log-space (`_log_branch_surv_weights`) to eliminate extreme-age underflow, and aligned `loglikelihood_sellke_path` `net_buckets` with `exit_grouping = :role` parity against `loglikelihood_jump_path`.
+- **Verification (100% GREEN):**
+  - Added `test/test_review_v5_regressions.jl` (`70 / 70` PASS).
+  - Full unfiltered `Pkg.test()` (`--threads=2`, all 20 test files): **`31,937 / 31,937` PASS** (`0` failures, `0` errors).
+  - Randomized cross-feature fuzz & `--threads=4` stress suite: **`626 / 626` PASS** (`49.0s`).
+  - All 14 Quarto vignettes (`01`–`14`, `--project=vignettes`): **`14 / 14` PASS** (`1m50s`); local `docs/make.jl` clean (`exit 0`, `13s`).
+
 ## 2026-12-13 (Code Review v4 Hardening — All Critical, High, Medium, Low & Performance Fixes)
 
 - **Triangulated code review v4** across Gemini 4 Carbon and Codex CLI (GPT-6.2 Astra) (`lab/reviews/code-review-v4-{gemini4-carbon,codex-gpt62astra,combined}.md`), followed by complete implementation and verification of all 4 Critical, 12 High, 10 Medium, 4 Performance, and 4 Low findings across 21 files:

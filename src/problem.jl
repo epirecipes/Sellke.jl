@@ -340,16 +340,6 @@ function _eval_observed_series(sol::SellkeSolution, name::Symbol)
     end
     for (eq_idx, eq) in enumerate(obs_eqs)
         if _species_symbol(eq.lhs) === name
-            # Expand any references to earlier observables (chained `@observables`)
-            rhs_expanded = eq.rhs
-            if eq_idx > 1
-                sub_obs = Dict{Any, Any}(obs_eqs[j].lhs => obs_eqs[j].rhs for j in 1:(eq_idx - 1))
-                for _ in 1:(eq_idx - 1)
-                    next_rhs = Symbolics.substitute(rhs_expanded, sub_obs)
-                    isequal(next_rhs, rhs_expanded) && break
-                    rhs_expanded = next_rhs
-                end
-            end
             ivs = (sol.alg isa SellkeHybrid || sol.alg isa SellkeDiscrete) ? sol.alg.interventions : ScheduledIntervention[]
             has_param_ivs = any(iv -> !isempty(iv.updates), ivs)
 
@@ -357,7 +347,7 @@ function _eval_observed_series(sol::SellkeSolution, name::Symbol)
             buf = Vector{Float64}(undef, 1)
             u_f = Vector{Float64}(undef, length(adapted.species))
 
-            # Compile and cache ONE runtime-parameter RGF (enforcing _SYMBOLICS_LOCK -> c.lock!)
+            # Check compiled evaluator cache FIRST; expand chained @observables only on cache miss under _SYMBOLICS_LOCK!
             c = sol.report.cache
             f_ip = Base.@lock c.lock begin
                 get(c.obs_evals, name, nothing)
@@ -370,6 +360,15 @@ function _eval_observed_series(sol::SellkeSolution, name::Symbol)
                     if existing !== nothing
                         existing
                     else
+                        rhs_expanded = eq.rhs
+                        if eq_idx > 1
+                            sub_obs = Dict{Any, Any}(obs_eqs[j].lhs => obs_eqs[j].rhs for j in 1:(eq_idx - 1))
+                            for _ in 1:(eq_idx - 1)
+                                next_rhs = Symbolics.substitute(rhs_expanded, sub_obs)
+                                isequal(next_rhs, rhs_expanded) && break
+                                rhs_expanded = next_rhs
+                            end
+                        end
                         _, f_ip_new = Symbolics.build_function(
                             Any[rhs_expanded], adapted.species, adapted.parameters, adapted.iv;
                             expression = Val{false}

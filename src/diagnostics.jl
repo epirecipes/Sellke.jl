@@ -114,7 +114,10 @@ function sellke_residuals(sol::SellkeSolution; class::Union{Nothing, Symbol} = n
         throw(ArgumentError("`sellke_residuals` requires homogeneous susceptibility and infectivity (individual multipliers are not observable from aggregate trajectories)."))
     end
 
-    active_driven, groups, groups_by_class = _build_driven_exit_groups(report, sol.prob.exit_grouping)
+    plan = _get_cached_driven_plan(report, sol.prob.exit_grouping)
+    active_driven = plan.active_driven
+    groups = plan.groups
+    groups_by_class = plan.groups_by_class
     isempty(active_driven) && throw(ArgumentError("Model has no driven compartments for sellke_residuals."))
 
     c_idx = if class === nothing
@@ -386,6 +389,46 @@ end
     return true
 end
 
+# 24-point Gauss-Laguerre quadrature nodes and weights for ∫_0^∞ exp(-t) g(t) dt
+# Achieves < 1e-15 accuracy across the entire ultra-extreme Gamma right tail (q <= 1e-250)
+# and is natively infinitely differentiable in any Dual / nested-Dual type T.
+const _GLAG24_X = (
+    0.0590198521815079, 0.31123914619848364, 0.7660969055459348, 1.4255975908036131,
+    2.2925620586321895, 3.3707742642089973, 4.665083703467165, 6.181535118736765,
+    7.927539247172148, 9.912098015077701, 12.146102711729766, 14.642732289596678,
+    17.41799264650897, 20.491460082616427, 23.88732984816972, 27.63593717433272,
+    31.77604135237471, 36.35840580165161, 41.45172048487078, 47.15310644515628,
+    53.608574544695095, 61.05853144721879, 69.96224003510505, 81.49827923394898
+)
+const _GLAG24_W = (
+    0.14281197333478146, 0.2587741075174239, 0.25880670727287014, 0.18332268897777776,
+    0.09816627262991882, 0.04073247815140875, 0.013226019405120153, 0.0033693490584782893,
+    0.0006721625640935373, 0.00010446121465927445, 1.2544721977993099e-5, 1.1513158127372624e-6,
+    7.960812959133577e-8, 4.072858987549901e-9, 1.5070082262925814e-10, 3.9177365150584085e-12,
+    6.894181052958124e-14, 7.819800382459372e-16, 5.3501888130099366e-18, 2.0105174645555127e-20,
+    3.605765864552722e-23, 2.451818845878231e-26, 4.088301593680463e-30, 5.575345788327854e-35
+)
+
+@inline function _is_nested_dual(x::Real)::Bool
+    (x isa Float64 || x isa Integer) && return false
+    if hasproperty(x, :value)
+        v = getproperty(x, :value)
+        !(v isa Float64 || v isa Integer) && return true
+    elseif hasproperty(x, :val)
+        v = getproperty(x, :val)
+        !(v isa Float64 || v isa Integer) && return true
+    end
+    if hasproperty(x, :partials)
+        for p in getproperty(x, :partials)
+            !(p isa Float64 || p isa Integer) && return true
+        end
+    elseif hasproperty(x, :der)
+        d = getproperty(x, :der)
+        !(d isa Float64 || d isa Integer) && return true
+    end
+    return false
+end
+
 function _gamma_logq_ad(a::Real, z::Real)
     T = promote_type(typeof(a), typeof(z), Float64)
     aa = T(a)
@@ -394,8 +437,9 @@ function _gamma_logq_ad(a::Real, z::Real)
     a_primal = _primal_f64(aa)
     z_primal = _primal_f64(zz)
 
-    # Large-shape regime (a > 400): O(1) exact primal via SpecialFunctions.gamma_inc + exact ∂/∂z
-    # and 4-point Richardson ∂/∂a; ultra-extreme right tail (q <= 1e-250) uses log-factored quadrature in type T.
+    # Large-shape regime (a > 400): O(1) exact primal via SpecialFunctions.gamma_inc + exact ∂/∂z,
+    # 4-point Richardson ∂/∂a (skipped when `a` is non-dual), exact 2nd-order Taylor for nested duals,
+    # and 24-point Gauss-Laguerre quadrature in type T for the ultra-extreme right tail (q <= 1e-250).
     if a_primal > 400.0
         _, q0 = SpecialFunctions.gamma_inc(a_primal, z_primal, 0)
         if q0 > 1e-250 && isfinite(q0)
@@ -403,6 +447,11 @@ function _gamma_logq_ad(a::Real, z::Real)
             # Exact analytical ∂(log Q)/∂z = -z^(a-1) exp(-z) / (Γ(a) * Q(a, z))
             log_dz = -z_primal + (a_primal - 1.0) * log(z_primal) - SpecialFunctions.loggamma(a_primal) - logq0
             df_dz = log_dz < -700.0 ? 0.0 : -exp(log_dz)
+            nested = _is_nested_dual(aa) || _is_nested_dual(zz)
+            # Fast path when `a` carries no dual derivative and we are not in nested AD
+            if (a isa Float64 || a isa Integer) && !nested
+                return T(logq0) + T(df_dz) * (zz - T(z_primal))
+            end
             # 4-point Richardson central difference for ∂(log Q)/∂a (relative error < 1e-13 in O(1) time)
             h = max(1e-5, 1e-5 * sqrt(a_primal))
             _, qp1 = SpecialFunctions.gamma_inc(a_primal + h, z_primal, 0)
@@ -411,21 +460,35 @@ function _gamma_logq_ad(a::Real, z::Real)
             _, qm2 = SpecialFunctions.gamma_inc(a_primal - 2.0 * h, z_primal, 0)
             if qp1 > 0.0 && qm1 > 0.0 && qp2 > 0.0 && qm2 > 0.0
                 df_da = (8.0 * (log(qp1) - log(qm1)) - (log(qp2) - log(qm2))) / (12.0 * h)
-                return T(logq0) + T(df_da) * (aa - T(a_primal)) + T(df_dz) * (zz - T(z_primal))
+                da = aa - T(a_primal)
+                dz = zz - T(z_primal)
+                if !nested
+                    return T(logq0) + T(df_da) * da + T(df_dz) * dz
+                end
+                # Nested duals (Hessians): exact analytical ∂²/∂z², ∂²/∂a∂z and 5-point Richardson ∂²/∂a²
+                d2_zz = df_dz * ((a_primal - 1.0) / z_primal - 1.0 - df_dz)
+                d2_az = df_dz * (log(z_primal) - SpecialFunctions.digamma(a_primal) - df_da)
+                h2 = max(1e-3, 1e-3 * sqrt(a_primal))
+                _, qp1_2 = SpecialFunctions.gamma_inc(a_primal + h2, z_primal, 0)
+                _, qm1_2 = SpecialFunctions.gamma_inc(a_primal - h2, z_primal, 0)
+                _, qp2_2 = SpecialFunctions.gamma_inc(a_primal + 2.0 * h2, z_primal, 0)
+                _, qm2_2 = SpecialFunctions.gamma_inc(a_primal - 2.0 * h2, z_primal, 0)
+                if qp1_2 > 0.0 && qm1_2 > 0.0 && qp2_2 > 0.0 && qm2_2 > 0.0
+                    d2_aa = (-log(qp2_2) + 16.0 * log(qp1_2) - 30.0 * logq0 + 16.0 * log(qm1_2) - log(qm2_2)) / (12.0 * h2 * h2)
+                    return T(logq0) + T(df_da) * da + T(df_dz) * dz +
+                           T(0.5) * (T(d2_aa) * da * da + T(2.0 * d2_az) * da * dz + T(d2_zz) * dz * dz)
+                end
             end
         end
-        # Ultra-extreme right tail (z >> a): Γ(a, z) = z^(a-1) exp(-z) * scale * ∫_0^1 exp(...) ds
-        # Completely overflow/underflow-free and natively differentiable in type T!
+        # Ultra-extreme right tail (z >> a): Γ(a, z) = z^(a-1) exp(-z) * scale * ∫_0^∞ exp(-t) g(t) dt
+        # Exact to < 1e-15 via 24-point Gauss-Laguerre quadrature and natively differentiable in any Dual type T!
         scale = zz / (zz - aa + one(T))
-        n_quad = 64
-        ds = inv(T(n_quad))
-        acc_q = zero(T)
-        for m in 1:n_quad
-            s = (T(m) - T(0.5)) * ds
-            t_q = -log1p(-s)
-            acc_q += exp((aa - one(T)) * log1p(scale * t_q / zz) - (scale - one(T)) * t_q)
+        int_val = zero(T)
+        @inbounds for m in 1:24
+            t_q = T(_GLAG24_X[m])
+            w_q = T(_GLAG24_W[m])
+            int_val += w_q * exp((aa - one(T)) * log1p(scale * t_q / zz) - (scale - one(T)) * t_q)
         end
-        int_val = acc_q * ds
         return -zz + (aa - one(T)) * log(zz) - SpecialFunctions.loggamma(aa) + log(scale * int_val)
     end
 
@@ -995,17 +1058,36 @@ function loglikelihood_sellke_path(sol::SellkeSolution, pmap = nothing)
     non_auto_rxs = [r for r in 1:n_rx if !is_auto_rx[r]]
 
     # Grouped driven reactions sharing identical net stoichiometry (over ALL structurally
-    # non-autonomous reactions, including any that were zero-pruned in `sol.report`!)
+    # non-autonomous reactions, including any that were zero-pruned in `sol.report`!),
+    # respecting `sol.prob.exit_grouping` (:role vs :combined) to match `loglikelihood_jump_path`.
     grouped_map = Dict{Int, Vector{Int}}()
     net_buckets = Dict{Any, Vector{Int}}()
-    for r in non_auto_rxs
-        src = sc.reaction_sources[r]
-        src === nothing && continue
-        key = (src, adapted.reactions[r].net)
-        if haskey(net_buckets, key)
-            push!(net_buckets[key], r)
-        else
-            net_buckets[key] = Int[r]
+    non_inf_roles = (:vaccination, :mortality, :death, :birth, :waning, :demography, :other)
+    eg_mode = sol.prob.exit_grouping
+    Base.@lock _SYMBOLICS_LOCK begin
+        for r in non_auto_rxs
+            src = sc.reaction_sources[r]
+            src === nothing && continue
+            key = if eg_mode === :combined
+                (src, adapted.reactions[r].net)
+            else
+                rx_r = adapted.reactions[r]
+                role = _extract_rx_sellke_role(rx_r.misc)
+                is_inf = if role === :infection || role === :transmission
+                    true
+                elseif role !== nothing && (role in non_inf_roles)
+                    false
+                else
+                    hvars = Symbolics.get_variables(sc.per_capita_hazards[r])
+                    any(si != src && any(v -> isequal(v, sp), hvars) for (si, sp) in enumerate(adapted.species))
+                end
+                is_inf ? (src, :infection, rx_r.net) : (src, :other, r)
+            end
+            if haskey(net_buckets, key)
+                push!(net_buckets[key], r)
+            else
+                net_buckets[key] = Int[r]
+            end
         end
     end
     for (_, rlist) in net_buckets

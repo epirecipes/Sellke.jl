@@ -1383,21 +1383,39 @@ function (f::_CalTimeRHS{FH, FB, FE, CF, K, AM})(dy::AbstractVector, y::Abstract
                     ue_T[ci] += ap.inf_mult[i] * val
                 end
             end
+        elseif kt isa Vector{Any}
+            @inbounds for i in 1:n_sp
+                kt[i] !== nothing && (ue_T[i] = zero(T))
+            end
+            ap = f.active_inf_pool
+            @inbounds for i in eachindex(ap.comp_idx)
+                ci = ap.comp_idx[i]
+                kfn = kt[ci]
+                kfn === nothing && continue
+                age = (tau - ap.enter_time[i]) + ap.initial_age[i]
+                if age < zero(T)
+                    age = zero(T)
+                end
+                val = kfn(age)
+                if val > zero(T)
+                    ue_T[ci] += ap.inf_mult[i] * val
+                end
+            end
         end
     end
     h_T = Vector{T}(undef, length(f.h_buf))
     if f.has_driven_rxs
         if !f.has_het_inf && K === Nothing
-            f.driven_h_eval(h_T, uc_T, tau)
+            f.driven_h_eval.eval!(h_T, uc_T, tau)
         else
-            f.driven_h_eval(h_T, uc_T, tau)
+            f.driven_h_eval.eval!(h_T, uc_T, tau)
             h_alt = Vector{T}(undef, length(f.h_buf))
             need_eff = any(==(-1), f.het_rx_mode)
             need_base = any(>(0), f.het_rx_mode)
             if need_base
-                f.driven_het_base_eval(h_alt, uc_T, tau)
+                f.driven_het_base_eval.eval!(h_alt, uc_T, tau)
             end
-            h_eff = need_eff ? (hv = Vector{T}(undef, length(f.h_buf)); f.driven_h_eval(hv, ue_T, tau); hv) : h_alt
+            h_eff = need_eff ? (hv = Vector{T}(undef, length(f.h_buf)); f.driven_h_eval.eval!(hv, ue_T, tau); hv) : h_alt
             @inbounds for k in eachindex(f.het_rx_mode)
                 m = f.het_rx_mode[k]
                 if m > 0
@@ -1426,7 +1444,7 @@ function (f::_CalTimeRHS{FH, FB, FE, CF, K, AM})(dy::AbstractVector, y::Abstract
     end
     if f.has_entries
         er_T = Vector{T}(undef, nE)
-        f.entry_eval(er_T, uc_T, tau)
+        f.entry_eval.eval!(er_T, uc_T, tau)
         @inbounds for e in 1:nE
             ev_r = er_T[e]
             dy[n_xc + nG + e] = ev_r > zero(T) ? ev_r : zero(T)
@@ -1564,21 +1582,39 @@ function (f::_CHVRHS{FH, FB, FE, CF, K, AM})(dy::AbstractVector, y::AbstractVect
                     ue_T[ci] += ap.inf_mult[i] * val
                 end
             end
+        elseif kt isa Vector{Any}
+            @inbounds for i in 1:n_sp
+                kt[i] !== nothing && (ue_T[i] = zero(T))
+            end
+            ap = f.active_inf_pool
+            @inbounds for i in eachindex(ap.comp_idx)
+                ci = ap.comp_idx[i]
+                kfn = kt[ci]
+                kfn === nothing && continue
+                age = (t_cal - ap.enter_time[i]) + ap.initial_age[i]
+                if age < zero(T)
+                    age = zero(T)
+                end
+                val = kfn(age)
+                if val > zero(T)
+                    ue_T[ci] += ap.inf_mult[i] * val
+                end
+            end
         end
     end
     h_T = Vector{T}(undef, length(f.h_buf))
     if f.has_driven_rxs
         if !f.has_het_inf && K === Nothing
-            f.driven_h_eval(h_T, uc_T, t_cal)
+            f.driven_h_eval.eval!(h_T, uc_T, t_cal)
         else
-            f.driven_h_eval(h_T, uc_T, t_cal)
+            f.driven_h_eval.eval!(h_T, uc_T, t_cal)
             h_alt = Vector{T}(undef, length(f.h_buf))
             need_eff = any(==(-1), f.het_rx_mode)
             need_base = any(>(0), f.het_rx_mode)
             if need_base
-                f.driven_het_base_eval(h_alt, uc_T, t_cal)
+                f.driven_het_base_eval.eval!(h_alt, uc_T, t_cal)
             end
-            h_eff = need_eff ? (hv = Vector{T}(undef, length(f.h_buf)); f.driven_h_eval(hv, ue_T, t_cal); hv) : h_alt
+            h_eff = need_eff ? (hv = Vector{T}(undef, length(f.h_buf)); f.driven_h_eval.eval!(hv, ue_T, t_cal); hv) : h_alt
             @inbounds for k in eachindex(f.het_rx_mode)
                 m = f.het_rx_mode[k]
                 if m > 0
@@ -1613,7 +1649,7 @@ function (f::_CHVRHS{FH, FB, FE, CF, K, AM})(dy::AbstractVector, y::AbstractVect
     end
     if f.has_entries
         er_T = Vector{T}(undef, nE)
-        f.entry_eval(er_T, uc_T, t_cal)
+        f.entry_eval.eval!(er_T, uc_T, t_cal)
         @inbounds for e in 1:nE
             ev_r = er_T[e]
             if ev_r > zero(T)
@@ -2862,16 +2898,40 @@ end
     return carry_conditional_residual(d_old, d_new, a, τ_eff)
 end
 
-@inline function _carry_sample_branch_at_age(spec::CompiledAutonomousExit, a::Float64,
-                                             noise::SellkeNoise, eid::UInt64, iv_seq::Int, salt::Int)
-    n_b = length(spec.branch_rx_idxs)
+@inline function _log_branch_surv_weights(probs::Vector{Float64}, dists::Vector{UnivariateDistribution}, a::Float64)
+    n_b = length(probs)
+    lws = Vector{Float64}(undef, n_b)
+    max_lw = -Inf
+    @inbounds for k in 1:n_b
+        pk = probs[k]
+        if pk > 0.0
+            lc = Float64(Distributions.logccdf(dists[k], a))
+            lw = isfinite(lc) ? (log(pk) + lc) : -Inf
+        else
+            lw = -Inf
+        end
+        lws[k] = lw
+        if lw > max_lw
+            max_lw = lw
+        end
+    end
     ws = Vector{Float64}(undef, n_b)
     tot_w = 0.0
-    @inbounds for k in 1:n_b
-        w = spec.branch_probs[k] * Float64(Distributions.ccdf(spec.branch_dists[k], a))
-        ws[k] = (isfinite(w) && w > 0.0) ? w : 0.0
-        tot_w += ws[k]
+    if isfinite(max_lw)
+        @inbounds for k in 1:n_b
+            w = isfinite(lws[k]) ? exp(lws[k] - max_lw) : 0.0
+            ws[k] = w
+            tot_w += w
+        end
+    else
+        fill!(ws, 0.0)
     end
+    return ws, tot_w
+end
+
+@inline function _carry_sample_branch_at_age(spec::CompiledAutonomousExit, a::Float64,
+                                             noise::SellkeNoise, eid::UInt64, iv_seq::Int, salt::Int)
+    ws, tot_w = _log_branch_surv_weights(spec.branch_probs, spec.branch_dists, a)
     kn = if tot_w > 0.0
         _draw_cat_carry(noise, ws, eid, iv_seq, salt)
     else
@@ -2972,18 +3032,18 @@ function _carry_event_heap(event_heap::BinaryMinHeap{_AutoEvent},
                 end
                 t_new = if old_had_one || old_λ_tot <= 0.0
                     e_new = draw_exp(noise, LANE_CARRY, ev.entity_id, 520, iv_seq)
-                    steps = max(1, ceil(Int, e_new / new_λ_tot - 1e-12))
-                    t_iv + Float64(steps) * dt
+                    steps = max(1.0, ceil(e_new / new_λ_tot - 1e-12))
+                    t_iv + steps * dt
                 else
                     # Conditionally de-quantize discrete Geometric(p_old) step count m -> exact Exponential(dt / old_λ_tot)
-                    m_old = max(1, round(Int, rem_old / dt))
+                    m_old = max(1.0, round(rem_old / dt))
                     u_deq = draw_uniform(noise, LANE_CARRY, ev.entity_id, 540, iv_seq)
                     p_old_step = -expm1(-old_λ_tot)
                     frac = old_λ_tot < 1e-12 ? u_deq : (-log1p(-u_deq * p_old_step) / old_λ_tot)
-                    rem_cont_steps = Float64(m_old - 1) + frac
+                    rem_cont_steps = (m_old - 1.0) + frac
                     rem_new_steps = rem_cont_steps * (old_λ_tot / new_λ_tot)
-                    steps = max(1, ceil(Int, rem_new_steps - 1e-12))
-                    t_iv + Float64(steps) * dt
+                    steps = max(1.0, ceil(rem_new_steps - 1e-12))
+                    t_iv + steps * dt
                 end
                 chosen_k = K_new == 1 ? 1 : _draw_cat_carry(noise, λ_weights, ev.entity_id, iv_seq, 500)
                 push!(out, _AutoEvent(t_new, ev.seq, ev.entity_id, ev.src_u,
@@ -2997,15 +3057,11 @@ function _carry_event_heap(event_heap::BinaryMinHeap{_AutoEvent},
                 rem_cont = if dt === nothing
                     rem_old
                 else
-                    # Conditionally de-quantize discrete grid dwell inside its quantization bin before rescaling!
+                    # Markov :exp_survival draws ALWAYS use :ceil quantization (exact Geometric step law),
+                    # regardless of `dwell_rounding`, so conditionally de-quantize inside the :ceil bin.
                     u_deq = draw_uniform(noise, LANE_CARRY, ev.entity_id, 540, iv_seq)
-                    lo_r, hi_r = if dwell_rounding === :ceil
-                        (max(0.0, rem_old - dt), max(dt, rem_old))
-                    elseif dwell_rounding === :round
-                        (max(0.0, rem_old - 0.5 * dt), rem_old + 0.5 * dt)
-                    else
-                        (max(0.0, rem_old), rem_old + dt)
-                    end
+                    lo_r = max(0.0, rem_old - dt)
+                    hi_r = max(dt, rem_old)
                     span = hi_r - lo_r
                     x_r = old_sp.total_rate * span
                     x_r < 1e-12 ? (lo_r + u_deq * span) : (lo_r - log1p(-u_deq * (-expm1(-x_r))) / old_sp.total_rate)
@@ -3019,13 +3075,14 @@ function _carry_event_heap(event_heap::BinaryMinHeap{_AutoEvent},
                 new_dest = _dest_to_int(new_sp.dest_idxs[chosen_k])
                 new_rx = new_sp.rx_idxs[chosen_k]
                 t_new = dt === nothing ? (t_iv + rem_new) :
-                        (t_iv + (rem_new == 0.0 ? dt : _quantize_dwell_to_grid(rem_new, dt, dwell_rounding)))
+                        (t_iv + (rem_new == 0.0 ? dt : _quantize_dwell_to_grid(rem_new, dt, :ceil)))
                 push!(out, _AutoEvent(t_new, ev.seq, ev.entity_id, ev.src_u, new_dest,
-                                      new_rx, ev.hop_step, ev.infectivity, ev.enter_time, ev.init_age))
+                                      new_rx, ev.hop_step, ev.infectivity, ev.enter_time, ev.init_age, t_iv + rem_new))
             end
 
         elseif new_sp.policy === :competing || new_sp.policy === :markov
-            # Exact competing-risk quantile carry: carry winner + conditionally resample/carry all competitors
+            # Exact competing-risk quantile carry using the unquantized latent winning time `ev.raw_time`
+            τ_old_exact = max(a, ev.raw_time - t_birth)
             best_τ = Inf
             best_dest = 0
             best_rx = 0
@@ -3035,13 +3092,12 @@ function _carry_event_heap(event_heap::BinaryMinHeap{_AutoEvent},
                           new_sp.dists[kn]
                 d_old_k = _find_rx_dist_at(old_sp, rx_k, ev.enter_time)
                 τ_cand = if rx_k == ev.rx_idx && d_old_k !== nothing
-                    _carry_dist_eval(d_old_k, d_new_k, a, τ_old, noise, ev.entity_id, 700 + kn, iv_seq;
-                                     dt = dt, dwell_rounding = dwell_rounding)
+                    _carry_dist_eval(d_old_k, d_new_k, a, τ_old_exact, noise, ev.entity_id, 700 + kn, iv_seq)
                 elseif d_old_k !== nothing
-                    lc_surv = Float64(Distributions.logccdf(d_old_k, τ_old))
+                    lc_surv = Float64(Distributions.logccdf(d_old_k, τ_old_exact))
                     if isfinite(lc_surv)
-                        rem_loser = sample_conditional_residual(noise, d_old_k, τ_old, LANE_CARRY, ev.entity_id, kn, iv_seq)
-                        _carry_dist_eval(d_old_k, d_new_k, a, τ_old + rem_loser, noise, ev.entity_id, 740 + kn, iv_seq)
+                        rem_loser = sample_conditional_residual(noise, d_old_k, τ_old_exact, LANE_CARRY, ev.entity_id, kn, iv_seq)
+                        _carry_dist_eval(d_old_k, d_new_k, a, τ_old_exact + rem_loser, noise, ev.entity_id, 740 + kn, iv_seq)
                     else
                         Inf
                     end
@@ -3060,16 +3116,18 @@ function _carry_event_heap(event_heap::BinaryMinHeap{_AutoEvent},
                     t_birth + best_τ
                 else
                     rem_new = max(0.0, best_τ - a)
-                    t_iv + (rem_new == 0.0 ? dt : _quantize_dwell_to_grid(rem_new, dt, dwell_rounding))
+                    eff_r = new_sp.policy === :markov ? :ceil : dwell_rounding
+                    t_iv + (rem_new == 0.0 ? dt : _quantize_dwell_to_grid(rem_new, dt, eff_r))
                 end
                 push!(out, _AutoEvent(t_new, ev.seq, ev.entity_id, ev.src_u, best_dest,
-                                      best_rx, ev.hop_step, ev.infectivity, ev.enter_time, ev.init_age))
+                                      best_rx, ev.hop_step, ev.infectivity, ev.enter_time, ev.init_age, t_birth + best_τ))
             else
                 push!(dropped_occ, (ev.src_u, ev.entity_id, ev.infectivity, ev.enter_time, ev.init_age, ev.hop_step))
             end
 
         elseif new_sp.policy === :branching || new_sp.policy === :composite
-            # 1. Carry or conditionally reconstruct the internal @branch clock
+            # 1. Carry or conditionally reconstruct the internal @branch clock using exact latent `ev.raw_time`
+            τ_old_exact = max(a, ev.raw_time - t_birth)
             kb_new = findfirst(==(ev.rx_idx), new_sp.branch_rx_idxs)
             kb_old = (old_sp !== nothing && (old_sp.policy === :branching || old_sp.policy === :composite)) ?
                      findfirst(==(ev.rx_idx), old_sp.branch_rx_idxs) : nothing
@@ -3079,31 +3137,23 @@ function _carry_event_heap(event_heap::BinaryMinHeap{_AutoEvent},
             if kb_old !== nothing && kb_new !== nothing
                 d_old_b = old_sp.branch_dists[kb_old]
                 d_new_b = new_sp.branch_dists[kb_new]
-                best_τ = _carry_dist_eval(d_old_b, d_new_b, a, τ_old, noise, ev.entity_id, 700, iv_seq;
-                                          dt = dt, dwell_rounding = dwell_rounding)
+                best_τ = _carry_dist_eval(d_old_b, d_new_b, a, τ_old_exact, noise, ev.entity_id, 700, iv_seq)
                 best_dest = _dest_to_int(new_sp.branch_dest_idxs[kb_new])
                 best_rx = ev.rx_idx
             elseif kb_old !== nothing && kb_new === nothing
                 # Previously chosen internal branch was disabled -> redraw surviving branch at age a
                 best_τ, best_dest, best_rx = _carry_sample_branch_at_age(new_sp, a, noise, ev.entity_id, iv_seq, 600)
             elseif old_sp !== nothing && (old_sp.policy === :composite || old_sp.policy === :branching) && !isempty(old_sp.branch_rx_idxs)
-                # External exit won under old_sp -> internal branch survived past τ_old!
-                # Conditionally sample the surviving old branch and carry into new_sp
-                n_bo = length(old_sp.branch_rx_idxs)
-                ws_o = Vector{Float64}(undef, n_bo)
-                tot_wo = 0.0
-                for k in 1:n_bo
-                    w = old_sp.branch_probs[k] * Float64(Distributions.ccdf(old_sp.branch_dists[k], τ_old))
-                    ws_o[k] = (isfinite(w) && w > 0.0) ? w : 0.0
-                    tot_wo += ws_o[k]
-                end
+                # External exit won under old_sp -> internal branch survived past τ_old_exact!
+                # Conditionally sample the surviving old branch (log-space) and carry into new_sp
+                ws_o, tot_wo = _log_branch_surv_weights(old_sp.branch_probs, old_sp.branch_dists, τ_old_exact)
                 if tot_wo > 0.0
                     ko = _draw_cat_carry(noise, ws_o, ev.entity_id, iv_seq, 630)
                     d_old_bo = old_sp.branch_dists[ko]
-                    rem_bo = isfinite(Float64(Distributions.logccdf(d_old_bo, τ_old))) ?
-                             sample_conditional_residual(noise, d_old_bo, τ_old, LANE_CARRY, ev.entity_id, 650 + ko, iv_seq) :
+                    rem_bo = isfinite(Float64(Distributions.logccdf(d_old_bo, τ_old_exact))) ?
+                             sample_conditional_residual(noise, d_old_bo, τ_old_exact, LANE_CARRY, ev.entity_id, 650 + ko, iv_seq) :
                              0.0
-                    τ_bo = τ_old + rem_bo
+                    τ_bo = τ_old_exact + rem_bo
                     rx_bo = old_sp.branch_rx_idxs[ko]
                     kn_mapped = findfirst(==(rx_bo), new_sp.branch_rx_idxs)
                     if kn_mapped !== nothing
@@ -3129,13 +3179,12 @@ function _carry_event_heap(event_heap::BinaryMinHeap{_AutoEvent},
                               new_sp.ext_dists[kn]
                     d_old_k = _find_rx_dist_at(old_sp, rx_k, ev.enter_time)
                     τ_cand = if rx_k == ev.rx_idx && d_old_k !== nothing
-                        _carry_dist_eval(d_old_k, d_new_k, a, τ_old, noise, ev.entity_id, 750 + kn, iv_seq;
-                                         dt = dt, dwell_rounding = dwell_rounding)
+                        _carry_dist_eval(d_old_k, d_new_k, a, τ_old_exact, noise, ev.entity_id, 750 + kn, iv_seq)
                     elseif d_old_k !== nothing
-                        lc_surv = Float64(Distributions.logccdf(d_old_k, τ_old))
+                        lc_surv = Float64(Distributions.logccdf(d_old_k, τ_old_exact))
                         if isfinite(lc_surv)
-                            rem_l = sample_conditional_residual(noise, d_old_k, τ_old, LANE_CARRY, ev.entity_id, 100 + kn, iv_seq)
-                            _carry_dist_eval(d_old_k, d_new_k, a, τ_old + rem_l, noise, ev.entity_id, 780 + kn, iv_seq)
+                            rem_l = sample_conditional_residual(noise, d_old_k, τ_old_exact, LANE_CARRY, ev.entity_id, 100 + kn, iv_seq)
+                            _carry_dist_eval(d_old_k, d_new_k, a, τ_old_exact + rem_l, noise, ev.entity_id, 780 + kn, iv_seq)
                         else
                             Inf
                         end
@@ -3158,7 +3207,7 @@ function _carry_event_heap(event_heap::BinaryMinHeap{_AutoEvent},
                     t_iv + (rem_new == 0.0 ? dt : _quantize_dwell_to_grid(rem_new, dt, dwell_rounding))
                 end
                 push!(out, _AutoEvent(t_new, ev.seq, ev.entity_id, ev.src_u, best_dest,
-                                      best_rx, ev.hop_step, ev.infectivity, ev.enter_time, ev.init_age))
+                                      best_rx, ev.hop_step, ev.infectivity, ev.enter_time, ev.init_age, t_birth + best_τ))
             else
                 push!(dropped_occ, (ev.src_u, ev.entity_id, ev.infectivity, ev.enter_time, ev.init_age, ev.hop_step))
             end

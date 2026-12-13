@@ -576,7 +576,9 @@ Sellke.SpecialFunctions.loggamma(a::_DualV4) =
         prob_pl = SellkeProblem(rn_pl, [:S => 45, :I => 5, :R => 0], (0.0, 5.0), [:β => 0.3, :γ => 0.2])
         sol_pl = solve(prob_pl, SellkeIndividual(); seed = 1)
         @unpack S = rn_pl
-        @eval RecipesBase is_key_supported(::Symbol) = true
+        if !hasmethod(RecipesBase.is_key_supported, Tuple{Symbol})
+            @eval RecipesBase is_key_supported(::Symbol) = true
+        end
         sd_pl = RecipesBase.apply_recipe(Dict{Symbol, Any}(:species => Any[S, :Total]), sol_pl)
         @test length(sd_pl) == 2
 

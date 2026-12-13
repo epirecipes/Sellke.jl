@@ -152,21 +152,21 @@ end
     !isfinite(τ) && return Inf
     τ <= 0.0 && return 0.0
     steps = if rounding === :ceil
-        max(1, ceil(Int, τ / dt - 1e-12))
+        max(1.0, ceil(τ / dt - 1e-12))
     else
-        max(1, round(Int, τ / dt))
+        max(1.0, round(τ / dt))
     end
-    return Float64(steps) * dt
+    return steps * dt
 end
 
-@inline function _sample_discrete_hop_int(noise::SellkeNoise, spec::CompiledAutonomousExit,
-                                          entity_id::UInt64, hop_step::Int,
-                                          dt::Float64, hazard_mode::Symbol,
-                                          dwell_rounding::Symbol,
-                                          t_enter::Float64 = 0.0)::Tuple{Float64, Int, Int}
+@inline function _sample_discrete_hop_with_raw(noise::SellkeNoise, spec::CompiledAutonomousExit,
+                                               entity_id::UInt64, hop_step::Int,
+                                               dt::Float64, hazard_mode::Symbol,
+                                               dwell_rounding::Symbol,
+                                               t_enter::Float64 = 0.0)::Tuple{Float64, Float64, Int, Int}
     pol = spec.policy
     if pol === :absorbing
-        return (Inf, 0, 0)
+        return (Inf, Inf, 0, 0)
     elseif pol === :markov
         if hazard_mode === :probability
             # Each spec.rates[j] is a per-step exit probability p_j ∈ [0, 1]
@@ -174,14 +174,15 @@ end
             if K == 1
                 p = @inbounds spec.rates[1]
                 (0.0 <= p <= 1.0) || throw(DomainError(p, "SellkeDiscrete(hazard_mode=:probability): exit probability must lie in [0, 1]; got $p."))
-                p == 0.0 && return (Inf, 0, 0)
+                p == 0.0 && return (Inf, Inf, 0, 0)
                 if p == 1.0
-                    @inbounds return (dt, _dest_to_int(spec.dest_idxs[1]), spec.rx_idxs[1])
+                    @inbounds return (dt, dt, _dest_to_int(spec.dest_idxs[1]), spec.rx_idxs[1])
                 end
                 e = draw_exp(noise, LANE_DWELL, entity_id, 0, hop_step)
                 λ = -log1p(-p)
-                steps = max(1, ceil(Int, e / λ - 1e-12))
-                @inbounds return (Float64(steps) * dt, _dest_to_int(spec.dest_idxs[1]), spec.rx_idxs[1])
+                steps = max(1.0, ceil(e / λ - 1e-12))
+                τ_d = steps * dt
+                @inbounds return (τ_d, (e / λ) * dt, _dest_to_int(spec.dest_idxs[1]), spec.rx_idxs[1])
             else
                 # Multiple competing Markov exits with per-step probabilities p_j ∈ [0, 1]
                 # Exact log-survival decomposition: total escape = ∏ (1 - p_j)
@@ -219,11 +220,11 @@ end
                             end
                         end
                     end
-                    @inbounds return (dt, _dest_to_int(spec.dest_idxs[chosen_one]), spec.rx_idxs[chosen_one])
+                    @inbounds return (dt, dt, _dest_to_int(spec.dest_idxs[chosen_one]), spec.rx_idxs[chosen_one])
                 end
-                λ_tot <= 0.0 && return (Inf, 0, 0)
+                λ_tot <= 0.0 && return (Inf, Inf, 0, 0)
                 e = draw_exp(noise, LANE_DWELL, entity_id, 0, hop_step)
-                steps = max(1, ceil(Int, e / λ_tot - 1e-12))
+                steps = max(1.0, ceil(e / λ_tot - 1e-12))
                 # Pick destination proportionally to -log(1 - p_j)
                 u_pick = draw_uniform(noise, LANE_BRANCH, entity_id, 0, hop_step) * λ_tot
                 acc = 0.0
@@ -237,35 +238,44 @@ end
                         break
                     end
                 end
-                @inbounds return (Float64(steps) * dt, _dest_to_int(spec.dest_idxs[chosen]), spec.rx_idxs[chosen])
+                @inbounds return (steps * dt, (e / λ_tot) * dt, _dest_to_int(spec.dest_idxs[chosen]), spec.rx_idxs[chosen])
             end
         else
             # Exact discrete-time geometric sojourn with p_step = 1 - exp(-total_rate * dt)
             # Coupled monotonically to continuous-time dwell e / total_rate!
             e = draw_exp(noise, LANE_DWELL, entity_id, 0, hop_step)
             τ_cont = e / spec.total_rate
-            steps = max(1, ceil(Int, τ_cont / dt - 1e-12))
+            steps = max(1.0, ceil(τ_cont / dt - 1e-12))
             k = length(spec.rx_idxs) == 1 ? 1 :
                 draw_categorical(noise, spec.rates, entity_id, 0, hop_step)
-            @inbounds return (Float64(steps) * dt, _dest_to_int(spec.dest_idxs[k]), spec.rx_idxs[k])
+            @inbounds return (steps * dt, τ_cont, _dest_to_int(spec.dest_idxs[k]), spec.rx_idxs[k])
         end
     else
         τ_raw, d_int, rx = _sample_autonomous_hop_at(noise, spec, entity_id, hop_step, t_enter)
-        return (_quantize_dwell_to_grid(τ_raw, dt, dwell_rounding), d_int, rx)
+        return (_quantize_dwell_to_grid(τ_raw, dt, dwell_rounding), τ_raw, d_int, rx)
     end
 end
 
-@inline function _sample_discrete_initial_hop_with_age(noise::SellkeNoise, spec::CompiledAutonomousExit,
-                                                       ic, comp_name::Symbol, occ_idx::Int,
-                                                       entity_id::UInt64, dt::Float64,
-                                                       hazard_mode::Symbol, dwell_rounding::Symbol,
-                                                       t0::Float64)
+@inline function _sample_discrete_hop_int(noise::SellkeNoise, spec::CompiledAutonomousExit,
+                                          entity_id::UInt64, hop_step::Int,
+                                          dt::Float64, hazard_mode::Symbol,
+                                          dwell_rounding::Symbol,
+                                          t_enter::Float64 = 0.0)::Tuple{Float64, Int, Int}
+    τ_d, _, d_int, rx = _sample_discrete_hop_with_raw(noise, spec, entity_id, hop_step, dt, hazard_mode, dwell_rounding, t_enter)
+    return (τ_d, d_int, rx)
+end
+
+@inline function _sample_discrete_initial_hop_with_age_raw(noise::SellkeNoise, spec::CompiledAutonomousExit,
+                                                           ic, comp_name::Symbol, occ_idx::Int,
+                                                           entity_id::UInt64, dt::Float64,
+                                                           hazard_mode::Symbol, dwell_rounding::Symbol,
+                                                           t0::Float64)
     if ic === :fresh
-        τ_d, d_int, rx_idx = _sample_discrete_hop_int(noise, spec, entity_id, 1, dt, hazard_mode, dwell_rounding, t0)
-        return (τ_d, d_int, rx_idx, 0.0)
+        τ_d, τ_raw, d_int, rx_idx = _sample_discrete_hop_with_raw(noise, spec, entity_id, 1, dt, hazard_mode, dwell_rounding, t0)
+        return (τ_d, τ_raw, d_int, rx_idx, 0.0)
     end
     if hazard_mode === :probability && spec.policy === :markov
-        τ_d, d_int, rx_idx = _sample_discrete_hop_int(noise, spec, entity_id, 1, dt, :probability, dwell_rounding, t0)
+        τ_d, τ_raw, d_int, rx_idx = _sample_discrete_hop_with_raw(noise, spec, entity_id, 1, dt, :probability, dwell_rounding, t0)
         sampled_age = if ic isa InitialHistory
             ages_vec = get(ic.ages, comp_name, nothing)
             if ages_vec === nothing
@@ -299,12 +309,24 @@ end
         else
             throw(ArgumentError("Unsupported initial condition `$ic`."))
         end
-        return (τ_d, d_int, rx_idx, sampled_age)
+        return (τ_d, τ_raw, d_int, rx_idx, sampled_age)
     end
     τ_raw, u_next_r, rx_r, sampled_age = _sample_initial_autonomous_hop_with_age(
         noise, spec, ic, comp_name, occ_idx, entity_id, t0
     )
-    return (_quantize_dwell_to_grid(τ_raw, dt, dwell_rounding), _dest_to_int(u_next_r), rx_r, sampled_age)
+    eff_rounding = spec.policy === :markov ? :ceil : dwell_rounding
+    return (_quantize_dwell_to_grid(τ_raw, dt, eff_rounding), τ_raw, _dest_to_int(u_next_r), rx_r, sampled_age)
+end
+
+@inline function _sample_discrete_initial_hop_with_age(noise::SellkeNoise, spec::CompiledAutonomousExit,
+                                                       ic, comp_name::Symbol, occ_idx::Int,
+                                                       entity_id::UInt64, dt::Float64,
+                                                       hazard_mode::Symbol, dwell_rounding::Symbol,
+                                                       t0::Float64)
+    τ_d, _, d_int, rx_idx, sampled_age = _sample_discrete_initial_hop_with_age_raw(
+        noise, spec, ic, comp_name, occ_idx, entity_id, dt, hazard_mode, dwell_rounding, t0
+    )
+    return (τ_d, d_int, rx_idx, sampled_age)
 end
 
 # ---------------------------------------------------------------------------
@@ -673,10 +695,10 @@ function _apply_discrete_state_pulses!(
                         end
                     end
                     if spec !== nothing && spec.policy !== :absorbing
-                        τ_d, u_next, rx_next = _sample_discrete_hop_int(noise, spec, eid, next_hop, dt, hazard_mode, dwell_rounding, t_cur)
+                        τ_d, τ_raw, u_next, rx_next = _sample_discrete_hop_with_raw(noise, spec, eid, next_hop, dt, hazard_mode, dwell_rounding, t_cur)
                         if isfinite(τ_d)
                             st.ev_seq += 1
-                            push!(event_heap, _AutoEvent(t_cur + τ_d, st.ev_seq, eid, dst, u_next, rx_next, next_hop, ι, t_cur))
+                            push!(event_heap, _AutoEvent(t_cur + τ_d, st.ev_seq, eid, dst, u_next, rx_next, next_hop, ι, t_cur, 0.0, t_cur + τ_raw))
                         elseif track_absorbing[dst]
                             push!(absorbing_occ[dst], (eid, ι, t_cur, 0.0, next_hop))
                         end
@@ -730,10 +752,10 @@ function _apply_discrete_state_pulses!(
                         _fenwick_insert!(tree.fenwick_pools[dst], nid, ι)
                     end
                     if spec !== nothing && spec.policy !== :absorbing
-                        τ_d, u_next, rx_next = _sample_discrete_hop_int(noise, spec, eid, 1, dt, hazard_mode, dwell_rounding, t_cur)
+                        τ_d, τ_raw, u_next, rx_next = _sample_discrete_hop_with_raw(noise, spec, eid, 1, dt, hazard_mode, dwell_rounding, t_cur)
                         if isfinite(τ_d)
                             st.ev_seq += 1
-                            push!(event_heap, _AutoEvent(t_cur + τ_d, st.ev_seq, eid, dst, u_next, rx_next, 1, ι, t_cur))
+                            push!(event_heap, _AutoEvent(t_cur + τ_d, st.ev_seq, eid, dst, u_next, rx_next, 1, ι, t_cur, 0.0, t_cur + τ_raw))
                         elseif track_absorbing[dst]
                             push!(absorbing_occ[dst], (eid, ι, t_cur, 0.0, 1))
                         end
@@ -978,10 +1000,10 @@ function _discrete_wellmixed_inner_loop!(
                                 push!(pending_tree_inserts, (dest, nid, ι))
                             end
                             if spec !== nothing && spec.policy !== :absorbing
-                                τ_d, u_next, rx_next = _sample_discrete_hop_int(noise, spec, eid, 1, dt, hazard_mode, dwell_rounding, t_next)
+                                τ_d, τ_raw, u_next, rx_next = _sample_discrete_hop_with_raw(noise, spec, eid, 1, dt, hazard_mode, dwell_rounding, t_next)
                                 if isfinite(τ_d)
                                     st.ev_seq += 1
-                                    push!(pending_auto_events, _AutoEvent(t_next + τ_d, st.ev_seq, eid, dest, u_next, rx_next, 1, ι, t_next))
+                                    push!(pending_auto_events, _AutoEvent(t_next + τ_d, st.ev_seq, eid, dest, u_next, rx_next, 1, ι, t_next, 0.0, t_next + τ_raw))
                                 elseif track_absorbing[dest]
                                     push!(absorbing_occ[dest], (eid, ι, t_next, 0.0, 1))
                                 end
@@ -1096,10 +1118,10 @@ function _discrete_wellmixed_inner_loop!(
                                     push!(pending_tree_inserts, (dest, nid, ι))
                                 end
                                 if spec !== nothing && spec.policy !== :absorbing
-                                    τ_d, u_next, rx_next = _sample_discrete_hop_int(noise, spec, eid, 1, dt, hazard_mode, dwell_rounding, t_next)
+                                    τ_d, τ_raw, u_next, rx_next = _sample_discrete_hop_with_raw(noise, spec, eid, 1, dt, hazard_mode, dwell_rounding, t_next)
                                     if isfinite(τ_d)
                                         st.ev_seq += 1
-                                        push!(pending_auto_events, _AutoEvent(t_next + τ_d, st.ev_seq, eid, dest, u_next, rx_next, 1, ι, t_next))
+                                        push!(pending_auto_events, _AutoEvent(t_next + τ_d, st.ev_seq, eid, dest, u_next, rx_next, 1, ι, t_next, 0.0, t_next + τ_raw))
                                     elseif track_absorbing[dest]
                                         push!(absorbing_occ[dest], (eid, ι, t_next, 0.0, 1))
                                     end
@@ -1170,10 +1192,10 @@ function _discrete_wellmixed_inner_loop!(
                     end
                     if spec !== nothing && spec.policy !== :absorbing
                         next_hop = ev.hop_step + 1
-                        τ_d, u_next, rx_next = _sample_discrete_hop_int(noise, spec, ev.entity_id, next_hop, dt, hazard_mode, dwell_rounding, t_next)
+                        τ_d, τ_raw, u_next, rx_next = _sample_discrete_hop_with_raw(noise, spec, ev.entity_id, next_hop, dt, hazard_mode, dwell_rounding, t_next)
                         if isfinite(τ_d)
                             st.ev_seq += 1
-                            push!(pending_auto_events, _AutoEvent(t_next + τ_d, st.ev_seq, ev.entity_id, dest, u_next, rx_next, next_hop, ι, t_next))
+                            push!(pending_auto_events, _AutoEvent(t_next + τ_d, st.ev_seq, ev.entity_id, dest, u_next, rx_next, next_hop, ι, t_next, 0.0, t_next + τ_raw))
                         elseif track_absorbing[dest]
                             push!(absorbing_occ[dest], (ev.entity_id, ι, t_next, 0.0, next_hop))
                         end
@@ -1249,10 +1271,10 @@ function _discrete_wellmixed_inner_loop!(
                                 push!(pending_tree_inserts, (dest, nid, ι))
                             end
                             if spec !== nothing && spec.policy !== :absorbing
-                                τ_d, u_next, rx_next = _sample_discrete_hop_int(noise, spec, eid, 1, dt, hazard_mode, dwell_rounding, t_next)
+                                τ_d, τ_raw, u_next, rx_next = _sample_discrete_hop_with_raw(noise, spec, eid, 1, dt, hazard_mode, dwell_rounding, t_next)
                                 if isfinite(τ_d)
                                     st.ev_seq += 1
-                                    push!(pending_auto_events, _AutoEvent(t_next + τ_d, st.ev_seq, eid, dest, u_next, rx_next, 1, ι, t_next))
+                                    push!(pending_auto_events, _AutoEvent(t_next + τ_d, st.ev_seq, eid, dest, u_next, rx_next, 1, ι, t_next, 0.0, t_next + τ_raw))
                                 elseif track_absorbing[dest]
                                     push!(absorbing_occ[dest], (eid, ι, t_next, 0.0, 1))
                                 end
@@ -1444,7 +1466,7 @@ function _simulate_discrete_wellmixed(report::CompilationReport,
         if kernel_vec !== nothing
             @warn "TransmissionTree disabled (returning `nothing`): age-of-infection @infectivity kernels are not yet supported by TransmissionTree donor attribution."
         else
-            ok_lin, rx_donor_sp, why = _analyze_donor_linearity(active_report, groups)
+            ok_lin, rx_donor_sp, why = _get_cached_donor_linearity(active_report, groups, exit_grouping)
             if ok_lin
                 in_inf_sub = _compute_infectious_subsystem(sc, auto_exits_vec, groups, entry_rxs, rx_donor_sp)
                 fenwick_pools = Dict{Int, _FenwickPool}()
@@ -1494,13 +1516,13 @@ function _simulate_discrete_wellmixed(report::CompilationReport,
                 _fenwick_insert!(tree.fenwick_pools[u_idx], nid, ι)
             end
             if spec !== nothing && spec.policy !== :absorbing
-                τ_disc, d_int, rx_idx, sampled_age = _sample_discrete_initial_hop_with_age(
+                τ_disc, τ_raw, d_int, rx_idx, sampled_age = _sample_discrete_initial_hop_with_age_raw(
                     noise, spec, initial_condition, species_names[u_idx], occ_idx, eid,
                     dt, hazard_mode, dwell_rounding, t0
                 )
                 if isfinite(τ_disc)
                     ev_seq += 1
-                    push!(event_heap, _AutoEvent(t0 + τ_disc, ev_seq, eid, u_idx, d_int, rx_idx, 1, ι, t0, sampled_age))
+                    push!(event_heap, _AutoEvent(t0 + τ_disc, ev_seq, eid, u_idx, d_int, rx_idx, 1, ι, t0, sampled_age, t0 + τ_raw))
                 elseif track_absorbing[u_idx]
                     push!(absorbing_occ[u_idx], (eid, ι, t0, sampled_age, 1))
                 end
@@ -1640,10 +1662,10 @@ function _simulate_discrete_wellmixed(report::CompilationReport,
                         still_abs = Tuple{UInt64, Float64, Float64, Float64, Int}[]
                         for (eid_a, ι_a, t_ent_a, init_a, hop_a) in absorbing_occ[u_idx]
                             next_hop = hop_a + 1
-                            τ_d, u_next, rx_next = _sample_discrete_hop_int(noise, new_sp, eid_a, next_hop, dt, hazard_mode, dwell_rounding, t_cur)
+                            τ_d, τ_raw, u_next, rx_next = _sample_discrete_hop_with_raw(noise, new_sp, eid_a, next_hop, dt, hazard_mode, dwell_rounding, t_cur)
                             if isfinite(τ_d)
                                 st.ev_seq += 1
-                                push!(event_heap, _AutoEvent(t_cur + τ_d, st.ev_seq, eid_a, u_idx, u_next, rx_next, next_hop, ι_a, t_ent_a, init_a))
+                                push!(event_heap, _AutoEvent(t_cur + τ_d, st.ev_seq, eid_a, u_idx, u_next, rx_next, next_hop, ι_a, t_ent_a, init_a, t_cur + τ_raw))
                             else
                                 push!(still_abs, (eid_a, ι_a, t_ent_a, init_a, hop_a))
                             end
@@ -1651,8 +1673,10 @@ function _simulate_discrete_wellmixed(report::CompilationReport,
                         absorbing_occ[u_idx] = still_abs
                     end
                 end
+                iv_plan_cached = nothing
                 if hazard_mode === :probability
-                    prob_info = _build_discrete_prob_info(adapted, sc, driven_rx_list, cur_pvals)
+                    iv_plan_cached = _get_cached_driven_plan(iv_rep, exit_grouping)
+                    prob_info = _get_cached_discrete_prob_info(iv_rep, iv_plan_cached, exit_grouping)
                 end
                 k_new = _get_cached_infectivity_kernels(iv_rep)
                 kernel_vec = _kernels_to_vec(k_new, n_sp)
@@ -1660,7 +1684,7 @@ function _simulate_discrete_wellmixed(report::CompilationReport,
                     active_inf_pool = _ActiveInfectivePool()
                 end
                 if has_het_inf || kernel_vec !== nothing
-                    iv_plan = _get_cached_driven_plan(iv_rep, exit_grouping)
+                    iv_plan = iv_plan_cached !== nothing ? iv_plan_cached : _get_cached_driven_plan(iv_rep, exit_grouping)
                     driven_het_base_eval = iv_plan.driven_het_base_eval
                     if length(h_alt_buf) < length(driven_rx_list)
                         resize!(h_alt_buf, length(driven_rx_list))
@@ -2594,8 +2618,8 @@ function _simulate_discrete_households(report::CompilationReport,
             tot_w = 0.0
             n_inf = 0
             @inbounds for ci in 1:n_inf_c
-                w_g = (isinf(g_rate) && step_I_tot_c[ci] > 0.0) ? Inf : (g_rate * step_I_tot_c[ci])
-                w_l = (isinf(l_rate) && step_I_hh_c[ci, h] > 0.0) ? Inf : (l_rate * step_I_hh_c[ci, h])
+                w_g = step_I_tot_c[ci] > 0.0 ? (isinf(g_rate) ? Inf : g_rate * step_I_tot_c[ci]) : 0.0
+                w_l = step_I_hh_c[ci, h] > 0.0 ? (isinf(l_rate) ? Inf : l_rate * step_I_hh_c[ci, h]) : 0.0
                 w = w_g + w_l
                 if isinf(w)
                     n_inf += 1
