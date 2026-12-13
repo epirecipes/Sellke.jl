@@ -28,6 +28,7 @@ const LANE_HET_SUS = UInt64(11)  # Individual susceptibility factors α_i
 const LANE_HET_INF = UInt64(12)  # Individual infectivity factors ι_i
 const LANE_THRESH  = UInt64(13)  # Generalized driven thresholds ([threshold = Dist])
 const LANE_CARRY   = UInt64(14)  # Mid-flight quantile-carry multi-exit resampling
+const LANE_PULSE   = UInt64(15)  # Random active-pool selection for StatePulse interventions
 
 """
     philox4x64_10(c0::UInt64, c1::UInt64, c2::UInt64, c3::UInt64,

@@ -250,6 +250,7 @@ struct _BranchChainPlan
     rate::Float64
     prob::Float64
     dest::Union{Int, Nothing}
+    rx_idx::Int
 end
 
 struct _CompartmentExpansionPlan
@@ -260,14 +261,17 @@ struct _CompartmentExpansionPlan
     stage_rate::Float64
     terminal_dests::Vector{Union{Int, Nothing}}
     terminal_probs::Vector{Float64}
+    terminal_rx_idxs::Vector{Int}
     # Competing exponential exits applied to EVERY stage
     exp_exit_dests::Vector{Union{Int, Nothing}}
     exp_exit_rates::Vector{Float64}
+    exp_exit_rx_idxs::Vector{Int}
     # For :multi_branch_chains (distinct Erlang branches in @branch / :composite)
     branches::Vector{_BranchChainPlan}
-    # For :markov_surrogate
+    # For :markov_surrogate (and exact all-Exponential with_sellke overrides)
     surrogate_dests::Vector{Union{Int, Nothing}}
     surrogate_rates::Vector{Float64}
+    surrogate_rx_idxs::Vector{Int}
     exact_stochastic::Bool
     exact_fluid::Bool
     reason::String
@@ -280,10 +284,10 @@ function _analyze_compartment_expansion(spec::CompiledAutonomousExit, u0_count::
     if spec.policy === :absorbing || spec.policy === :markov
         return _CompartmentExpansionPlan(
             spec.species_idx, :unchanged, 1, 0.0,
-            Union{Int, Nothing}[], Float64[],
-            Union{Int, Nothing}[], Float64[],
+            Union{Int, Nothing}[], Float64[], Int[],
+            Union{Int, Nothing}[], Float64[], Int[],
             _BranchChainPlan[],
-            Union{Int, Nothing}[], Float64[],
+            Union{Int, Nothing}[], Float64[], Int[],
             true, true, "",
         )
     end
@@ -292,23 +296,26 @@ function _analyze_compartment_expansion(spec::CompiledAutonomousExit, u0_count::
     if spec.policy === :competing
         exp_dests = Union{Int, Nothing}[]
         exp_rates = Float64[]
+        exp_rxs = Int[]
         nonexp_idxs = Int[]
         for i in eachindex(spec.dists)
             d = spec.dists[i]
             if d isa Exponential
                 push!(exp_dests, spec.dest_idxs[i])
                 push!(exp_rates, 1.0 / Float64(Distributions.scale(d)))
+                push!(exp_rxs, spec.rx_idxs[i])
             else
                 push!(nonexp_idxs, i)
             end
         end
         if isempty(nonexp_idxs)
+            # Emit compiled exponential rates (preserves with_sellke Exponential rate overrides!)
             return _CompartmentExpansionPlan(
-                spec.species_idx, :unchanged, 1, 0.0,
-                Union{Int, Nothing}[], Float64[],
-                Union{Int, Nothing}[], Float64[],
+                spec.species_idx, :markov_surrogate, 1, 0.0,
+                Union{Int, Nothing}[], Float64[], Int[],
+                Union{Int, Nothing}[], Float64[], Int[],
                 _BranchChainPlan[],
-                Union{Int, Nothing}[], Float64[],
+                exp_dests, exp_rates, exp_rxs,
                 true, true, "",
             )
         elseif length(nonexp_idxs) == 1
@@ -318,20 +325,20 @@ function _analyze_compartment_expansion(spec::CompiledAutonomousExit, u0_count::
             if er.ok
                 return _CompartmentExpansionPlan(
                     spec.species_idx, :single_chain, er.k, er.rate,
-                    Union{Int, Nothing}[spec.dest_idxs[idx]], [1.0],
-                    exp_dests, exp_rates,
+                    Union{Int, Nothing}[spec.dest_idxs[idx]], [1.0], Int[spec.rx_idxs[idx]],
+                    exp_dests, exp_rates, exp_rxs,
                     _BranchChainPlan[],
-                    Union{Int, Nothing}[], Float64[],
+                    Union{Int, Nothing}[], Float64[], Int[],
                     true, true, "",
                 )
             elseif approximate === :erlang
                 me = _moment_matched_erlang(d; max_stages = max_stages)
                 return _CompartmentExpansionPlan(
                     spec.species_idx, :single_chain, me.k, me.rate,
-                    Union{Int, Nothing}[spec.dest_idxs[idx]], [1.0],
-                    exp_dests, exp_rates,
+                    Union{Int, Nothing}[spec.dest_idxs[idx]], [1.0], Int[spec.rx_idxs[idx]],
+                    exp_dests, exp_rates, exp_rxs,
                     _BranchChainPlan[],
-                    Union{Int, Nothing}[], Float64[],
+                    Union{Int, Nothing}[], Float64[], Int[],
                     false, false,
                     "Compartment `$sp_name` has non-Erlang dwell `$d` (approximated by Erlang($(me.k))).",
                 )
@@ -339,20 +346,20 @@ function _analyze_compartment_expansion(spec::CompiledAutonomousExit, u0_count::
                 sr = surrogate_rates_competing(spec.dists)
                 return _CompartmentExpansionPlan(
                     spec.species_idx, :markov_surrogate, 1, 0.0,
-                    Union{Int, Nothing}[], Float64[],
-                    Union{Int, Nothing}[], Float64[],
+                    Union{Int, Nothing}[], Float64[], Int[],
+                    Union{Int, Nothing}[], Float64[], Int[],
                     _BranchChainPlan[],
-                    copy(spec.dest_idxs), sr.rates,
+                    copy(spec.dest_idxs), sr.rates, copy(spec.rx_idxs),
                     false, false,
                     "Compartment `$sp_name` has non-Erlang dwell `$d` (moment-matched Markov surrogate).",
                 )
             else
                 return _CompartmentExpansionPlan(
                     spec.species_idx, :unchanged, 0, 0.0,
-                    Union{Int, Nothing}[], Float64[],
-                    Union{Int, Nothing}[], Float64[],
+                    Union{Int, Nothing}[], Float64[], Int[],
+                    Union{Int, Nothing}[], Float64[], Int[],
                     _BranchChainPlan[],
-                    Union{Int, Nothing}[], Float64[],
+                    Union{Int, Nothing}[], Float64[], Int[],
                     false, false,
                     "Compartment `$sp_name` has non-Erlang dwell `$d`.",
                 )
@@ -363,20 +370,20 @@ function _analyze_compartment_expansion(spec::CompiledAutonomousExit, u0_count::
                 sr = surrogate_rates_competing(spec.dists)
                 return _CompartmentExpansionPlan(
                     spec.species_idx, :markov_surrogate, 1, 0.0,
-                    Union{Int, Nothing}[], Float64[],
-                    Union{Int, Nothing}[], Float64[],
+                    Union{Int, Nothing}[], Float64[], Int[],
+                    Union{Int, Nothing}[], Float64[], Int[],
                     _BranchChainPlan[],
-                    copy(spec.dest_idxs), sr.rates,
+                    copy(spec.dest_idxs), sr.rates, copy(spec.rx_idxs),
                     false, false,
                     "Compartment `$sp_name` has multiple non-exponential competing risks (Markov surrogate).",
                 )
             else
                 return _CompartmentExpansionPlan(
                     spec.species_idx, :unchanged, 0, 0.0,
-                    Union{Int, Nothing}[], Float64[],
-                    Union{Int, Nothing}[], Float64[],
+                    Union{Int, Nothing}[], Float64[], Int[],
+                    Union{Int, Nothing}[], Float64[], Int[],
                     _BranchChainPlan[],
-                    Union{Int, Nothing}[], Float64[],
+                    Union{Int, Nothing}[], Float64[], Int[],
                     false, false,
                     "Compartment `$sp_name` has $(length(nonexp_idxs)) competing non-exponential clocks.",
                 )
@@ -386,6 +393,7 @@ function _analyze_compartment_expansion(spec::CompiledAutonomousExit, u0_count::
         # External exits (for :composite) must be Exponential for exact Erlang expansion
         exp_dests = Union{Int, Nothing}[]
         exp_rates = Float64[]
+        exp_rxs = Int[]
         ext_all_exp = true
         if spec.policy === :composite
             for i in eachindex(spec.ext_dists)
@@ -393,6 +401,7 @@ function _analyze_compartment_expansion(spec::CompiledAutonomousExit, u0_count::
                 if d isa Exponential
                     push!(exp_dests, spec.ext_dest_idxs[i])
                     push!(exp_rates, 1.0 / Float64(Distributions.scale(d)))
+                    push!(exp_rxs, spec.ext_rx_idxs[i])
                 else
                     ext_all_exp = false
                 end
@@ -411,16 +420,17 @@ function _analyze_compartment_expansion(spec::CompiledAutonomousExit, u0_count::
             if shared
                 return _CompartmentExpansionPlan(
                     spec.species_idx, :single_chain, k0, r0,
-                    copy(spec.branch_dest_idxs), copy(spec.branch_probs),
-                    exp_dests, exp_rates,
+                    copy(spec.branch_dest_idxs), copy(spec.branch_probs), copy(spec.branch_rx_idxs),
+                    exp_dests, exp_rates, exp_rxs,
                     _BranchChainPlan[],
-                    Union{Int, Nothing}[], Float64[],
+                    Union{Int, Nothing}[], Float64[], Int[],
                     true, true, "",
                 )
             else
                 branches = [
                     _BranchChainPlan(br_erlangs[b].k, br_erlangs[b].rate,
-                                     spec.branch_probs[b], spec.branch_dest_idxs[b])
+                                     spec.branch_probs[b], spec.branch_dest_idxs[b],
+                                     spec.branch_rx_idxs[b])
                     for b in 1:n_br
                 ]
                 exact_st = (u0_count == 0)
@@ -428,10 +438,10 @@ function _analyze_compartment_expansion(spec::CompiledAutonomousExit, u0_count::
                     "Compartment `$sp_name` has `@branch` with distinct branch distributions and u0[$sp_name] = $u0_count > 0 (stochastic initial branch assignment is random)."
                 return _CompartmentExpansionPlan(
                     spec.species_idx, :multi_branch_chains, 0, 0.0,
-                    Union{Int, Nothing}[], Float64[],
-                    exp_dests, exp_rates,
+                    Union{Int, Nothing}[], Float64[], Int[],
+                    exp_dests, exp_rates, exp_rxs,
                     branches,
-                    Union{Int, Nothing}[], Float64[],
+                    Union{Int, Nothing}[], Float64[], Int[],
                     exact_st, true, reason,
                 )
             end
@@ -443,25 +453,26 @@ function _analyze_compartment_expansion(spec::CompiledAutonomousExit, u0_count::
             if shared
                 return _CompartmentExpansionPlan(
                     spec.species_idx, :single_chain, k0, r0,
-                    copy(spec.branch_dest_idxs), copy(spec.branch_probs),
-                    exp_dests, exp_rates,
+                    copy(spec.branch_dest_idxs), copy(spec.branch_probs), copy(spec.branch_rx_idxs),
+                    exp_dests, exp_rates, exp_rxs,
                     _BranchChainPlan[],
-                    Union{Int, Nothing}[], Float64[],
+                    Union{Int, Nothing}[], Float64[], Int[],
                     false, false,
                     "Compartment `$sp_name` `@branch` approximated by Erlang($k0).",
                 )
             else
                 branches = [
                     _BranchChainPlan(mes[b].k, mes[b].rate,
-                                     spec.branch_probs[b], spec.branch_dest_idxs[b])
+                                     spec.branch_probs[b], spec.branch_dest_idxs[b],
+                                     spec.branch_rx_idxs[b])
                     for b in 1:n_br
                 ]
                 return _CompartmentExpansionPlan(
                     spec.species_idx, :multi_branch_chains, 0, 0.0,
-                    Union{Int, Nothing}[], Float64[],
-                    exp_dests, exp_rates,
+                    Union{Int, Nothing}[], Float64[], Int[],
+                    exp_dests, exp_rates, exp_rxs,
                     branches,
-                    Union{Int, Nothing}[], Float64[],
+                    Union{Int, Nothing}[], Float64[], Int[],
                     false, false,
                     "Compartment `$sp_name` `@branch` approximated by parallel Erlang chains.",
                 )
@@ -470,18 +481,20 @@ function _analyze_compartment_expansion(spec::CompiledAutonomousExit, u0_count::
             sr = surrogate_rates_branching(spec.branch_probs, spec.branch_dists)
             s_dests = copy(spec.branch_dest_idxs)
             s_rates = copy(sr.rates)
+            s_rxs = copy(spec.branch_rx_idxs)
             if spec.policy === :composite
                 for i in eachindex(spec.ext_dists)
                     push!(s_dests, spec.ext_dest_idxs[i])
                     push!(s_rates, 1.0 / Float64(mean(spec.ext_dists[i])))
+                    push!(s_rxs, spec.ext_rx_idxs[i])
                 end
             end
             return _CompartmentExpansionPlan(
                 spec.species_idx, :markov_surrogate, 1, 0.0,
-                Union{Int, Nothing}[], Float64[],
-                Union{Int, Nothing}[], Float64[],
+                Union{Int, Nothing}[], Float64[], Int[],
+                Union{Int, Nothing}[], Float64[], Int[],
                 _BranchChainPlan[],
-                s_dests, s_rates,
+                s_dests, s_rates, s_rxs,
                 false, false,
                 "Compartment `$sp_name` `@branch` replaced by moment-and-routing-matched Markov surrogate.",
             )
@@ -491,10 +504,10 @@ function _analyze_compartment_expansion(spec::CompiledAutonomousExit, u0_count::
                 "Compartment `$sp_name` has non-Erlang branch distribution(s) in `@branch`."
             return _CompartmentExpansionPlan(
                 spec.species_idx, :unchanged, 0, 0.0,
-                Union{Int, Nothing}[], Float64[],
-                Union{Int, Nothing}[], Float64[],
+                Union{Int, Nothing}[], Float64[], Int[],
+                Union{Int, Nothing}[], Float64[], Int[],
                 _BranchChainPlan[],
-                Union{Int, Nothing}[], Float64[],
+                Union{Int, Nothing}[], Float64[], Int[],
                 false, false, msg,
             )
         end
@@ -502,10 +515,10 @@ function _analyze_compartment_expansion(spec::CompiledAutonomousExit, u0_count::
 
     return _CompartmentExpansionPlan(
         spec.species_idx, :unchanged, 0, 0.0,
-        Union{Int, Nothing}[], Float64[],
-        Union{Int, Nothing}[], Float64[],
+        Union{Int, Nothing}[], Float64[], Int[],
+        Union{Int, Nothing}[], Float64[], Int[],
         _BranchChainPlan[],
-        Union{Int, Nothing}[], Float64[],
+        Union{Int, Nothing}[], Float64[], Int[],
         false, false, "Unsupported autonomous exit policy `:$(spec.policy)` on `$sp_name`.",
     )
 end
@@ -592,23 +605,36 @@ function _analyze_conversion_traits(prob::SellkeProblem;
     non_fresh_ic_on_nonexp = has_nonexp && has_nonexp_init_occ && ic !== :fresh
     non_fresh_or_eq_ic_on_nonexp = has_nonexp && has_nonexp_init_occ && (ic !== :fresh && ic !== :equilibrium)
 
-    # Check if any reaction consumes an expanded compartment as a non-autonomous (:general_rtc) reaction
-    # OR produces dn >= 2 copies simultaneously into a :multi_branch_chains compartment
-    expanded_sp_set = Set(u for (u, pl) in plans if pl.mode !== :unchanged)
+    # Check if any reaction consumes an expanded/non-Markov compartment as a non-autonomous (:general_rtc) reaction
+    # OR produces dn >= 2 copies simultaneously into a :multi_branch_chains / branching compartment
+    expanded_sp_set = Set(u for (u, pl) in plans if pl.mode === :single_chain || pl.mode === :multi_branch_chains)
     multi_br_sp_set = Set(u for (u, pl) in plans if pl.mode === :multi_branch_chains)
+    nonmarkov_sp_set = Set(u for u in sc.autonomous if begin
+        sp_u = auto_exits[u]
+        sp_u !== nothing && !(sp_u.policy === :absorbing || sp_u.policy === :markov ||
+                              (sp_u.policy === :competing && !sp_u.has_time_dep && all(d -> d isa Exponential, sp_u.dists)))
+    end)
+    branch_sp_set = Set(u for u in sc.autonomous if begin
+        sp_u = auto_exits[u]
+        sp_u !== nothing && (sp_u.policy === :branching || sp_u.policy === :composite)
+    end)
     general_consumes_expanded = false
+    general_consumes_nonexp = false
     multi_prod_into_branch = false
+    multi_prod_into_nonexp_branch = false
     for (r_idx, rx) in enumerate(ad.reactions)
         if sc.reaction_kinds[r_idx] === :general_rtc
             for (si, dn) in rx.net
-                if dn < 0 && (si in expanded_sp_set)
-                    general_consumes_expanded = true
+                if dn < 0
+                    (si in expanded_sp_set) && (general_consumes_expanded = true)
+                    (si in nonmarkov_sp_set) && (general_consumes_nonexp = true)
                 end
             end
         end
         for (si, dn) in rx.net
-            if dn >= 2 && (si in multi_br_sp_set)
-                multi_prod_into_branch = true
+            if dn >= 2
+                (si in multi_br_sp_set) && (multi_prod_into_branch = true)
+                (si in branch_sp_set) && (multi_prod_into_nonexp_branch = true)
             end
         end
     end
@@ -625,10 +651,14 @@ function _analyze_conversion_traits(prob::SellkeProblem;
         push!(erlang_reasons_fl, "A reaction produces >= 2 simultaneous copies into a multi-branch `@branch` compartment.")
     end
 
+    # Treat pure all-Exponential PassageSpec overrides as Markov (exact without Erlang expansion)
+    has_nonexp_eff = !isempty(nonmarkov_sp_set) || !isempty(_compile_driven_thresholds(rep))
+
     return (
-        has_nonexp = has_nonexp,
-        erlang_expandable_stochastic = has_nonexp ? erlang_st : true,
-        erlang_expandable_fluid = has_nonexp ? erlang_fl : true,
+        has_nonexp = has_nonexp_eff,
+        has_any_auto_override = has_nonexp,
+        erlang_expandable_stochastic = has_nonexp_eff ? erlang_st : true,
+        erlang_expandable_fluid = has_nonexp_eff ? erlang_fl : true,
         erlang_reasons_stochastic = erlang_reasons_st,
         erlang_reasons_fluid = erlang_reasons_fl,
         time_dependent = time_dep,
@@ -641,6 +671,10 @@ function _analyze_conversion_traits(prob::SellkeProblem;
         non_fresh_ic_on_nonexp = non_fresh_ic_on_nonexp,
         non_fresh_or_eq_ic_on_nonexp = non_fresh_or_eq_ic_on_nonexp,
         multi_consumed_substrate = multi_sub,
+        general_consumes_expanded = general_consumes_expanded,
+        general_consumes_nonexp = general_consumes_nonexp,
+        multi_prod_into_branch = multi_prod_into_branch,
+        multi_prod_into_nonexp_branch = multi_prod_into_nonexp_branch,
         plans = plans,
     )
 end
@@ -937,6 +971,13 @@ function _validate_conversion_common(prob::SellkeProblem, tr, target_name::Strin
             if !can_er
                 reasons_str = join(exact_target ? tr.erlang_reasons_stochastic : tr.erlang_reasons_fluid, " ")
                 throw(ArgumentError("Exact Erlang expansion (`expand_erlang = true`) is not valid for `$target_name`: $reasons_str Pass `approximate = :markov_surrogate` or `approximate = :erlang` for an explicit approximation."))
+            end
+        elseif approximate === :erlang
+            if tr.general_consumes_expanded || tr.general_consumes_nonexp
+                throw(ArgumentError("Cannot lower `$target_name` with `approximate = :erlang`: a general multi-body reaction consumes a stage-expanded compartment. Pass `approximate = :markov_surrogate` instead."))
+            end
+            if tr.multi_prod_into_branch || tr.multi_prod_into_nonexp_branch
+                throw(ArgumentError("Cannot lower `$target_name` with `approximate = :erlang`: a reaction produces >= 2 simultaneous copies into a multi-branch `@branch` compartment. Pass `approximate = :markov_surrogate` instead."))
             end
         end
     end
@@ -1247,17 +1288,50 @@ function _lower_to_markov_system_impl(prob::SellkeProblem;
     new_rxs = Catalyst.Reaction[]
     orig_rx_idxs = Int[]
 
-    # Helper to push a first-order move/exit reaction from `src_sp` to optional original destination `dest_idx`
-    function _push_first_order!(rate_val::Float64, src_sp, dest_idx::Union{Int, Nothing})
+    # Helper to push a first-order move/exit reaction from `src_sp` to optional original destination `dest_idx`,
+    # preserving any extra non-source products (such as declared counters `+ C` on `I --> R + C`) from `orig_r_idx`.
+    function _push_first_order!(rate_val::Float64, src_sp, dest_idx::Union{Int, Nothing}, orig_r_idx::Int = 0)
         rate_val <= 0.0 && return nothing
+        extra_prods = Tuple{Any, Int}[]
+        if orig_r_idx > 0
+            orig_rx = ad.reactions[orig_r_idx]
+            for (si, dn) in orig_rx.net
+                dn > 0 || continue
+                rem_dn = (dest_idx !== nothing && si == dest_idx) ? (dn - 1) : dn
+                if rem_dn > 0
+                    push!(extra_prods, (entry_branches[si][1][2], rem_dn))
+                end
+            end
+        end
         if dest_idx === nothing
-            push!(new_rxs, Catalyst.Reaction(rate_val, [src_sp], nothing, [1], nothing))
+            if isempty(extra_prods)
+                push!(new_rxs, Catalyst.Reaction(rate_val, [src_sp], nothing, [1], nothing))
+            else
+                ep_syms = Any[ep[1] for ep in extra_prods]
+                ep_s = Int[ep[2] for ep in extra_prods]
+                push!(new_rxs, Catalyst.Reaction(rate_val, [src_sp], ep_syms, [1], ep_s))
+            end
             push!(orig_rx_idxs, 0)
         else
             for (p_b, dst_sp) in entry_branches[dest_idx]
                 r_b = rate_val * p_b
                 r_b <= 0.0 && continue
-                push!(new_rxs, Catalyst.Reaction(r_b, [src_sp], [dst_sp], [1], [1]))
+                if isempty(extra_prods)
+                    push!(new_rxs, Catalyst.Reaction(r_b, [src_sp], [dst_sp], [1], [1]))
+                else
+                    p_syms = Any[dst_sp]
+                    p_stoich = Int[1]
+                    for (esym, edn) in extra_prods
+                        pos = findfirst(s -> isequal(s, esym), p_syms)
+                        if pos === nothing
+                            push!(p_syms, esym)
+                            push!(p_stoich, edn)
+                        else
+                            p_stoich[pos] += edn
+                        end
+                    end
+                    push!(new_rxs, Catalyst.Reaction(r_b, [src_sp], p_syms, [1], p_stoich))
+                end
                 push!(orig_rx_idxs, 0)
             end
         end
@@ -1275,13 +1349,17 @@ function _lower_to_markov_system_impl(prob::SellkeProblem;
         end
     end
 
+    orig_cat_rxs = for_fluid ? Catalyst.reactions(ad.system) : Catalyst.Reaction[]
+
     # 1. Emit rewritten original reactions that are NOT replaced by autonomous expansions
     for (r_idx, rx) in enumerate(ad.reactions)
         r_idx in replaced_rx_idxs && continue
 
         # Under approximate lowering, scale non-Exp(1) driven threshold reactions by 1 / E[M]
         base_rate_expr = rx.rate_expr
-        base_prop_expr = rx.propensity_expr
+        base_prop_expr = for_fluid ?
+            Catalyst.oderatelaw(orig_cat_rxs[r_idx]; combinatoric_ratelaw = ad.combinatoric_ratelaws) :
+            rx.propensity_expr
         if haskey(thresh_map, r_idx)
             td = thresh_map[r_idx]
             m_td = try
@@ -1425,9 +1503,14 @@ function _lower_to_markov_system_impl(prob::SellkeProblem;
                 for (si, dn) in rx.net
                     if dn < 0
                         # Only non-expanded substrates can be consumed here
+                        length(stage_syms[si]) == 1 ||
+                            throw(ArgumentError("Cannot lower reaction `$(rx.id)` consuming Erlang-expanded compartment `$(ad.species_names[si])`; use `approximate = :markov_surrogate` instead."))
                         push!(r_subs, ad.species[si])
                         push!(r_sub_s, -dn)
                     elseif dn > 0
+                        if dn >= 2 && length(entry_branches[si]) > 1
+                            throw(ArgumentError("Cannot lower reaction `$(rx.id)` producing $dn simultaneous copies into multi-branch compartment `$(ad.species_names[si])`; use `approximate = :markov_surrogate` instead."))
+                        end
                         dst_sp = haskey(prod_entry_map, si) ? prod_entry_map[si] : entry_branches[si][1][2]
                         push!(r_prods, dst_sp)
                         push!(r_prod_s, dn)
@@ -1455,7 +1538,7 @@ function _lower_to_markov_system_impl(prob::SellkeProblem;
         elseif pl.mode === :markov_surrogate
             src_sp = ad.species[u]
             for j in eachindex(pl.surrogate_dests)
-                _push_first_order!(pl.surrogate_rates[j], src_sp, pl.surrogate_dests[j])
+                _push_first_order!(pl.surrogate_rates[j], src_sp, pl.surrogate_dests[j], pl.surrogate_rx_idxs[j])
             end
         elseif pl.mode === :single_chain
             syms = stage_syms[u]
@@ -1467,12 +1550,12 @@ function _lower_to_markov_system_impl(prob::SellkeProblem;
             end
             # Terminal stage exits
             for b in eachindex(pl.terminal_dests)
-                _push_first_order!(pl.stage_rate * pl.terminal_probs[b], syms[k], pl.terminal_dests[b])
+                _push_first_order!(pl.stage_rate * pl.terminal_probs[b], syms[k], pl.terminal_dests[b], pl.terminal_rx_idxs[b])
             end
             # Independent exponential competing exits from EVERY stage
             for j in 1:k
                 for e in eachindex(pl.exp_exit_dests)
-                    _push_first_order!(pl.exp_exit_rates[e], syms[j], pl.exp_exit_dests[e])
+                    _push_first_order!(pl.exp_exit_rates[e], syms[j], pl.exp_exit_dests[e], pl.exp_exit_rx_idxs[e])
                 end
             end
         elseif pl.mode === :multi_branch_chains
@@ -1485,10 +1568,10 @@ function _lower_to_markov_system_impl(prob::SellkeProblem;
                     push!(new_rxs, Catalyst.Reaction(br.rate, [b_syms[j]], [b_syms[j + 1]], [1], [1]))
                     push!(orig_rx_idxs, 0)
                 end
-                _push_first_order!(br.rate, b_syms[br.k], br.dest)
+                _push_first_order!(br.rate, b_syms[br.k], br.dest, br.rx_idx)
                 for j in 1:br.k
                     for e in eachindex(pl.exp_exit_dests)
-                        _push_first_order!(pl.exp_exit_rates[e], b_syms[j], pl.exp_exit_dests[e])
+                        _push_first_order!(pl.exp_exit_rates[e], b_syms[j], pl.exp_exit_dests[e], pl.exp_exit_rx_idxs[e])
                     end
                 end
             end
@@ -1547,6 +1630,26 @@ end
     return xd_orig
 end
 
+function _compile_ode_ratelaws(adapted::AdaptedSystem, pmap)
+    pdict = pmap isa Dict{Any, Float64} ? pmap : resolve_parameters(adapted, pmap)
+    p_vec = Float64[pdict[p] for p in adapted.parameters]
+    rxs = Catalyst.reactions(adapted.system)
+    comb = adapted.combinatoric_ratelaws
+    rgf!, has_params = Base.@lock _SYMBOLICS_LOCK begin
+        ode_exprs = Any[Catalyst.oderatelaw(rx; combinatoric_ratelaw = comb) for rx in rxs]
+        if isempty(adapted.parameters)
+            _, eval! = Symbolics.build_function(ode_exprs, adapted.species, adapted.iv;
+                                                expression = Val(false))
+            (eval!, false)
+        else
+            _, eval! = Symbolics.build_function(ode_exprs, adapted.species, adapted.parameters,
+                                                adapted.iv; expression = Val(false))
+            (eval!, true)
+        end
+    end
+    return _ParamBoundPropEval(rgf!, p_vec, has_params)
+end
+
 # ---------------------------------------------------------------------------
 # Core Converters: ODEProblem & SDEProblem (zero extra dependencies)
 # ---------------------------------------------------------------------------
@@ -1597,15 +1700,16 @@ function SciMLBase.ODEProblem(prob::SellkeProblem;
         return SciMLBase.ODEProblem(low.rn, low.u0_pairs, prob.tspan, low.p_pairs; kwargs...)
     end
 
-    # Coupled mean-field ODE combining reaction drift with ContinuousFlow
+    # Coupled mean-field ODE combining deterministic mass-action drift (`oderatelaw`) with ContinuousFlow
     if eff_cf.jump_affect! !== nothing
         throw(ArgumentError("Cannot convert a `ContinuousFlow` with discrete `jump_affect!` callbacks into a continuous `ODEProblem`; use `SellkeHybrid(...)`, `JumpProblem(...)`, or `to_pdmp_problem(...)` instead."))
     end
-    ad_low, cp = if low.expanded
+    ad_low, ode_rates! = if low.expanded
         al = adapt_reaction_system(low.rn)
-        (al, compile_propensities(al, low.p_pairs))
+        (al, _compile_ode_ratelaws(al, low.p_pairs))
     else
-        (prob.report.structural.adapted, _get_cached_propensities(prob.report))
+        al = prob.report.structural.adapted
+        (al, _compile_ode_ratelaws(al, prob.report.param_values))
     end
     n_sp = length(ad_low.species)
     n_rx = length(ad_low.reactions)
@@ -1636,8 +1740,6 @@ function SciMLBase.ODEProblem(prob::SellkeProblem;
     u0_full = vcat(Float64.(low.u0_vec), copy(eff_cf.u0))
     hm = eff_cf.hazard_multiplier
     cf_f! = eff_cf.f!
-    rates_f64 = Vector{Float64}(undef, n_rx)
-    xd_o_f64 = is_exp ? Vector{Float64}(undef, n_orig) : Float64[]
 
     function _coupled_ode_rhs!(du, u, p, t)
         xd = @view u[1:n_sp]
@@ -1645,10 +1747,10 @@ function SciMLBase.ODEProblem(prob::SellkeProblem;
         dxd = @view du[1:n_sp]
         dxc = @view du[(n_sp + 1):(n_sp + n_xc)]
         fill!(dxd, zero(eltype(du)))
-        rates_local = eltype(u) === Float64 ? rates_f64 : Vector{eltype(u)}(undef, n_rx)
-        cp(rates_local, xd, t)
+        rates_local = Vector{eltype(u)}(undef, n_rx)
+        ode_rates!(rates_local, xd, t)
         xd_cf = if is_exp
-            xd_o = eltype(u) === Float64 ? xd_o_f64 : zeros(eltype(u), n_orig)
+            xd_o = Vector{eltype(u)}(undef, n_orig)
             _project_expanded_state!(xd_o, xd, stage_to_orig)
             xd_o
         else
@@ -2060,6 +2162,9 @@ function SciMLBase.DiscreteProblem(prob::SellkeProblem;
         throw(ArgumentError("`hazard_mode` must be `:exp_survival` (or `:rate`) or `:probability`; got `:$hazard_mode`."))
 
     tr = _analyze_conversion_traits(prob)
+    if hm === :probability && tr.has_nonexp
+        throw(ArgumentError("`DiscreteProblem(prob; hazard_mode = :probability)` cannot lower non-exponential dwell distributions (Erlang/surrogate stage rates are continuous-time hazards, not per-step probabilities). Use `hazard_mode = :exp_survival` or solve natively with `SellkeDiscrete`."))
+    end
     _validate_conversion_common(prob, tr, "DiscreteProblem";
                                 exact_target = true,
                                 expand_erlang = expand_erlang,

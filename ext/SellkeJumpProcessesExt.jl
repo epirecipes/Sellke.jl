@@ -89,7 +89,6 @@ function _build_jump_problem(prob::Sellke.SellkeProblem,
 
     u0_full = vcat(Float64.(low.u0_vec), copy(eff_cf.u0))
     cf_f! = eff_cf.f!
-    xd_o_ode = is_exp ? zeros(Float64, n_orig) : Float64[]
     function _pdmp_ode!(du, u, p, t)
         @inbounds for i in 1:n_sp
             du[i] = 0.0
@@ -98,7 +97,7 @@ function _build_jump_problem(prob::Sellke.SellkeProblem,
         xc = @view u[(n_sp + 1):(n_sp + n_xc)]
         dxc = @view du[(n_sp + 1):(n_sp + n_xc)]
         if is_exp
-            xd_o = eltype(u) === Float64 ? xd_o_ode : zeros(eltype(u), n_orig)
+            xd_o = Vector{eltype(u)}(undef, n_orig)
             Sellke._project_expanded_state!(xd_o, xd, stage_to_orig)
             cf_f!(dxc, xc, xd_o, t)
         else
@@ -117,21 +116,22 @@ function _build_jump_problem(prob::Sellke.SellkeProblem,
         gid_r = rx_gid[r_idx]
         # Per-reaction scalar propensity: O(1) per jump!
         prop_r = _compile_scalar_propensity(ad_low, rx_r, p_vec)
-        xd_o_r = (is_exp && hm !== nothing && gid_r > 0) ? zeros(Float64, n_orig) : Float64[]
         rate_fn = (u, p, t) -> begin
             xd = @view u[1:n_sp]
             rv = max(0.0, prop_r(xd, t))
             if hm !== nothing && gid_r > 0
                 xc = @view u[(n_sp + 1):(n_sp + n_xc)]
-                if is_exp
-                    xd_o = eltype(u) === Float64 ? xd_o_r : zeros(eltype(u), n_orig)
+                mv = if is_exp
+                    xd_o = Vector{eltype(u)}(undef, n_orig)
                     Sellke._project_expanded_state!(xd_o, xd, stage_to_orig)
-                    mv = Float64(hm(xc, xd_o, gid_r, t))
-                    rv = (isfinite(mv) && mv > 0.0) ? rv * mv : 0.0
+                    Float64(hm(xc, xd_o, gid_r, t))
                 else
-                    mv = Float64(hm(xc, xd, gid_r, t))
-                    rv = (isfinite(mv) && mv > 0.0) ? rv * mv : 0.0
+                    Float64(hm(xc, xd, gid_r, t))
                 end
+                if !isfinite(mv) || mv < -1e-12
+                    throw(DomainError(mv, "ContinuousFlow hazard_multiplier returned invalid value $mv at t=$t for group $gid_r."))
+                end
+                rv = mv > 0.0 ? rv * mv : 0.0
             end
             return rv
         end

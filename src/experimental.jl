@@ -67,7 +67,10 @@ function lowrank_final_size(lr::LowRankMixing,
         infected[j] = true
         τ = draw_dwell(noise, dwell_dist, UInt64(j), 0, 1)
         @inbounds for r in 1:R
-            H[r] += lr.W_inf[j, r] * τ
+            w = lr.W_inf[j, r]
+            if w != 0.0
+                H[r] += w * τ
+            end
         end
     end
 
@@ -79,14 +82,20 @@ function lowrank_final_size(lr::LowRankMixing,
             infected[i] && continue
             pressure = 0.0
             @inbounds for r in 1:R
-                pressure += lr.W_sus[i, r] * H[r]
+                w = lr.W_sus[i, r]
+                if w != 0.0
+                    pressure += w * H[r]
+                end
             end
             if pressure >= Q[i]
                 infected[i] = true
                 changed = true
                 τ = draw_dwell(noise, dwell_dist, UInt64(i), 0, 1)
                 @inbounds for r in 1:R
-                    H[r] += lr.W_inf[i, r] * τ
+                    w = lr.W_inf[i, r]
+                    if w != 0.0
+                        H[r] += w * τ
+                    end
                 end
             end
         end
@@ -138,6 +147,9 @@ function dsa_survival_curve(spec::DSASpec, t_grid::AbstractVector{<:Real};
     ts = Float64.(t_grid)
     (!isempty(ts) && all(isfinite, ts) && issorted(ts) && ts[1] >= 0.0) ||
         throw(ArgumentError("t_grid must be non-empty, finite, sorted, and >= 0."))
+    if ts[end] > 0.0 && ts[end] + dt_max <= ts[end]
+        throw(ArgumentError("dsa_survival_curve dt_max=$dt_max is below floating-point ulp at t_grid[end]=$(ts[end]); use a larger dt_max or smaller time horizon."))
+    end
 
     β, γ = spec.β, spec.γ
     S = 1.0
@@ -150,7 +162,7 @@ function dsa_survival_curve(spec::DSASpec, t_grid::AbstractVector{<:Real};
     H_out = Vector{Float64}(undef, length(ts))
     f_out = Vector{Float64}(undef, length(ts))
 
-    @inline function rk4_step(s, i, h_cum, h)
+    @inline function rk4_raw(s, i, h_cum, h)
         k1s = -β * s * i;                       k1i = β * s * i - γ * i;            k1h = β * i
         s2 = s + 0.5 * h * k1s;                 i2 = i + 0.5 * h * k1i
         k2s = -β * s2 * i2;                     k2i = β * s2 * i2 - γ * i2;         k2h = β * i2
@@ -158,16 +170,55 @@ function dsa_survival_curve(spec::DSASpec, t_grid::AbstractVector{<:Real};
         k3s = -β * s3 * i3;                     k3i = β * s3 * i3 - γ * i3;         k3h = β * i3
         s4 = s + h * k3s;                       i4 = i + h * k3i
         k4s = -β * s4 * i4;                     k4i = β * s4 * i4 - γ * i4;         k4h = β * i4
-        return (max(0.0, s + (h / 6.0) * (k1s + 2k2s + 2k3s + k4s)),
-                max(0.0, i + (h / 6.0) * (k1i + 2k2i + 2k3i + k4i)),
-                max(0.0, h_cum + (h / 6.0) * (k1h + 2k2h + 2k3h + k4h)))
+        return (s + (h / 6.0) * (k1s + 2k2s + 2k3s + k4s),
+                i + (h / 6.0) * (k1i + 2k2i + 2k3i + k4i),
+                h_cum + (h / 6.0) * (k1h + 2k2h + 2k3h + k4h))
     end
 
+    # Adaptive RK4 with step-doubling error & physical-bounds rejection
+    h_cur = dt_max
+    tol_abs = 1e-9
     for (idx, t_target) in enumerate(ts)
         while t < t_target
-            h = min(dt_max, t_target - t)
-            S, I, H = rk4_step(S, I, H, h)
-            t += h
+            rem = t_target - t
+            h = min(h_cur, dt_max, rem)
+            rate_scale = β * (S + I) + γ
+            if rate_scale > 0.0 && h * rate_scale > 0.25
+                h = min(h, 0.25 / rate_scale)
+            end
+            accepted = false
+            s_acc = S; i_acc = I; h_acc = H
+            while !accepted
+                if !(isfinite(h) && h > 0.0) || (t + h <= t)
+                    throw(ArgumentError("dsa_survival_curve step size underflowed at t=$t (dt_max=$dt_max, t_target=$t_target); use a smaller time range or larger dt_max."))
+                end
+                # Compare one full step vs two half steps for error & stability control
+                s1, i1, h1 = rk4_raw(S, I, H, h)
+                sm, im, hm = rk4_raw(S, I, H, 0.5 * h)
+                s2, i2, h2 = rk4_raw(sm, im, hm, 0.5 * h)
+                valid_phys = isfinite(s1) && isfinite(i1) && isfinite(h1) &&
+                             isfinite(s2) && isfinite(i2) && isfinite(h2) &&
+                             s2 >= -1e-9 && s2 <= S + 1e-9 &&
+                             i2 >= -1e-9 && (s2 + i2) <= (S + I) + 1e-6 &&
+                             h2 >= H - 1e-9
+                err = valid_phys ? max(abs(s2 - s1), abs(i2 - i1)) : Inf
+                scale = max(1.0, S, I)
+                if valid_phys && err <= tol_abs * scale
+                    s_acc = clamp(s2, 0.0, S)
+                    i_acc = max(0.0, i2)
+                    h_acc = max(H, h2)
+                    accepted = true
+                    if err < 0.05 * tol_abs * scale && h < dt_max && h < rem
+                        h_cur = min(dt_max, 1.5 * h)
+                    else
+                        h_cur = min(dt_max, h)
+                    end
+                else
+                    h *= 0.5
+                end
+            end
+            S, I, H = s_acc, i_acc, h_acc
+            t = (h == rem) ? t_target : (t + h)
         end
         S_out[idx] = S
         I_out[idx] = I

@@ -60,6 +60,33 @@ function NetworkContact(N::Int, out_neighbors::Vector{Vector{Tuple{Int, Float64}
     return NetworkContact(N, out_copy, in_nb)
 end
 
+# Internal constructor used by discrete-time probability-mode MultiLayer lowering
+# where probability-one contact edges map to exact infinite hazard `w = Inf`.
+function _NetworkContact_allow_inf(N::Int, out_neighbors::Vector{Vector{Tuple{Int, Float64}}})
+    N >= 1 || throw(ArgumentError("NetworkContact requires N >= 1; got N=$N."))
+    length(out_neighbors) == N ||
+        throw(ArgumentError("out_neighbors length $(length(out_neighbors)) != N=$N."))
+    out_copy = [Tuple{Int, Float64}[] for _ in 1:N]
+    in_nb = [Tuple{Int, Float64}[] for _ in 1:N]
+    seen = Set{Int}()
+    for j in 1:N
+        empty!(seen)
+        for (i, w) in out_neighbors[j]
+            (1 <= i <= N && i != j && !isnan(w) && w >= 0.0) ||
+                throw(ArgumentError("Invalid edge ($j -> $i, w=$w) for N=$N (self-loops, negative, or NaN weights are disallowed)."))
+            if i in seen
+                throw(ArgumentError("Duplicate directed edge ($j -> $i) in NetworkContact."))
+            end
+            push!(seen, i)
+            if w > 0.0
+                push!(out_copy[j], (i, w))
+                push!(in_nb[i], (j, w))
+            end
+        end
+    end
+    return NetworkContact(N, out_copy, in_nb)
+end
+
 """
     NetworkContact(A::AbstractMatrix{<:Real})
 
@@ -250,9 +277,11 @@ function SpatialKernel(coords::AbstractMatrix{<:Real}, kernel::Function;
     cut2 = cut * cut
     out_nb = [Tuple{Int, Float64}[] for _ in 1:N]
 
-    if isfinite(cut) && cut > 0.0 && d <= 3 && N > 64
+    inv_c = (isfinite(cut) && cut > 0.0) ? (1.0 / cut) : NaN
+    use_cell_list = isfinite(inv_c) && d <= 3 && N > 64 &&
+                    all(x -> isfinite(x * inv_c) && abs(x * inv_c) < 1e15, C)
+    if use_cell_list
         # Spatial grid cell-list acceleration: O(N * k_local) instead of O(N^2)
-        inv_c = 1.0 / cut
         cells = Dict{Tuple{Int, Int, Int}, Vector{Int}}()
         node_cell = Vector{Tuple{Int, Int, Int}}(undef, N)
         @inbounds for i in 1:N

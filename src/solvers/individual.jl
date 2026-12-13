@@ -42,15 +42,21 @@ struct _AutoEvent
     enter_time::Float64       # time individual entered src_u (for exact severity & carry)
     init_age::Float64         # initial age a_i >= 0 if pre-existing at t0; 0.0 for newly entered
     raw_time::Float64         # exact unquantized latent exit time (equals `time` in continuous time)
+    spec_epoch::Int           # autonomous exit-spec epoch under which this dwell was sampled
 end
 
 _AutoEvent(time::Float64, seq::Int, entity_id::UInt64, src_u::Int, dest_v::Int,
            rx_idx::Int, hop_step::Int, infectivity::Float64, enter_time::Float64) =
-    _AutoEvent(time, seq, entity_id, src_u, dest_v, rx_idx, hop_step, infectivity, enter_time, 0.0, time)
+    _AutoEvent(time, seq, entity_id, src_u, dest_v, rx_idx, hop_step, infectivity, enter_time, 0.0, time, 1)
 
 _AutoEvent(time::Float64, seq::Int, entity_id::UInt64, src_u::Int, dest_v::Int,
            rx_idx::Int, hop_step::Int, infectivity::Float64, enter_time::Float64, init_age::Float64) =
-    _AutoEvent(time, seq, entity_id, src_u, dest_v, rx_idx, hop_step, infectivity, enter_time, init_age, time)
+    _AutoEvent(time, seq, entity_id, src_u, dest_v, rx_idx, hop_step, infectivity, enter_time, init_age, time, 1)
+
+_AutoEvent(time::Float64, seq::Int, entity_id::UInt64, src_u::Int, dest_v::Int,
+           rx_idx::Int, hop_step::Int, infectivity::Float64, enter_time::Float64, init_age::Float64,
+           raw_time::Float64) =
+    _AutoEvent(time, seq, entity_id, src_u, dest_v, rx_idx, hop_step, infectivity, enter_time, init_age, raw_time, 1)
 
 Base.isless(a::_AutoEvent, b::_AutoEvent) =
     a.time != b.time ? (a.time < b.time) : (a.seq < b.seq)
@@ -373,11 +379,54 @@ function _extract_donor_factor(h_ex, donor_sym)
     return (false, nothing)
 end
 
+function _is_driven_rx_infection(sc::StructuralClassification, adapted::AdaptedSystem, r::Int)::Bool
+    d_sp = sc.reaction_sources[r]
+    d_sp === nothing && return false
+    rx = adapted.reactions[r]
+    role = _extract_rx_sellke_role(rx.misc)
+    if role === :infection || role === :transmission
+        return true
+    elseif role !== nothing && (role in _NON_INFECTION_ROLES)
+        return false
+    end
+    vars = Symbolics.get_variables(sc.per_capita_hazards[r])
+    dep_other = any(si != d_sp && any(v -> isequal(v, sp), vars) for (si, sp) in enumerate(adapted.species))
+    if !dep_other && adapted.system_metadata !== nothing && adapted.system_metadata.flow_spec !== nothing
+        fspec_meta = adapted.system_metadata.flow_spec
+        m = rx.misc
+        if m isa NamedTuple && haskey(m, :sellke_rx) && haskey(fspec_meta.rx_multipliers, m.sellke_rx)
+            if sc.reaction_dests[r] !== nothing
+                return true
+            end
+            if haskey(fspec_meta.rx_mult_species, m.sellke_rx)
+                src_nm = adapted.species_names[d_sp]
+                dep_other = any(s -> s !== src_nm, fspec_meta.rx_mult_species[m.sellke_rx])
+            end
+        end
+    end
+    return dep_other
+end
+
 function _build_driven_plan(report::CompilationReport, exit_grouping::Symbol)::_DrivenPlan
     sc = report.structural
     adapted = sc.adapted
     n_sp = length(adapted.species)
     active_driven, groups, groups_by_class = _build_driven_exit_groups(report, exit_grouping)
+    sus_dists, inf_dists = _get_cached_het_dists(report)
+    if exit_grouping === :combined
+        for c_idx in eachindex(active_driven)
+            d_sp = active_driven[c_idx]
+            if sus_dists[d_sp] !== nothing
+                has_non_inf = any(groups_by_class[c_idx]) do gid
+                    grp = groups[gid]
+                    !grp.is_infection_group || any(r_idx -> !_is_driven_rx_infection(sc, adapted, r_idx), grp.rx_idxs)
+                end
+                if has_non_inf
+                    throw(ArgumentError("Cannot use `exit_grouping = :combined` on species `$(adapted.species_names[d_sp])` with `[susceptibility = ...]` heterogeneity when non-infection competing exits exist; use `exit_grouping = :role`."))
+                end
+            end
+        end
+    end
     driven_to_class_vec = zeros(Int, n_sp)
     for (idx, d) in enumerate(active_driven)
         driven_to_class_vec[d] = idx
@@ -408,7 +457,6 @@ function _build_driven_plan(report::CompilationReport, exit_grouping::Symbol)::_
     # Heterogeneity- & @infectivity-kernel-aware hazard evaluation plan: keep true counts
     # in denominators and non-infection exits while applying effective infectivity u_eff
     # only to donor factors.
-    _, inf_dists = _get_cached_het_dists(report)
     weighted_donor = BitVector(inf_dists[si] !== nothing for si in 1:n_sp)
     if adapted.system_metadata !== nothing
         for (k_sym, v) in adapted.system_metadata.species_specs
@@ -698,7 +746,7 @@ function _pop_random_active!(pool::_DrivenClassPool, tape::SellkeNoise, draw_seq
                              sub_id::Int = 0)::UInt64
     n_act = length(pool.active_agents)
     n_act > 0 || error("Cannot pop random active individual from empty pool.")
-    idx = min(n_act, 1 + floor(Int, draw_uniform(tape, LANE_DONOR, pool.class_idx, sub_id, draw_seq) * n_act))
+    idx = min(n_act, 1 + floor(Int, draw_uniform(tape, LANE_PULSE, pool.class_idx, sub_id, draw_seq) * n_act))
     @inbounds ag = pool.active_agents[idx]
     @inbounds pool.active_mask[ag] = false
     _pool_track_remove!(pool, ag)
@@ -1034,7 +1082,7 @@ function _individual_inner_loop!(
     reactions = adapted.reactions
     species_names = adapted.species_names
 
-    while t < t_end
+    while t <= t_end
         if !has_het_inf
             @inbounds for i in 1:n_sp
                 fv = Float64(u[i])
@@ -1191,7 +1239,19 @@ function _individual_inner_loop!(
 
         t_next = t + dt_min
 
-        # Flush saveat strictly before t_next
+        if n_events >= maxevents
+            if save_grid !== nothing
+                while save_cursor <= length(save_grid) && save_grid[save_cursor] <= t
+                    push!(ts, save_grid[save_cursor])
+                    push!(us, copy(u))
+                    save_cursor += 1
+                end
+            end
+            retcode = SciMLBase.ReturnCode.MaxIters
+            break
+        end
+
+        # Flush saveat strictly before t_next (drains all tied events at `t` before recording `saveat == t`)
         if save_grid !== nothing
             while save_cursor <= length(save_grid) && save_grid[save_cursor] < t_next
                 push!(ts, save_grid[save_cursor])
@@ -1497,12 +1557,6 @@ function _individual_inner_loop!(
         if save_grid === nothing
             push!(ts, t)
             push!(us, copy(u))
-        else
-            while save_cursor <= length(save_grid) && save_grid[save_cursor] <= t
-                push!(ts, save_grid[save_cursor])
-                push!(us, copy(u))
-                save_cursor += 1
-            end
         end
 
         if n_events % rebase_every == 0
@@ -1525,11 +1579,6 @@ function _individual_inner_loop!(
                 end
             end
             rebase_count += 1
-        end
-
-        if n_events >= maxevents && t < t_end
-            retcode = SciMLBase.ReturnCode.MaxIters
-            break
         end
     end
 
@@ -1623,16 +1672,6 @@ function _simulate_individual(report::CompilationReport,
     Λ = zeros(Float64, nG)
     total_Λ = zeros(Float64, nG)
     group_h = zeros(Float64, nG)
-    if exit_grouping === :combined
-        for c_idx in 1:nD
-            d_sp = active_driven[c_idx]
-            if sus_dists[d_sp] !== nothing
-                if any(gid -> !groups[gid].is_infection_group, groups_by_class[c_idx])
-                    throw(ArgumentError("Cannot use `exit_grouping = :combined` on species `$(adapted.species_names[d_sp])` with `[susceptibility = ...]` heterogeneity when non-infection competing exits exist; use `exit_grouping = :role`."))
-                end
-            end
-        end
-    end
     pools = _init_driven_pools(active_driven, groups, groups_by_class, u0, sus_dists, noise, report.equivalence)
 
     # Optional TransmissionTree tracking (allocated only when requested!)
@@ -1730,12 +1769,6 @@ function _simulate_individual(report::CompilationReport,
     if save_grid === nothing
         push!(ts, t0)
         push!(us, copy(u))
-    else
-        while save_cursor <= length(save_grid) && save_grid[save_cursor] <= t0
-            push!(ts, save_grid[save_cursor])
-            push!(us, copy(u))
-            save_cursor += 1
-        end
     end
 
     ev_times = save_events ? Float64[] : nothing

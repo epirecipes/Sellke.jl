@@ -477,91 +477,331 @@ function _quad_01(f::Function, n_panels::Int = 8)::Float64
     return acc * h
 end
 
+@inline function _surv_strict_comp(d::UnivariateDistribution, t::Float64)::Float64
+    if d isa Dirac
+        return t < Float64(d.value) ? 1.0 : 0.0
+    end
+    return Float64(Distributions.ccdf(d, t))
+end
+
+@inline function _surv_inclusive_comp(d::UnivariateDistribution, t::Float64)::Float64
+    if d isa Dirac
+        return t <= Float64(d.value) ? 1.0 : 0.0
+    elseif d isa DiscreteUnivariateDistribution
+        return clamp(Float64(Distributions.ccdf(d, t)) + Float64(Distributions.pdf(d, t)), 0.0, 1.0)
+    end
+    return Float64(Distributions.ccdf(d, t))
+end
+
+@inline function _atom_prob_comp(d::UnivariateDistribution, t::Float64)::Float64
+    if d isa Dirac
+        return t == Float64(d.value) ? 1.0 : 0.0
+    elseif d isa DiscreteUnivariateDistribution
+        return Float64(Distributions.pdf(d, t))
+    end
+    return 0.0
+end
+
+function _gl32_interval(f::Function, a::Float64, b::Float64)::Float64
+    h = b - a
+    h <= 0.0 && return 0.0
+    acc = 0.0
+    @inbounds for i in eachindex(_GL32_NODES)
+        acc += _GL32_WEIGHTS[i] * f(a + h * _GL32_NODES[i])
+    end
+    return acc * h
+end
+
+function _adapt_gl_quad(f::Function, a::Float64, b::Float64;
+                        rtol::Float64 = 1e-10, atol::Float64 = 1e-13,
+                        maxdepth::Int = 12)::Float64
+    b <= a && return 0.0
+    q_full = _gl32_interval(f, a, b)
+    function _rec(lo::Float64, hi::Float64, q_lo_hi::Float64, depth::Int)::Float64
+        mid = 0.5 * (lo + hi)
+        if depth <= 0 || mid == lo || mid == hi
+            return q_lo_hi
+        end
+        ql = _gl32_interval(f, lo, mid)
+        qr = _gl32_interval(f, mid, hi)
+        q2 = ql + qr
+        if isfinite(q2) && abs(q2 - q_lo_hi) <= max(atol, rtol * abs(q2))
+            return q2
+        end
+        return _rec(lo, mid, ql, depth - 1) + _rec(mid, hi, qr, depth - 1)
+    end
+    return _rec(a, b, q_full, maxdepth)
+end
+
+function _collect_discrete_atoms!(atoms::Vector{Float64}, dists::AbstractVector{<:UnivariateDistribution},
+                                  t_cap::Float64)
+    has_int_disc = false
+    for d in dists
+        if d isa Dirac
+            v = Float64(d.value)
+            if isfinite(v) && 0.0 <= v <= t_cap
+                push!(atoms, v)
+            end
+        elseif d isa Distributions.DiscreteNonParametric
+            for x in Distributions.support(d)
+                xf = Float64(x)
+                if isfinite(xf) && 0.0 <= xf <= t_cap
+                    push!(atoms, xf)
+                end
+            end
+        elseif d isa DiscreteUnivariateDistribution
+            has_int_disc = true
+        end
+    end
+    if has_int_disc
+        # Enumerate non-negative integer atoms while joint survival > 1e-15 (bounded for safety)
+        k_cap = isfinite(t_cap) ? floor(Int, t_cap) : typemax(Int)
+        k = 0
+        max_steps = 100_000
+        while k <= k_cap && k <= max_steps
+            tf = Float64(k)
+            push!(atoms, tf)
+            surv = 1.0
+            for d in dists
+                surv *= _surv_strict_comp(d, tf)
+                surv == 0.0 && break
+            end
+            surv < 1e-15 && break
+            k += 1
+        end
+    end
+    return atoms
+end
+
 """
     surrogate_rates_competing(dists) -> (rates, probs, mean_min)
 
 Compute the exact moment-and-routing-matched Markovian surrogate rates for
 `CompetingRisks` (ADR-001):
-`q_k = π_k / E[min_j τ_j]`, where `π_k = ∫_0^∞ f_k(t) ∏_{j ≠ k} S_j(t) dt`.
-Handles exact `Exponential`, `Dirac` deadlines, and general continuous distributions.
+`q_k = π_k / E[min_j τ_j]`, where `π_k = P(k wins)` (using first-index tie-breaking
+on simultaneous discrete/Dirac atoms, matching the runtime solvers).
+Handles exact `Exponential`, `Dirac` deadlines, discrete distributions, narrow/concentrated
+continuous distributions, and arbitrary mixed combinations.
 """
 function surrogate_rates_competing(dists::AbstractVector{<:UnivariateDistribution})
     K = length(dists)
     K >= 1 || throw(ArgumentError("Need at least one competing exit distribution."))
     if K == 1
         m = Float64(mean(dists[1]))
-        return (rates = [1.0 / m], probs = [1.0], mean_min = m)
+        return (rates = [m == 0.0 ? Inf : (isinf(m) ? 0.0 : 1.0 / m)], probs = [1.0], mean_min = m)
     end
     if all(d -> d isa Exponential, dists)
         rates = [1.0 / Float64(scale(d)) for d in dists]
         tot = sum(rates)
         return (rates = rates, probs = rates ./ tot, mean_min = 1.0 / tot)
     end
+    if all(d -> d isa Dirac && isinf(Float64(d.value)), dists)
+        probs = zeros(Float64, K)
+        probs[1] = 1.0
+        return (rates = zeros(Float64, K), probs = probs, mean_min = Inf)
+    end
 
-    # Check for Dirac deadlines
-    dirac_idxs = [k for k in 1:K if dists[k] isa Dirac]
-    cont_idxs  = [k for k in 1:K if !(dists[k] isa Dirac)]
-    t_cap = isempty(dirac_idxs) ? Inf : minimum(Float64(dists[k].value) for k in dirac_idxs)
+    cont_idxs = Int[k for k in 1:K if !(dists[k] isa Dirac) && !(dists[k] isa DiscreteUnivariateDistribution)]
+    atom_idxs = Int[k for k in 1:K if (dists[k] isa Dirac) || (dists[k] isa DiscreteUnivariateDistribution)]
+
+    t_cap = Inf
+    for d in dists
+        hi_d = if d isa Dirac
+            Float64(d.value)
+        else
+            try Float64(Distributions.maximum(d)) catch; Inf end
+        end
+        if !isnan(hi_d) && hi_d < t_cap
+            t_cap = hi_d
+        end
+    end
 
     probs = zeros(Float64, K)
-    if isfinite(t_cap)
-        if t_cap <= 0.0
-            first_d = first([k for k in dirac_idxs if Float64(dists[k].value) == t_cap])
-            probs[first_d] = 1.0
-            return (rates = fill(Inf, K), probs = probs, mean_min = 0.0)
-        end
-        mean_min = t_cap * _quad_01(u -> begin
-            t = t_cap * u
-            prod_s = 1.0
-            for j in cont_idxs
-                prod_s *= Float64(ccdf(dists[j], t))
+
+    if t_cap <= 0.0
+        for k in 1:K
+            pk = _atom_prob_comp(dists[k], 0.0)
+            pk == 0.0 && continue
+            for j in 1:K
+                j == k && continue
+                pk *= (j < k) ? _surv_strict_comp(dists[j], 0.0) : _surv_inclusive_comp(dists[j], 0.0)
             end
-            prod_s
-        end, 8)
+            probs[k] = pk
+        end
+        ps = sum(probs)
+        if ps > 0.0
+            probs ./= ps
+        end
+        rates = Float64[p > 0.0 ? Inf : 0.0 for p in probs]
+        return (rates = rates, probs = probs, mean_min = 0.0)
+    end
+
+    # Collect all discrete/Dirac atoms in [0, t_cap]
+    atoms = Float64[]
+    if !isempty(atom_idxs)
+        _collect_discrete_atoms!(atoms, dists, t_cap)
+        sort!(atoms)
+        unique!(atoms)
+    end
+
+    # 1. Exact discrete/Dirac atom winning probabilities with first-index tie-breaking
+    for ta in atoms
+        for k in atom_idxs
+            pk = _atom_prob_comp(dists[k], ta)
+            pk <= 0.0 && continue
+            for j in 1:K
+                j == k && continue
+                pk *= (j < k) ? _surv_strict_comp(dists[j], ta) : _surv_inclusive_comp(dists[j], ta)
+                pk == 0.0 && break
+            end
+            probs[k] += pk
+        end
+    end
+
+    # 2. Purely discrete/Dirac fast path: piecewise-constant joint survival between atoms
+    if isempty(cont_idxs)
+        mean_min = 0.0
+        t_prev = 0.0
+        for ta in atoms
+            if ta > t_prev
+                surv = 1.0
+                for j in 1:K
+                    surv *= _surv_strict_comp(dists[j], t_prev)
+                    surv == 0.0 && break
+                end
+                mean_min += (ta - t_prev) * surv
+                t_prev = ta
+            end
+        end
+        if isfinite(t_cap) && t_cap > t_prev
+            surv = 1.0
+            for j in 1:K
+                surv *= _surv_strict_comp(dists[j], t_prev)
+                surv == 0.0 && break
+            end
+            mean_min += (t_cap - t_prev) * surv
+        end
+        ps = sum(probs)
+        if ps > 0.0
+            probs ./= ps
+        end
+        rates = mean_min == 0.0 ? Float64[p > 0.0 ? Inf : 0.0 for p in probs] :
+                (isinf(mean_min) ? zeros(Float64, K) : probs ./ mean_min)
+        return (rates = rates, probs = probs, mean_min = mean_min)
+    end
+
+    # 3. Mixed or purely continuous case: build knot partition combining discrete atoms
+    #    and quantile/support knots of every continuous distribution (resolves narrow peaks!)
+    knots = Float64[0.0]
+    append!(knots, atoms)
+    q_grid = (1e-9, 1e-6, 1e-3, 0.01, 0.05, 0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99, 0.999,
+              1.0 - 1e-6, 1.0 - 1e-9, 1.0 - 1e-12)
+    for k in cont_idxs
+        dk = dists[k]
+        lo_k = try Float64(Distributions.minimum(dk)) catch; 0.0 end
+        hi_k = try Float64(Distributions.maximum(dk)) catch; Inf end
+        if isfinite(lo_k) && 0.0 < lo_k < t_cap
+            push!(knots, lo_k)
+        end
+        if isfinite(hi_k) && 0.0 < hi_k < t_cap
+            push!(knots, hi_k)
+        end
+        for q in q_grid
+            xq = try Float64(Distributions.quantile(dk, q)) catch; NaN end
+            if isfinite(xq) && 0.0 < xq < t_cap
+                push!(knots, xq)
+            end
+        end
+    end
+    if isfinite(t_cap)
+        push!(knots, t_cap)
+    end
+    sort!(knots)
+    # Deduplicate knots within tiny relative spacing
+    uniq_knots = Float64[knots[1]]
+    for x in knots
+        if x > uniq_knots[end] * (1.0 + 1e-13) + 1e-15
+            push!(uniq_knots, x)
+        end
+    end
+
+    mean_min = 0.0
+    for idx in 1:(length(uniq_knots) - 1)
+        a = uniq_knots[idx]
+        b = uniq_knots[idx + 1]
+        b <= a && continue
+        mid = 0.5 * (a + b)
+        # Discrete/Dirac survival is constant on open interval (a, b)
+        disc_surv = 1.0
+        for j in atom_idxs
+            disc_surv *= _surv_strict_comp(dists[j], mid)
+            disc_surv == 0.0 && break
+        end
+        disc_surv == 0.0 && continue
+
+        mean_min += disc_surv * _adapt_gl_quad(t -> begin
+            s_c = 1.0
+            @inbounds for j in cont_idxs
+                s_c *= Float64(Distributions.ccdf(dists[j], t))
+                s_c == 0.0 && return 0.0
+            end
+            s_c
+        end, a, b)
+
         for k in cont_idxs
-            probs[k] = t_cap * _quad_01(u -> begin
-                t = t_cap * u
-                val = Float64(pdf(dists[k], t))
-                for j in cont_idxs
+            dk = dists[k]
+            probs[k] += disc_surv * _adapt_gl_quad(t -> begin
+                val = Float64(Distributions.pdf(dk, t))
+                (val == 0.0 || !isfinite(val)) && return 0.0
+                @inbounds for j in cont_idxs
                     j == k && continue
-                    val *= Float64(ccdf(dists[j], t))
+                    val *= Float64(Distributions.ccdf(dists[j], t))
+                    val == 0.0 && return 0.0
                 end
                 val
-            end, 8)
+            end, a, b)
         end
-        rem_surv = isempty(cont_idxs) ? 1.0 : prod(Float64(ccdf(dists[j], t_cap)) for j in cont_idxs)
-        # Deterministic first-index tie-breaking matches runtime tie-breaking
-        first_d = first([k for k in dirac_idxs if Float64(dists[k].value) == t_cap])
-        probs[first_d] = max(0.0, rem_surv)
-    else
-        # All continuous on [0, ∞): substitute t = s * u / (1 - u)
-        finite_means = [Float64(mean(d)) for d in dists if isfinite(Float64(mean(d))) && Float64(mean(d)) > 0.0]
-        s = isempty(finite_means) ? 1.0 : minimum(max(1e-6, m) for m in finite_means)
-        mean_min = _quad_01(u -> begin
-            u >= 1.0 - 1e-14 && return 0.0
-            om = 1.0 - u
-            t = s * u / om
-            jac = s / (om * om)
-            prod_s = 1.0
-            for j in 1:K
-                prod_s *= Float64(ccdf(dists[j], t))
-            end
-            prod_s * jac
-        end, 12)
-        for k in 1:K
-            probs[k] = _quad_01(u -> begin
+    end
+
+    # Remaining infinite tail [t_hi, ∞) when t_cap == Inf
+    if isinf(t_cap)
+        t_hi = uniq_knots[end]
+        tail_surv = 1.0
+        for j in 1:K
+            tail_surv *= _surv_strict_comp(dists[j], t_hi)
+            tail_surv == 0.0 && break
+        end
+        if tail_surv > 1e-15
+            s_tail = max(1.0, t_hi * 0.25)
+            mean_min += _adapt_gl_quad(u -> begin
                 u >= 1.0 - 1e-14 && return 0.0
                 om = 1.0 - u
-                t = s * u / om
-                jac = s / (om * om)
-                val = Float64(pdf(dists[k], t))
-                val == 0.0 && return 0.0
-                for j in 1:K
-                    j == k && continue
-                    val *= Float64(ccdf(dists[j], t))
+                t = t_hi + s_tail * u / om
+                jac = s_tail / (om * om)
+                prod_s = 1.0
+                @inbounds for j in 1:K
+                    prod_s *= _surv_strict_comp(dists[j], t)
+                    prod_s == 0.0 && return 0.0
                 end
-                val * jac
-            end, 12)
+                prod_s * jac
+            end, 0.0, 1.0)
+            for k in cont_idxs
+                dk = dists[k]
+                probs[k] += _adapt_gl_quad(u -> begin
+                    u >= 1.0 - 1e-14 && return 0.0
+                    om = 1.0 - u
+                    t = t_hi + s_tail * u / om
+                    jac = s_tail / (om * om)
+                    val = Float64(Distributions.pdf(dk, t))
+                    (val == 0.0 || !isfinite(val)) && return 0.0
+                    @inbounds for j in 1:K
+                        j == k && continue
+                        val *= _surv_strict_comp(dists[j], t)
+                        val == 0.0 && return 0.0
+                    end
+                    val * jac
+                end, 0.0, 1.0)
+            end
         end
     end
 
@@ -569,7 +809,8 @@ function surrogate_rates_competing(dists::AbstractVector{<:UnivariateDistributio
     if ps > 0.0
         probs ./= ps
     end
-    rates = probs ./ mean_min
+    rates = mean_min == 0.0 ? Float64[p > 0.0 ? Inf : 0.0 for p in probs] :
+            (isinf(mean_min) ? zeros(Float64, K) : probs ./ mean_min)
     return (rates = rates, probs = probs, mean_min = mean_min)
 end
 
@@ -765,8 +1006,10 @@ function carry_conditional_residual(d_old::UnivariateDistribution, d_new::Univar
                                     u_carry::Union{Nothing, Real} = nothing)::Float64
     a = Float64(elapsed_age)
     τ_old = Float64(old_total_dwell)
-    a >= 0.0 || throw(DomainError(a, "elapsed_age must be >= 0."))
-    if τ_old <= a
+    (isfinite(a) && a >= 0.0) || throw(DomainError(a, "elapsed_age must be finite and >= 0."))
+    (!isnan(τ_old) && τ_old >= a) ||
+        throw(DomainError(τ_old, "old_total_dwell ($τ_old) must be non-NaN and >= elapsed_age ($a)."))
+    if τ_old == a
         return a
     end
     if d_new == d_old
@@ -784,6 +1027,8 @@ function carry_conditional_residual(d_old::UnivariateDistribution, d_new::Univar
         # Use randomized quantile `u_carry` when supplied (exact conditional draw); else elapsed fraction
         u_rem = if u_carry !== nothing
             clamp(Float64(u_carry), 1e-15, 1.0 - 1e-15)
+        elseif isinf(dv_old)
+            1.0 - 1e-15
         else
             clamp((dv_old - a) / dv_old, 1e-15, 1.0 - 1e-15)
         end
@@ -799,17 +1044,26 @@ function carry_conditional_residual(d_old::UnivariateDistribution, d_new::Univar
         return max(a, τ_new)
     end
     if d_old isa DiscreteUnivariateDistribution
-        s_old_a = Float64(Distributions.ccdf(d_old, a))
-        if !(s_old_a > 0.0 && isfinite(s_old_a))
+        # Compute conditional survival in log-space to avoid underflow in far tails (e.g., Poisson(1) at age 180)
+        lc_old_a = Float64(Distributions.logccdf(d_old, a))
+        if !isfinite(lc_old_a)
             return max(a, τ_old)
         end
-        s_after = Float64(Distributions.ccdf(d_old, τ_old))
-        p_atom = Float64(Distributions.pdf(d_old, τ_old))
-        s_before = min(s_old_a, s_after + max(0.0, p_atom))
+        lc_after = Float64(Distributions.logccdf(d_old, τ_old))
+        lp_atom = Float64(Distributions.logpdf(d_old, τ_old))
         u_w = u_carry === nothing ? 0.5 : clamp(Float64(u_carry), 1e-12, 1.0 - 1e-12)
-        s_mid = s_after + u_w * (s_before - s_after)
-        u_cond = clamp(s_mid / s_old_a, 1e-15, 1.0 - 1e-15)
-        e_rem = -log(u_cond)
+        lc_atom_w = isfinite(lp_atom) ? (log(u_w) + lp_atom) : -Inf
+        lc_mid = if isfinite(lc_after) && isfinite(lc_atom_w)
+            m = max(lc_after, lc_atom_w)
+            min(lc_old_a, m + log1p(exp(min(lc_after, lc_atom_w) - m)))
+        elseif isfinite(lc_after)
+            min(lc_old_a, lc_after)
+        elseif isfinite(lc_atom_w)
+            min(lc_old_a, lc_atom_w)
+        else
+            return max(a, τ_old)
+        end
+        e_rem = max(0.0, lc_old_a - lc_mid)
         if d_new isa Exponential
             return a + Float64(Distributions.scale(d_new)) * e_rem
         end
@@ -896,25 +1150,98 @@ Exact conditional residual life `D - age | D > age` using tail-safe
 Throws `DomainError` if `P(D > age) == 0`.
 """
 function sample_conditional_residual(noise::SellkeNoise, d::UnivariateDistribution, age::Float64,
-                                     lane::UInt64, entity_id::UInt64, sub_id::Integer, step::Integer)::Float64
+                                     lane::UInt64, entity_id::UInt64, sub_id::Integer, step::Integer;
+                                     inclusive::Bool = false)::Float64
     age < 0.0 && throw(DomainError(age, "Initial age must be non-negative."))
-    if age == 0.0
-        return draw_from_dist(noise, lane, d, entity_id, sub_id, step)
-    end
     if d isa Dirac
         tau = Float64(d.value)
-        age >= tau && throw(DomainError(age, "Impossible initial age $age >= Dirac($tau): P(D > a) = 0."))
+        if inclusive
+            age > tau && throw(DomainError(age, "Impossible initial age $age > Dirac($tau): P(D >= a) = 0."))
+        else
+            age >= tau && throw(DomainError(age, "Impossible initial age $age >= Dirac($tau): P(D > a) = 0."))
+        end
         return tau - age
     end
     if d isa Exponential
         return draw_from_dist(noise, lane, d, entity_id, sub_id, step)
     end
-    lc_a = Float64(Distributions.logccdf(d, age))
+    if age == 0.0 && (inclusive || d isa ContinuousUnivariateDistribution)
+        return draw_from_dist(noise, lane, d, entity_id, sub_id, step)
+    end
+    if d isa Distributions.DiscreteNonParametric
+        xs = Distributions.support(d)
+        ps = Distributions.probs(d)
+        u_draw = draw_uniform(noise, lane, entity_id, sub_id, step)
+        tot_p = 0.0
+        @inbounds for i in eachindex(xs)
+            xi = Float64(xs[i])
+            if (inclusive ? xi >= age : xi > age)
+                tot_p += Float64(ps[i])
+            end
+        end
+        cmp_str = inclusive ? ">=" : ">"
+        tot_p > 0.0 || throw(DomainError(age, "Impossible initial age $age for distribution $d: P(D $cmp_str a) = 0."))
+        thresh = u_draw * tot_p
+        acc = 0.0
+        last_x = age
+        @inbounds for i in eachindex(xs)
+            xi = Float64(xs[i])
+            if (inclusive ? xi >= age : xi > age)
+                pi = Float64(ps[i])
+                if pi > 0.0
+                    last_x = xi
+                    acc += pi
+                    if acc >= thresh
+                        return max(0.0, xi - age)
+                    end
+                end
+            end
+        end
+        return max(0.0, last_x - age)
+    end
+    lc_a = if inclusive && d isa DiscreteUnivariateDistribution
+        lc_gt = Float64(Distributions.logccdf(d, age))
+        lp_eq = Float64(Distributions.logpdf(d, age))
+        if isfinite(lc_gt) && isfinite(lp_eq)
+            m = max(lc_gt, lp_eq)
+            m + log1p(exp(min(lc_gt, lp_eq) - m))
+        elseif isfinite(lc_gt)
+            lc_gt
+        else
+            lp_eq
+        end
+    else
+        Float64(Distributions.logccdf(d, age))
+    end
     if !isfinite(lc_a)
-        throw(DomainError(age, "Impossible initial age $age for distribution $d: P(D > a) = 0."))
+        cmp_str = inclusive ? ">=" : ">"
+        throw(DomainError(age, "Impossible initial age $age for distribution $d: P(D $cmp_str a) = 0."))
     end
     e = draw_exp(noise, lane, entity_id, sub_id, step)
     target_lc = lc_a - e
+    if d isa DiscreteUnivariateDistribution
+        k_min = inclusive ? ceil(age) : (floor(age) + 1.0)
+        val = try
+            Float64(Distributions.invlogccdf(d, target_lc))
+        catch
+            NaN
+        end
+        if !isfinite(val)
+            val = _bracket_logccdf_root(d, target_lc)
+        end
+        if !isfinite(val)
+            s_target = exp(target_lc)
+            val = Float64(Distributions.quantile(d, clamp(1.0 - s_target, 0.0, prevfloat(1.0))))
+        end
+        val = max(k_min, round(val))
+        while val > k_min && Float64(Distributions.logccdf(d, val - 1.0)) <= target_lc
+            val -= 1.0
+        end
+        while Float64(Distributions.logccdf(d, val)) > target_lc
+            val += 1.0
+        end
+        return max(0.0, val - age)
+    end
     try
         val = Float64(Distributions.invlogccdf(d, target_lc))
         if isfinite(val)
@@ -1133,11 +1460,13 @@ function _sample_given_age(noise::SellkeNoise, spec::CompiledAutonomousExit, age
         return sample_autonomous_hop(noise, spec, entity_id, 1)
     elseif pol === :competing
         # ADR-006: independent latent times -> independent conditional residuals τ_k - a | τ_k > a!
+        # Entry-time-dependent `~ Dist(t)` evaluates at true cohort entry time `t_birth = t0 - age`.
+        t_birth = t0 - age
         best_τ = Inf
         best_k = 1
         @inbounds for k in eachindex(spec.dists)
             dk = (spec.has_time_dep && spec.dist_time_dep[k]) ?
-                 _eval_dist_at(spec.dist_fns[k], spec.p_sym, t0, true) :
+                 _eval_dist_at(spec.dist_fns[k], spec.p_sym, t_birth, true) :
                  spec.dists[k]
             τk = sample_conditional_residual(noise, dk, age, LANE_DWELL, entity_id, k, 1)
             if τk < best_τ
@@ -1183,9 +1512,10 @@ function _sample_given_age(noise::SellkeNoise, spec::CompiledAutonomousExit, age
         best_τ = τ_int
         best_dest = spec.branch_dest_idxs[k_int]
         best_rx = spec.branch_rx_idxs[k_int]
+        t_birth = t0 - age
         @inbounds for e in eachindex(spec.ext_dists)
             de = (spec.has_time_dep && spec.ext_time_dep[e]) ?
-                 _eval_dist_at(spec.ext_dist_fns[e], spec.p_sym, t0, true) :
+                 _eval_dist_at(spec.ext_dist_fns[e], spec.p_sym, t_birth, true) :
                  spec.ext_dists[e]
             τe = sample_conditional_residual(noise, de, age, LANE_DWELL, entity_id, 1000 + e, 1)
             if τe < best_τ
@@ -1226,6 +1556,9 @@ function _sample_initial_autonomous_hop_with_age(noise::SellkeNoise, spec::Compi
         τ, dest, rx = _sample_given_age(noise, spec, age, entity_id, t0)
         return (τ, dest, rx, age)
     elseif ic === :equilibrium || ic isa GrowthAge
+        if spec.has_time_dep
+            throw(ArgumentError("Stationary/growth initial age distribution (`$ic`) is undefined for compartment `$comp_name` with entry-time-dependent dwell `~ Dist(t)`. Use `initial_condition = :fresh`, `InitialHistory(...)`, or `AgeDensity(...)`."))
+        end
         r = ic === :equilibrium ? 0.0 : ic.r
         pol = spec.policy
         if pol === :absorbing
@@ -1551,12 +1884,33 @@ function _compile_autonomous_exits_impl(report::CompilationReport)::Dict{Int, Co
         end
     else
         counter_set = Set(sc.counter_indices)
+        thresh_tags = Set{Symbol}()
+        flow_tags = Set{Symbol}()
+        if adapted.system_metadata !== nothing
+            for (_, v) in adapted.system_metadata.reaction_specs
+                if v isa ThresholdSpec
+                    push!(thresh_tags, v.rx_tag)
+                end
+            end
+            if adapted.system_metadata.flow_spec !== nothing
+                for k in keys(adapted.system_metadata.flow_spec.rx_multipliers)
+                    push!(flow_tags, k)
+                end
+            end
+        end
         for u_i in eachindex(adapted.species)
             (u_i in counter_set || u_i in auto_comp_list) && continue
             is_dr_now = any(report.active_reactions) do r_idx
-                sc.reaction_sources[r_idx] == u_i &&
-                    (!sc.linear_in_source[r_idx] ||
-                     _depends_on_any_species(Symbolics.substitute(sc.per_capita_hazards[r_idx], subs_map), adapted.species))
+                sc.reaction_sources[r_idx] == u_i || return false
+                rx_misc = adapted.reactions[r_idx].misc
+                if (!isempty(thresh_tags) || !isempty(flow_tags)) && rx_misc isa NamedTuple && haskey(rx_misc, :sellke_rx) &&
+                   ((rx_misc.sellke_rx in thresh_tags) || (rx_misc.sellke_rx in flow_tags))
+                    return true
+                end
+                sub_h = Symbolics.substitute(sc.per_capita_hazards[r_idx], subs_map)
+                # Intervention-protected zero-rate reactions remain in active_reactions; check original hazard
+                h_eff = _is_symbolically_zero(sub_h) ? sc.per_capita_hazards[r_idx] : sub_h
+                return !sc.linear_in_source[r_idx] || _depends_on_any_species(h_eff, adapted.species)
             end
             is_dr_now || push!(auto_comp_list, u_i)
         end
@@ -1925,14 +2279,43 @@ function with_sellke(rn::ReactionSystem;
                 rx_specs[tag] = ps
                 push!(new_exit_sources, src)
             elseif k isa Symbol && val isa PassageSpec
+                if val.rx_tag !== :direct && val.rx_tag !== k
+                    throw(ArgumentError("`with_sellke`: keyed tag `:$k` conflicts with `PassageSpec.rx_tag = :$(val.rx_tag)`. Pass `rx_tag = :$k` or omit `rx_tag`."))
+                end
                 if val.source !== :_ && !(val.source in rn_sp_names)
                     throw(ArgumentError("`with_sellke`: unknown source species `$(val.source)`."))
                 end
                 if val.source in existing_compartments
                     throw(ArgumentError("Conflicting multi-tier Sellke specification for compartment `$(val.source)` (ADR-001)."))
                 end
-                rx_specs[k] = val
-                val.source !== :_ && push!(new_exit_sources, val.source)
+                rn_rx_tags = Set{Symbol}()
+                tag_src = nothing
+                for rx in Catalyst.reactions(rn)
+                    if Catalyst.hasmisc(rx)
+                        tag_r = _extract_rx_sellke_tag(Catalyst.getmisc(rx))
+                        if tag_r !== nothing
+                            push!(rn_rx_tags, tag_r)
+                            if tag_r === k && length(rx.substrates) == 1
+                                tag_src = _species_symbol(rx.substrates[1])
+                            end
+                        end
+                    end
+                end
+                if !(k in rn_rx_tags) && val.source === :_
+                    throw(ArgumentError("`with_sellke`: reaction tag `:$k` not found on any reaction in `rn` (available tags: $(sort!(collect(rn_rx_tags)))). Use `(:Src => :Dest) => dist` for untagged Catalyst systems."))
+                end
+                eff_src = val.source !== :_ ? val.source : (tag_src === nothing ? :_ : tag_src)
+                if eff_src !== :_ && eff_src in existing_compartments
+                    throw(ArgumentError("Conflicting multi-tier Sellke specification for compartment `$eff_src` (ADR-001)."))
+                end
+                if haskey(rx_specs, k)
+                    throw(ArgumentError("Duplicate exit specification for tag `:$k`."))
+                end
+                rebound = val.rx_tag === k ? val :
+                    PassageSpec(k, val.source, val.dest, val.dist_fn, val.param_syms,
+                                val.explicit_mean_rate, val.label, val.time_dependent)
+                rx_specs[k] = rebound
+                eff_src !== :_ && push!(new_exit_sources, eff_src)
             else
                 throw(ArgumentError("Unsupported `exits` entry `$k => $val`. Use `(:Src => :Dest) => dist_or_fn`."))
             end

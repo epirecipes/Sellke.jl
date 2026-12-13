@@ -13,7 +13,7 @@ Construct a `Sellke.NetworkContact` directly from any `Graphs.AbstractGraph`
 the graph's edge weight by `Float64(weight)`.
 """
 function Sellke.NetworkContact(g::Graphs.AbstractGraph; weight::Union{Nothing, Real} = nothing)
-    N = Graphs.nv(g)
+    N = Int(Graphs.nv(g))
     scale = weight === nothing ? 1.0 : Float64(weight)
     (isfinite(scale) && scale >= 0.0) ||
         throw(ArgumentError("NetworkContact weight must be finite and >= 0; got $weight."))

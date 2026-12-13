@@ -213,6 +213,32 @@ end
 # Also supports optional O(N) two-level global mixing (`β_global > 0`) for MultiLayer!
 # ---------------------------------------------------------------------------
 
+@inline function _draw_weighted_cand(noise::SellkeNoise,
+                                     cands::Vector{Tuple{Int, Float64, Union{Int, Nothing}}},
+                                     eid::UInt64, sub_id::Integer, step::Integer)
+    n = length(cands)
+    n == 1 && return @inbounds cands[1]
+    tot = 0.0
+    @inbounds for k in 1:n
+        tot += cands[k][2]
+    end
+    tot > 0.0 || error("Weighted candidate draw requires strictly positive weight sum.")
+    u = draw_uniform(noise, LANE_BRANCH, eid, sub_id, step) * tot
+    acc = 0.0
+    last_pos = 1
+    @inbounds for k in 1:n
+        wk = cands[k][2]
+        if wk > 0.0
+            last_pos = k
+            acc += wk
+            if u <= acc
+                return cands[k]
+            end
+        end
+    end
+    return @inbounds cands[last_pos]
+end
+
 function _simulate_network_graph(report::CompilationReport,
                                  u0::Vector{Int},
                                  tspan::Tuple{Float64, Float64},
@@ -467,12 +493,6 @@ function _simulate_network_graph(report::CompilationReport,
     if save_grid === nothing
         push!(ts, t0)
         push!(us, copy(u))
-    else
-        while save_cursor <= length(save_grid) && save_grid[save_cursor] <= t0
-            push!(ts, save_grid[save_cursor])
-            push!(us, copy(u))
-            save_cursor += 1
-        end
     end
 
     ev_times = save_events ? Float64[] : nothing
@@ -482,7 +502,7 @@ function _simulate_network_graph(report::CompilationReport,
     n_events = 0
     retcode = SciMLBase.ReturnCode.Success
 
-    while t < t_end
+    while t <= t_end
         t_auto = isempty(event_heap) ? Inf : first(event_heap).time
         λ_glob = has_global ? bg_per_N * I_glob_tot_ref[] : 0.0
 
@@ -533,6 +553,18 @@ function _simulate_network_graph(report::CompilationReport,
                     save_cursor += 1
                 end
             end
+            break
+        end
+
+        if n_events >= maxevents
+            if save_grid !== nothing
+                while save_cursor <= length(save_grid) && save_grid[save_cursor] <= t
+                    push!(ts, save_grid[save_cursor])
+                    push!(us, copy(u))
+                    save_cursor += 1
+                end
+            end
+            retcode = SciMLBase.ReturnCode.MaxIters
             break
         end
 
@@ -619,16 +651,10 @@ function _simulate_network_graph(report::CompilationReport,
             end
             donor_c > 0 || error("Internal SellkeNetwork error: zero total hazard on infecting node $i_star at t=$t.")
 
-            # Choose specific reaction/destination for donor compartment `donor_c`
+            # Choose specific reaction/destination for donor compartment `donor_c` (zero-allocation)
             cands = rx_for_comp[donor_c]
             eid = pack_entity_id(1 + reentry_count[i_star], i_star)
-            chosen_rx, _, dest = if length(cands) == 1
-                cands[1]
-            else
-                ws = [c[2] for c in cands]
-                idx_c = draw_categorical(noise, ws, eid, 1, 1)
-                cands[idx_c]
-            end
+            chosen_rx, _, dest = _draw_weighted_cand(noise, cands, eid, 1, 1)
 
             fired_rx = chosen_rx
             @inbounds for (si, dn) in adapted.reactions[fired_rx].net
@@ -774,16 +800,6 @@ function _simulate_network_graph(report::CompilationReport,
         if save_grid === nothing
             push!(ts, t)
             push!(us, copy(u))
-        else
-            while save_cursor <= length(save_grid) && save_grid[save_cursor] <= t
-                push!(ts, save_grid[save_cursor])
-                push!(us, copy(u))
-                save_cursor += 1
-            end
-        end
-        if n_events >= maxevents && t < t_end
-            retcode = SciMLBase.ReturnCode.MaxIters
-            break
         end
     end
 
@@ -1017,13 +1033,7 @@ function _simulate_households(report::CompilationReport,
             end
         end
         cands = rx_for_comp[c_chosen]
-        if length(cands) == 1
-            return cands[1]
-        else
-            ws = Float64[c[2] for c in cands]
-            idx_c = draw_categorical(noise, ws, eid, 1, 1)
-            return cands[idx_c]
-        end
+        return _draw_weighted_cand(noise, cands, eid, 1, 1)
     end
 
     u = copy(u0)
@@ -1035,12 +1045,6 @@ function _simulate_households(report::CompilationReport,
     if save_grid === nothing
         push!(ts, t0)
         push!(us, copy(u))
-    else
-        while save_cursor <= length(save_grid) && save_grid[save_cursor] <= t0
-            push!(ts, save_grid[save_cursor])
-            push!(us, copy(u))
-            save_cursor += 1
-        end
     end
 
     ev_times = save_events ? Float64[] : nothing
@@ -1050,7 +1054,7 @@ function _simulate_households(report::CompilationReport,
     n_events = 0
     retcode = SciMLBase.ReturnCode.Success
 
-    while t < t_end
+    while t <= t_end
         λ_glob = (hh.β_global / Float64(N)) * I_eff_tot
         dt_auto = isempty(event_heap) ? Inf : max(0.0, first(event_heap).time - t)
 
@@ -1109,6 +1113,17 @@ function _simulate_households(report::CompilationReport,
         end
 
         t_next = t + dt_min
+        if n_events >= maxevents
+            if save_grid !== nothing
+                while save_cursor <= length(save_grid) && save_grid[save_cursor] <= t
+                    push!(ts, save_grid[save_cursor])
+                    push!(us, copy(u))
+                    save_cursor += 1
+                end
+            end
+            retcode = SciMLBase.ReturnCode.MaxIters
+            break
+        end
         if save_grid !== nothing
             while save_cursor <= length(save_grid) && save_grid[save_cursor] < t_next
                 push!(ts, save_grid[save_cursor])
@@ -1252,16 +1267,6 @@ function _simulate_households(report::CompilationReport,
         if save_grid === nothing
             push!(ts, t)
             push!(us, copy(u))
-        else
-            while save_cursor <= length(save_grid) && save_grid[save_cursor] <= t
-                push!(ts, save_grid[save_cursor])
-                push!(us, copy(u))
-                save_cursor += 1
-            end
-        end
-        if n_events >= maxevents && t < t_end
-            retcode = SciMLBase.ReturnCode.MaxIters
-            break
         end
     end
 
@@ -1321,19 +1326,20 @@ function _multilayer_to_prob_network(ml::MultiLayer)::NetworkContact
         end
     end
     out_nb = [sort!(Tuple{Int, Float64}[(i, h) for (i, h) in h_maps[j]]; by = first) for j in 1:N]
-    return NetworkContact(N, out_nb)
+    return _NetworkContact_allow_inf(N, out_nb)
 end
 
 function _get_cached_multilayer_net(ml::MultiLayer; prob_mode::Bool = false)::NetworkContact
     ref = prob_mode ? ml._cached_prob_net : ml._cached_net
     net = Base.@lock ml._lock ref[]
     net !== nothing && return net::NetworkContact
-    built = prob_mode ? _multilayer_to_prob_network(ml) : _multilayer_to_network(ml; include_global = false)
-    Base.@lock ml._lock begin
-        if ref[] === nothing
-            ref[] = built
+    return Base.@lock ml._lock begin
+        net2 = ref[]
+        if net2 === nothing
+            net2 = prob_mode ? _multilayer_to_prob_network(ml) : _multilayer_to_network(ml; include_global = false)
+            ref[] = net2
         end
-        return ref[]::NetworkContact
+        net2::NetworkContact
     end
 end
 

@@ -80,7 +80,7 @@ function _order_stat_inner_loop!(
     retcode = SciMLBase.ReturnCode.Success
     entry_agent_seq = 0
 
-    while t < t_end
+    while t <= t_end
         if !has_het_inf
             @inbounds for i in 1:n_sp
                 fv = Float64(u[i])
@@ -201,6 +201,18 @@ function _order_stat_inner_loop!(
         end
 
         t_next = t + dt_min
+
+        if n_events >= maxevents
+            if save_grid !== nothing
+                while save_cursor <= length(save_grid) && save_grid[save_cursor] <= t
+                    push!(ts, save_grid[save_cursor])
+                    push!(us, copy(u))
+                    save_cursor += 1
+                end
+            end
+            retcode = SciMLBase.ReturnCode.MaxIters
+            break
+        end
 
         if save_grid !== nothing
             while save_cursor <= length(save_grid) && save_grid[save_cursor] < t_next
@@ -363,12 +375,14 @@ function _order_stat_inner_loop!(
         n_events += 1
         if has_het_inf && rebase_every < typemax(Int) && (n_events % rebase_every == 0)
             @inbounds for u_idx in auto_list
-                if inf_dists[u_idx] !== nothing
+                spec = auto_exits_vec[u_idx]
+                if inf_dists[u_idx] !== nothing && spec !== nothing && spec.policy !== :absorbing
                     u_eff[u_idx] = 0.0
                 end
             end
             @inbounds for ev_h in event_heap.valtree
-                if inf_dists[ev_h.src_u] !== nothing
+                spec = auto_exits_vec[ev_h.src_u]
+                if inf_dists[ev_h.src_u] !== nothing && spec !== nothing && spec.policy !== :absorbing
                     u_eff[ev_h.src_u] += ev_h.infectivity
                 end
             end
@@ -381,17 +395,6 @@ function _order_stat_inner_loop!(
         if save_grid === nothing
             push!(ts, t)
             push!(us, copy(u))
-        else
-            while save_cursor <= length(save_grid) && save_grid[save_cursor] <= t
-                push!(ts, save_grid[save_cursor])
-                push!(us, copy(u))
-                save_cursor += 1
-            end
-        end
-
-        if n_events >= maxevents && t < t_end
-            retcode = SciMLBase.ReturnCode.MaxIters
-            break
         end
     end
 
@@ -518,12 +521,6 @@ function _simulate_order_stat(report::CompilationReport,
     if save_grid === nothing
         push!(ts, t0)
         push!(us, copy(u))
-    else
-        while save_cursor <= length(save_grid) && save_grid[save_cursor] <= t0
-            push!(ts, save_grid[save_cursor])
-            push!(us, copy(u))
-            save_cursor += 1
-        end
     end
 
     ev_times = save_events ? Float64[] : nothing

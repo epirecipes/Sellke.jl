@@ -89,15 +89,14 @@ function _to_pdmp_problem_impl(prob::Sellke.SellkeProblem;
 
     xc0 = eff_cf === nothing ? [0.0] : copy(eff_cf.u0)
     xd0 = copy(low.u0_vec)
-    xd_o_F = is_exp ? zeros(Float64, n_orig) : Float64[]
-    xd_o_R = is_exp ? zeros(Float64, n_orig) : Float64[]
 
     function F!(dxc, xc, xd, parms, t)
         if eff_cf === nothing
             fill!(dxc, 0.0)
         elseif is_exp
-            Sellke._project_expanded_state!(xd_o_F, xd, stage_to_orig)
-            eff_cf.f!(dxc, xc, xd_o_F, t)
+            xd_o = Vector{eltype(xd)}(undef, n_orig)
+            Sellke._project_expanded_state!(xd_o, xd, stage_to_orig)
+            eff_cf.f!(dxc, xc, xd_o, t)
         else
             eff_cf.f!(dxc, xc, xd, t)
         end
@@ -108,8 +107,9 @@ function _to_pdmp_problem_impl(prob::Sellke.SellkeProblem;
         # Write directly into caller-provided `rate` slice: zero allocation!
         cp(@view(rate[1:n_rx]), xd, t)
         xd_cf = if is_exp && (hm !== nothing || upper_bound !== nothing)
-            Sellke._project_expanded_state!(xd_o_R, xd, stage_to_orig)
-            xd_o_R
+            xd_o = Vector{eltype(xd)}(undef, n_orig)
+            Sellke._project_expanded_state!(xd_o, xd, stage_to_orig)
+            xd_o
         else
             xd
         end
@@ -118,7 +118,10 @@ function _to_pdmp_problem_impl(prob::Sellke.SellkeProblem;
             rv = max(0.0, rate[r])
             if hm !== nothing && rx_gid[r] > 0
                 mv = Float64(hm(xc, xd_cf, rx_gid[r], t))
-                rv = (isfinite(mv) && mv > 0.0) ? rv * mv : 0.0
+                if !isfinite(mv) || mv < -1e-12
+                    throw(DomainError(mv, "ContinuousFlow hazard_multiplier returned invalid value $mv at t=$t for group $(rx_gid[r])."))
+                end
+                rv = mv > 0.0 ? rv * mv : 0.0
             end
             rate[r] = rv
             tot += rv

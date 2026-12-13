@@ -195,7 +195,7 @@ function _rtc_inner_loop!(cp::CompiledPropensities{F},
     const_tol = 1e-12
     rxs = adapted.reactions
 
-    while t < t_end
+    while t <= t_end
         cp.eval!(rates, u, t)
 
         # Validate finite non-negative rates & find earliest firing channel
@@ -252,7 +252,19 @@ function _rtc_inner_loop!(cp::CompiledPropensities{F},
 
         t_next = t + dt_min
 
-        # Flush saveat points strictly before t_next (right-continuous state = pre-jump u)
+        if n_events >= maxevents
+            if save_grid !== nothing
+                while save_cursor <= length(save_grid) && save_grid[save_cursor] <= t
+                    push!(ts, save_grid[save_cursor])
+                    push!(us, copy(u))
+                    save_cursor += 1
+                end
+            end
+            retcode = :MaxIters
+            break
+        end
+
+        # Flush saveat points strictly before t_next (right-continuous state after all tied jumps at `t`)
         if save_grid !== nothing
             while save_cursor <= length(save_grid) && save_grid[save_cursor] < t_next
                 push!(ts, save_grid[save_cursor])
@@ -304,17 +316,6 @@ function _rtc_inner_loop!(cp::CompiledPropensities{F},
         if save_grid === nothing
             push!(ts, t)
             push!(us, copy(u))
-        else
-            while save_cursor <= length(save_grid) && save_grid[save_cursor] <= t
-                push!(ts, save_grid[save_cursor])
-                push!(us, copy(u))
-                save_cursor += 1
-            end
-        end
-
-        if n_events >= maxevents && t < t_end
-            retcode = :MaxIters
-            break
         end
     end
 
@@ -407,12 +408,6 @@ function simulate_rtc(report::CompilationReport, u0map, tspan::Tuple{<:Real, <:R
     if save_grid === nothing
         push!(ts, t0)
         push!(us, copy(u))
-    else
-        while save_cursor <= length(save_grid) && save_grid[save_cursor] <= t0
-            push!(ts, save_grid[save_cursor])
-            push!(us, copy(u))
-            save_cursor += 1
-        end
     end
 
     ev_times = save_events ? Float64[] : nothing

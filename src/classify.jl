@@ -77,13 +77,14 @@ mutable struct _ReportCache
     iv_epoch_reports::Dict{Any, Any}
     obs_evals::Dict{Symbol, Any}
     donor_linearity::Dict{Symbol, Any}
+    sellke_ll_struct::Dict{Symbol, Any}
 end
 
 _ReportCache() = _ReportCache(ReentrantLock(), nothing, nothing, nothing, nothing, nothing,
                               Dict{Symbol, Any}(), nothing, nothing,
                               Dict{Any, Any}(), Dict{Any, Any}(),
                               Dict{Any, Any}(), Dict{Symbol, Any}(),
-                              Dict{Symbol, Any}())
+                              Dict{Symbol, Any}(), Dict{Symbol, Any}())
 
 """
     CompilationReport

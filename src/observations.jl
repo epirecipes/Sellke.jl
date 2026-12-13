@@ -295,7 +295,7 @@ end
         return convert(T, -Inf)
     end
     yf, nf, pf = convert(T, y), convert(T, n), convert(T, p)
-    if yf < 0 || yf > nf
+    if yf < 0 || yf > nf || !(pf >= zero(T) && pf <= one(T))
         return convert(T, -Inf)
     end
     if yf == 0
@@ -526,7 +526,11 @@ function observation_loglikelihood(obs::AbstractObservationModel,
         ll = zero(T)
         for k in eachindex(y_obs)
             nt_k = obs.n_tested isa Vector{Int} ? obs.n_tested[k] : obs.n_tested
-            p_pos = obs.sensitivity * signal[k] + (one(T) - obs.specificity) * (one(T) - signal[k])
+            prev_k = signal[k]
+            if !(prev_k >= zero(prev_k) && prev_k <= one(prev_k))
+                return convert(T, -Inf)
+            end
+            p_pos = obs.sensitivity * prev_k + (one(T) - obs.specificity) * (one(T) - prev_k)
             ll += _logpmf_binomial(y_obs[k], nt_k, p_pos)
         end
         return ll

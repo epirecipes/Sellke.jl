@@ -444,11 +444,12 @@ function stratify(rn::ReactionSystem, strata::Pair{Symbol, <:AbstractVector};
                     new_tags = Symbol[]
                     for ot in v.rx_tags
                         nt = get(old_to_new_tags, (ot, s), nothing)
-                        nt !== nothing && push!(new_tags, nt)
-                    end
-                    if isempty(new_tags) && v.source !== :_
-                        # Support untagged `with_sellke` BranchSpecs matched by (source, dests)
-                        new_tags = Symbol[Symbol(ot, :_, labels[s]) for ot in v.rx_tags]
+                        if nt === nothing
+                            v.source === :_ && break
+                            # Support untagged or partially tagged `with_sellke` BranchSpecs matched by (source, dests)
+                            nt = Symbol(ot, :_, labels[s])
+                        end
+                        push!(new_tags, nt)
                     end
                     length(new_tags) == length(v.rx_tags) || continue
                     new_src = Symbol(v.source, :_, labels[s])

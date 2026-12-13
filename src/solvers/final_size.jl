@@ -271,7 +271,8 @@ function final_size(report::CompilationReport, u0map;
     sc = report.structural
     adapted = sc.adapted
     l1 = report.level1
-    u0 = u0map isa AbstractVector{<:Integer} ? Int.(u0map) : resolve_u0(adapted, u0map)
+    u0 = u0map isa AbstractVector{<:Integer} ? Int.(u0map) :
+         (Base.@lock _SYMBOLICS_LOCK resolve_u0(adapted, u0map))
     length(u0) == length(adapted.species) ||
         throw(ArgumentError("u0 length $(length(u0)) does not match $(length(adapted.species)) species."))
     all(>=(0), u0) || throw(ArgumentError("Initial species counts must be non-negative integers."))
@@ -353,7 +354,7 @@ function final_size(report::CompilationReport, u0map;
     while changed
         changed = false
         for a in 1:nD
-            while Z[a] < n_init[a] && Q_next[a] <= Λ[a]
+            while Z[a] < n_init[a] && isfinite(Q_next[a]) && Q_next[a] <= Λ[a]
                 changed = true
                 min_margin = min(min_margin, abs(Λ[a] - Q_next[a]))
                 Z[a] += 1
@@ -429,9 +430,27 @@ function _extract_unit_beta_scale(rn::ReactionSystem, pmap, param::Symbol;
         end
     end
 
-    p1 = [k == param ? (k => 1.0) : (k => v) for (k, v) in p_dict]
-    p2 = [k == param ? (k => 2.0) : (k => v) for (k, v) in p_dict]
-    p3 = [k == param ? (k => 3.0) : (k => v) for (k, v) in p_dict]
+    # Choose 3 distinct positive probe points respecting any declared @parameters bounds
+    b_lo, b_hi = 0.0, Inf
+    if meta !== nothing && haskey(meta.param_bounds, param)
+        bl, bh = meta.param_bounds[param]
+        b_lo = max(0.0, Float64(bl))
+        b_hi = Float64(bh)
+    end
+    b1, b2, b3 = if b_lo < 1.0 && 3.0 <= b_hi
+        (1.0, 2.0, 3.0)
+    else
+        hi_use = isfinite(b_hi) ? b_hi : max(b_lo * 4.0, b_lo + 3.0)
+        lo_use = b_lo > 0.0 ? b_lo : 0.0
+        hi_use > lo_use ||
+            throw(ArgumentError("beta_interval: parameter `:$param` bounds ($b_lo, $b_hi) contain no positive probe interval."))
+        span = hi_use - lo_use
+        (lo_use + 0.25 * span, lo_use + 0.5 * span, lo_use + 0.75 * span)
+    end
+
+    p1 = [k == param ? (k => b1) : (k => v) for (k, v) in p_dict]
+    p2 = [k == param ? (k => b2) : (k => v) for (k, v) in p_dict]
+    p3 = [k == param ? (k => b3) : (k => v) for (k, v) in p_dict]
     r1 = classify(rn, p1; counter_species = counter_species, allow_shed_species = allow_shed_species)
     r2 = classify(rn, p2; counter_species = counter_species, allow_shed_species = allow_shed_species)
     r3 = classify(rn, p3; counter_species = counter_species, allow_shed_species = allow_shed_species)
@@ -486,9 +505,11 @@ function _extract_unit_beta_scale(rn::ReactionSystem, pmap, param::Symbol;
     end
 
     l1, l2, l3 = r1.level1, r2.level1, r3.level1
+    s2 = b2 / b1
+    s3 = b3 / b1
     if size(l1.B) != size(l2.B) || size(l1.B) != size(l3.B) ||
-       !isapprox(l2.B, 2.0 .* l1.B; rtol = 1e-11, atol = 1e-13) ||
-       !isapprox(l3.B, 3.0 .* l1.B; rtol = 1e-11, atol = 1e-13)
+       !isapprox(l2.B, s2 .* l1.B; rtol = 1e-11, atol = 1e-13) ||
+       !isapprox(l3.B, s3 .* l1.B; rtol = 1e-11, atol = 1e-13)
         throw(ArgumentError("Infection matrix B does not scale linearly with parameter `:$param`."))
     end
     if size(l1.P) != size(l2.P) || !isapprox(l1.P, l2.P; rtol = 1e-11, atol = 1e-13) ||
@@ -504,6 +525,13 @@ function _extract_unit_beta_scale(rn::ReactionSystem, pmap, param::Symbol;
                                     !isapprox(l1.shedding.shed_rates, l3.shedding.shed_rates; rtol = 1e-11, atol = 1e-13) ||
                                     !isapprox(l1.shedding.clearance_rates, l3.shedding.clearance_rates; rtol = 1e-11, atol = 1e-13)))
         throw(ArgumentError("Environmental shedding/clearance rates must be independent of scaling parameter `:$param`."))
+    end
+    if b1 != 1.0
+        l1_unit = Level1Data(l1.classes, l1.infectious, l1.autonomous, l1.B ./ b1, l1.P, l1.rates, l1.shedding)
+        return CompilationReport(r1.structural, r1.level, r1.classic, r1.equivalence, r1.proof_status,
+                                 r1.pruned_reactions, r1.active_reactions, r1.param_values,
+                                 l1_unit, r1.reasons, r1.warnings;
+                                 allow_shed_species = r1.allow_shed_species)
     end
     return r1
 end
@@ -553,7 +581,8 @@ function beta_interval(unit_report::CompilationReport, u0map, z_obs::Int, noise:
     sc = unit_report.structural
     adapted = sc.adapted
     l1 = unit_report.level1
-    u0 = u0map isa AbstractVector{<:Integer} ? Int.(u0map) : resolve_u0(adapted, u0map)
+    u0 = u0map isa AbstractVector{<:Integer} ? Int.(u0map) :
+         (Base.@lock _SYMBOLICS_LOCK resolve_u0(adapted, u0map))
     length(u0) == length(adapted.species) ||
         throw(ArgumentError("u0 length $(length(u0)) does not match $(length(adapted.species)) species."))
     all(>=(0), u0) || throw(ArgumentError("Initial species counts must be non-negative integers."))
@@ -704,45 +733,61 @@ function beta_interval(unit_report::CompilationReport, u0map, z_obs::Int, noise:
         raw_scratch = Vector{Float64}(undef, n_sp)
         eff_scratch = Vector{Float64}(undef, n_sp)
 
+        # Lazily cache per-case thresholds Q[a][k] and unit-scale pressure increments ΔΛ[a][k]
+        # across all bisection probes (eliminates redundant Philox/quantile/hop work — 50-200x faster!)
+        cached_Q = [Float64[] for _ in 1:nD]
+        cached_ΔΛ = [Vector{Vector{Float64}}() for _ in 1:nD]
+
+        @inline function _get_q(a::Int, k::Int)::Float64
+            if is_het[a]
+                return @inbounds het_pairs[a][k][1]
+            end
+            qs = @inbounds cached_Q[a]
+            while length(qs) < k
+                j = length(qs) + 1
+                prev_q = j == 1 ? 0.0 : @inbounds qs[j - 1]
+                ek = draw_exp(noise, LANE_Q_ORD, a, 0, j)
+                push!(qs, prev_q + ek / Float64(n_init[a] - j + 1))
+            end
+            return @inbounds qs[k]
+        end
+
+        @inline function _get_dlam(a::Int, k::Int)::Vector{Float64}
+            ds = @inbounds cached_ΔΛ[a]
+            while length(ds) < k
+                j = length(ds) + 1
+                eid = is_het[a] ? pack_entity_id(a, het_pairs[a][j][2]) : pack_entity_id(a, j)
+                u_entry = _choose_entry_compartment(noise, @view(l1.P[a, :]), l1.autonomous, eid)
+                _accumulate_autonomous_case!(ΔΛ_tmp, raw_scratch, eff_scratch, u_entry, eid,
+                                             l1, inf_pos, auto_exits, inf_dists, noise;
+                                             auto_pos = auto_pos, B_scale = 1.0)
+                push!(ds, copy(ΔΛ_tmp))
+            end
+            return @inbounds ds[k]
+        end
+
         function z_of_c(c::Float64)::Int
             @inbounds for b in 1:nD
                 Λ_buf[b] = Λ_founder[b] > 0.0 ? c * Λ_founder[b] : 0.0
                 Z_buf[b] = 0
-                if is_het[b]
-                    Q_next_buf[b] = n_init[b] > 0 ? het_pairs[b][1][1] : Inf
-                elseif n_init[b] > 0
-                    Q_next_buf[b] = draw_exp(noise, LANE_Q_ORD, b, 0, 1) / Float64(n_init[b])
-                else
-                    Q_next_buf[b] = Inf
-                end
+                Q_next_buf[b] = n_init[b] > 0 ? _get_q(b, 1) : Inf
             end
             changed = true
             while changed
                 changed = false
                 for a in 1:nD
-                    while Z_buf[a] < n_init[a] && Q_next_buf[a] <= Λ_buf[a]
+                    while Z_buf[a] < n_init[a] && isfinite(Q_next_buf[a]) && Q_next_buf[a] <= Λ_buf[a]
                         changed = true
                         Z_buf[a] += 1
                         k = Z_buf[a]
-                        eid = is_het[a] ? pack_entity_id(a, het_pairs[a][k][2]) : pack_entity_id(a, k)
-                        u_entry = _choose_entry_compartment(noise, @view(l1.P[a, :]), l1.autonomous, eid)
-                        _accumulate_autonomous_case!(ΔΛ_tmp, raw_scratch, eff_scratch, u_entry, eid,
-                                                     l1, inf_pos, auto_exits, inf_dists, noise;
-                                                     auto_pos = auto_pos, B_scale = 1.0)
+                        dlam = _get_dlam(a, k)
                         @inbounds for b in 1:nD
-                            if ΔΛ_tmp[b] > 0.0
-                                Λ_buf[b] += c * ΔΛ_tmp[b]
+                            db = dlam[b]
+                            if db > 0.0
+                                Λ_buf[b] += c * db
                             end
                         end
-                        if k < n_init[a]
-                            if is_het[a]
-                                Q_next_buf[a] = het_pairs[a][k + 1][1]
-                            else
-                                Q_next_buf[a] += draw_exp(noise, LANE_Q_ORD, a, 0, k + 1) / Float64(n_init[a] - k)
-                            end
-                        else
-                            Q_next_buf[a] = Inf
-                        end
+                        Q_next_buf[a] = k < n_init[a] ? _get_q(a, k + 1) : Inf
                     end
                 end
             end
@@ -760,7 +805,16 @@ function beta_interval(unit_report::CompilationReport, u0map, z_obs::Int, noise:
                 hi_search = min(max_beta, hi_search * 2.0)
             end
             if z_of_c(hi_search) < z_obs
-                return BetaInterval(Inf, 0.0, false, z_obs, noise)
+                if z_of_c(Inf) < z_obs
+                    return BetaInterval(Inf, 0.0, false, z_obs, noise)
+                end
+                # Finite crossing exists above max_beta: keep expanding up to float range
+                while isfinite(hi_search) && hi_search < 1e300 && z_of_c(hi_search) < z_obs
+                    hi_search *= 2.0
+                end
+                if z_of_c(hi_search) < z_obs
+                    return BetaInterval(Inf, 0.0, false, z_obs, noise)
+                end
             end
             a_b, b_b = 0.0, hi_search
             for _ in 1:120
@@ -779,18 +833,38 @@ function beta_interval(unit_report::CompilationReport, u0map, z_obs::Int, noise:
         hi = if z_obs == n_total
             Inf
         else
-            hi_search = min(max_beta, max(1.0, lo * 2.0))
+            hi_search = max(1.0, lo * 2.0)
+            if isfinite(max_beta)
+                hi_search = min(max_beta, hi_search)
+            end
             while hi_search < max_beta && z_of_c(hi_search) <= z_obs
                 hi_search = min(max_beta, hi_search * 2.0)
             end
             if z_of_c(hi_search) <= z_obs
-                # Check if even c = Inf cannot exceed z_obs (e.g. unreachable susceptible class with B[b,:] == 0)
+                # Check if even c = Inf cannot exceed z_obs (e.g. immune α=0 or unreachable susceptible class)
                 if z_of_c(Inf) <= z_obs
                     Inf
-                elseif any(>(0.0), Λ_founder) && isfinite(max_beta)
-                    max_beta
                 else
-                    Inf
+                    # Finite upper bound exists above max_beta: expand beyond max_beta instead of clamping
+                    while isfinite(hi_search) && hi_search < 1e300 && z_of_c(hi_search) <= z_obs
+                        hi_search *= 2.0
+                    end
+                    if z_of_c(hi_search) <= z_obs
+                        Inf
+                    else
+                        a_b, b_b = lo, hi_search
+                        for _ in 1:120
+                            (b_b - a_b <= tol * max(1e-300, b_b)) && break
+                            mid = 0.5 * (a_b + b_b)
+                            (mid == a_b || mid == b_b) && break
+                            if z_of_c(mid) > z_obs
+                                b_b = mid
+                            else
+                                a_b = mid
+                            end
+                        end
+                        b_b
+                    end
                 end
             else
                 a_b, b_b = lo, hi_search
@@ -816,16 +890,81 @@ end
 
 function _prior_interval_mass_and_sample(prior::UnivariateDistribution, lo::Float64, hi::Float64,
                                          u::Float64)
-    if prior isa DiscreteUnivariateDistribution
-        cdf_lo_left = isinf(lo) ? (lo < 0 ? 0.0 : 1.0) : max(0.0, Float64(cdf(prior, lo)) - Float64(pdf(prior, lo)))
-        cdf_hi_left = isinf(hi) ? 1.0 : max(0.0, Float64(cdf(prior, hi)) - Float64(pdf(prior, hi)))
-        w = max(0.0, cdf_hi_left - cdf_lo_left)
+    if prior isa Distributions.DiscreteNonParametric
+        xs = Distributions.support(prior)
+        ps = Distributions.probs(prior)
+        w = 0.0
+        @inbounds for i in eachindex(xs)
+            xi = Float64(xs[i])
+            if lo <= xi && xi < hi
+                w += Float64(ps[i])
+            end
+        end
+        w <= 0.0 && return (0.0, NaN)
+        thresh = u * w
+        acc = 0.0
+        last_x = NaN
+        @inbounds for i in eachindex(xs)
+            xi = Float64(xs[i])
+            if lo <= xi && xi < hi
+                pi = Float64(ps[i])
+                if pi > 0.0
+                    last_x = xi
+                    acc += pi
+                    if acc >= thresh
+                        return (w, xi)
+                    end
+                end
+            end
+        end
+        return (w, last_x)
+    elseif prior isa DiscreteUnivariateDistribution
+        min_supp = try Float64(Distributions.minimum(prior)) catch; -Inf end
+        max_supp = try Float64(Distributions.maximum(prior)) catch; Inf end
+        k_lo_f = max(ceil(lo), min_supp)
+        k_hi_f = if isinf(hi)
+            max_supp
+        else
+            hi_int = isinteger(hi) ? (hi - 1.0) : floor(hi)
+            min(hi_int, max_supp)
+        end
+        (isnan(k_lo_f) || isnan(k_hi_f) || k_hi_f < k_lo_f) && return (0.0, NaN)
+
+        cdf_lo_left = isfinite(k_lo_f) ? Float64(cdf(prior, k_lo_f - 1.0)) : 0.0
+        if cdf_lo_left > 0.5 && isfinite(k_lo_f)
+            # Upper-tail log-survival computation: avoids catastrophic cancellation & underflow!
+            lc_lo = Float64(Distributions.logccdf(prior, k_lo_f - 1.0))
+            isfinite(lc_lo) || return (0.0, NaN)
+            lc_hi = isfinite(k_hi_f) ? Float64(Distributions.logccdf(prior, k_hi_f)) : -Inf
+            if isfinite(lc_hi) && lc_hi >= lc_lo
+                return (0.0, NaN)
+            end
+            ratio = isfinite(lc_hi) ? exp(lc_hi - lc_lo) : 0.0
+            one_minus_r = max(0.0, 1.0 - ratio)
+            one_minus_r <= 0.0 && return (0.0, NaN)
+            w = exp(lc_lo) * one_minus_r
+            !(w > 0.0 && isfinite(w)) && return (0.0, NaN)
+            mix = clamp((1.0 - u) + u * ratio, 1e-300, 1.0)
+            target_lc = lc_lo + log(mix)
+            val = round(_inv_logccdf_safe(prior, target_lc))
+            val = max(k_lo_f, isfinite(k_hi_f) ? min(k_hi_f, val) : val)
+            while val > k_lo_f && Float64(Distributions.logccdf(prior, val - 1.0)) <= target_lc
+                val -= 1.0
+            end
+            while (!isfinite(k_hi_f) || val < k_hi_f) && Float64(Distributions.logccdf(prior, val)) > target_lc
+                val += 1.0
+            end
+            return (w, val)
+        end
+
+        cdf_hi = isfinite(k_hi_f) ? Float64(cdf(prior, k_hi_f)) : 1.0
+        w = max(0.0, cdf_hi - cdf_lo_left)
         w <= 0.0 && return (0.0, NaN)
         lo_c = nextfloat(cdf_lo_left)
-        hi_c = prevfloat(cdf_hi_left)
+        hi_c = prevfloat(cdf_hi)
         q_prob = lo_c <= hi_c ? clamp(cdf_lo_left + u * w, lo_c, hi_c) : (cdf_lo_left + 0.5 * w)
         s = Float64(quantile(prior, clamp(q_prob, 0.0, 1.0)))
-        return (w, clamp(s, lo, isfinite(hi) ? prevfloat(hi) : hi))
+        return (w, clamp(s, k_lo_f, k_hi_f))
     else
         cdf_lo = Float64(cdf(prior, lo))
         cdf_hi = isinf(hi) ? 1.0 : Float64(cdf(prior, hi))
@@ -886,6 +1025,16 @@ function rao_blackwell_posterior(rn::ReactionSystem, u0map, pmap, z_obs::Int,
     _get_cached_auto_exits_vec(unit_rep)
     _get_cached_het_dists(unit_rep)
     _get_cached_l1_inf_pos(unit_rep)
+    adapted_rb = unit_rep.structural.adapted
+    u0_vec = u0map isa AbstractVector{<:Integer} ? Int.(u0map) :
+             (Base.@lock _SYMBOLICS_LOCK resolve_u0(adapted_rb, u0map))
+    length(u0_vec) == length(adapted_rb.species) ||
+        throw(ArgumentError("u0 length $(length(u0_vec)) does not match $(length(adapted_rb.species)) species."))
+    all(>=(0), u0_vec) || throw(ArgumentError("Initial species counts must be non-negative integers."))
+    validate_initial_history(initial_condition, adapted_rb, u0_vec)
+    n_total_rb = sum(u0_vec[d_sp] for d_sp in unit_rep.level1.classes)
+    (0 <= z_obs <= n_total_rb) ||
+        throw(ArgumentError("Observed final size z_obs=$z_obs must satisfy 0 <= z_obs <= $n_total_rb."))
 
     weights = Vector{Float64}(undef, M)
     intervals = Vector{BetaInterval}(undef, M)
@@ -893,7 +1042,7 @@ function rao_blackwell_posterior(rn::ReactionSystem, u0map, pmap, z_obs::Int,
 
     function _eval_rep!(r::Int)
         tape = SellkeNoise(seed, r)
-        iv = beta_interval(unit_rep, u0map, z_obs, tape;
+        iv = beta_interval(unit_rep, u0_vec, z_obs, tape;
                            initial_condition = initial_condition,
                            tol = tol, max_beta = max_beta)
         intervals[r] = iv

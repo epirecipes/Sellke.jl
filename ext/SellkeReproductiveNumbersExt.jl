@@ -19,9 +19,6 @@ function _validate_ngm_support(prob::Sellke.SellkeProblem, fname::String)
     rep = prob.report
     sc = rep.structural
     ad = sc.adapted
-    if !(prob.contact isa Sellke.WellMixed)
-        throw(ArgumentError("`$fname(prob::SellkeProblem)` only supports well-mixed (`WellMixed()`) models; structured contact models (`$(typeof(prob.contact))`) are not reflected in the well-mixed Catalyst `prob.system`."))
-    end
     if Sellke._has_problem_flow(prob)
         throw(ArgumentError("`$fname(prob::SellkeProblem)` cannot evaluate the Markovian next-generation matrix on a `@flow` / `ContinuousFlow` model (whose Catalyst rates are placeholders multiplied by the continuous flow)."))
     end

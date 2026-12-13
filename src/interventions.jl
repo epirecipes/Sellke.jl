@@ -128,6 +128,21 @@ struct StatePulse
     dest::Symbol
     amount::Int
     strict::Bool
+    function StatePulse(kind::Symbol, source::Union{Nothing, Symbol},
+                        dest::Symbol, amount::Int, strict::Bool)
+        (kind === :transfer || kind === :add) ||
+            throw(ArgumentError("StatePulse `kind` must be `:transfer` or `:add`; got `$kind`."))
+        amount >= 0 ||
+            throw(ArgumentError("StatePulse `amount` must be >= 0; got $amount."))
+        if kind === :transfer
+            source !== nothing ||
+                throw(ArgumentError("StatePulse with `kind = :transfer` requires a non-nothing `source` species."))
+        else
+            source === nothing ||
+                throw(ArgumentError("StatePulse with `kind = :add` requires `source = nothing`; got `$source`."))
+        end
+        return new(kind, source, dest, amount, strict)
+    end
 end
 
 """
