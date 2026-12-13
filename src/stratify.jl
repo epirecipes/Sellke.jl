@@ -51,8 +51,20 @@ function _wrap_stratum_kernel(ik::InfectivityKernel, new_sp::Symbol,
                               split_map::Dict{Symbol, Symbol})::InfectivityKernel
     new_psyms = Symbol[get(split_map, p, p) for p in ik.param_syms]
     kfn = ik.kernel_fn
-    new_fn = isempty(split_map) ? kfn : ((p_sym, τ) -> kfn(_remap_param_dict(p_sym, split_map), τ))
-    return InfectivityKernel(new_sp, new_fn, new_psyms, ik.label)
+    bfn = ik.bind_fn
+    if isempty(split_map)
+        return InfectivityKernel(new_sp, kfn, new_psyms, ik.label, bfn)
+    end
+    new_fn = (p_sym, τ) -> kfn(_remap_param_dict(p_sym, split_map), τ)
+    # Remap p_sym ONCE per compile/epoch rather than allocating a Dict on every τ evaluation!
+    new_bind = if bfn !== nothing
+        p_sym -> bfn(_remap_param_dict(p_sym, split_map))
+    else
+        p_sym -> let p_rem = _remap_param_dict(p_sym, split_map)
+            _BoundKernel(kfn, p_rem)
+        end
+    end
+    return InfectivityKernel(new_sp, new_fn, new_psyms, ik.label, new_bind)
 end
 
 """
@@ -295,6 +307,14 @@ function stratify(rn::ReactionSystem, strata::Pair{Symbol, <:AbstractVector};
             end
         end
         is_rate_donor = length(rate_dep_other) == 1
+
+        # Reject ambiguous `only_use_rate = true` multi-substrate reactions whose rate depends on another species
+        if K > 1 && rx.only_use_rate && !is_bimol_cat && !is_rate_donor && length(consumed_entries) == 1
+            src_i = consumed_entries[1].first
+            if any(si != src_i && any(v -> isequal(v, adapted.species[si]), rvars) for si in eachindex(adapted.species))
+                throw(ArgumentError("Cannot unambiguously stratify non-mass-action (`=>`) reaction `$(rx.id)` whose rate expression `$(rx.rate_expr)` depends on another species. Use mass-action `-->` (`β, S + I --> 2I`), single-substrate rate syntax (`β * I / N, S --> I`), or construct the stratified model with `@for`."))
+            end
+        end
 
         # Reject cross-stratum ThresholdSpec expansion across K > 1 donor strata
         if K > 1 && (is_bimol_cat || is_rate_donor) && (!isempty(thresh_tags) || !isempty(thresh_pairs))

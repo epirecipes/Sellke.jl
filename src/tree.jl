@@ -299,19 +299,24 @@ function to_newick(tree::TransmissionTree;
         end
     end
     t_horizon = t_end === nothing ? (max_t + 1e-6) : Float64(t_end)
+    isfinite(t_horizon) || throw(ArgumentError("`to_newick` requires finite `t_end`; got $t_end."))
     tip_time = [isfinite(tree.recovery_time[i]) ? min(tree.recovery_time[i], t_horizon) : t_horizon
                 for i in 1:n]
 
+    # Prune any transmissions occurring strictly after the censoring horizon `t_horizon`
+    included = Bool[tree.infection_time[i] <= t_horizon for i in 1:n]
     children = [Int[] for _ in 1:n]
     roots = Int[]
     for i in 1:n
+        included[i] || continue
         p = tree.infector[i]
-        if p == 0
+        if p == 0 || !included[p]
             push!(roots, i)
         else
             push!(children[p], i)
         end
     end
+    isempty(roots) && return "();"
     for i in 1:n
         sort!(children[i], by = ch -> tree.infection_time[ch])
     end

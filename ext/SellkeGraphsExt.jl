@@ -22,7 +22,12 @@ function Sellke.NetworkContact(g::Graphs.AbstractGraph; weight::Union{Nothing, R
     for j in 1:N
         for i in Graphs.outneighbors(g, j)
             i == j && continue
-            wij = Float64(W[j, i]) * scale
+            w_raw = Float64(W[j, i])
+            (isfinite(w_raw) && w_raw >= 0.0) ||
+                throw(ArgumentError("NetworkContact graph edge ($j -> $i) has invalid weight $w_raw; must be finite and >= 0."))
+            wij = w_raw * scale
+            isfinite(wij) ||
+                throw(ArgumentError("NetworkContact scaled weight for edge ($j -> $i) overflowed ($w_raw * $scale = $wij)."))
             if wij > 0.0
                 push!(out_nb[j], (Int(i), wij))
             end

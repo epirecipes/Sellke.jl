@@ -100,11 +100,11 @@ end
 
 function _get_cached_network_params(report::CompilationReport)::_NetworkInfParams
     c = report.cache
-    Base.@lock c.lock begin
-        p = get(c.driven_plans, :__network__, nothing)
-        if p !== nothing
-            return p::_NetworkInfParams
-        end
+    p = Base.@lock c.lock get(c.driven_plans, :__network__, nothing)
+    p !== nothing && return p::_NetworkInfParams
+    return Base.@lock _SYMBOLICS_LOCK begin
+        p2 = Base.@lock c.lock get(c.driven_plans, :__network__, nothing)
+        p2 !== nothing && return p2::_NetworkInfParams
         s_sp, κ_by_comp, rx_for_comp = _extract_network_infection_params(report)
         sc = report.structural
         n_sp = length(sc.adapted.species)
@@ -117,8 +117,10 @@ function _get_cached_network_params(report::CompilationReport)::_NetworkInfParam
             is_auto[u_idx] = true
         end
         res = _NetworkInfParams(s_sp, κ_by_comp, κ_vec, rx_for_comp, is_auto)
-        c.driven_plans[:__network__] = res
-        return res
+        Base.@lock c.lock begin
+            c.driven_plans[:__network__] = res
+        end
+        res
     end
 end
 
@@ -290,12 +292,13 @@ function _simulate_network_graph(report::CompilationReport,
         end
     end
 
-    # Global infectious node tracking (used only when has_global)
+    # Global infectious node tracking (used only when has_global): O(log I) via _FenwickPool!
     A_glob = 0.0
     I_glob_tot_ref = Ref(0.0)
     inf_nodes = Int[]
     inf_node_pos = zeros(Int, N)
     inf_node_w = zeros(Float64, N)
+    glob_fenwick = has_global ? _FenwickPool(max(16, min(N, 256))) : nothing
 
     @inline function _set_glob_inf!(j::Int, w_new::Float64)
         has_global || return
@@ -303,10 +306,13 @@ function _simulate_network_graph(report::CompilationReport,
         inf_node_w[j] = w_new
         I_glob_tot_ref[] = max(0.0, I_glob_tot_ref[] - w_old + w_new)
         pos = inf_node_pos[j]
-        if w_new > 0.0 && pos == 0
-            push!(inf_nodes, j)
-            inf_node_pos[j] = length(inf_nodes)
-        elseif w_new <= 0.0 && pos > 0
+        if w_new > 0.0
+            if pos == 0
+                push!(inf_nodes, j)
+                inf_node_pos[j] = length(inf_nodes)
+            end
+            _fenwick_insert!(glob_fenwick::_FenwickPool, j, w_new)
+        elseif pos > 0
             last_j = inf_nodes[end]
             if pos != length(inf_nodes)
                 inf_nodes[pos] = last_j
@@ -314,6 +320,7 @@ function _simulate_network_graph(report::CompilationReport,
             end
             pop!(inf_nodes)
             inf_node_pos[j] = 0
+            _fenwick_remove!(glob_fenwick::_FenwickPool, j)
         end
         if isempty(inf_nodes)
             I_glob_tot_ref[] = 0.0
@@ -587,17 +594,12 @@ function _simulate_network_graph(report::CompilationReport,
                             break
                         end
                     end
-                elseif has_global && !isempty(inf_nodes)
-                    u_g = (u_pick - tot_local) / bg_per_N
-                    acc_g = 0.0
-                    @inbounds for idx_g in eachindex(inf_nodes)
-                        j_g = inf_nodes[idx_g]
-                        acc_g += inf_node_w[j_g]
-                        if u_g <= acc_g
-                            donor_j = j_g
-                            donor_c = node_comp[j_g]
-                            break
-                        end
+                elseif has_global && !isempty(inf_nodes) && λ_glob > 0.0
+                    u_g = clamp((u_pick - tot_local) / λ_glob, 0.0, prevfloat(1.0))
+                    j_g = _fenwick_sample(glob_fenwick::_FenwickPool, u_g)
+                    if j_g > 0
+                        donor_j = j_g
+                        donor_c = node_comp[j_g]
                     end
                 end
             end
@@ -1296,8 +1298,43 @@ function _multilayer_to_network(ml::MultiLayer; include_global::Bool = false)::N
             w_maps[j][i] = get(w_maps[j], i, 0.0) + wg
         end
     end
-    out_nb = [[(i, w) for (i, w) in w_maps[j]] for j in 1:N]
+    out_nb = [sort!(Tuple{Int, Float64}[(i, w) for (i, w) in w_maps[j]]; by = first) for j in 1:N]
     return NetworkContact(N, out_nb)
+end
+
+function _multilayer_to_prob_network(ml::MultiLayer)::NetworkContact
+    N = ml.N
+    h_maps = [Dict{Int, Float64}() for _ in 1:N]
+    for layer in ml.layers
+        β_l = layer.β
+        β_l > 0.0 || continue
+        for grp in layer.groups
+            denom = layer.freq_dep ? Float64(length(grp)) : 1.0
+            p_pair = β_l / denom
+            (0.0 <= p_pair <= 1.0) ||
+                throw(DomainError(p_pair, "SellkeDiscrete(hazard_mode=:probability): MultiLayer per-layer edge probability must lie in [0, 1]; got $p_pair."))
+            h_pair = p_pair == 1.0 ? Inf : -log1p(-p_pair)
+            for j in grp, i in grp
+                i == j && continue
+                h_maps[j][i] = get(h_maps[j], i, 0.0) + h_pair
+            end
+        end
+    end
+    out_nb = [sort!(Tuple{Int, Float64}[(i, h) for (i, h) in h_maps[j]]; by = first) for j in 1:N]
+    return NetworkContact(N, out_nb)
+end
+
+function _get_cached_multilayer_net(ml::MultiLayer; prob_mode::Bool = false)::NetworkContact
+    ref = prob_mode ? ml._cached_prob_net : ml._cached_net
+    net = Base.@lock ml._lock ref[]
+    net !== nothing && return net::NetworkContact
+    built = prob_mode ? _multilayer_to_prob_network(ml) : _multilayer_to_network(ml; include_global = false)
+    Base.@lock ml._lock begin
+        if ref[] === nothing
+            ref[] = built
+        end
+        return ref[]::NetworkContact
+    end
 end
 
 function _simulate_network(report::CompilationReport,
@@ -1327,12 +1364,8 @@ function _simulate_network(report::CompilationReport,
                                     save_transmission_tree = save_transmission_tree,
                                     maxevents = maxevents, initial_condition = initial_condition)
     elseif c isa MultiLayer
-        net = c._cached_net[]
-        if net === nothing
-            net = _multilayer_to_network(c; include_global = false)
-            c._cached_net[] = net
-        end
-        return _simulate_network_graph(report, u0, tspan, net::NetworkContact, alg.initial_infected;
+        net = _get_cached_multilayer_net(c; prob_mode = false)
+        return _simulate_network_graph(report, u0, tspan, net, alg.initial_infected;
                                        noise = noise, saveat = saveat, save_events = save_events,
                                        save_transmission_tree = save_transmission_tree,
                                        maxevents = maxevents, initial_condition = initial_condition,

@@ -192,11 +192,13 @@ struct MultiLayer <: AbstractContactStructure
     layers::Vector{NamedTuple{(:groups, :β, :freq_dep), Tuple{Vector{Vector{Int}}, Float64, Bool}}}
     node_groups::Vector{Vector{Tuple{Int, Int}}}  # for each node i: list of (layer_idx, group_idx)
     β_global::Float64
+    _lock::ReentrantLock
     _cached_net::Base.RefValue{Any}
+    _cached_prob_net::Base.RefValue{Any}
 end
 
 MultiLayer(N::Int, layers, node_groups, β_global::Float64) =
-    MultiLayer(N, layers, node_groups, β_global, Ref{Any}(nothing))
+    MultiLayer(N, layers, node_groups, β_global, ReentrantLock(), Ref{Any}(nothing), Ref{Any}(nothing))
 
 function MultiLayer(N::Int, raw_layers; β_global::Real = 0.0)
     N >= 1 || throw(ArgumentError("MultiLayer requires N >= 1."))

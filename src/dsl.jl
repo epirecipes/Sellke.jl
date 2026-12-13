@@ -874,6 +874,7 @@ function _parse_sellke_block(block_ex::Expr)
     embedded_iv_expr = nothing
     note_strings = String[]
     branch_sources = Set{Symbol}()
+    infectivity_species = Set{Symbol}()
     rx_counter = 0
 
     for st in stmts
@@ -1114,6 +1115,13 @@ function _parse_sellke_block(block_ex::Expr)
             age_sym = eq_ex.args[1].args[2]
             (sp_sym isa Symbol && age_sym isa Symbol) ||
                 error("@sellke_network: `@infectivity` requires symbol species and age variable; got `$(eq_ex.args[1])`.")
+            if !(sp_sym in all_known_species)
+                error("@sellke_network: `@infectivity` targets unknown species `$sp_sym` (not declared in `@species` or any reaction).")
+            end
+            if sp_sym in infectivity_species
+                error("@sellke_network: duplicate `@infectivity` kernel for species `$sp_sym`.")
+            end
+            push!(infectivity_species, sp_sym)
             rhs_ex = eq_ex.args[2]
             k_params = Set{Symbol}()
             bound_k = union(all_known_species, Set([age_sym]))
@@ -1124,14 +1132,23 @@ function _parse_sellke_block(block_ex::Expr)
             tau_sym = gensym(:tau)
             bindings = Any[Expr(:(=), esc(age_sym), tau_sym)]
             for ps in k_pvec
-                push!(bindings, Expr(:(=), esc(ps), :($pdict_sym[$(QuoteNode(ps))])))
+                push!(bindings, Expr(:(=), esc(ps), :(Float64($pdict_sym[$(QuoteNode(ps))]))))
             end
+            pdict_b = esc(gensym(:p_sym_b))
+            tau_b = esc(gensym(:tau_b))
+            param_bindings = Any[Expr(:(=), esc(ps), :(Float64($pdict_b[$(QuoteNode(ps))]))) for ps in k_pvec]
             k_bound_set = union(Set{Symbol}(k_pvec), Set{Symbol}([age_sym]))
+            qual_rhs = _qualify_dist_calls(rhs_ex, k_bound_set)
             kfn_ex = Expr(:->, Expr(:tuple, pdict_sym, tau_sym),
-                          Expr(:let, Expr(:block, bindings...), _qualify_dist_calls(rhs_ex, k_bound_set)))
+                          Expr(:let, Expr(:block, bindings...), :(float($qual_rhs))))
+            inner_tau = Expr(:->, Expr(:tuple, tau_b),
+                             Expr(:block, Expr(:let, Expr(:block, Expr(:(=), esc(age_sym), tau_b)), :(float($qual_rhs)))))
+            bind_ex = isempty(param_bindings) ?
+                Expr(:->, Expr(:tuple, pdict_b), Expr(:block, inner_tau)) :
+                Expr(:->, Expr(:tuple, pdict_b), Expr(:block, Expr(:let, Expr(:block, param_bindings...), inner_tau)))
             push!(sp_spec_exprs,
                 :($(QuoteNode(Symbol(:infectivity_kernel_, sp_sym))) => $(GlobalRef(Sellke, :InfectivityKernel))(
-                    $(QuoteNode(sp_sym)), $kfn_ex, $k_pvec, $(string(eq_ex))
+                    $(QuoteNode(sp_sym)), $kfn_ex, $k_pvec, $(string(eq_ex)), $bind_ex
                 )))
             continue
         end

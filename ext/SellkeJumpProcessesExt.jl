@@ -126,9 +126,11 @@ function _build_jump_problem(prob::Sellke.SellkeProblem,
                 if is_exp
                     xd_o = eltype(u) === Float64 ? xd_o_r : zeros(eltype(u), n_orig)
                     Sellke._project_expanded_state!(xd_o, xd, stage_to_orig)
-                    rv *= Float64(hm(xc, xd_o, gid_r, t))
+                    mv = Float64(hm(xc, xd_o, gid_r, t))
+                    rv = (isfinite(mv) && mv > 0.0) ? rv * mv : 0.0
                 else
-                    rv *= Float64(hm(xc, xd, gid_r, t))
+                    mv = Float64(hm(xc, xd, gid_r, t))
+                    rv = (isfinite(mv) && mv > 0.0) ? rv * mv : 0.0
                 end
             end
             return rv

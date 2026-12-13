@@ -117,7 +117,8 @@ function _to_pdmp_problem_impl(prob::Sellke.SellkeProblem;
         @inbounds for r in 1:n_rx
             rv = max(0.0, rate[r])
             if hm !== nothing && rx_gid[r] > 0
-                rv *= Float64(hm(xc, xd_cf, rx_gid[r], t))
+                mv = Float64(hm(xc, xd_cf, rx_gid[r], t))
+                rv = (isfinite(mv) && mv > 0.0) ? rv * mv : 0.0
             end
             rate[r] = rv
             tot += rv

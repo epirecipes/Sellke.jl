@@ -963,7 +963,28 @@ function _het_mean_scale_for_rx(ad::AdaptedSystem, sc::StructuralClassification,
     scale = 1.0
     src = sc.reaction_sources[r_idx]
     if src !== nothing && sus_means[src] != 1.0
-        scale *= sus_means[src]
+        # Apply [susceptibility] mean ONLY to infection reactions (matching `_rx_is_infection_kind`)
+        non_inf_roles = (:vaccination, :mortality, :death, :birth, :waning, :demography, :other)
+        role = _extract_rx_sellke_role(rx.misc)
+        is_inf_rx = if role === :infection || role === :transmission
+            true
+        elseif role !== nothing && (role in non_inf_roles)
+            false
+        else
+            hvars = Symbolics.get_variables(sc.per_capita_hazards[r_idx])
+            dep_other = any(si != src && any(v -> isequal(v, sp), hvars) for (si, sp) in enumerate(ad.species))
+            if !dep_other && ad.system_metadata !== nothing && ad.system_metadata.flow_spec !== nothing
+                m = rx.misc
+                fspec = ad.system_metadata.flow_spec
+                if m isa NamedTuple && haskey(m, :sellke_rx) && haskey(fspec.rx_multipliers, m.sellke_rx) && sc.reaction_dests[r_idx] !== nothing
+                    dep_other = true
+                end
+            end
+            dep_other
+        end
+        if is_inf_rx
+            scale *= sus_means[src]
+        end
     end
     # Check infectious donor multipliers (catalysts or linear rate-expression donors)
     cat_set = Set{Int}(si for (si, _) in rx.catalysts)
@@ -1153,6 +1174,22 @@ function _lower_to_markov_system(prob::SellkeProblem;
                 branch_stage_ws[b_idx] = ws_b
                 eq_tot += sum(ws_b)
             end
+            # Deterministic Hamilton (largest-remainder) integer apportionment for stochastic u0 > 0
+            branch_u0_int = zeros(Int, length(pl.branches))
+            if !for_fluid && prob.u0[i] > 0
+                n_tot_i = prob.u0[i]
+                exact_shares = Float64[n_tot_i * br.prob for br in pl.branches]
+                for bi in eachindex(pl.branches)
+                    branch_u0_int[bi] = floor(Int, exact_shares[bi])
+                end
+                rem_i = n_tot_i - sum(branch_u0_int)
+                if rem_i > 0
+                    order_rem = sortperm(Float64[exact_shares[bi] - branch_u0_int[bi] for bi in eachindex(pl.branches)]; rev = true)
+                    for rr in 1:rem_i
+                        branch_u0_int[order_rem[rr]] += 1
+                    end
+                end
+            end
             for (b_idx, br) in enumerate(pl.branches)
                 b_syms = Any[]
                 ws_b = branch_stage_ws[b_idx]
@@ -1171,8 +1208,7 @@ function _lower_to_markov_system(prob::SellkeProblem;
                             push!(u0_new, j == 1 ? Float64(prob.u0[i]) * br.prob : 0.0)
                         end
                     else
-                        # Validated: u0[i] == 0 for stochastic multi-branch distinct chains
-                        push!(u0_new, 0)
+                        push!(u0_new, j == 1 ? branch_u0_int[b_idx] : 0)
                     end
                 end
                 push!(ebr, (br.prob, b_syms[1]))
@@ -1542,13 +1578,15 @@ function SciMLBase.ODEProblem(prob::SellkeProblem;
     end
 
     # Coupled mean-field ODE combining reaction drift with ContinuousFlow
-    if low.expanded && eff_cf.jump_affect! !== nothing
-        throw(ArgumentError("Cannot combine `ContinuousFlow` with `jump_affect!` and `expand_erlang = true` because Erlang stage expansion renumbers reactions; use `SellkeHybrid(...)` directly."))
+    if eff_cf.jump_affect! !== nothing
+        throw(ArgumentError("Cannot convert a `ContinuousFlow` with discrete `jump_affect!` callbacks into a continuous `ODEProblem`; use `SellkeHybrid(...)`, `JumpProblem(...)`, or `to_pdmp_problem(...)` instead."))
     end
-    prob_low = low.expanded ? SellkeProblem(low.rn, low.u0_pairs, prob.tspan, low.p_pairs) : prob
-    rep_low = prob_low.report
-    ad_low = rep_low.structural.adapted
-    cp = _get_cached_propensities(rep_low)
+    ad_low, cp = if low.expanded
+        al = adapt_reaction_system(low.rn)
+        (al, compile_propensities(al, low.p_pairs))
+    else
+        (prob.report.structural.adapted, _get_cached_propensities(prob.report))
+    end
     n_sp = length(ad_low.species)
     n_rx = length(ad_low.reactions)
     n_xc = length(eff_cf.u0)
@@ -1890,11 +1928,11 @@ function _get_cached_discrete_template(prob::SellkeProblem, hm::Symbol, expand_e
                                        approximate::Symbol, max_stages::Int)
     key = (hm, expand_erlang, approximate, max_stages)
     c = prob.report.cache
-    Base.@lock c.lock begin
-        tpl = get(c.discrete_plans, key, nothing)
-        if tpl !== nothing
-            return tpl
-        end
+    tpl_fast = Base.@lock c.lock get(c.discrete_plans, key, nothing)
+    tpl_fast !== nothing && return tpl_fast
+    return Base.@lock _SYMBOLICS_LOCK begin
+        tpl_fast2 = Base.@lock c.lock get(c.discrete_plans, key, nothing)
+        tpl_fast2 !== nothing && return tpl_fast2
         low = _lower_to_markov_system(prob; expand_erlang = expand_erlang,
                                       approximate = approximate,
                                       max_stages = max_stages, for_fluid = false)
@@ -1929,12 +1967,36 @@ function _get_cached_discrete_template(prob::SellkeProblem, hm::Symbol, expand_e
             _DiscreteProbRxInfo[]
         max_out = max(1, maximum(length, out_rxs))
         first_stage_idx = Int[findfirst(==(i), low.stage_to_orig)::Int for i in 1:low.n_orig]
+        # Store branch-entry stage indices & weights for multi-branch Erlang approximations
+        branch_entry_stages = Vector{Vector{Tuple{Int, Float64}}}(undef, low.n_orig)
+        for i in 1:low.n_orig
+            # Check if low.rn has multi-branch entry stages (named `*_b<k>_1`) for orig species i
+            sp_i_idxs = Int[idx for idx in 1:n_sp if low.stage_to_orig[idx] == i]
+            if length(sp_i_idxs) > 1 && any(idx -> occursin(r"_b\d+_1$", String(ad_low.species_names[idx])), sp_i_idxs)
+                # Extract matching branch probabilities from original compiled autonomous exit
+                aex = _get_cached_auto_exits_vec(prob.report)[i]
+                b_entries = Tuple{Int, Float64}[]
+                if aex !== nothing && !isempty(aex.branch_probs)
+                    b_firsts = Int[idx for idx in sp_i_idxs if occursin(r"_b\d+_1$", String(ad_low.species_names[idx]))]
+                    if length(b_firsts) == length(aex.branch_probs)
+                        for (bi, st_idx) in enumerate(b_firsts)
+                            push!(b_entries, (st_idx, aex.branch_probs[bi]))
+                        end
+                    end
+                end
+                branch_entry_stages[i] = b_entries
+            else
+                branch_entry_stages[i] = Tuple{Int, Float64}[]
+            end
+        end
         tpl = (cp = cp, n_sp = n_sp, n_rx = n_rx, out_rxs = out_rxs, entry_rxs = entry_rxs,
                nets = nets, prob_info = prob_info, max_out = max_out,
                species_names = copy(ad_low.species_names), expanded = low.expanded,
-               first_stage_idx = first_stage_idx)
-        c.discrete_plans[key] = tpl
-        return tpl
+               first_stage_idx = first_stage_idx, branch_entry_stages = branch_entry_stages)
+        Base.@lock c.lock begin
+            c.discrete_plans[key] = tpl
+        end
+        tpl
     end
 end
 
@@ -1994,7 +2056,25 @@ function SciMLBase.DiscreteProblem(prob::SellkeProblem;
     else
         uv = zeros(Int, tpl.n_sp)
         @inbounds for i in eachindex(prob.u0)
-            uv[tpl.first_stage_idx[i]] = prob.u0[i]
+            ni = prob.u0[i]
+            ni > 0 || continue
+            b_entries = tpl.branch_entry_stages[i]
+            if isempty(b_entries)
+                uv[tpl.first_stage_idx[i]] = ni
+            else
+                exact_sh = Float64[ni * w for (_, w) in b_entries]
+                alloc_b = Int[floor(Int, sh) for sh in exact_sh]
+                rem_b = ni - sum(alloc_b)
+                if rem_b > 0
+                    ord_b = sortperm(Float64[exact_sh[bi] - alloc_b[bi] for bi in eachindex(b_entries)]; rev = true)
+                    for rr in 1:rem_b
+                        alloc_b[ord_b[rr]] += 1
+                    end
+                end
+                for (bi, (st_idx, _)) in enumerate(b_entries)
+                    uv[st_idx] = alloc_b[bi]
+                end
+            end
         end
         uv
     end

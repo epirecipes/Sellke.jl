@@ -17,12 +17,70 @@ rates via `Sellke.surrogate_rates_competing`.
 """
 function _validate_ngm_support(prob::Sellke.SellkeProblem, fname::String)
     rep = prob.report
-    ad = rep.structural.adapted
+    sc = rep.structural
+    ad = sc.adapted
+    if Sellke._has_problem_flow(prob)
+        throw(ArgumentError("`$fname(prob::SellkeProblem)` cannot evaluate the Markovian next-generation matrix on a `@flow` / `ContinuousFlow` model (whose Catalyst rates are placeholders multiplied by the continuous flow)."))
+    end
+    if Sellke._has_problem_interventions(prob)
+        throw(ArgumentError("`$fname(prob::SellkeProblem)` does not support time-scheduled `interventions`; evaluate at a fixed epoch by clearing via `remake(prob; interventions = nothing)`."))
+    end
+    if !ad.is_autonomous || any(rx -> rx.time_dependent, ad.reactions)
+        throw(ArgumentError("`$fname(prob::SellkeProblem)` requires a time-autonomous model (no explicit `t`-dependent reaction rates)."))
+    end
     if Sellke._has_infectivity_kernels(ad)
         throw(ArgumentError("`$fname(prob::SellkeProblem)` cannot evaluate the Markovian next-generation matrix on a model with age-of-infection `@infectivity` kernels."))
     end
     if !isempty(Sellke._compile_driven_thresholds(rep))
         throw(ArgumentError("`$fname(prob::SellkeProblem)` cannot evaluate the Markovian next-generation matrix on a model with non-Exp(1) `[threshold = ...]` driven clocks."))
+    end
+    # Verify non-exponential autonomous exits are exact in prob.system's Markovian surrogate
+    auto_exits = Sellke._get_cached_auto_exits_vec(rep)
+    for (u_idx, spec) in enumerate(auto_exits)
+        spec === nothing && continue
+        spec.policy === :markov && continue
+        spec.policy === :absorbing && continue
+        if spec.has_time_dep
+            throw(ArgumentError("`$fname(prob::SellkeProblem)` does not support entry-time-dependent `~ Dist(t)` passage times on `$(ad.species_names[u_idx])`."))
+        end
+        if spec.policy === :competing
+            if length(spec.dists) > 1 && any(d -> !(d isa Sellke.Distributions.Exponential), spec.dists)
+                throw(ArgumentError("`$fname(prob::SellkeProblem)` cannot use the naive independent-rate surrogate for multi-exit non-exponential `CompetingRisks` on `$(ad.species_names[u_idx])`; compute matched rates via `Sellke.surrogate_rates_competing`."))
+            end
+            if length(spec.dists) == 1
+                m_d = try Float64(Sellke.Distributions.mean(spec.dists[1])) catch; NaN end
+                (isfinite(m_d) && m_d > 0.0) ||
+                    throw(ArgumentError("`$fname(prob::SellkeProblem)` requires finite positive mean sojourn on `$(ad.species_names[u_idx])`; got mean=$m_d."))
+                exp_rate = inv(m_d)
+                cat_rate = Sellke._extract_const_float(
+                    Sellke.Symbolics.substitute(sc.per_capita_hazards[spec.rx_idxs[1]], rep.param_values)
+                )
+                if cat_rate === nothing || !isapprox(cat_rate, exp_rate; rtol = 1e-6, atol = 1e-9)
+                    throw(ArgumentError("`$fname(prob::SellkeProblem)`: Catalyst reaction rate ($cat_rate) on `$(ad.species_names[u_idx])` does not match the attached Sellke dwell mean rate ($exp_rate) (e.g. via `with_sellke`); declare the dwell in `@sellke_network` or pass a matched `ReactionSystem`."))
+                end
+            end
+        elseif spec.policy === :branching
+            mean_soj = 0.0
+            for k in eachindex(spec.branch_dists)
+                mk = try Float64(Sellke.Distributions.mean(spec.branch_dists[k])) catch; NaN end
+                (isfinite(mk) && mk >= 0.0) ||
+                    throw(ArgumentError("`$fname(prob::SellkeProblem)` requires finite mean branch sojourn on `$(ad.species_names[u_idx])`."))
+                mean_soj += spec.branch_probs[k] * mk
+            end
+            mean_soj > 0.0 ||
+                throw(ArgumentError("`$fname(prob::SellkeProblem)` requires strictly positive mean sojourn on `$(ad.species_names[u_idx])`."))
+            for k in eachindex(spec.branch_rx_idxs)
+                exp_rate = spec.branch_probs[k] / mean_soj
+                cat_rate = Sellke._extract_const_float(
+                    Sellke.Symbolics.substitute(sc.per_capita_hazards[spec.branch_rx_idxs[k]], rep.param_values)
+                )
+                if cat_rate === nothing || !isapprox(cat_rate, exp_rate; rtol = 1e-6, atol = 1e-9)
+                    throw(ArgumentError("`$fname(prob::SellkeProblem)`: Catalyst branch rate ($cat_rate) on `$(ad.species_names[u_idx])` does not match the attached `@branch` surrogate rate ($exp_rate)."))
+                end
+            end
+        elseif spec.policy === :composite
+            throw(ArgumentError("`$fname(prob::SellkeProblem)` cannot use the naive surrogate for composite `@branch` + external competing exits on `$(ad.species_names[u_idx])`."))
+        end
     end
     sus_dists, inf_dists = Sellke._get_cached_het_dists(rep)
     for (i, d) in enumerate(sus_dists)

@@ -107,7 +107,11 @@ struct InfectivityKernel
     kernel_fn::Any                 # (p_sym::Dict{Symbol,Float64}, τ::Float64) -> Float64
     param_syms::Vector{Symbol}
     label::String
+    bind_fn::Any                   # nothing or (p_sym::Dict{Symbol,Float64} -> (τ::Float64 -> Float64))
 end
+
+InfectivityKernel(species::Symbol, kernel_fn, param_syms::Vector{Symbol}, label::String) =
+    InfectivityKernel(species, kernel_fn, param_syms, label, nothing)
 
 """
     SpeciesSellkeSpec
@@ -794,6 +798,28 @@ function carry_conditional_residual(d_old::UnivariateDistribution, d_new::Univar
         τ_new = _inv_logccdf_safe(d_new, lc_new_a - e_rem)
         return max(a, τ_new)
     end
+    if d_old isa DiscreteUnivariateDistribution
+        s_old_a = Float64(Distributions.ccdf(d_old, a))
+        if !(s_old_a > 0.0 && isfinite(s_old_a))
+            return max(a, τ_old)
+        end
+        s_after = Float64(Distributions.ccdf(d_old, τ_old))
+        p_atom = Float64(Distributions.pdf(d_old, τ_old))
+        s_before = min(s_old_a, s_after + max(0.0, p_atom))
+        u_w = u_carry === nothing ? 0.5 : clamp(Float64(u_carry), 1e-12, 1.0 - 1e-12)
+        s_mid = s_after + u_w * (s_before - s_after)
+        u_cond = clamp(s_mid / s_old_a, 1e-15, 1.0 - 1e-15)
+        e_rem = -log(u_cond)
+        if d_new isa Exponential
+            return a + Float64(Distributions.scale(d_new)) * e_rem
+        end
+        lc_new_a = Float64(Distributions.logccdf(d_new, a))
+        if !isfinite(lc_new_a)
+            return a >= Float64(Distributions.maximum(d_new)) ? a : max(a, τ_old)
+        end
+        τ_new = _inv_logccdf_safe(d_new, lc_new_a - e_rem)
+        return max(a, τ_new)
+    end
     # General continuous / exponential old -> new
     lc_old_a = Float64(Distributions.logccdf(d_old, a))
     lc_old_t = Float64(Distributions.logccdf(d_old, τ_old))
@@ -896,17 +922,10 @@ function sample_conditional_residual(noise::SellkeNoise, d::UnivariateDistributi
         end
     catch
     end
-    # Tail-safe fallback via log-survival / complementary survival inversion
-    if target_lc < -36.0
-        lo_t = age
-        hi_t = max(age + 1.0, age * 2.0 + 1.0)
-        for _ in 1:60
-            Float64(Distributions.logccdf(d, hi_t)) <= target_lc && break
-            hi_t *= 2.0
-        end
-        if isfinite(hi_t) && Float64(Distributions.logccdf(d, hi_t)) <= target_lc
-            val = Roots.find_zero(x -> Float64(Distributions.logccdf(d, x)) - target_lc,
-                                  (lo_t, hi_t), Roots.Bisection(); xatol = 1e-12, xrtol = 1e-12)
+    # Tail-safe fallback via log-survival bisection (avoids catastrophic cancellation in 1 - exp(target_lc))
+    if target_lc < -1.0
+        val = _bracket_logccdf_root(d, target_lc)
+        if isfinite(val)
             return max(0.0, val - age)
         end
     end
@@ -1174,9 +1193,9 @@ Shared verbatim between `SellkeFinalSize` and `SellkeIndividual`.
 function _sample_initial_autonomous_hop_with_age(noise::SellkeNoise, spec::CompiledAutonomousExit,
                                                  ic, comp_name::Symbol, occ_idx::Int,
                                                  entity_id::UInt64, t0::Float64 = 0.0)
-    if ic === :fresh || spec.policy === :absorbing || spec.policy === :markov
-        τ, dest, rx = _sample_autonomous_hop_at(noise, spec, entity_id, 1, t0)
-        return (τ, dest, rx, 0.0)
+    if ic === :fresh
+        τ, dest_i, rx = _sample_autonomous_hop_at(noise, spec, entity_id, 1, t0)
+        return (τ, dest_i == 0 ? nothing : dest_i, rx, 0.0)
     elseif ic isa InitialHistory
         ages_vec = get(ic.ages, comp_name, nothing)
         age = if ages_vec === nothing
@@ -1191,7 +1210,16 @@ function _sample_initial_autonomous_hop_with_age(noise::SellkeNoise, spec::Compi
     elseif ic === :equilibrium || ic isa GrowthAge
         r = ic === :equilibrium ? 0.0 : ic.r
         pol = spec.policy
-        if pol === :competing
+        if pol === :absorbing
+            a = r > 0.0 ? (draw_exp(noise, LANE_INIT, entity_id, 0, 1) / r) : 0.0
+            return (Inf, nothing, 0, a)
+        elseif pol === :markov
+            # Memoryless exit; exact Euler–Lotka age density is Exponential(1 / (r + total_rate))
+            λ_age = r + spec.total_rate
+            a = λ_age > 0.0 ? (draw_exp(noise, LANE_INIT, entity_id, 0, 1) / λ_age) : 0.0
+            τ, dest, rx = sample_autonomous_hop(noise, spec, entity_id, 1)
+            return (τ, dest, rx, a)
+        elseif pol === :competing
             dists_t0 = spec.has_time_dep ?
                        UnivariateDistribution[spec.dist_time_dep[k] ? _eval_dist_at(spec.dist_fns[k], spec.p_sym, t0, true) : spec.dists[k] for k in eachindex(spec.dists)] :
                        spec.dists

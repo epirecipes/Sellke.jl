@@ -36,8 +36,8 @@ struct LowRankMixing
             throw(ArgumentError("W_sus and W_inf must have matching (N, R) dimensions."))
         Ws = Float64.(W_sus)
         Wi = Float64.(W_inf)
-        (all(>=(0.0), Ws) && all(>=(0.0), Wi)) ||
-            throw(ArgumentError("LowRankMixing loadings must be non-negative."))
+        (all(x -> isfinite(x) && x >= 0.0, Ws) && all(x -> isfinite(x) && x >= 0.0, Wi)) ||
+            throw(ArgumentError("LowRankMixing loadings must be finite and non-negative."))
         return new(N1, R1, Ws, Wi)
     end
 end
@@ -117,8 +117,8 @@ struct DSASpec
     ρ::Float64
     function DSASpec(β::Real, γ::Real, ρ::Real)
         b, g, r = Float64(β), Float64(γ), Float64(ρ)
-        (b >= 0.0 && g > 0.0 && r > 0.0) ||
-            throw(ArgumentError("DSASpec requires β >= 0, γ > 0, ρ > 0."))
+        (isfinite(b) && isfinite(g) && isfinite(r) && b >= 0.0 && g > 0.0 && r > 0.0) ||
+            throw(ArgumentError("DSASpec requires finite β >= 0, γ > 0, ρ > 0."))
         return new(b, g, r)
     end
 end

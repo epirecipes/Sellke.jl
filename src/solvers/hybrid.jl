@@ -696,7 +696,7 @@ function _apply_init_state_pulses!(u0_work::Vector{Int},
 end
 
 function _remove_auto_occupants_random!(event_heap::BinaryMinHeap{_AutoEvent},
-                                        absorbing_list::Vector{Tuple{UInt64, Float64, Float64, Float64}},
+                                        absorbing_list::Vector{Tuple{UInt64, Float64, Float64, Float64, Int}},
                                         src::Int, n_remove::Int,
                                         noise::SellkeNoise, seq_base::Int)
     vals = event_heap.valtree
@@ -705,7 +705,7 @@ function _remove_auto_occupants_random!(event_heap::BinaryMinHeap{_AutoEvent},
     n_a = length(absorbing_list)
     m = n_h + n_a
     k = min(n_remove, m)
-    removed = Tuple{UInt64, Float64, Float64, Float64}[]
+    removed = Tuple{UInt64, Float64, Float64, Float64, Int}[]
     k == 0 && return (removed, event_heap)
 
     # Partial Fisher-Yates across combined index space 1:n_h (event_heap) and (n_h+1):m (absorbing_list)
@@ -721,7 +721,7 @@ function _remove_auto_occupants_random!(event_heap::BinaryMinHeap{_AutoEvent},
             idx = heap_cands[slot]
             picked_heap[idx] = true
             ev = vals[idx]
-            push!(removed, (ev.entity_id, ev.infectivity, ev.enter_time, ev.init_age))
+            push!(removed, (ev.entity_id, ev.infectivity, ev.enter_time, ev.init_age, ev.hop_step))
         else
             aidx = slot - n_h
             picked_abs[aidx] = true
@@ -749,7 +749,8 @@ function _apply_hybrid_state_pulses!(pulses::Vector{StatePulse}, t::Float64,
                                      has_het_inf::Bool, kernel_vec, active_inf_pool,
                                      pools::Vector{_DrivenClassPool}, use_pools::Bool,
                                      Λ::Vector{Float64}, event_heap::BinaryMinHeap{_AutoEvent},
-                                     absorbing_occ::Vector{Vector{Tuple{UInt64, Float64, Float64, Float64}}},
+                                     absorbing_occ::Vector{Vector{Tuple{UInt64, Float64, Float64, Float64, Int}}},
+                                     track_absorbing::BitVector,
                                      u::Vector{Int}, u_counts::Vector{Float64}, u_eff::Vector{Float64},
                                      noise::SellkeNoise, st)
     isempty(pulses) && return (false, event_heap)
@@ -777,14 +778,14 @@ function _apply_hybrid_state_pulses!(pulses::Vector{StatePulse}, t::Float64,
             # Remove n_move individuals from src
             u[src] -= n_move
             u_counts[src] = Float64(u[src])
-            removed_occ = Tuple{UInt64, Float64, Float64, Float64}[]
+            removed_occ = Tuple{UInt64, Float64, Float64, Float64, Int}[]
             if is_auto[src]
                 st.entry_agent_seq += 1
                 removed_occ, event_heap = _remove_auto_occupants_random!(
                     event_heap, absorbing_occ[src], src, n_move, noise, st.entry_agent_seq
                 )
                 has_k_src = _has_kernel(kernel_vec, src)
-                for (rem_eid, rem_ι, _, _) in removed_occ
+                for (rem_eid, rem_ι, _, _, _) in removed_occ
                     if has_het_inf && inf_dists[src] !== nothing && !has_k_src
                         u_eff[src] = u[src] == 0 ? 0.0 : max(0.0, u_eff[src] - rem_ι)
                     end
@@ -815,19 +816,21 @@ function _apply_hybrid_state_pulses!(pulses::Vector{StatePulse}, t::Float64,
                 same_inf_dist = is_auto[src] && has_het_inf &&
                                 inf_dists[src] !== nothing && inf_dists[dst] == inf_dists[src]
                 for m_idx in 1:n_move
-                    eid = if is_auto[src] && m_idx <= length(removed_occ)
+                    reused_occ = is_auto[src] && m_idx <= length(removed_occ)
+                    eid = if reused_occ
                         removed_occ[m_idx][1]
                     else
                         st.entry_agent_seq += 1
                         pack_entity_id(30000, st.entry_agent_seq)
                     end
+                    next_hop = reused_occ ? (removed_occ[m_idx][5] + 1) : 1
                     d_inf = has_het_inf ? inf_dists[dst] : nothing
                     ι = if d_inf === nothing
                         1.0
-                    elseif same_inf_dist && m_idx <= length(removed_occ)
+                    elseif same_inf_dist && reused_occ
                         removed_occ[m_idx][2]
                     else
-                        draw_from_dist(noise, LANE_HET_INF, d_inf, eid, dst, 1)
+                        draw_from_dist(noise, LANE_HET_INF, d_inf, eid, dst, next_hop)
                     end
                     if d_inf !== nothing && !has_k_dst
                         u_eff[dst] += ι
@@ -838,15 +841,15 @@ function _apply_hybrid_state_pulses!(pulses::Vector{StatePulse}, t::Float64,
                         _add_active_infective!(active_inf_pool, eid, dst, t, 0.0, ι)
                     end
                     if spec !== nothing && spec.policy !== :absorbing
-                        τ, u_next, rx_next = _sample_autonomous_hop_at(noise, spec, eid, 1, t)
+                        τ, u_next, rx_next = _sample_autonomous_hop_at(noise, spec, eid, next_hop, t)
                         if isfinite(τ)
                             st.ev_seq += 1
-                            push!(event_heap, _AutoEvent(t + τ, st.ev_seq, eid, dst, u_next, rx_next, 1, ι, t))
-                        else
-                            push!(absorbing_occ[dst], (eid, ι, t, 0.0))
+                            push!(event_heap, _AutoEvent(t + τ, st.ev_seq, eid, dst, u_next, rx_next, next_hop, ι, t))
+                        elseif track_absorbing[dst]
+                            push!(absorbing_occ[dst], (eid, ι, t, 0.0, next_hop))
                         end
-                    else
-                        push!(absorbing_occ[dst], (eid, ι, t, 0.0))
+                    elseif track_absorbing[dst]
+                        push!(absorbing_occ[dst], (eid, ι, t, 0.0, next_hop))
                     end
                 end
             else
@@ -888,11 +891,11 @@ function _apply_hybrid_state_pulses!(pulses::Vector{StatePulse}, t::Float64,
                         if isfinite(τ)
                             st.ev_seq += 1
                             push!(event_heap, _AutoEvent(t + τ, st.ev_seq, eid, dst, u_next, rx_next, 1, ι, t))
-                        else
-                            push!(absorbing_occ[dst], (eid, ι, t, 0.0))
+                        elseif track_absorbing[dst]
+                            push!(absorbing_occ[dst], (eid, ι, t, 0.0, 1))
                         end
-                    else
-                        push!(absorbing_occ[dst], (eid, ι, t, 0.0))
+                    elseif track_absorbing[dst]
+                        push!(absorbing_occ[dst], (eid, ι, t, 0.0, 1))
                     end
                 end
             else
@@ -911,11 +914,24 @@ function _apply_hybrid_state_pulses!(pulses::Vector{StatePulse}, t::Float64,
 end
 
 # ---------------------------------------------------------------------------
-# Compile @infectivity kernels if present on AdaptedSystem
+# Compile @infectivity kernels if present on AdaptedSystem (zero-alloc bound!)
 # ---------------------------------------------------------------------------
 
+struct _BoundKernel{F}
+    fn::F
+    p_sym::Dict{Symbol, Float64}
+end
+@inline (bk::_BoundKernel{F})(τ::Real) where {F} = float(bk.fn(bk.p_sym, τ))
+
+@inline function _bind_infectivity_kernel(ik::InfectivityKernel, p_sym::Dict{Symbol, Float64})
+    if ik.bind_fn !== nothing
+        return ik.bind_fn(p_sym)
+    end
+    return _BoundKernel(ik.kernel_fn, p_sym)
+end
+
 function _compile_infectivity_kernels(adapted::AdaptedSystem, param_values::Dict{Any, Float64})
-    kernels = Dict{Int, Any}()  # species_idx => (τ::Float64 -> Float64)
+    kernels = Dict{Int, Any}()  # species_idx => concrete callable (τ -> Real)
     meta = adapted.system_metadata
     if meta !== nothing
         p_sym = _param_symbol_dict(adapted, param_values)
@@ -923,15 +939,13 @@ function _compile_infectivity_kernels(adapted::AdaptedSystem, param_values::Dict
             if v isa InfectivityKernel
                 sp_idx = findfirst(==(v.species), adapted.species_names)
                 if sp_idx !== nothing
-                    kfn = v.kernel_fn
-                    kernels[sp_idx] = τ -> Float64(kfn(p_sym, τ))
+                    kernels[sp_idx] = _bind_infectivity_kernel(v, p_sym)
                 end
             elseif v isa SpeciesSellkeSpec && v.infectivity_kernel !== nothing
                 ik = v.infectivity_kernel
                 sp_idx = findfirst(==(ik.species), adapted.species_names)
                 if sp_idx !== nothing
-                    kfn = ik.kernel_fn
-                    kernels[sp_idx] = τ -> Float64(kfn(p_sym, τ))
+                    kernels[sp_idx] = _bind_infectivity_kernel(ik, p_sym)
                 end
             end
         end
@@ -1330,6 +1344,106 @@ function (f::_CalTimeRHS{FH, FB, FE, CF, K, AM})(dy::Vector{Float64}, y::Vector{
     return nothing
 end
 
+function (f::_CalTimeRHS{FH, FB, FE, CF, K, AM})(dy::AbstractVector, y::AbstractVector, tau::Real) where {FH, FB, FE, CF, K, AM}
+    n_xc = f.n_xc
+    nG = f.nG
+    nE = f.nE
+    T = promote_type(eltype(dy), eltype(y), typeof(tau), Float64)
+    if CF !== Nothing && n_xc > 0
+        dxc = Vector{T}(undef, n_xc)
+        f.cflow.f!(dxc, @view(y[1:n_xc]), f.u, tau)
+        @inbounds for i in 1:n_xc
+            dy[i] = dxc[i]
+        end
+    end
+    n_sp = length(f.u)
+    uc_T = Vector{T}(undef, n_sp)
+    ue_T = Vector{T}(undef, n_sp)
+    @inbounds for i in 1:n_sp
+        fv = T(f.u[i])
+        uc_T[i] = fv
+        ue_T[i] = (f.has_het_inf && f.inf_dists[i] !== nothing) ? T(f.u_eff[i]) : fv
+    end
+    if K !== Nothing && f.active_inf_pool !== nothing
+        kt = f.kernel_vec
+        if kt isa _KernelTable
+            @inbounds for i in 1:n_sp
+                kt.has_kernel[i] && (ue_T[i] = zero(T))
+            end
+            ap = f.active_inf_pool
+            @inbounds for i in eachindex(ap.comp_idx)
+                ci = ap.comp_idx[i]
+                kt.has_kernel[ci] || continue
+                age = (tau - ap.enter_time[i]) + ap.initial_age[i]
+                if age < zero(T)
+                    age = zero(T)
+                end
+                val = _eval_kernel_tuple_gen(ci, age, kt.sp_idxs, kt.fns)
+                if val > zero(T)
+                    ue_T[ci] += ap.inf_mult[i] * val
+                end
+            end
+        end
+    end
+    h_T = Vector{T}(undef, length(f.h_buf))
+    if f.has_driven_rxs
+        if !f.has_het_inf && K === Nothing
+            f.driven_h_eval(h_T, uc_T, tau)
+        else
+            f.driven_h_eval(h_T, uc_T, tau)
+            h_alt = Vector{T}(undef, length(f.h_buf))
+            need_eff = any(==(-1), f.het_rx_mode)
+            need_base = any(>(0), f.het_rx_mode)
+            if need_base
+                f.driven_het_base_eval(h_alt, uc_T, tau)
+            end
+            h_eff = need_eff ? (hv = Vector{T}(undef, length(f.h_buf)); f.driven_h_eval(hv, ue_T, tau); hv) : h_alt
+            @inbounds for k in eachindex(f.het_rx_mode)
+                m = f.het_rx_mode[k]
+                if m > 0
+                    h_T[k] = h_alt[k] * ue_T[m]
+                elseif m == -1
+                    h_T[k] = h_eff[k]
+                end
+            end
+        end
+    end
+    hm = (CF !== Nothing) ? f.cflow.hazard_multiplier : nothing
+    xc_v = @view(y[1:n_xc])
+    @inbounds for g in 1:nG
+        s = zero(T)
+        for p_idx in f.grp_rx_pos[g]
+            hv = h_T[p_idx]
+            if hv > zero(T)
+                s += hv
+            end
+        end
+        if hm !== nothing && s > zero(T)
+            mv = hm(xc_v, f.u, g, tau)
+            s = mv > zero(T) ? s * mv : zero(T)
+        end
+        dy[n_xc + g] = s
+    end
+    if f.has_entries
+        er_T = Vector{T}(undef, nE)
+        f.entry_eval(er_T, uc_T, tau)
+        @inbounds for e in 1:nE
+            ev_r = er_T[e]
+            dy[n_xc + nG + e] = ev_r > zero(T) ? ev_r : zero(T)
+        end
+    end
+    return nothing
+end
+
+@inline function _eval_kernel_tuple_gen(ci::Int, age, sp_idxs::NTuple{N, Int}, fns::Tuple) where {N}
+    @inbounds for j in 1:N
+        if sp_idxs[j] == ci
+            return fns[j](age)
+        end
+    end
+    return zero(age)
+end
+
 struct _CalTimeStop
     n_xc::Int
     nG::Int
@@ -1338,10 +1452,10 @@ struct _CalTimeStop
     rem_E::Vector{Float64}
 end
 
-@inline function (s::_CalTimeStop)(y::Vector{Float64}, ::Float64)::Float64
+@inline function (s::_CalTimeStop)(y::AbstractVector, ::Real)
     n_xc = s.n_xc
     nG = s.nG
-    m = -Inf
+    m = convert(eltype(y), -Inf)
     @inbounds for g in 1:nG
         rq = s.rem_Q[g]
         if isfinite(rq)
@@ -1416,6 +1530,116 @@ function (f::_CHVRHS{FH, FB, FE, CF, K, AM})(dy::Vector{Float64}, y::Vector{Floa
     return nothing
 end
 
+function (f::_CHVRHS{FH, FB, FE, CF, K, AM})(dy::AbstractVector, y::AbstractVector, ::Real) where {FH, FB, FE, CF, K, AM}
+    t_cal = y[1]
+    n_xc = f.n_xc
+    xc_v = @view(y[2:(1 + n_xc)])
+    T = promote_type(eltype(dy), eltype(y), Float64)
+    n_sp = length(f.u)
+    nG = length(f.groups)
+    nE = length(f.er_tmp)
+    uc_T = Vector{T}(undef, n_sp)
+    ue_T = Vector{T}(undef, n_sp)
+    @inbounds for i in 1:n_sp
+        fv = T(f.u[i])
+        uc_T[i] = fv
+        ue_T[i] = (f.has_het_inf && f.inf_dists[i] !== nothing) ? T(f.u_eff[i]) : fv
+    end
+    if K !== Nothing && f.active_inf_pool !== nothing
+        kt = f.kernel_vec
+        if kt isa _KernelTable
+            @inbounds for i in 1:n_sp
+                kt.has_kernel[i] && (ue_T[i] = zero(T))
+            end
+            ap = f.active_inf_pool
+            @inbounds for i in eachindex(ap.comp_idx)
+                ci = ap.comp_idx[i]
+                kt.has_kernel[ci] || continue
+                age = (t_cal - ap.enter_time[i]) + ap.initial_age[i]
+                if age < zero(T)
+                    age = zero(T)
+                end
+                val = _eval_kernel_tuple_gen(ci, age, kt.sp_idxs, kt.fns)
+                if val > zero(T)
+                    ue_T[ci] += ap.inf_mult[i] * val
+                end
+            end
+        end
+    end
+    h_T = Vector{T}(undef, length(f.h_buf))
+    if f.has_driven_rxs
+        if !f.has_het_inf && K === Nothing
+            f.driven_h_eval(h_T, uc_T, t_cal)
+        else
+            f.driven_h_eval(h_T, uc_T, t_cal)
+            h_alt = Vector{T}(undef, length(f.h_buf))
+            need_eff = any(==(-1), f.het_rx_mode)
+            need_base = any(>(0), f.het_rx_mode)
+            if need_base
+                f.driven_het_base_eval(h_alt, uc_T, t_cal)
+            end
+            h_eff = need_eff ? (hv = Vector{T}(undef, length(f.h_buf)); f.driven_h_eval(hv, ue_T, t_cal); hv) : h_alt
+            @inbounds for k in eachindex(f.het_rx_mode)
+                m = f.het_rx_mode[k]
+                if m > 0
+                    h_T[k] = h_alt[k] * ue_T[m]
+                elseif m == -1
+                    h_T[k] = h_eff[k]
+                end
+            end
+        end
+    end
+    hm = (CF !== Nothing) ? f.cflow.hazard_multiplier : nothing
+    gh_T = Vector{T}(undef, nG)
+    @inbounds for g in 1:nG
+        s = zero(T)
+        for p_idx in f.grp_rx_pos[g]
+            hv = h_T[p_idx]
+            if hv > zero(T)
+                s += hv
+            end
+        end
+        if hm !== nothing && s > zero(T)
+            mv = hm(xc_v, f.u, g, t_cal)
+            s = mv > zero(T) ? s * mv : zero(T)
+        end
+        gh_T[g] = s
+    end
+    λ_tot = T(f.pr_eff)
+    @inbounds for g in 1:nG
+        if f.groups[g].threshold_dist === nothing
+            λ_tot += f.u[f.groups[g].src_sp] * gh_T[g]
+        end
+    end
+    if f.has_entries
+        er_T = Vector{T}(undef, nE)
+        f.entry_eval(er_T, uc_T, t_cal)
+        @inbounds for e in 1:nE
+            ev_r = er_T[e]
+            if ev_r > zero(T)
+                λ_tot += ev_r
+            end
+        end
+    end
+    λ_safe = λ_tot > f.ε_floor ? λ_tot : T(f.ε_floor)
+    inv_λ = inv(λ_safe)
+    dy[1] = inv_λ
+    if CF !== Nothing && n_xc > 0
+        dxc = Vector{T}(undef, n_xc)
+        f.cflow.f!(dxc, xc_v, f.u, t_cal)
+        @inbounds for i in 1:n_xc
+            dy[1 + i] = dxc[i] * inv_λ
+        end
+    end
+    if !isempty(f.thresh_gids)
+        @inbounds for k in eachindex(f.thresh_gids)
+            gk = f.thresh_gids[k]
+            dy[1 + n_xc + k] = gh_T[gk] * inv_λ
+        end
+    end
+    return nothing
+end
+
 struct _CHVStop
     t_limit::Float64
     n_xc::Int
@@ -1423,7 +1647,7 @@ struct _CHVStop
     rem_Q::Vector{Float64}
 end
 
-@inline function (s::_CHVStop)(y::Vector{Float64}, ::Float64)::Float64
+@inline function (s::_CHVStop)(y::AbstractVector, ::Real)
     m = y[1] - s.t_limit
     if !isempty(s.thresh_gids)
         off = 1 + s.n_xc
@@ -1445,7 +1669,7 @@ struct _ThinningXCRHS{CF}
     u::Vector{Int}
 end
 
-@inline (f::_ThinningXCRHS)(dy::Vector{Float64}, y::Vector{Float64}, tau::Float64) =
+@inline (f::_ThinningXCRHS)(dy::AbstractVector, y::AbstractVector, tau::Real) =
     (f.cflow.f!(dy, y, f.u, tau); nothing)
 
 @inline function _total_hybrid_rate(u::Vector{Int}, groups::Vector{_DrivenExitGroup},
@@ -1873,24 +2097,40 @@ function _step_thinning!(
             event_kind = :limit
             g_star = 0
             e_star = 0
+            last_kind = :limit
+            last_g = 0
+            last_e = 0
             picked = false
             @inbounds for g in 1:nG
                 w = Float64(u[groups[g].src_sp]) * gh_tmp[g]
-                acc += w
-                if !picked && u_acc <= acc && w > 0.0
-                    event_kind = :driven
-                    g_star = g
-                    picked = true
+                if w > 0.0
+                    last_kind = :driven
+                    last_g = g
+                    acc += w
+                    if !picked && u_acc <= acc
+                        event_kind = :driven
+                        g_star = g
+                        picked = true
+                    end
                 end
             end
             @inbounds for e in 1:nE
                 w = er_tmp[e]
-                acc += w
-                if !picked && u_acc <= acc && w > 0.0
-                    event_kind = :entry
-                    e_star = e
-                    picked = true
+                if w > 0.0
+                    last_kind = :entry
+                    last_e = e
+                    acc += w
+                    if !picked && u_acc <= acc
+                        event_kind = :entry
+                        e_star = e
+                        picked = true
+                    end
                 end
+            end
+            if !picked && last_kind !== :limit
+                event_kind = last_kind
+                g_star = last_g
+                e_star = last_e
             end
             return (t_cross = t_cand, event_kind = event_kind, g_star = g_star, e_star = e_star,
                     null_draw_seq = null_draw_seq, n_null_jumps = n_null_jumps)
@@ -1934,7 +2174,8 @@ function _hybrid_inner_loop!(
     has_time_dep::Bool,
     pools::Vector{_DrivenClassPool},
     event_heap::BinaryMinHeap{_AutoEvent},
-    absorbing_occ::Vector{Vector{Tuple{UInt64, Float64, Float64, Float64}}},
+    absorbing_occ::Vector{Vector{Tuple{UInt64, Float64, Float64, Float64, Int}}},
+    track_absorbing::BitVector,
     noise::SellkeNoise,
     u::Vector{Int},
     u_counts::Vector{Float64},
@@ -1979,7 +2220,7 @@ function _hybrid_inner_loop!(
     het_rx_mode = plan.het_rx_mode
     entry_rxs = plan.entry_rxs
     is_auto = plan.is_auto
-    auto_list = sc.autonomous
+    auto_list = plan.active_auto
     reactions = adapted.reactions
     n_xc = length(xc)
     nG = length(groups)
@@ -2279,11 +2520,11 @@ function _hybrid_inner_loop!(
                         if isfinite(τ)
                             st.ev_seq += 1
                             push!(event_heap, _AutoEvent(t + τ, st.ev_seq, eid, dest, u_next, rx_next, 1, ι, t))
-                        else
-                            push!(absorbing_occ[dest], (eid, ι, t, 0.0))
+                        elseif track_absorbing[dest]
+                            push!(absorbing_occ[dest], (eid, ι, t, 0.0, 1))
                         end
-                    else
-                        push!(absorbing_occ[dest], (eid, ι, t, 0.0))
+                    elseif track_absorbing[dest]
+                        push!(absorbing_occ[dest], (eid, ι, t, 0.0, 1))
                     end
                 elseif use_pools
                     dest_c = driven_to_class_vec[dest]
@@ -2345,11 +2586,11 @@ function _hybrid_inner_loop!(
                         if isfinite(τ)
                             st.ev_seq += 1
                             push!(event_heap, _AutoEvent(t + τ, st.ev_seq, eid, dest, u_next, rx_next, 1, ι, t))
-                        else
-                            push!(absorbing_occ[dest], (eid, ι, t, 0.0))
+                        elseif track_absorbing[dest]
+                            push!(absorbing_occ[dest], (eid, ι, t, 0.0, 1))
                         end
-                    else
-                        push!(absorbing_occ[dest], (eid, ι, t, 0.0))
+                    elseif track_absorbing[dest]
+                        push!(absorbing_occ[dest], (eid, ι, t, 0.0, 1))
                     end
                 end
             end
@@ -2409,11 +2650,11 @@ function _hybrid_inner_loop!(
                             if isfinite(τ)
                                 st.ev_seq += 1
                                 push!(event_heap, _AutoEvent(t + τ, st.ev_seq, ev.entity_id, dest, u_next, rx_next, next_hop, ι, t))
-                            else
-                                push!(absorbing_occ[dest], (ev.entity_id, ι, t, 0.0))
+                            elseif track_absorbing[dest]
+                                push!(absorbing_occ[dest], (ev.entity_id, ι, t, 0.0, next_hop))
                             end
-                        else
-                            push!(absorbing_occ[dest], (ev.entity_id, ι, t, 0.0))
+                        elseif track_absorbing[dest]
+                            push!(absorbing_occ[dest], (ev.entity_id, ι, t, 0.0, ev.hop_step + 1))
                         end
                     elseif use_pools
                         dest_c = driven_to_class_vec[dest]
@@ -2558,7 +2799,7 @@ end
         w > 0.0 && (tot += w)
     end
     tot <= 0.0 && return 1
-    u = draw_uniform(noise, LANE_CARRY, eid, salt + iv_seq, 1) * tot
+    u = draw_uniform(noise, LANE_CARRY, eid, salt, iv_seq) * tot
     acc = 0.0
     last_pos = 1
     @inbounds for k in 1:n
@@ -2573,14 +2814,52 @@ end
     return last_pos
 end
 
+@inline function _dequantize_discrete_dwell(d_old::UnivariateDistribution, a::Float64, τ_old::Float64,
+                                            dt::Float64, dwell_rounding::Symbol,
+                                            noise::SellkeNoise, eid::UInt64, salt::Int, iv_seq::Int)::Float64
+    (d_old isa Distributions.Dirac || d_old isa Distributions.DiscreteUnivariateDistribution) && return τ_old
+    lo_τ, hi_τ = if dwell_rounding === :ceil
+        (max(a, τ_old - dt), τ_old)
+    elseif dwell_rounding === :round
+        (max(a, τ_old - 0.5 * dt), τ_old + 0.5 * dt)
+    else
+        (max(a, τ_old), τ_old + dt)
+    end
+    hi_τ <= lo_τ && return τ_old
+    u_deq = draw_uniform(noise, LANE_CARRY, eid, salt + 300, iv_seq)
+    if d_old isa Distributions.Exponential
+        rate = inv(Float64(Distributions.scale(d_old)))
+        span = hi_τ - lo_τ
+        x = rate * span
+        return x < 1e-12 ? (lo_τ + u_deq * span) : (lo_τ - log1p(-u_deq * (-expm1(-x))) / rate)
+    end
+    f_lo = Float64(Distributions.cdf(d_old, lo_τ))
+    f_hi = Float64(Distributions.cdf(d_old, hi_τ))
+    if isfinite(f_lo) && isfinite(f_hi) && f_hi > f_lo + 1e-15
+        q_val = try
+            Float64(Distributions.quantile(d_old, clamp(f_lo + u_deq * (f_hi - f_lo), 0.0, prevfloat(1.0))))
+        catch
+            NaN
+        end
+        if isfinite(q_val)
+            return clamp(q_val, lo_τ, hi_τ)
+        end
+    end
+    return lo_τ + u_deq * (hi_τ - lo_τ)
+end
+
 @inline function _carry_dist_eval(d_old::UnivariateDistribution, d_new::UnivariateDistribution,
                                   a::Float64, τ_old::Float64,
-                                  noise::SellkeNoise, eid::UInt64, salt::Int, iv_seq::Int)::Float64
-    if d_old isa Distributions.Dirac
-        u_c = draw_uniform(noise, LANE_CARRY, eid, salt + iv_seq, 1)
-        return carry_conditional_residual(d_old, d_new, a, τ_old; u_carry = u_c)
+                                  noise::SellkeNoise, eid::UInt64, salt::Int, iv_seq::Int;
+                                  dt::Union{Nothing, Float64} = nothing,
+                                  dwell_rounding::Symbol = :ceil)::Float64
+    τ_eff = dt === nothing ? τ_old :
+            _dequantize_discrete_dwell(d_old, a, τ_old, dt, dwell_rounding, noise, eid, salt, iv_seq)
+    if d_old isa Distributions.Dirac || d_old isa Distributions.DiscreteUnivariateDistribution
+        u_c = draw_uniform(noise, LANE_CARRY, eid, salt, iv_seq)
+        return carry_conditional_residual(d_old, d_new, a, τ_eff; u_carry = u_c)
     end
-    return carry_conditional_residual(d_old, d_new, a, τ_old)
+    return carry_conditional_residual(d_old, d_new, a, τ_eff)
 end
 
 @inline function _carry_sample_branch_at_age(spec::CompiledAutonomousExit, a::Float64,
@@ -2616,7 +2895,7 @@ function _carry_event_heap(event_heap::BinaryMinHeap{_AutoEvent},
                            hazard_mode::Symbol = :exp_survival)
     vt = event_heap.valtree
     out = _AutoEvent[]
-    dropped_occ = Tuple{Int, UInt64, Float64, Float64, Float64}[]
+    dropped_occ = Tuple{Int, UInt64, Float64, Float64, Float64, Int}[]
     sizehint!(out, length(vt))
     @inbounds for i in eachindex(vt)
         ev = vt[i]
@@ -2624,7 +2903,7 @@ function _carry_event_heap(event_heap::BinaryMinHeap{_AutoEvent},
         new_sp = new_specs[ev.src_u]
         if new_sp === nothing || new_sp.policy === :absorbing
             # All autonomous exits for this compartment were switched off -> move to absorbing pool
-            push!(dropped_occ, (ev.src_u, ev.entity_id, ev.infectivity, ev.enter_time, ev.init_age))
+            push!(dropped_occ, (ev.src_u, ev.entity_id, ev.infectivity, ev.enter_time, ev.init_age, ev.hop_step))
             continue
         end
         if old_sp !== nothing && _auto_specs_equal(old_sp, new_sp)
@@ -2660,7 +2939,7 @@ function _carry_event_heap(event_heap::BinaryMinHeap{_AutoEvent},
                     chosen_k = if n_ones == 1
                         findfirst(==(1.0), new_sp.rates)::Int
                     else
-                        pick_idx = min(n_ones, floor(Int, draw_uniform(noise, LANE_CARRY, ev.entity_id, 500 + iv_seq, 1) * n_ones) + 1)
+                        pick_idx = min(n_ones, floor(Int, draw_uniform(noise, LANE_CARRY, ev.entity_id, 500, iv_seq) * n_ones) + 1)
                         seen = 0
                         ck = 1
                         for j in 1:K_new
@@ -2679,7 +2958,7 @@ function _carry_event_heap(event_heap::BinaryMinHeap{_AutoEvent},
                                           ev.hop_step, ev.infectivity, ev.enter_time, ev.init_age))
                     continue
                 elseif new_λ_tot <= 0.0
-                    push!(dropped_occ, (ev.src_u, ev.entity_id, ev.infectivity, ev.enter_time, ev.init_age))
+                    push!(dropped_occ, (ev.src_u, ev.entity_id, ev.infectivity, ev.enter_time, ev.init_age, ev.hop_step))
                     continue
                 end
                 old_λ_tot = 0.0
@@ -2692,12 +2971,19 @@ function _carry_event_heap(event_heap::BinaryMinHeap{_AutoEvent},
                     end
                 end
                 t_new = if old_had_one || old_λ_tot <= 0.0
-                    e_new = draw_exp(noise, LANE_CARRY, ev.entity_id, 520 + iv_seq, 1)
+                    e_new = draw_exp(noise, LANE_CARRY, ev.entity_id, 520, iv_seq)
                     steps = max(1, ceil(Int, e_new / new_λ_tot - 1e-12))
                     t_iv + Float64(steps) * dt
                 else
-                    rem_new = rem_old * (old_λ_tot / new_λ_tot)
-                    t_iv + (rem_new == 0.0 ? dt : _quantize_dwell_to_grid(rem_new, dt, dwell_rounding))
+                    # Conditionally de-quantize discrete Geometric(p_old) step count m -> exact Exponential(dt / old_λ_tot)
+                    m_old = max(1, round(Int, rem_old / dt))
+                    u_deq = draw_uniform(noise, LANE_CARRY, ev.entity_id, 540, iv_seq)
+                    p_old_step = -expm1(-old_λ_tot)
+                    frac = old_λ_tot < 1e-12 ? u_deq : (-log1p(-u_deq * p_old_step) / old_λ_tot)
+                    rem_cont_steps = Float64(m_old - 1) + frac
+                    rem_new_steps = rem_cont_steps * (old_λ_tot / new_λ_tot)
+                    steps = max(1, ceil(Int, rem_new_steps - 1e-12))
+                    t_iv + Float64(steps) * dt
                 end
                 chosen_k = K_new == 1 ? 1 : _draw_cat_carry(noise, λ_weights, ev.entity_id, iv_seq, 500)
                 push!(out, _AutoEvent(t_new, ev.seq, ev.entity_id, ev.src_u,
@@ -2705,10 +2991,26 @@ function _carry_event_heap(event_heap::BinaryMinHeap{_AutoEvent},
                                       ev.hop_step, ev.infectivity, ev.enter_time, ev.init_age))
             else
                 if new_sp.total_rate <= 0.0
-                    push!(dropped_occ, (ev.src_u, ev.entity_id, ev.infectivity, ev.enter_time, ev.init_age))
+                    push!(dropped_occ, (ev.src_u, ev.entity_id, ev.infectivity, ev.enter_time, ev.init_age, ev.hop_step))
                     continue
                 end
-                rem_new = rem_old * (old_sp.total_rate / new_sp.total_rate)
+                rem_cont = if dt === nothing
+                    rem_old
+                else
+                    # Conditionally de-quantize discrete grid dwell inside its quantization bin before rescaling!
+                    u_deq = draw_uniform(noise, LANE_CARRY, ev.entity_id, 540, iv_seq)
+                    lo_r, hi_r = if dwell_rounding === :ceil
+                        (max(0.0, rem_old - dt), max(dt, rem_old))
+                    elseif dwell_rounding === :round
+                        (max(0.0, rem_old - 0.5 * dt), rem_old + 0.5 * dt)
+                    else
+                        (max(0.0, rem_old), rem_old + dt)
+                    end
+                    span = hi_r - lo_r
+                    x_r = old_sp.total_rate * span
+                    x_r < 1e-12 ? (lo_r + u_deq * span) : (lo_r - log1p(-u_deq * (-expm1(-x_r))) / old_sp.total_rate)
+                end
+                rem_new = rem_cont * (old_sp.total_rate / new_sp.total_rate)
                 chosen_k = if length(new_sp.rx_idxs) == 1
                     1
                 else
@@ -2733,7 +3035,8 @@ function _carry_event_heap(event_heap::BinaryMinHeap{_AutoEvent},
                           new_sp.dists[kn]
                 d_old_k = _find_rx_dist_at(old_sp, rx_k, ev.enter_time)
                 τ_cand = if rx_k == ev.rx_idx && d_old_k !== nothing
-                    _carry_dist_eval(d_old_k, d_new_k, a, τ_old, noise, ev.entity_id, 700 + kn, iv_seq)
+                    _carry_dist_eval(d_old_k, d_new_k, a, τ_old, noise, ev.entity_id, 700 + kn, iv_seq;
+                                     dt = dt, dwell_rounding = dwell_rounding)
                 elseif d_old_k !== nothing
                     lc_surv = Float64(Distributions.logccdf(d_old_k, τ_old))
                     if isfinite(lc_surv)
@@ -2762,7 +3065,7 @@ function _carry_event_heap(event_heap::BinaryMinHeap{_AutoEvent},
                 push!(out, _AutoEvent(t_new, ev.seq, ev.entity_id, ev.src_u, best_dest,
                                       best_rx, ev.hop_step, ev.infectivity, ev.enter_time, ev.init_age))
             else
-                push!(dropped_occ, (ev.src_u, ev.entity_id, ev.infectivity, ev.enter_time, ev.init_age))
+                push!(dropped_occ, (ev.src_u, ev.entity_id, ev.infectivity, ev.enter_time, ev.init_age, ev.hop_step))
             end
 
         elseif new_sp.policy === :branching || new_sp.policy === :composite
@@ -2776,7 +3079,8 @@ function _carry_event_heap(event_heap::BinaryMinHeap{_AutoEvent},
             if kb_old !== nothing && kb_new !== nothing
                 d_old_b = old_sp.branch_dists[kb_old]
                 d_new_b = new_sp.branch_dists[kb_new]
-                best_τ = _carry_dist_eval(d_old_b, d_new_b, a, τ_old, noise, ev.entity_id, 700, iv_seq)
+                best_τ = _carry_dist_eval(d_old_b, d_new_b, a, τ_old, noise, ev.entity_id, 700, iv_seq;
+                                          dt = dt, dwell_rounding = dwell_rounding)
                 best_dest = _dest_to_int(new_sp.branch_dest_idxs[kb_new])
                 best_rx = ev.rx_idx
             elseif kb_old !== nothing && kb_new === nothing
@@ -2825,7 +3129,8 @@ function _carry_event_heap(event_heap::BinaryMinHeap{_AutoEvent},
                               new_sp.ext_dists[kn]
                     d_old_k = _find_rx_dist_at(old_sp, rx_k, ev.enter_time)
                     τ_cand = if rx_k == ev.rx_idx && d_old_k !== nothing
-                        _carry_dist_eval(d_old_k, d_new_k, a, τ_old, noise, ev.entity_id, 750 + kn, iv_seq)
+                        _carry_dist_eval(d_old_k, d_new_k, a, τ_old, noise, ev.entity_id, 750 + kn, iv_seq;
+                                         dt = dt, dwell_rounding = dwell_rounding)
                     elseif d_old_k !== nothing
                         lc_surv = Float64(Distributions.logccdf(d_old_k, τ_old))
                         if isfinite(lc_surv)
@@ -2855,10 +3160,10 @@ function _carry_event_heap(event_heap::BinaryMinHeap{_AutoEvent},
                 push!(out, _AutoEvent(t_new, ev.seq, ev.entity_id, ev.src_u, best_dest,
                                       best_rx, ev.hop_step, ev.infectivity, ev.enter_time, ev.init_age))
             else
-                push!(dropped_occ, (ev.src_u, ev.entity_id, ev.infectivity, ev.enter_time, ev.init_age))
+                push!(dropped_occ, (ev.src_u, ev.entity_id, ev.infectivity, ev.enter_time, ev.init_age, ev.hop_step))
             end
         else
-            push!(dropped_occ, (ev.src_u, ev.entity_id, ev.infectivity, ev.enter_time, ev.init_age))
+            push!(dropped_occ, (ev.src_u, ev.entity_id, ev.infectivity, ev.enter_time, ev.init_age, ev.hop_step))
         end
     end
     return (BinaryMinHeap(out), dropped_occ)
@@ -2885,10 +3190,12 @@ function _get_cached_iv_epoch_report(base_report::CompilationReport,
         end
         rep = classify_params(base_report.structural, pvals;
                               equivalence = base_report.equivalence,
+                              allow_shed_species = base_report.allow_shed_species,
                               keep_params = keep_params)
         Base.@lock c.lock begin
             if length(c.iv_epoch_reports) >= 256
-                empty!(c.iv_epoch_reports)
+                # Evict one entry rather than wiping the entire cache on cyclic workloads
+                delete!(c.iv_epoch_reports, first(keys(c.iv_epoch_reports)))
             end
             c.iv_epoch_reports[key_tuple] = rep
         end
@@ -3039,7 +3346,7 @@ function _simulate_hybrid(report::CompilationReport,
         u_eff[i] = fv
     end
     if has_het_inf || kernel_vec !== nothing
-        for u_idx in sc.autonomous
+        for u_idx in plan.active_auto
             if inf_dists[u_idx] !== nothing || _has_kernel(kernel_vec, u_idx)
                 u_eff[u_idx] = 0.0
             end
@@ -3058,6 +3365,16 @@ function _simulate_hybrid(report::CompilationReport,
 
     all_pulse_ivs = isempty(ivs_t0_pulses) ? ivs : vcat(ScheduledIntervention[ScheduledIntervention(t0, Pair{Symbol, Float64}[], false, ivs_t0_pulses)], ivs)
     transfer_srcs = _collect_transfer_source_species(all_pulse_ivs, adapted)
+    track_absorbing = falses(n_sp)
+    for r in eachindex(adapted.reactions)
+        s_r = sc.reaction_sources[r]
+        if s_r !== nothing
+            track_absorbing[s_r] = true
+        end
+    end
+    for ts_idx in transfer_srcs
+        track_absorbing[ts_idx] = true
+    end
     use_pools_outer = !is_aggregate_inverter || has_thresh
     pools = if !use_pools_outer
         _DrivenClassPool[]
@@ -3069,11 +3386,10 @@ function _simulate_hybrid(report::CompilationReport,
 
     # Initialize autonomous founders (preserving sampled initial age for @infectivity kernels!)
     event_heap = BinaryMinHeap{_AutoEvent}()
-    absorbing_occ = [Tuple{UInt64, Float64, Float64, Float64}[] for _ in 1:n_sp]
+    absorbing_occ = [Tuple{UInt64, Float64, Float64, Float64, Int}[] for _ in 1:n_sp]
     ev_seq = 0
     founder_seq = 0
-    auto_init_order = (active_report.level === :final_size && active_report.level1 !== nothing) ?
-                      active_report.level1.autonomous : sc.autonomous
+    auto_init_order = plan.active_auto
     for u_idx in auto_init_order
         spec = auto_exits_vec[u_idx]
         has_k = _has_kernel(kernel_vec, u_idx)
@@ -3093,8 +3409,8 @@ function _simulate_hybrid(report::CompilationReport,
                 if isfinite(τ)
                     ev_seq += 1
                     push!(event_heap, _AutoEvent(t0 + τ, ev_seq, eid, u_idx, _dest_to_int(u_next), rx_idx, 1, ι, t0, sampled_age))
-                else
-                    push!(absorbing_occ[u_idx], (eid, ι, t0, sampled_age))
+                elseif track_absorbing[u_idx]
+                    push!(absorbing_occ[u_idx], (eid, ι, t0, sampled_age, 1))
                 end
             else
                 if initial_condition isa InitialHistory &&
@@ -3102,7 +3418,9 @@ function _simulate_hybrid(report::CompilationReport,
                    occ_idx <= length(initial_condition.ages[adapted.species_names[u_idx]])
                     sampled_age = initial_condition.ages[adapted.species_names[u_idx]][occ_idx]
                 end
-                push!(absorbing_occ[u_idx], (eid, ι, t0, sampled_age))
+                if track_absorbing[u_idx]
+                    push!(absorbing_occ[u_idx], (eid, ι, t0, sampled_age, 1))
+                end
             end
             if has_k
                 _add_active_infective!(active_inf_pool, eid, u_idx, t0, sampled_age, ι)
@@ -3119,7 +3437,7 @@ function _simulate_hybrid(report::CompilationReport,
         _, event_heap = _apply_hybrid_state_pulses!(
             ivs_t0_pulses, t0, adapted, plan, auto_exits_vec,
             inf_dists, has_het_inf, kernel_vec, active_inf_pool,
-            pools, use_pools_outer, Λ, event_heap, absorbing_occ,
+            pools, use_pools_outer, Λ, event_heap, absorbing_occ, track_absorbing,
             u, u_counts, u_eff, noise, st
         )
     end
@@ -3178,7 +3496,7 @@ function _simulate_hybrid(report::CompilationReport,
         paused_iv = _hybrid_inner_loop!(
             inv_alg, cflow, driven_h_eval, driven_het_base_eval, entry_eval, kernel_vec, active_inf_pool,
             adapted, sc, plan, auto_exits_vec, inf_dists, has_het_inf, has_time_dep,
-            pools, event_heap, absorbing_occ, noise, u, u_counts, u_eff, raw_sev, xc, xc_ts, xc_vals,
+            pools, event_heap, absorbing_occ, track_absorbing, noise, u, u_counts, u_eff, raw_sev, xc, xc_ts, xc_vals,
             Λ, entry_residuals, entry_fire_idx, agg_rank,
             gh_tmp, er_tmp, h_buf, h_alt_buf, outcome_w,
             ws_ode, y0_buf, rem_Q, rem_E, thresh_gids, dxc_buf,
@@ -3218,24 +3536,42 @@ function _simulate_hybrid(report::CompilationReport,
                 auto_exits_vec = _get_cached_auto_exits_vec(iv_rep)
                 sus_dists, inf_dists = _get_cached_het_dists(iv_rep)
                 has_het_inf = any(!isnothing, inf_dists)
+                # Update driven pool susceptibility & threshold distributions for subsequent re-entrants/births
+                if !isempty(pools)
+                    iv_thresh_map = _compile_driven_thresholds(iv_rep)
+                    for pc in pools
+                        pc.sus_dist = sus_dists[pc.src_sp]
+                        if !isempty(iv_thresh_map)
+                            for (gl, gid) in enumerate(groups_by_class[pc.class_idx])
+                                grp = groups[gid]
+                                if length(grp.rx_idxs) == 1 && haskey(iv_thresh_map, grp.rx_idxs[1])
+                                    pc.group_thresh_dists[gl] = iv_thresh_map[grp.rx_idxs[1]]
+                                end
+                            end
+                        end
+                    end
+                end
                 if iv.carry_autonomous && !isempty(event_heap)
                     event_heap, dropped_occ = _carry_event_heap(event_heap, old_auto_exits_vec, auto_exits_vec, st.t, noise, n_ivs_applied)
-                    for (src_u, eid_d, ι_d, t_ent_d, init_a_d) in dropped_occ
-                        push!(absorbing_occ[src_u], (eid_d, ι_d, t_ent_d, init_a_d))
+                    for (src_u, eid_d, ι_d, t_ent_d, init_a_d, hop_d) in dropped_occ
+                        if track_absorbing[src_u]
+                            push!(absorbing_occ[src_u], (eid_d, ι_d, t_ent_d, init_a_d, hop_d))
+                        end
                     end
                 end
                 # Schedule exits ONLY for currently unscheduled (absorbing) occupants when compartment activates!
-                for u_idx in sc.autonomous
+                for u_idx in plan.active_auto
                     new_sp = auto_exits_vec[u_idx]
                     if new_sp !== nothing && new_sp.policy !== :absorbing && !isempty(absorbing_occ[u_idx])
-                        still_abs = Tuple{UInt64, Float64, Float64, Float64}[]
-                        for (eid_a, ι_a, t_ent_a, init_a) in absorbing_occ[u_idx]
-                            τ_act, u_next, rx_next = _sample_autonomous_hop_at(noise, new_sp, eid_a, 1, st.t)
+                        still_abs = Tuple{UInt64, Float64, Float64, Float64, Int}[]
+                        for (eid_a, ι_a, t_ent_a, init_a, hop_a) in absorbing_occ[u_idx]
+                            next_hop = hop_a + 1
+                            τ_act, u_next, rx_next = _sample_autonomous_hop_at(noise, new_sp, eid_a, next_hop, st.t)
                             if isfinite(τ_act)
                                 st.ev_seq += 1
-                                push!(event_heap, _AutoEvent(st.t + τ_act, st.ev_seq, eid_a, u_idx, u_next, rx_next, 1, ι_a, t_ent_a, init_a))
+                                push!(event_heap, _AutoEvent(st.t + τ_act, st.ev_seq, eid_a, u_idx, u_next, rx_next, next_hop, ι_a, t_ent_a, init_a))
                             else
-                                push!(still_abs, (eid_a, ι_a, t_ent_a, init_a))
+                                push!(still_abs, (eid_a, ι_a, t_ent_a, init_a, hop_a))
                             end
                         end
                         absorbing_occ[u_idx] = still_abs
@@ -3260,7 +3596,7 @@ function _simulate_hybrid(report::CompilationReport,
                 pulse_changed, event_heap = _apply_hybrid_state_pulses!(
                     iv.state_pulses, st.t, adapted, plan, auto_exits_vec,
                     inf_dists, has_het_inf, kernel_vec, active_inf_pool,
-                    pools, use_pools_outer, Λ, event_heap, absorbing_occ,
+                    pools, use_pools_outer, Λ, event_heap, absorbing_occ, track_absorbing,
                     u, u_counts, u_eff, noise, st
                 )
                 if pulse_changed && save_grid === nothing
@@ -3271,12 +3607,14 @@ function _simulate_hybrid(report::CompilationReport,
         end
     end
 
-    # Ensure final saveat points flushed
+    # Ensure final saveat points flushed (only when not truncated early by MaxIters)
     if save_grid !== nothing
-        while st.save_cursor <= length(save_grid)
-            push!(ts, save_grid[st.save_cursor])
-            push!(us, copy(u))
-            st.save_cursor += 1
+        if st.retcode != SciMLBase.ReturnCode.MaxIters
+            while st.save_cursor <= length(save_grid)
+                push!(ts, save_grid[st.save_cursor])
+                push!(us, copy(u))
+                st.save_cursor += 1
+            end
         end
     elseif ts[end] < t_end && st.retcode == SciMLBase.ReturnCode.Success
         push!(ts, t_end)
@@ -3299,13 +3637,13 @@ function _simulate_hybrid(report::CompilationReport,
               Symbol(sps_names[grp.src_sp], :_g, grp.group_local)
         final_Λ[key] = Λ[g_id]
     end
-    sev_dict = Dict{Symbol, Float64}(sps_names[u_idx] => raw_sev[u_idx] for u_idx in sc.autonomous)
+    sev_dict = Dict{Symbol, Float64}(sps_names[u_idx] => raw_sev[u_idx] for u_idx in plan.active_auto)
     ledger = if save_events
         cens = Tuple{Int, Float64, Float64}[
             (ev.src_u, ev.enter_time - ev.init_age, ev.init_age) for ev in event_heap.valtree
         ]
-        for u_idx in sc.autonomous
-            for (_, _, t_ent_a, init_a) in absorbing_occ[u_idx]
+        for u_idx in plan.active_auto
+            for (_, _, t_ent_a, init_a, _) in absorbing_occ[u_idx]
                 push!(cens, (u_idx, t_ent_a - init_a, init_a))
             end
         end

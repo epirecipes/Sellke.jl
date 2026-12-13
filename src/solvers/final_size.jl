@@ -90,18 +90,22 @@ end
 
 function _get_cached_auto_exits_vec(report::CompilationReport)::Vector{Union{Nothing, CompiledAutonomousExit}}
     c = report.cache
-    Base.@lock c.lock begin
-        if c.auto_exits_vec === nothing
-            dict = compile_autonomous_exits(report)
-            n_sp = length(report.structural.adapted.species)
-            vec = Vector{Union{Nothing, CompiledAutonomousExit}}(nothing, n_sp)
-            for (k, val) in dict
-                vec[k] = val
-            end
+    v = Base.@lock c.lock c.auto_exits_vec
+    v !== nothing && return v::Vector{Union{Nothing, CompiledAutonomousExit}}
+    return Base.@lock _SYMBOLICS_LOCK begin
+        v2 = Base.@lock c.lock c.auto_exits_vec
+        v2 !== nothing && return v2::Vector{Union{Nothing, CompiledAutonomousExit}}
+        dict = compile_autonomous_exits(report)
+        n_sp = length(report.structural.adapted.species)
+        vec = Vector{Union{Nothing, CompiledAutonomousExit}}(nothing, n_sp)
+        for (k, val) in dict
+            vec[k] = val
+        end
+        Base.@lock c.lock begin
             c.auto_exits_dict = dict
             c.auto_exits_vec = vec
         end
-        return c.auto_exits_vec::Vector{Union{Nothing, CompiledAutonomousExit}}
+        vec
     end
 end
 
@@ -434,6 +438,49 @@ function _extract_unit_beta_scale(rn::ReactionSystem, pmap, param::Symbol;
     (r1.level === :final_size && r2.level === :final_size && r3.level === :final_size &&
      r1.level1 !== nothing && r2.level1 !== nothing && r3.level1 !== nothing) ||
         throw(ArgumentError("beta_interval requires a `:final_size` Level-1 model."))
+
+    # Symbolic certification of exact linear scaling in `param` (cannot be fooled by polynomial collocation)
+    sc = r1.structural
+    adapted = sc.adapted
+    b_idx = findfirst(==(param), adapted.parameter_names)
+    b_idx === nothing && throw(ArgumentError("Parameter `:$param` not found in system parameters."))
+    b_sym = adapted.parameters[b_idx]
+    other_pdict = Dict{Any, Any}(
+        adapted.parameters[i] => r1.param_values[adapted.parameters[i]]
+        for i in eachindex(adapted.parameters) if i != b_idx
+    )
+    driven_set_sym = Set(r1.level1.classes)
+    auto_set_sym = Set(r1.level1.autonomous)
+    Base.@lock _SYMBOLICS_LOCK begin
+        for r in r1.active_reactions
+            src = sc.reaction_sources[r]
+            if src !== nothing && (src in driven_set_sym)
+                # Driven infection hazard must factor strictly linearly as `b_sym * expr_independent_of_b`
+                h_other = Symbolics.substitute(sc.per_capita_hazards[r], other_pdict)
+                ok_lin, _ = _linear_factor_in(h_other, b_sym)
+                ok_lin || throw(ArgumentError(
+                    "Infection hazard for reaction `$(adapted.reactions[r].id)` does not scale symbolically linearly with parameter `:$param` (got `$h_other`)."
+                ))
+            elseif src !== nothing && (src in auto_set_sym)
+                # Autonomous progression & clearance rates must be symbolically independent of `b_sym`
+                h_other = Symbolics.substitute(sc.per_capita_hazards[r], other_pdict)
+                if _depends_on_var(h_other, b_sym)
+                    throw(ArgumentError(
+                        "Autonomous exit rate for reaction `$(adapted.reactions[r].id)` must be independent of scaling parameter `:$param`."
+                    ))
+                end
+            else
+                # Entry / shedding reactions must be symbolically independent of `b_sym`
+                p_other = Symbolics.substitute(adapted.reactions[r].propensity_expr, other_pdict)
+                if _depends_on_var(p_other, b_sym)
+                    throw(ArgumentError(
+                        "Environmental shedding/entry rate for reaction `$(adapted.reactions[r].id)` must be independent of scaling parameter `:$param`."
+                    ))
+                end
+            end
+        end
+    end
+
     l1, l2, l3 = r1.level1, r2.level1, r3.level1
     if size(l1.B) != size(l2.B) || size(l1.B) != size(l3.B) ||
        !isapprox(l2.B, 2.0 .* l1.B; rtol = 1e-11, atol = 1e-13) ||
@@ -447,8 +494,11 @@ function _extract_unit_beta_scale(rn::ReactionSystem, pmap, param::Symbol;
         throw(ArgumentError("Routing matrix P and autonomous progression rates must be independent of scaling parameter `:$param`."))
     end
     if (l1.shedding === nothing) != (l2.shedding === nothing) ||
+       (l1.shedding === nothing) != (l3.shedding === nothing) ||
        (l1.shedding !== nothing && (!isapprox(l1.shedding.shed_rates, l2.shedding.shed_rates; rtol = 1e-11, atol = 1e-13) ||
-                                    !isapprox(l1.shedding.clearance_rates, l2.shedding.clearance_rates; rtol = 1e-11, atol = 1e-13)))
+                                    !isapprox(l1.shedding.clearance_rates, l2.shedding.clearance_rates; rtol = 1e-11, atol = 1e-13) ||
+                                    !isapprox(l1.shedding.shed_rates, l3.shedding.shed_rates; rtol = 1e-11, atol = 1e-13) ||
+                                    !isapprox(l1.shedding.clearance_rates, l3.shedding.clearance_rates; rtol = 1e-11, atol = 1e-13)))
         throw(ArgumentError("Environmental shedding/clearance rates must be independent of scaling parameter `:$param`."))
     end
     return r1
@@ -652,7 +702,7 @@ function beta_interval(unit_report::CompilationReport, u0map, z_obs::Int, noise:
 
         function z_of_c(c::Float64)::Int
             @inbounds for b in 1:nD
-                Λ_buf[b] = c * Λ_founder[b]
+                Λ_buf[b] = Λ_founder[b] > 0.0 ? c * Λ_founder[b] : 0.0
                 Z_buf[b] = 0
                 if is_het[b]
                     Q_next_buf[b] = n_init[b] > 0 ? het_pairs[b][1][1] : Inf
@@ -674,9 +724,11 @@ function beta_interval(unit_report::CompilationReport, u0map, z_obs::Int, noise:
                         u_entry = _choose_entry_compartment(noise, @view(l1.P[a, :]), l1.autonomous, eid)
                         _accumulate_autonomous_case!(ΔΛ_tmp, raw_scratch, eff_scratch, u_entry, eid,
                                                      l1, inf_pos, auto_exits, inf_dists, noise;
-                                                     auto_pos = auto_pos, B_scale = c)
+                                                     auto_pos = auto_pos, B_scale = 1.0)
                         @inbounds for b in 1:nD
-                            Λ_buf[b] += ΔΛ_tmp[b]
+                            if ΔΛ_tmp[b] > 0.0
+                                Λ_buf[b] += c * ΔΛ_tmp[b]
+                            end
                         end
                         if k < n_init[a]
                             if is_het[a]
@@ -728,7 +780,10 @@ function beta_interval(unit_report::CompilationReport, u0map, z_obs::Int, noise:
                 hi_search = min(max_beta, hi_search * 2.0)
             end
             if z_of_c(hi_search) <= z_obs
-                if any(>(0.0), Λ_founder) && isfinite(max_beta)
+                # Check if even c = Inf cannot exceed z_obs (e.g. unreachable susceptible class with B[b,:] == 0)
+                if z_of_c(Inf) <= z_obs
+                    Inf
+                elseif any(>(0.0), Λ_founder) && isfinite(max_beta)
                     max_beta
                 else
                     Inf
@@ -762,7 +817,9 @@ function _prior_interval_mass_and_sample(prior::UnivariateDistribution, lo::Floa
         cdf_hi_left = isinf(hi) ? 1.0 : max(0.0, Float64(cdf(prior, hi)) - Float64(pdf(prior, hi)))
         w = max(0.0, cdf_hi_left - cdf_lo_left)
         w <= 0.0 && return (0.0, NaN)
-        q_prob = clamp(cdf_lo_left + u * w, nextfloat(cdf_lo_left), prevfloat(cdf_hi_left))
+        lo_c = nextfloat(cdf_lo_left)
+        hi_c = prevfloat(cdf_hi_left)
+        q_prob = lo_c <= hi_c ? clamp(cdf_lo_left + u * w, lo_c, hi_c) : (cdf_lo_left + 0.5 * w)
         s = Float64(quantile(prior, clamp(q_prob, 0.0, 1.0)))
         return (w, clamp(s, lo, isfinite(hi) ? prevfloat(hi) : hi))
     else

@@ -287,8 +287,6 @@ function loglikelihood_jump_path(sol::SellkeSolution; net_jump::Bool = false)::F
 
     ts = sol.t
     us = sol.u
-    length(ts) >= 2 || return 0.0
-
     ll = 0.0
     if !net_jump
         sol.events === nothing &&
@@ -331,12 +329,15 @@ function loglikelihood_jump_path(sol::SellkeSolution; net_jump::Bool = false)::F
             t_cur = tk
         end
         # Final survival interval [t_last, t_end]
-        t_end = ts[end]
+        t_end = sol.retcode == SciMLBase.ReturnCode.MaxIters ?
+                (isempty(ev_t) ? t_cur : ev_t[end]) :
+                (isfinite(sol.prob.tspan[2]) ? sol.prob.tspan[2] : (isempty(ts) ? t_cur : ts[end]))
         if isfinite(t_end) && t_end > t_cur
             cp(rates, u_cur, t_cur)
             ll -= sum(max(0.0, r) for r in rates) * (t_end - t_cur)
         end
     else
+        length(ts) >= 2 || return 0.0
         if sol.observation_mode !== :full_events
             throw(ArgumentError("`loglikelihood_jump_path(sol; net_jump = true)` requires an uncoarsened full-event trajectory (`saveat = nothing`); got `observation_mode = :$(sol.observation_mode)`."))
         end
@@ -391,34 +392,75 @@ function _gamma_logq_ad(a::Real, z::Real)
     zz = T(z)
     zz <= 0 && return zero(T)
     a_primal = _primal_f64(aa)
-    if _primal_f64(zz) < a_primal + 1.0
+    z_primal = _primal_f64(zz)
+
+    # Large-shape regime (a > 400): O(1) exact primal via SpecialFunctions.gamma_inc + exact ∂/∂z
+    # and 4-point Richardson ∂/∂a; ultra-extreme right tail (q <= 1e-250) uses log-factored quadrature in type T.
+    if a_primal > 400.0
+        _, q0 = SpecialFunctions.gamma_inc(a_primal, z_primal, 0)
+        if q0 > 1e-250 && isfinite(q0)
+            logq0 = log(q0)
+            # Exact analytical ∂(log Q)/∂z = -z^(a-1) exp(-z) / (Γ(a) * Q(a, z))
+            log_dz = -z_primal + (a_primal - 1.0) * log(z_primal) - SpecialFunctions.loggamma(a_primal) - logq0
+            df_dz = log_dz < -700.0 ? 0.0 : -exp(log_dz)
+            # 4-point Richardson central difference for ∂(log Q)/∂a (relative error < 1e-13 in O(1) time)
+            h = max(1e-5, 1e-5 * sqrt(a_primal))
+            _, qp1 = SpecialFunctions.gamma_inc(a_primal + h, z_primal, 0)
+            _, qm1 = SpecialFunctions.gamma_inc(a_primal - h, z_primal, 0)
+            _, qp2 = SpecialFunctions.gamma_inc(a_primal + 2.0 * h, z_primal, 0)
+            _, qm2 = SpecialFunctions.gamma_inc(a_primal - 2.0 * h, z_primal, 0)
+            if qp1 > 0.0 && qm1 > 0.0 && qp2 > 0.0 && qm2 > 0.0
+                df_da = (8.0 * (log(qp1) - log(qm1)) - (log(qp2) - log(qm2))) / (12.0 * h)
+                return T(logq0) + T(df_da) * (aa - T(a_primal)) + T(df_dz) * (zz - T(z_primal))
+            end
+        end
+        # Ultra-extreme right tail (z >> a): Γ(a, z) = z^(a-1) exp(-z) * scale * ∫_0^1 exp(...) ds
+        # Completely overflow/underflow-free and natively differentiable in type T!
+        scale = zz / (zz - aa + one(T))
+        n_quad = 64
+        ds = inv(T(n_quad))
+        acc_q = zero(T)
+        for m in 1:n_quad
+            s = (T(m) - T(0.5)) * ds
+            t_q = -log1p(-s)
+            acc_q += exp((aa - one(T)) * log1p(scale * t_q / zz) - (scale - one(T)) * t_q)
+        end
+        int_val = acc_q * ds
+        return -zz + (aa - one(T)) * log(zz) - SpecialFunctions.loggamma(aa) + log(scale * int_val)
+    end
+
+    if z_primal < a_primal + 1.0
         # Series for P(a, z), then log1p(-P)
+        max_iters = max(1200, ceil(Int, 14.0 * sqrt(max(1.0, a_primal))) + 600)
         ap = aa
         term = inv(aa)
         sum_s = term
-        for i in 1:400
+        converged = false
+        for i in 1:max_iters
             ap += one(T)
             term *= zz / ap
             sum_s += term
             tol_s = 1e-15 * max(1.0, abs(_primal_f64(sum_s)))
             if i >= 2 && _dual_abs_le(term, tol_s)
+                converged = true
                 break
             end
         end
+        converged || error("_gamma_logq_ad series did not converge for a=$a_primal, z=$z_primal within $max_iters iterations.")
         log_pref = -zz + aa * log(zz) - SpecialFunctions.loggamma(aa)
         p_val = exp(log_pref) * sum_s
         return p_val >= one(T) ? T(-Inf) : log1p(-p_val)
     else
         # Modified Lentz continued fraction for Q(a, z) directly in log space (tail-safe!)
-        # For integer a = k, primal del_i == 1 for all i >= k while ∂(del_i)/∂a != 0;
-        # checking _dual_abs_le(del - 1, 1e-15) ensures BOTH primal and AD partials converge!
         tiny = 1e-300
         min_iters = max(2, ceil(Int, a_primal) + 2)
+        max_iters = max(1200, ceil(Int, a_primal) + 1000)
         b = zz + one(T) - aa
         c = T(1.0 / tiny)
         d = inv(b)
         h = d
-        for i in 1:400
+        converged = false
+        for i in 1:max_iters
             an = -T(i) * (T(i) - aa)
             b += T(2)
             d = an * d + b
@@ -433,9 +475,11 @@ function _gamma_logq_ad(a::Real, z::Real)
             del = d * c
             h *= del
             if i >= min_iters && _dual_abs_le(del - one(T), 1e-15)
+                converged = true
                 break
             end
         end
+        converged || error("_gamma_logq_ad continued fraction did not converge for a=$a_primal, z=$z_primal within $max_iters iterations.")
         return -zz + aa * log(zz) - SpecialFunctions.loggamma(aa) + log(h)
     end
 end
@@ -479,6 +523,12 @@ end
 end
 
 @inline function _logccdf_ad(d::UnivariateDistribution, x::Float64)
+    if d isa Dirac
+        v = d.value
+        T = promote_type(typeof(v), Float64)
+        tol = max(1e-12, 1e-12 * abs(v))
+        return x < v - tol ? zero(T) : T(-Inf)
+    end
     if x <= 0.0
         return zero(float(eltype(typeof(d))))
     end
@@ -944,14 +994,24 @@ function loglikelihood_sellke_path(sol::SellkeSolution, pmap = nothing)
     end
     non_auto_rxs = [r for r in 1:n_rx if !is_auto_rx[r]]
 
-    # Grouped driven reactions sharing identical net stoichiometry
-    plan = _get_cached_driven_plan(sol.report, sol.prob.exit_grouping)
+    # Grouped driven reactions sharing identical net stoichiometry (over ALL structurally
+    # non-autonomous reactions, including any that were zero-pruned in `sol.report`!)
     grouped_map = Dict{Int, Vector{Int}}()
-    for grp in plan.groups
-        for r_cands in grp.outcome_rx_groups
-            if length(r_cands) > 1
-                rxs_in_grp = Int[grp.rx_idxs[li] for li in r_cands]
-                grouped_map[rxs_in_grp[1]] = rxs_in_grp
+    net_buckets = Dict{Any, Vector{Int}}()
+    for r in non_auto_rxs
+        src = sc.reaction_sources[r]
+        src === nothing && continue
+        key = (src, adapted.reactions[r].net)
+        if haskey(net_buckets, key)
+            push!(net_buckets[key], r)
+        else
+            net_buckets[key] = Int[r]
+        end
+    end
+    for (_, rlist) in net_buckets
+        if length(rlist) > 1
+            for r in rlist
+                grouped_map[r] = rlist
             end
         end
     end

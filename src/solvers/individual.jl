@@ -222,9 +222,15 @@ function _build_driven_exit_groups(report::CompilationReport, exit_grouping::Sym
             dep_other = any(si != d_sp && any(v -> isequal(v, sp), vars) for (si, sp) in enumerate(adapted.species))
             if !dep_other && fspec_meta !== nothing
                 m = rx.misc
-                if m isa NamedTuple && haskey(m, :sellke_rx) && haskey(fspec_meta.rx_mult_species, m.sellke_rx)
-                    src_nm = adapted.species_names[d_sp]
-                    dep_other = any(s -> s !== src_nm, fspec_meta.rx_mult_species[m.sellke_rx])
+                if m isa NamedTuple && haskey(m, :sellke_rx) && haskey(fspec_meta.rx_multipliers, m.sellke_rx)
+                    # Pure @flow-driven reactions (e.g., β * V, S --> I) are infections unless explicitly non-infection or sink
+                    if sc.reaction_dests[r] !== nothing
+                        return :infection
+                    end
+                    if haskey(fspec_meta.rx_mult_species, m.sellke_rx)
+                        src_nm = adapted.species_names[d_sp]
+                        dep_other = any(s -> s !== src_nm, fspec_meta.rx_mult_species[m.sellke_rx])
+                    end
                 end
             end
             return dep_other ? :infection : :other
@@ -268,6 +274,7 @@ end
 
 struct _DrivenPlan
     active_driven::Vector{Int}
+    active_auto::Vector{Int}
     groups::Vector{_DrivenExitGroup}
     groups_by_class::Vector{Vector{Int}}
     driven_to_class_vec::Vector{Int}
@@ -286,6 +293,23 @@ struct _DrivenPlan
     driven_het_base_eval::_CompiledHazards
 end
 
+function _is_inv_linear_sum(ex, donor_sym)::Bool
+    ex_u = Symbolics.unwrap(ex)
+    Symbolics.iscall(ex_u) || return false
+    op = Symbolics.operation(ex_u)
+    args = Symbolics.arguments(ex_u)
+    if op === (^) && length(args) == 2
+        exp_v = _extract_const_float(args[2])
+        exp_v === -1.0 || return false
+        base_u = Symbolics.unwrap(args[1])
+        Symbolics.iscall(base_u) && Symbolics.operation(base_u) === (+) && return true
+    elseif op === (inv) && length(args) == 1
+        base_u = Symbolics.unwrap(args[1])
+        Symbolics.iscall(base_u) && Symbolics.operation(base_u) === (+) && return true
+    end
+    return false
+end
+
 function _extract_donor_factor(h_ex, donor_sym)
     ok_lin, coeff_ex = _linear_factor_in(h_ex, donor_sym)
     ok_lin && return (true, coeff_ex)
@@ -295,7 +319,14 @@ function _extract_donor_factor(h_ex, donor_sym)
         args = Symbolics.arguments(ex_u)
         if op === (/) && length(args) == 2
             ok_num, c_num = _linear_factor_in(args[1], donor_sym)
-            ok_num && return (true, c_num / args[2])
+            if ok_num
+                # Allow donor in denominator only if denominator is an additive total-population sum (e.g. S + I + R)
+                den_u = Symbolics.unwrap(args[2])
+                if !_depends_on_var(args[2], donor_sym) ||
+                   (Symbolics.iscall(den_u) && Symbolics.operation(den_u) === (+))
+                    return (true, c_num / args[2])
+                end
+            end
         elseif op === (*)
             hit_idx = 0
             hit_coeff = nothing
@@ -318,6 +349,9 @@ function _extract_donor_factor(h_ex, donor_sym)
                 acc = hit_coeff
                 for j in eachindex(args)
                     j == hit_idx && continue
+                    if _depends_on_var(args[j], donor_sym) && !_is_inv_linear_sum(args[j], donor_sym)
+                        return (false, nothing)
+                    end
                     acc = acc * args[j]
                 end
                 return (true, acc)
@@ -449,13 +483,19 @@ function _build_driven_plan(report::CompilationReport, exit_grouping::Symbol)::_
         end
     end
 
+    counter_set = Set(sc.counter_indices)
+    active_auto = if report.level === :final_size && report.level1 !== nothing
+        copy(report.level1.autonomous)
+    else
+        Int[i for i in 1:n_sp if !(i in counter_set) && driven_to_class_vec[i] == 0]
+    end
     is_auto = falses(n_sp)
-    for u_idx in sc.autonomous
+    for u_idx in active_auto
         is_auto[u_idx] = true
     end
     max_outcomes = isempty(groups) ? 1 : maximum(length(g.outcome_nets) for g in groups)
 
-    return _DrivenPlan(active_driven, groups, groups_by_class, driven_to_class_vec,
+    return _DrivenPlan(active_driven, active_auto, groups, groups_by_class, driven_to_class_vec,
                        driven_rx_list, driven_rx_pos, grp_rx_pos, driven_h_eval,
                        entry_rxs, entry_eval, is_auto, max_outcomes,
                        het_rx_mode, driven_het_base_eval)
@@ -463,14 +503,16 @@ end
 
 function _get_cached_driven_plan(report::CompilationReport, exit_grouping::Symbol)::_DrivenPlan
     c = report.cache
-    Base.@lock c.lock begin
-        p = get(c.driven_plans, exit_grouping, nothing)
-        if p !== nothing
-            return p::_DrivenPlan
-        end
+    p = Base.@lock c.lock get(c.driven_plans, exit_grouping, nothing)
+    p !== nothing && return p::_DrivenPlan
+    return Base.@lock _SYMBOLICS_LOCK begin
+        p2 = Base.@lock c.lock get(c.driven_plans, exit_grouping, nothing)
+        p2 !== nothing && return p2::_DrivenPlan
         plan = _build_driven_plan(report, exit_grouping)
-        c.driven_plans[exit_grouping] = plan
-        return plan
+        Base.@lock c.lock begin
+            c.driven_plans[exit_grouping] = plan
+        end
+        plan
     end
 end
 
@@ -917,6 +959,8 @@ function _individual_inner_loop!(
     ev_eids::Union{Nothing, Vector{UInt64}},
     ev_enters::Union{Nothing, Vector{Float64}},
     ev_init_ages::Union{Nothing, Vector{Float64}},
+    absorbing_cens::Union{Nothing, Vector{Tuple{Int, Float64, Float64}}},
+    track_absorbing::BitVector,
     t::Float64,
     t_end::Float64,
     ev_seq::Int,
@@ -932,7 +976,7 @@ function _individual_inner_loop!(
     het_rx_mode = plan.het_rx_mode
     entry_rxs = plan.entry_rxs
     is_auto = plan.is_auto
-    auto_list = sc.autonomous
+    auto_list = plan.active_auto
     nD = length(plan.active_driven)
     nG = length(groups)
     has_driven_rxs = !isempty(driven_rx_list)
@@ -1254,7 +1298,11 @@ function _individual_inner_loop!(
                         if isfinite(τ)
                             ev_seq += 1
                             push!(event_heap, _AutoEvent(t + τ, ev_seq, eid, dest, u_next, rx_next, 1, ι, t))
+                        elseif save_events && track_absorbing[dest]
+                            push!(absorbing_cens::Vector{Tuple{Int, Float64, Float64}}, (dest, t, 0.0))
                         end
+                    elseif save_events && track_absorbing[dest]
+                        push!(absorbing_cens::Vector{Tuple{Int, Float64, Float64}}, (dest, t, 0.0))
                     end
                 else
                     dest_c = driven_to_class_vec[dest]
@@ -1315,7 +1363,11 @@ function _individual_inner_loop!(
                         if isfinite(τ)
                             ev_seq += 1
                             push!(event_heap, _AutoEvent(t + τ, ev_seq, ev.entity_id, dest, u_next, rx_next, next_hop, ι, t))
+                        elseif save_events && track_absorbing[dest]
+                            push!(absorbing_cens::Vector{Tuple{Int, Float64, Float64}}, (dest, t, 0.0))
                         end
+                    elseif save_events && track_absorbing[dest]
+                        push!(absorbing_cens::Vector{Tuple{Int, Float64, Float64}}, (dest, t, 0.0))
                     end
                 else
                     if track_tree && ev_nid > 0
@@ -1382,7 +1434,11 @@ function _individual_inner_loop!(
                         if isfinite(τ)
                             ev_seq += 1
                             push!(event_heap, _AutoEvent(t + τ, ev_seq, eid, dest, u_next, rx_next, 1, ι, t))
+                        elseif save_events && track_absorbing[dest]
+                            push!(absorbing_cens::Vector{Tuple{Int, Float64, Float64}}, (dest, t, 0.0))
                         end
+                    elseif save_events && track_absorbing[dest]
+                        push!(absorbing_cens::Vector{Tuple{Int, Float64, Float64}}, (dest, t, 0.0))
                     end
                 end
             end
@@ -1510,7 +1566,7 @@ function _simulate_individual(report::CompilationReport,
         u_eff[i] = fv
     end
     if has_het_inf
-        for u_idx in sc.autonomous
+        for u_idx in plan.active_auto
             if inf_dists[u_idx] !== nothing
                 u_eff[u_idx] = 0.0
             end
@@ -1545,7 +1601,7 @@ function _simulate_individual(report::CompilationReport,
         if ok_lin
             in_inf_sub = _compute_infectious_subsystem(sc, auto_exits_vec, groups, entry_rxs, rx_donor_sp)
             fenwick_pools = Dict{Int, _FenwickPool}()
-            for u_idx in sc.autonomous
+            for u_idx in plan.active_auto
                 if in_inf_sub[u_idx]
                     fenwick_pools[u_idx] = _FenwickPool(max(16, u0[u_idx] + 16))
                 end
@@ -1559,12 +1615,21 @@ function _simulate_individual(report::CompilationReport,
         end
     end
 
+    # Track absorbing occupants for EventLedger.censored_sojourns only on compartments with structural exits
+    track_absorbing = falses(n_sp)
+    for r in eachindex(adapted.reactions)
+        s_r = sc.reaction_sources[r]
+        if s_r !== nothing
+            track_absorbing[s_r] = true
+        end
+    end
+    absorbing_cens = save_events ? Tuple{Int, Float64, Float64}[] : nothing
+
     # 2. Initialize autonomous founders in event_heap (exact same entity IDs as SellkeFinalSize!)
     event_heap = BinaryMinHeap{_AutoEvent}()
     ev_seq = 0
     founder_seq = 0
-    auto_init_order = (report.level === :final_size && report.level1 !== nothing) ?
-                      report.level1.autonomous : sc.autonomous
+    auto_init_order = plan.active_auto
     for u_idx in auto_init_order
         spec = auto_exits_vec[u_idx]
         for occ_idx in 1:u0[u_idx]
@@ -1594,7 +1659,17 @@ function _simulate_individual(report::CompilationReport,
                 if isfinite(τ)
                     ev_seq += 1
                     push!(event_heap, _AutoEvent(t0 + τ, ev_seq, eid, u_idx, _dest_to_int(u_next), rx_idx, 1, ι, t0, sampled_age))
+                elseif save_events && track_absorbing[u_idx]
+                    push!(absorbing_cens::Vector{Tuple{Int, Float64, Float64}}, (u_idx, t0 - sampled_age, sampled_age))
                 end
+            elseif save_events && track_absorbing[u_idx]
+                init_a = if initial_condition isa InitialHistory
+                    ages_v = get(initial_condition.ages, adapted.species_names[u_idx], nothing)
+                    ages_v !== nothing && occ_idx <= length(ages_v) ? ages_v[occ_idx] : 0.0
+                else
+                    0.0
+                end
+                push!(absorbing_cens::Vector{Tuple{Int, Float64, Float64}}, (u_idx, t0 - init_a, init_a))
             end
         end
     end
@@ -1636,7 +1711,7 @@ function _simulate_individual(report::CompilationReport,
         pools, event_heap, noise, u, u_counts, u_eff, raw_sev, eff_sev,
         Λ, total_Λ, group_h, h_buf, h_alt_buf, entry_rates, entry_residuals, entry_fire_idx,
         outcome_w, ts, us, save_grid, save_cursor, save_events, ev_times, ev_rxs,
-        ev_eids, ev_enters, ev_init_ages,
+        ev_eids, ev_enters, ev_init_ages, absorbing_cens, track_absorbing,
         t0, t_end, ev_seq, maxevents, rebase_every
     )
 
@@ -1648,11 +1723,14 @@ function _simulate_individual(report::CompilationReport,
               Symbol(sps_names[grp.src_sp], :_g, grp.group_local)
         final_Λ[key] = total_Λ[g_id] + Λ[g_id]
     end
-    sev_dict = Dict{Symbol, Float64}(sps_names[u_idx] => raw_sev[u_idx] for u_idx in sc.autonomous)
+    sev_dict = Dict{Symbol, Float64}(sps_names[u_idx] => raw_sev[u_idx] for u_idx in plan.active_auto)
     ledger = if save_events
         cens = Tuple{Int, Float64, Float64}[
             (ev.src_u, ev.enter_time - ev.init_age, ev.init_age) for ev in event_heap.valtree
         ]
+        if absorbing_cens !== nothing && !isempty(absorbing_cens)
+            append!(cens, absorbing_cens)
+        end
         EventLedger(ev_times, ev_rxs, ev_eids, ev_enters, ev_init_ages, cens)
     else
         nothing

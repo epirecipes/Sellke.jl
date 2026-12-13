@@ -58,7 +58,8 @@ function _order_stat_inner_loop!(
     t::Float64,
     t_end::Float64,
     ev_seq::Int,
-    maxevents::Int
+    maxevents::Int,
+    rebase_every::Int
 ) where {FH, FB, FE}
     n_sp = length(u)
     groups = plan.groups
@@ -67,7 +68,7 @@ function _order_stat_inner_loop!(
     het_rx_mode = plan.het_rx_mode
     entry_rxs = plan.entry_rxs
     is_auto = plan.is_auto
-    auto_list = sc.autonomous
+    auto_list = plan.active_auto
     nG = length(groups)
     has_driven_rxs = !isempty(driven_rx_list)
     has_entries = !isempty(entry_rxs)
@@ -75,6 +76,7 @@ function _order_stat_inner_loop!(
     const_tol = 1e-12
 
     n_events = 0
+    rebase_count = 0
     retcode = SciMLBase.ReturnCode.Success
     entry_agent_seq = 0
 
@@ -359,6 +361,19 @@ function _order_stat_inner_loop!(
         end
 
         n_events += 1
+        if has_het_inf && rebase_every < typemax(Int) && (n_events % rebase_every == 0)
+            @inbounds for u_idx in auto_list
+                if inf_dists[u_idx] !== nothing
+                    u_eff[u_idx] = 0.0
+                end
+            end
+            @inbounds for ev_h in event_heap.valtree
+                if inf_dists[ev_h.src_u] !== nothing
+                    u_eff[ev_h.src_u] += ev_h.infectivity
+                end
+            end
+            rebase_count += 1
+        end
         if save_events
             push!(ev_times::Vector{Float64}, t)
             push!(ev_rxs::Vector{Int}, fired_rx)
@@ -380,7 +395,7 @@ function _order_stat_inner_loop!(
         end
     end
 
-    return (n_events = n_events, retcode = retcode)
+    return (n_events = n_events, rebase_count = rebase_count, retcode = retcode)
 end
 
 function _simulate_order_stat(report::CompilationReport,
@@ -459,7 +474,7 @@ function _simulate_order_stat(report::CompilationReport,
         u_eff[i] = Float64(u0[i])
     end
     if has_het_inf
-        for u_idx in sc.autonomous
+        for u_idx in plan.active_auto
             if inf_dists[u_idx] !== nothing
                 u_eff[u_idx] = 0.0
             end
@@ -472,8 +487,7 @@ function _simulate_order_stat(report::CompilationReport,
     event_heap = BinaryMinHeap{_AutoEvent}()
     ev_seq = 0
     founder_seq = 0
-    auto_init_order = (report.level === :final_size && report.level1 !== nothing) ?
-                      report.level1.autonomous : sc.autonomous
+    auto_init_order = plan.active_auto
     for u_idx in auto_init_order
         spec = auto_exits_vec[u_idx]
         for occ_idx in 1:u0[u_idx]
@@ -514,6 +528,7 @@ function _simulate_order_stat(report::CompilationReport,
 
     ev_times = save_events ? Float64[] : nothing
     ev_rxs   = save_events ? Int[]     : nothing
+    rebase_every = alg.rebase_interval > 0 ? alg.rebase_interval : typemax(Int)
     outcome_w = Vector{Float64}(undef, plan.max_outcomes)
 
     res = _order_stat_inner_loop!(
@@ -523,7 +538,7 @@ function _simulate_order_stat(report::CompilationReport,
         group_B, group_fire_idx, group_h, group_Λ,
         h_buf, h_alt_buf, entry_rates, entry_residuals, entry_fire_idx,
         outcome_w, ts, us, save_grid, save_cursor, save_events, ev_times, ev_rxs,
-        t0, t_end, ev_seq, maxevents
+        t0, t_end, ev_seq, maxevents, rebase_every
     )
 
     sps_names = adapted.species_names
@@ -533,9 +548,9 @@ function _simulate_order_stat(report::CompilationReport,
               Symbol(sps_names[grp.src_sp], :_g, grp.group_local)
         final_Λ[key] = group_Λ[g_id]
     end
-    sev_dict = Dict{Symbol, Float64}(sps_names[u_idx] => raw_sev[u_idx] for u_idx in sc.autonomous)
+    sev_dict = Dict{Symbol, Float64}(sps_names[u_idx] => raw_sev[u_idx] for u_idx in plan.active_auto)
     ledger = save_events ? EventLedger(ev_times, ev_rxs) : nothing
 
     return (t = ts, u = us, retcode = res.retcode, events = ledger, n_events = res.n_events,
-            rebase_count = 0, min_margin = Inf, severity = sev_dict, final_pressure = final_Λ)
+            rebase_count = res.rebase_count, min_margin = Inf, severity = sev_dict, final_pressure = final_Λ)
 end
