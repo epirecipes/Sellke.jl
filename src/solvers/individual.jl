@@ -70,6 +70,11 @@ struct _DrivenExitGroup
     threshold_dist::Union{Nothing, UnivariateDistribution}
 end
 
+const _NON_INFECTION_ROLES = (
+    :death, :mortality, :vaccination, :waning, :recovery, :migration,
+    :non_infection, :maturation, :birth, :demography, :other
+)
+
 # Compiled per-capita hazard evaluator for a set of reactions
 struct _CompiledHazards{F}
     eval!::F
@@ -149,7 +154,7 @@ function _build_driven_exit_groups(report::CompilationReport, exit_grouping::Sym
     groups_by_class = [Int[] for _ in eachindex(active_driven)]
     thresh_map = _compile_driven_thresholds(report)
 
-    non_inf_roles = Set{Symbol}([:death, :mortality, :vaccination, :waning, :recovery, :migration, :non_infection, :maturation])
+    non_inf_roles = _NON_INFECTION_ROLES
 
     for (c_idx, d_sp) in enumerate(active_driven)
         out_rxs = [r for r in report.active_reactions if sc.reaction_sources[r] == d_sp]

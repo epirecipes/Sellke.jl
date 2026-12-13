@@ -2,6 +2,18 @@
 
 Chronological log of planning, literature synthesis, architecture decisions, and implementation progress for **Sellke.jl** (newest first).
 
+## 2026-12-13 (Round 6 Convergence Verification & Final Polish — 0 Critical, 0 High, 0 Performance)
+
+- **Final Round 6 convergence audit** across Gemini 4 Carbon (`0 Critical, 0 High, 0 Performance`), Codex CLI GPT-6.2 Astra (`0 Critical, 0 Low, 0 Performance`), and Claude Opus 5.5 (`0` findings across all severities) (`lab/reviews/code-review-v6-{gemini4-carbon,codex-gpt62astra}.md`), followed by closing every remaining surgical edge case:
+  - **Tag-bound vs. untagged metadata isolation (`src/classify.jl`, `src/distributions.jl`):** Precollected `all_rx_tags` so tag-bound `@sellke_network` `BranchSpec`/`PassageSpec`/`ThresholdSpec` entries match strictly by `rx_tag` and NEVER fall back to `(source, dest)` endpoint matching onto unrelated untagged Markov reactions (e.g., preserving an independent `γ, I --> R` recovery alongside an all-zero `@branch` targeting `R`).
+  - **`ext/SellkeReproductiveNumbersExt.jl`:** Rejected structured non-`WellMixed` contact models, enforced strict relative tolerance (`atol = 0.0`) on positive expected rates (preventing slow-exit `100×` `R0` mismatch), and moved the all-zero `@branch` check ahead of the `:markov` early-continue.
+  - **Consistency, thread safety & extreme-age stability:** Unified `const _NON_INFECTION_ROLES` across `src/solvers/individual.jl`, `src/convert.jl`, and `src/diagnostics.jl`; wrapped exported `compile_autonomous_exits` directly in `Base.@lock _SYMBOLICS_LOCK`; upgraded `_sample_given_age` (`src/distributions.jl`) to log-space branch survival weights (preventing `ccdf` underflow at extreme `InitialHistory` ages); preserved unquantized `raw_time` in Markov→Markov `:probability` carry (`src/solvers/hybrid.jl`).
+- **Final Convergence Verification (100% GREEN):**
+  - Full unfiltered `Pkg.test()` (`--threads=2`, all 20 test files): **`31,941 / 31,941` PASS** (`4m01.9s`, `0` failures, `0` errors).
+  - Randomized cross-feature fuzz & `--threads=4` stress suite: **`626 / 626` PASS** (`0` failures, `0` errors).
+  - All 14 Quarto vignettes (`01`–`14`, `--project=vignettes`): **`14 / 14` PASS** (`1m45s`).
+  - Local Documenter build (`docs/make.jl`): clean (`exit 0`, `16s`).
+
 ## 2026-12-13 (Code Review v5 Hardening — 0 Critical, All High/Medium/Low/Perf Fixes & Fuzz Stress)
 
 - **Triangulated 3-model code review v5 + `--threads=4` property-based fuzz suite** across Gemini 4 Carbon, Codex CLI (GPT-6.2 Astra), and Claude Code CLI (Opus 5.5 — reported 0 findings across all severities) (`lab/reviews/code-review-v5-{gemini4-carbon,codex-gpt62astra,claude-opus55,combined}.md`): **0 Critical** findings across all three reviewers and the fuzz suite; implemented and verified all 6 High, 7 Medium, 3 Low, and 5 Performance findings:

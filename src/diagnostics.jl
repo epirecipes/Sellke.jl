@@ -1062,7 +1062,7 @@ function loglikelihood_sellke_path(sol::SellkeSolution, pmap = nothing)
     # respecting `sol.prob.exit_grouping` (:role vs :combined) to match `loglikelihood_jump_path`.
     grouped_map = Dict{Int, Vector{Int}}()
     net_buckets = Dict{Any, Vector{Int}}()
-    non_inf_roles = (:vaccination, :mortality, :death, :birth, :waning, :demography, :other)
+    non_inf_roles = _NON_INFECTION_ROLES
     eg_mode = sol.prob.exit_grouping
     Base.@lock _SYMBOLICS_LOCK begin
         for r in non_auto_rxs

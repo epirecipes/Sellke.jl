@@ -1147,19 +1147,37 @@ function _sample_given_age(noise::SellkeNoise, spec::CompiledAutonomousExit, age
         end
         return (best_τ, spec.dest_idxs[best_k], spec.rx_idxs[best_k])
     elseif pol === :branching
-        # ADR-006: posterior branch weights ∝ p_k * S_k(a), then conditional residual D_{k*} - a | D_{k*} > a
-        w = [spec.branch_probs[k] * Float64(Distributions.ccdf(spec.branch_dists[k], age))
-             for k in eachindex(spec.branch_dists)]
-        sum(w) > 0.0 || throw(DomainError(age, "Impossible initial age $age for BranchingSojourn: all branch survivals are 0."))
+        # ADR-006: posterior branch weights ∝ p_k * S_k(a) in log-space (underflow-safe at extreme ages)
+        n_b = length(spec.branch_dists)
+        lws = Vector{Float64}(undef, n_b)
+        max_lw = -Inf
+        @inbounds for k in 1:n_b
+            pk = spec.branch_probs[k]
+            lc = pk > 0.0 ? Float64(Distributions.logccdf(spec.branch_dists[k], age)) : -Inf
+            lw = (pk > 0.0 && isfinite(lc)) ? (log(pk) + lc) : -Inf
+            lws[k] = lw
+            lw > max_lw && (max_lw = lw)
+        end
+        isfinite(max_lw) || throw(DomainError(age, "Impossible initial age $age for BranchingSojourn: all branch survivals are 0."))
+        w = Float64[isfinite(lws[k]) ? exp(lws[k] - max_lw) : 0.0 for k in 1:n_b]
         k = draw_categorical(noise, w, entity_id, 0, 1)
         τ = sample_conditional_residual(noise, spec.branch_dists[k], age, LANE_DWELL, entity_id, 0, 1)
         return (τ, spec.branch_dest_idxs[k], spec.branch_rx_idxs[k])
     elseif pol === :composite
-        # ADR-006: reweight internal branches by p_k * S_k(a), draw internal conditional residual
+        # ADR-006: reweight internal branches by p_k * S_k(a) in log-space, draw internal conditional residual
         # and independent external conditional residuals τ_ext - a | τ_ext > a
-        w = [spec.branch_probs[k] * Float64(Distributions.ccdf(spec.branch_dists[k], age))
-             for k in eachindex(spec.branch_dists)]
-        sum(w) > 0.0 || throw(DomainError(age, "Impossible initial age $age for composite branch: internal survival is 0."))
+        n_b = length(spec.branch_dists)
+        lws = Vector{Float64}(undef, n_b)
+        max_lw = -Inf
+        @inbounds for k in 1:n_b
+            pk = spec.branch_probs[k]
+            lc = pk > 0.0 ? Float64(Distributions.logccdf(spec.branch_dists[k], age)) : -Inf
+            lw = (pk > 0.0 && isfinite(lc)) ? (log(pk) + lc) : -Inf
+            lws[k] = lw
+            lw > max_lw && (max_lw = lw)
+        end
+        isfinite(max_lw) || throw(DomainError(age, "Impossible initial age $age for composite branch: internal survival is 0."))
+        w = Float64[isfinite(lws[k]) ? exp(lws[k] - max_lw) : 0.0 for k in 1:n_b]
         k_int = draw_categorical(noise, w, entity_id, 0, 1)
         τ_int = sample_conditional_residual(noise, spec.branch_dists[k_int], age, LANE_DWELL, entity_id, 0, 1)
         best_τ = τ_int
@@ -1459,6 +1477,12 @@ Compile per-compartment `CompiledAutonomousExit` specs for every autonomous comp
 and enforcing strict conflict rejection (ADR-001, ADR-003).
 """
 function compile_autonomous_exits(report::CompilationReport)::Dict{Int, CompiledAutonomousExit}
+    Base.@lock _SYMBOLICS_LOCK begin
+        return _compile_autonomous_exits_impl(report)
+    end
+end
+
+function _compile_autonomous_exits_impl(report::CompilationReport)::Dict{Int, CompiledAutonomousExit}
     sc = report.structural
     adapted = sc.adapted
     meta = adapted.system_metadata
@@ -1466,7 +1490,15 @@ function compile_autonomous_exits(report::CompilationReport)::Dict{Int, Compiled
     sps_names = adapted.species_names
     active_set = Set(report.active_reactions)
 
-    # Index PassageSpecs by rx_tag and BranchSpecs by source species Symbol
+    # Precollect all `:sellke_rx` tags actually present on `adapted.reactions` so tag-bound
+    # `@sellke_network` specs never fall back to `(source, dest)` matching on unrelated untagged reactions.
+    all_rx_tags = Set{Symbol}()
+    for rx in adapted.reactions
+        t = _extract_rx_sellke_tag(rx.misc)
+        t !== nothing && push!(all_rx_tags, t)
+    end
+
+    # Index PassageSpecs by rx_tag and untagged (with_sellke) specs by (source, dest)
     passage_by_tag = Dict{Symbol, PassageSpec}()
     passage_by_rx_pair = Dict{Tuple{Symbol, Union{Symbol, Nothing}}, PassageSpec}()
     branch_by_source = Dict{Symbol, BranchSpec}()
@@ -1475,7 +1507,7 @@ function compile_autonomous_exits(report::CompilationReport)::Dict{Int, Compiled
         for (k, v) in meta.reaction_specs
             if v isa PassageSpec
                 passage_by_tag[v.rx_tag] = v
-                if v.source !== :_
+                if v.source !== :_ && !(v.rx_tag in all_rx_tags)
                     passage_by_rx_pair[(v.source, v.dest)] = v
                 end
             elseif v isa BranchSpec
@@ -1576,11 +1608,12 @@ function compile_autonomous_exits(report::CompilationReport)::Dict{Int, Compiled
                         break
                     end
                 end
-                if r_match === nothing
-                    # Fallback match by destination symbol (for programmatic with_sellke)
+                if r_match === nothing && !(btag in all_rx_tags)
+                    # Fallback match by destination symbol ONLY for unresolved untagged `with_sellke` specs
                     bdest = bspec.dests[bi]
                     for r_idx in out_rxs
                         r_idx in matched_rxs && continue
+                        _extract_rx_sellke_tag(adapted.reactions[r_idx].misc) === nothing || continue
                         d_idx = sc.reaction_dests[r_idx]
                         d_sym = d_idx === nothing ? nothing : sps_names[d_idx]
                         if d_sym === bdest

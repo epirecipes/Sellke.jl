@@ -3030,10 +3030,11 @@ function _carry_event_heap(event_heap::BinaryMinHeap{_AutoEvent},
                         old_λ_tot += -log1p(-pj)
                     end
                 end
-                t_new = if old_had_one || old_λ_tot <= 0.0
+                t_new, t_new_raw = if old_had_one || old_λ_tot <= 0.0
                     e_new = draw_exp(noise, LANE_CARRY, ev.entity_id, 520, iv_seq)
-                    steps = max(1.0, ceil(e_new / new_λ_tot - 1e-12))
-                    t_iv + steps * dt
+                    raw_steps = e_new / new_λ_tot
+                    steps = max(1.0, ceil(raw_steps - 1e-12))
+                    (t_iv + steps * dt, t_iv + raw_steps * dt)
                 else
                     # Conditionally de-quantize discrete Geometric(p_old) step count m -> exact Exponential(dt / old_λ_tot)
                     m_old = max(1.0, round(rem_old / dt))
@@ -3043,12 +3044,12 @@ function _carry_event_heap(event_heap::BinaryMinHeap{_AutoEvent},
                     rem_cont_steps = (m_old - 1.0) + frac
                     rem_new_steps = rem_cont_steps * (old_λ_tot / new_λ_tot)
                     steps = max(1.0, ceil(rem_new_steps - 1e-12))
-                    t_iv + steps * dt
+                    (t_iv + steps * dt, t_iv + rem_new_steps * dt)
                 end
                 chosen_k = K_new == 1 ? 1 : _draw_cat_carry(noise, λ_weights, ev.entity_id, iv_seq, 500)
                 push!(out, _AutoEvent(t_new, ev.seq, ev.entity_id, ev.src_u,
                                       _dest_to_int(new_sp.dest_idxs[chosen_k]), new_sp.rx_idxs[chosen_k],
-                                      ev.hop_step, ev.infectivity, ev.enter_time, ev.init_age))
+                                      ev.hop_step, ev.infectivity, ev.enter_time, ev.init_age, t_new_raw))
             else
                 if new_sp.total_rate <= 0.0
                     push!(dropped_occ, (ev.src_u, ev.entity_id, ev.infectivity, ev.enter_time, ev.init_age, ev.hop_step))

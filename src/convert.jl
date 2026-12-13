@@ -965,7 +965,7 @@ function _het_mean_scale_for_rx(ad::AdaptedSystem, sc::StructuralClassification,
     # Determine once whether `r_idx` is a driven infection reaction (matching `_rx_is_infection_kind` & `individual.jl:421`)
     is_inf_rx = false
     if src !== nothing && !(src in sc.autonomous)
-        non_inf_roles = (:vaccination, :mortality, :death, :birth, :waning, :demography, :other)
+        non_inf_roles = _NON_INFECTION_ROLES
         role = _extract_rx_sellke_role(rx.misc)
         is_inf_rx = if role === :infection || role === :transmission
             true

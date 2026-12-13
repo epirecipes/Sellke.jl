@@ -543,4 +543,45 @@ SpecialFunctions.erfc(a::_DualV5) = _DualV5(SpecialFunctions.erfc(a.val), -(2 / 
         end
         @test all(isnothing, errs)
     end
+
+    # =========================================================================
+    # Round 6 Convergence Polish Regressions
+    # =========================================================================
+    @testset "R6 Convergence Polish: zero-weight @branch preserves tagged external exit & extreme-age InitialHistory" begin
+        # 1. All-zero @branch targeting R must NOT prune a separate tagged external recovery `γ, I --> R`
+        rn_comp_z = @sellke_network begin
+            @parameters β w1 w2 γ N_pop
+            @species S(t) I(t) R(t) D(t)
+            β / N_pop, S + I --> 2I
+            @branch I begin
+                w1, ~ Gamma(2.0, 1.0), I --> R
+                w2, ~ Gamma(3.0, 1.0), I --> D
+            end
+            γ, I --> R
+        end
+        prob_cz = SellkeProblem(rn_comp_z, [:S => 40, :I => 5, :R => 0, :D => 0], (0.0, 40.0),
+                                [:β => 0.4, :w1 => 0.0, :w2 => 0.0, :γ => 0.5, :N_pop => 45.0]; seed = 11)
+        @test prob_cz.report.level === :final_size
+        sol_cz = solve(prob_cz, SellkeIndividual())
+        @test sol_cz.u[end][2] == 0 && sol_cz.u[end][3] >= 5 && sol_cz.u[end][4] == 0
+
+        # 2. Extreme-age InitialHistory on BranchingSojourn uses log-space survival (no underflow DomainError)
+        rn_ih = @sellke_network begin
+            @parameters r1 r2
+            @species I(t) R1(t) R2(t)
+            @branch I begin
+                0.5, ~ Exponential(1.0 / r1), I --> R1
+                0.5, ~ Exponential(1.0 / r2), I --> R2
+            end
+        end
+        prob_ih = SellkeProblem(rn_ih, [:I => 1, :R1 => 0, :R2 => 0], (0.0, 50.0),
+                                [:r1 => 1.0, :r2 => 2.0];
+                                initial_condition = InitialHistory(Dict(:I => [800.0])), seed = 7)
+        sol_ih = solve(prob_ih, SellkeIndividual())
+        # At age 800, branch 1 (rate 1.0 -> R1) has survival exp(+800) times larger than branch 2 (rate 2.0 -> R2)
+        @test sol_ih.u[end][2] == 1 && sol_ih.u[end][3] == 0
+
+        # 3. Unified _NON_INFECTION_ROLES covers :maturation and :demography across all modules
+        @test (:maturation in Sellke._NON_INFECTION_ROLES) && (:demography in Sellke._NON_INFECTION_ROLES)
+    end
 end

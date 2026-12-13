@@ -669,9 +669,20 @@ function _classify_params_impl(sc::StructuralClassification, pmap;
         end
     end
 
+    # Precollect all `:sellke_rx` tags actually present on `adapted.reactions` so metadata specs
+    # are matched strictly by `rx_tag` when tag-bound (`@sellke_network`) and fall back to
+    # `(src, dst)` endpoint matching ONLY for unresolved untagged `with_sellke` specs.
+    all_rx_tags = Set{Symbol}()
+    rx_tags_vec = Vector{Union{Nothing, Symbol}}(undef, n_rx)
+    for r in 1:n_rx
+        rmisc = adapted.reactions[r].misc
+        rt = (rmisc isa NamedTuple && haskey(rmisc, :sellke_rx) && rmisc.sellke_rx isa Symbol) ? rmisc.sellke_rx : nothing
+        rx_tags_vec[r] = rt
+        rt !== nothing && push!(all_rx_tags, rt)
+    end
+
     # Identify @branch reactions whose weights all evaluate to <= 0.0 (zero-weight deactivation -> avoid 0/0 NaN)
-    zero_branch_tags = Set{Symbol}()
-    zero_branch_pairs = Set{Tuple{Symbol, Union{Symbol, Nothing}}}()
+    zero_branch_rxs = Set{Int}()
     if adapted.system_metadata !== nothing
         p_sym_cls = Dict{Symbol, Float64}(
             adapted.parameter_names[i] => pdict[adapted.parameters[i]]
@@ -692,11 +703,24 @@ function _classify_params_impl(sc::StructuralClassification, pmap;
                     end
                 end
                 if all_w_zero
-                    for tg in v.rx_tags
-                        push!(zero_branch_tags, tg)
-                    end
-                    for d_sym in v.dests
-                        push!(zero_branch_pairs, (v.source, d_sym))
+                    v_tag_set = Set(v.rx_tags)
+                    has_tag_match = any(tg -> tg in all_rx_tags, v.rx_tags)
+                    if has_tag_match
+                        for r in 1:n_rx
+                            rt = rx_tags_vec[r]
+                            (rt !== nothing && (rt in v_tag_set)) && push!(zero_branch_rxs, r)
+                        end
+                    else
+                        v_dest_set = Set(v.dests)
+                        for r in 1:n_rx
+                            rx_tags_vec[r] === nothing || continue
+                            r_src = sc.reaction_sources[r]
+                            r_src === nothing && continue
+                            sp_names[r_src] === v.source || continue
+                            r_dst = sc.reaction_dests[r]
+                            d_sym = r_dst === nothing ? nothing : sp_names[r_dst]
+                            (d_sym in v_dest_set) && push!(zero_branch_rxs, r)
+                        end
                     end
                 end
             end
@@ -710,13 +734,7 @@ function _classify_params_impl(sc::StructuralClassification, pmap;
     sub_props = Vector{Any}(undef, n_rx)
     sub_hs    = Vector{Any}(undef, n_rx)
     for r in 1:n_rx
-        rmisc = adapted.reactions[r].misc
-        r_src = sc.reaction_sources[r]
-        r_dst = sc.reaction_dests[r]
-        r_pair = r_src === nothing ? nothing : (sp_names[r_src], r_dst === nothing ? nothing : sp_names[r_dst])
-        is_zero_br = (!isempty(zero_branch_tags) && rmisc isa NamedTuple &&
-                      haskey(rmisc, :sellke_rx) && (rmisc.sellke_rx in zero_branch_tags)) ||
-                     (!isempty(zero_branch_pairs) && r_pair !== nothing && (r_pair in zero_branch_pairs))
+        is_zero_br = !isempty(zero_branch_rxs) && (r in zero_branch_rxs)
         sp_expr = is_zero_br ? 0 : Symbolics.substitute(adapted.reactions[r].propensity_expr, pdict)
         sub_props[r] = sp_expr
         is_kept = !isempty(keep_param_syms) && let vars = Symbolics.get_variables(adapted.reactions[r].propensity_expr)
@@ -940,25 +958,34 @@ function _classify_params_impl(sc::StructuralClassification, pmap;
             end
         end
         active_tags = Set{Symbol}()
-        active_pairs = Set{Tuple{Symbol, Union{Symbol, Nothing}}}()
+        active_untagged_pairs = Set{Tuple{Symbol, Union{Symbol, Nothing}}}()
         for r in active
             m = adapted.reactions[r].misc
             if m isa NamedTuple && haskey(m, :sellke_rx) && m.sellke_rx isa Symbol
                 push!(active_tags, m.sellke_rx)
-            end
-            r_src = sc.reaction_sources[r]
-            if r_src !== nothing
-                r_dst = sc.reaction_dests[r]
-                push!(active_pairs, (sp_names[r_src], r_dst === nothing ? nothing : sp_names[r_dst]))
+            else
+                r_src = sc.reaction_sources[r]
+                if r_src !== nothing
+                    r_dst = sc.reaction_dests[r]
+                    push!(active_untagged_pairs, (sp_names[r_src], r_dst === nothing ? nothing : sp_names[r_dst]))
+                end
             end
         end
         for (_, v) in adapted.system_metadata.reaction_specs
-            if v isa ThresholdSpec && ((v.rx_tag in active_tags) || (v.source !== :_ && (v.source, v.dest) in active_pairs))
-                l1_ok = false
-                push!(reasons, "L1: driven reaction `$(v.source) --> $(v.dest === nothing ? :∅ : v.dest)` uses generalized threshold distribution `$(v.label)`.")
-            elseif v isa PassageSpec && ((v.rx_tag in active_tags) || (v.source !== :_ && (v.source, v.dest) in active_pairs)) && v.time_dependent
-                l1_ok = false
-                push!(reasons, "L1: autonomous dwell `$(v.label)` depends explicitly on enabling time `t`.")
+            if v isa ThresholdSpec
+                is_act = (v.rx_tag in all_rx_tags) ? (v.rx_tag in active_tags) :
+                         (v.source !== :_ && (v.source, v.dest) in active_untagged_pairs)
+                if is_act
+                    l1_ok = false
+                    push!(reasons, "L1: driven reaction `$(v.source) --> $(v.dest === nothing ? :∅ : v.dest)` uses generalized threshold distribution `$(v.label)`.")
+                end
+            elseif v isa PassageSpec && v.time_dependent
+                is_act = (v.rx_tag in all_rx_tags) ? (v.rx_tag in active_tags) :
+                         (v.source !== :_ && (v.source, v.dest) in active_untagged_pairs)
+                if is_act
+                    l1_ok = false
+                    push!(reasons, "L1: autonomous dwell `$(v.label)` depends explicitly on enabling time `t`.")
+                end
             end
         end
     end
@@ -1156,19 +1183,22 @@ function _classify_params_impl(sc::StructuralClassification, pmap;
                     end
                 end
                 # Check all active outgoing reactions from u_sp (competing risks / external exits)
+                bspec_tag_bound = bspec_u !== nothing && any(tg -> tg in all_rx_tags, bspec_u.rx_tags)
                 for r in active
                     sc.reaction_sources[r] == u_sp || continue
-                    rmisc = adapted.reactions[r].misc
-                    rtag = (rmisc isa NamedTuple && haskey(rmisc, :sellke_rx)) ? rmisc.sellke_rx : nothing
+                    rtag = rx_tags_vec[r]
                     d_idx = sc.reaction_dests[r]
                     d_sym = d_idx === nothing ? nothing : sp_names[d_idx]
-                    if bspec_u !== nothing && ((rtag !== nothing && (rtag in bspec_u.rx_tags)) ||
-                                               (rtag === nothing && (d_sym in bspec_u.dests)))
+                    if bspec_u !== nothing && (bspec_tag_bound ? (rtag !== nothing && (rtag in bspec_u.rx_tags)) :
+                                                                 (rtag === nothing && (d_sym in bspec_u.dests)))
                         continue
                     end
                     pspec_r = rtag !== nothing ? get(meta_idx_l17.passage_by_tag, rtag, nothing) : nothing
-                    if pspec_r === nothing
-                        pspec_r = get(meta_idx_l17.passage_by_pair, (u_sym, d_sym), nothing)
+                    if pspec_r === nothing && rtag === nothing
+                        cand_p = get(meta_idx_l17.passage_by_pair, (u_sym, d_sym), nothing)
+                        if cand_p !== nothing && !(cand_p.rx_tag in all_rx_tags)
+                            pspec_r = cand_p
+                        end
                     end
                     if pspec_r !== nothing
                         if !pspec_r.time_dependent
