@@ -23,7 +23,7 @@ Stochastic epidemic simulation, exact coupling, and likelihood-free inference in
 
 ## Vignettes (Quarto + Julia)
 
-Progressive executable Quarto vignettes (`vignettes/01_sir_basics.qmd` through `vignettes/14_dsl_interventions_stratification_observations.qmd`) walk from basic SIR modeling to non-exponential DSLs, coupling & Rao–Blackwellised inference, transmission trees, continuous-hazard PDMPs/CHV, structured networks/households, experimental extensions, discrete-time Sellke simulation, problem converters, competing-clock extensions & stochastic Nisbet–Gurney delay population models, and the high-level DSL v2 (`@for`, `@flow`, `@interventions`, `stratify`, and observation models). To render locally:
+A 29-vignette, 8-part progressive executable Quarto curriculum (`vignettes/01_sir_basics.qmd` through `vignettes/29_case_study_hospital_outbreak.qmd`) walks from basic SIR modeling, non-exponential DSLs, heterogeneity, and open populations to coupling, transmission trees, hybrid PDMP/CHV & networks, deterministic/QMC & Laplace-Sellke theory, Volterra FLLN/FCLT scaling limits, non-centered Bayesian inference (`ncp_elliptical_slice`, `ncp_smc`, `centered_da_mcmc`, `asis_sellke_mcmc`), global sensitivity & counterfactuals, rare-event importance sampling, gradient estimation & cavity marginalization, continuous waning immunity, discrete-time Sellke theory & inference, and an end-to-end hospital outbreak case study. See `vignettes/index.qmd` for the full curriculum and prerequisites. To render locally:
 
 ```bash
 cd vignettes

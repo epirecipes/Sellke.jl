@@ -18,7 +18,7 @@ Real contact populations rarely reduce to homogeneous mixing, yet simulating den
 Build a two-block Stochastic Block Model (`sbm_lowrank_contact`) with a high-activity core and peripheral population, and a rank-1 activity-driven network (`activity_driven_contact`) with $N = 5{,}000$ hosts:
 
 ```{julia}
-using Sellke, Distributions, SciMLBase, Statistics
+using Sellke, Distributions, Random, SciMLBase, Statistics
 
 # Rank-2 Stochastic Block Model (50 core + 150 periphery)
 N_sbm = 200
@@ -35,7 +35,7 @@ println("Rank-2 SBM (N = $N_sbm, Gamma dwell): final_size = ", sol_sbm.final_siz
 
 # Dense rank-1 activity-driven network on N = 5,000 individuals (25M implicit pairs!)
 N_big = 5000
-acts = [draw_from_dist(SellkeNoise(5, 1), LANE_HET_SUS, Gamma(1.5, 1 / 1.5), i, 0, 1) for i in 1:N_big]
+acts = rand(Random.Xoshiro(5), Gamma(1.5, 1 / 1.5), N_big)
 lr_act = activity_driven_contact(acts; β = 0.35)
 t_start = time()
 sol_big = simulate_lowrank(lr_act, collect(1:20), Exponential(5.0), (0.0, 100.0);
@@ -63,9 +63,14 @@ for i in 1:N_lr
     W_inf[i, 2] = (0.8 / N_lr) * α
 end
 lr_exp = SellkeExp.LowRankMixing(W_sus, W_inf)
+lr_dyn = LowRankContact(W_sus, W_inf)
 dwell_lr = Gamma(3.0, 1.0 / (3.0 * 0.2))  # mean infectious period 5.0
 zs_exp = [SellkeExp.lowrank_final_size(lr_exp, [1, N_lr], dwell_lr; noise = SellkeNoise(1001, r)).final_size for r in 1:200]
-println("Experimental.LowRankMixing (N=$N_lr, Gamma(3) dwell): mean final size = ", round(mean(zs_exp); digits = 1))
+zs_dyn = [simulate_lowrank(lr_dyn, [1, N_lr], dwell_lr, (0.0, 300.0); mode = :channel_exact, noise = SellkeNoise(1002, r)).final_size for r in 1:200]
+println("Time-free Experimental.LowRankMixing (N=$N_lr): mean final size = ", round(mean(zs_exp); digits = 1),
+        " ± ", round(std(zs_exp) / sqrt(200); digits = 1))
+println("Dynamic   LowRankContact             (N=$N_lr): mean final size = ", round(mean(zs_dyn); digits = 1),
+        " ± ", round(std(zs_dyn) / sqrt(200); digits = 1))
 ```
 
 ---

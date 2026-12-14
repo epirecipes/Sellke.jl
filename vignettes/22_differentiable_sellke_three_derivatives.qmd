@@ -9,7 +9,7 @@ In differentiable agent-based epidemic modelling, conflating **pathwise differen
 
 1. **Derivative 1 — Local Fixed-Tape Event-Time & Saltation Derivatives (`local_event_sensitivities`, `hybrid_saltation_sensitivity`):** Holding the random Sellke tape fixed on a locally stable event sequence, implicit differentiation of $H_i(T_i; \theta) = Q_i$ gives exact event-time sensitivities $\frac{dT_i}{d\theta} = -\frac{\partial_\theta H_i}{\partial_t H_i}$ and hybrid reset jump updates via the **saltation matrix** $\Xi$. On the exact same tape, discrete counts $C(T)$ are piecewise constant, so their naive pathwise derivative is **`0.0` almost everywhere**!
 2. **Derivative 2 — Expectation Gradients ($\nabla_\theta \mathbb{E}[L(X)]$):**
-   - Strictly unbiased complete-path **score / likelihood-ratio estimator** (`score_function_gradient`, using exact `loglikelihood_jump_path` — introduced in Vignette 24 — or non-Markovian `loglikelihood_sellke_path` with a leave-one-out control variate; Glynn 1990);
+   - Complete-path **score / likelihood-ratio estimator** (`score_function_gradient`, strictly unbiased for autonomous Markov CTMCs via symbolic propensity derivatives and leave-one-out control variate, with composite 4-point Gauss–Legendre quadrature for time-dependent Markov hazards and central-FD score on `loglikelihood_sellke_path` for non-Markovian models; Glynn 1990);
    - Strictly unbiased **Gupta–Khammash (2013, 2014) generator / auxiliary-path estimator** (`auxiliary_path_gradient`), with zero finite-difference step-size bias for arbitrary discontinuous terminal functionals;
    - Low-variance **$O(h^2)$-biased coupled finite differences** (`coupled_fd_gradient`) under shared `SellkeNoise` (`:sellke`), **Anderson (2012) split-coupled Poisson clocks** (`:split`), and independent streams (`:independent`).
 3. **Derivative 3 — Surrogate / Approximation Sensitivity ($\nabla_\theta \tilde{L}(\theta)$):** Differentiating a smooth continuum or mean-field surrogate (such as `laplace_sellke_ode`, `to_volterra_flln`, or message passing) yields low-variance smooth gradients that differ from the exact finite-$N$ expectation gradient whenever finite-size or closure error is non-negligible. Below we benchmark Derivative 1 and Derivative 2 directly against the exact block-exponential CTMC oracle (`ctmc_sensitivity`).
@@ -18,7 +18,7 @@ In differentiable agent-based epidemic modelling, conflating **pathwise differen
 
 ## 1. Derivative 1: Local Event-Time Sensitivity & Why Naive Count AD Fails
 
-Evaluate `local_event_sensitivities` on a small stochastic SIR epidemic across 10 fixed Sellke noise tapes. Notice that on every stable tape, event times differentiate smoothly ($\frac{dT_k}{d\beta} < 0$: higher transmission accelerates infection times), yet `naive_count_deriv` on final infections $C(T)$ is identically `0.0`:
+Evaluate `local_event_sensitivities` on a small stochastic SIR epidemic across 12 fixed Sellke noise tapes. Notice that on every stable tape, event times differentiate smoothly ($\frac{dT_k}{d\beta} < 0$: higher transmission accelerates infection times), yet `naive_count_deriv` on final infections $C(T)$ is identically `0.0`:
 
 ```{julia}
 using Sellke, Catalyst, Distributions, SciMLBase, Statistics
@@ -112,13 +112,13 @@ end
 Notice the stark contrast:
 - **Independent FD** explodes in variance ($\propto h^{-2}$).
 - **Coupled FD (`:sellke` and `:split`)** dramatically cuts variance, trading a small $O(h^2)$ step-size bias for very small SE.
-- **Score function** and **Gupta–Khammash auxiliary-path** are **strictly unbiased** (zero step-size bias), with auxiliary-path split-coupled continuations achieving substantially lower variance than complete-path score!
+- **Autonomous Markov score function** and **Gupta–Khammash auxiliary-path** are **strictly unbiased** (zero step-size bias), with auxiliary-path split-coupled continuations achieving substantially lower variance than complete-path score!
 
 ---
 
 ## 3. Non-Markovian Complete-Path Score Gradient
 
-Because `score_function_gradient` dispatches to `loglikelihood_sellke_path` whenever non-exponential passage times are present, it estimates parameter sensitivities seamlessly for Gamma/Weibull epidemics too:
+Because `score_function_gradient` dispatches to central-FD differentiation of `loglikelihood_sellke_path` whenever non-exponential passage times are present, it estimates parameter sensitivities seamlessly for Gamma/Weibull epidemics too:
 
 ```{julia}
 sir_gam = @sellke_network begin
@@ -159,4 +159,4 @@ println("  Sellke coupled FD     : ", round(g_nm_fd.gradient; digits = 4), " ± 
 - Asmussen, S., & Glynn, P. W. (2007). *Stochastic Simulation: Algorithms and Analysis*. Springer. `https://doi.org/10.1007/978-0-387-69033-9`
 - Kong, N. J., Payne, J. J., Zhu, J., & Johnson, A. M. (2024). Saltation matrices: The essential tool for linearizing hybrid dynamical systems. *Proceedings of the IEEE*, 112(6), 585–608. `https://doi.org/10.1109/JPROC.2024.3440211`
 - Quera-Bofarull, A., et al. (2025). Automatic differentiation of agent-based models. Preprint `https://arxiv.org/abs/2509.03303`
-- Gao, Z., Li, S., & An, B. (2026). DEpiABS: Differentiable epidemic agent-based simulator. Preprint `https://arxiv.org/abs/2602.12102`
+- Gao, Z., Li, S., & An, B. (2026). DEpiABS: Differentiable epidemic agent-based simulator. *Proceedings of AAMAS 2026*. `https://arxiv.org/abs/2602.12102`

@@ -36,7 +36,7 @@ end
 γ_tree = fill(0.30, 5)
 T_end = 4.0
 
-# Exact labelled CTMC oracle (3^5 reachable configurations)
+# Exact labelled CTMC oracle (reachable subset of the 3^5 state space)
 orc_tree = build_network_sir_ctmc_oracle(W_tree, γ_tree, [1])
 f_sec = st -> Float64(count(i -> st[i] != 0, 2:5))
 ex_tree = ctmc_sensitivity(orc_tree, T_end, :β_scale; f = f_sec)
@@ -137,7 +137,7 @@ p_node3_deleted = sum(ctmc_transient(orc_del3, 4.0)[k]   for (k, st) in enumerat
 println("Complete graph (N = 4, frequency-dependent β/N):")
 println("  Exact P(node 4 infected by t=4)               : ", round(p_node4_exact; digits = 4))
 println("  Cavity (clamped susceptible, 1/N kept)        : ", round(cav_clamped.node_probs_cavity[4]; digits = 4),
-        " ± ", round(cav_clamped.node_se_cavity[4]; digits = 4), "  (exact!)")
+        " ± ", round(cav_clamped.node_se_cavity[4]; digits = 4), "  (unbiased!)")
 println("  Node 3 prob in 3-node cavity (clamped 1/N)    : ", round(p_node3_clamped; digits = 4))
 println("  Node 3 prob if node 4 deleted (rescaled 1/N-1): ", round(p_node3_deleted; digits = 4),
         "  (inflated by +", round(p_node3_deleted - p_node3_clamped; digits = 4), "!)")
@@ -147,8 +147,8 @@ println("  Node 3 prob if node 4 deleted (rescaled 1/N-1): ", round(p_node3_dele
 
 ## Scope & Caveats
 
-- **Model conditions for exact cavity identity:** Exactness of $\{T_i \le T\} = \{Q_i \le H_i^{(-i)}(T)\}$ requires that node $i$ exerts no effect on other agents' hazards while it remains susceptible (satisfied by standard SIR/SEIR on fixed contact graphs, violated if susceptible presence modifies contact denominators, host behavior, or shared resources).
-- **Cost scaling:** All-agent cavity costs $O(N)$ simulations per replicate; for large networks, `randomized_cavity_gradient` with small `k_cavity` keeps per-replicate cost $O(k_{\text{cavity}})$ while remaining strictly unbiased.
+- **Model conditions for exact cavity identity:** Exactness of $\{T_i \le T\} = \{Q_i \le H_i^{(-i)}(T)\}$ requires that node $i$ exerts no effect on other agents' hazards while it remains susceptible (satisfied by SIR/SEIR on fixed contact graphs with constant pairwise transmission rates, violated if susceptible presence modifies contact denominators, host behavior, or shared resources).
+- **Cost scaling:** All-agent cavity simulates $O(N)$ cavity trajectories per replicate; for large networks, `randomized_cavity_gradient` with small `k_cavity` reduces per-replicate cost to $O(k_{\text{cavity}})$ trajectories while remaining strictly unbiased.
 
 ## References
 

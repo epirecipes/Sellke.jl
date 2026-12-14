@@ -340,6 +340,8 @@ If `PiecewiseDeterministicMarkovProcesses.jl` is loaded in your environment, the
 
 ## References
 
+- Gillespie, D. T. (1977). Exact stochastic simulation of coupled chemical reactions. *Journal of Physical Chemistry*, 81(25), 2340–2361. `https://doi.org/10.1021/j100540a008`
+- Gillespie, D. T. (2000). The chemical Langevin equation. *Journal of Chemical Physics*, 113(1), 297–306. `https://doi.org/10.1063/1.481811`
 - Rackauckas, C., & Nie, Q. (2017). DifferentialEquations.jl – A performant and feature-rich ecosystem for solving differential equations in Julia. *Journal of Open Research Software*, 5(1), 15. `https://doi.org/10.5334/jors.151`
 - Loman, T. E., Ma, Y., Ilin, V., Gowda, S., Korsbo, N., Yewale, N., Rackauckas, C., & Isaacson, S. A. (2023). Catalyst: Fast and flexible modeling of reaction networks. *PLoS Computational Biology*, 19(10), e1011530. `https://doi.org/10.1371/journal.pcbi.1011530`
 - Lloyd, A. L. (2001). Destabilization of epidemic models with the inclusion of realistic distributions of infectious periods. *Proceedings of the Royal Society B*, 268(1470), 985–993. `https://doi.org/10.1098/rspb.2001.1599`

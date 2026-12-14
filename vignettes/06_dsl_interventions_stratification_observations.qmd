@@ -68,8 +68,8 @@ With `@flow`, continuous ODE variables are declared directly in `@sellke_network
 
 ```{julia}
 beh_sir = @sellke_network begin
-    @description "SIR with continuous behavioral caution flow c(t)"
-    @flow c(t) = 0.0 => α * I / N - δ * c
+    @description "SIR with bounded continuous behavioral caution flow c(t) ∈ [0, 1)"
+    @flow c(t) = 0.0 => α * (I / N) * (1 - c) - δ * c
     β * (1 - c) / N, S + I --> 2I
     γ, I --> R
 end
@@ -82,31 +82,27 @@ prob_beh = SellkeProblem(
     seed = 101,
 )
 sol_beh = solve(prob_beh)
+@assert all(0.0 <= v < 1.0 for v in sol_beh[:c])
 println("Engine selected by SellkeAuto(): ", typeof(sol_beh.alg))
 println("Final S = ", sol_beh[:S][end], ", peak caution c(t) = ", round(maximum(sol_beh[:c]); digits = 3))
 ```
 
-### 2.2 DDE-Free Damselfly Model (`@flow` + `(rate, ~ Dirac(m))`)
+### 2.2 Unified `(rate, ~ Dist)` Physiological Threshold Syntax
 
-Combining `@flow` with the unified `(rate, ~ Dist)` threshold syntax expresses Nisbet & Gurney's Type-5 state-dependent physiological delay (larvae mature once cumulative food assimilation reaches mass $m$) in just 5 lines—with zero manual `ContinuousFlow` callbacks and zero DDEs:
+Pairing `@flow` with the unified `(rate, ~ Dist)` threshold syntax lets any compartment mature or transition once an integrated continuous rate crosses a fixed (`~ Dirac(m)`) or random (`~ Gamma(...)`) threshold—eliminating delay differential equations completely. For a complete ecological benchmark comparing `CalendarTimeInversion` and `CHVInversion` on Nisbet & Gurney's Type-2, Type-3, and Type-5 Damselfly models, see **Vignette 7**:
 
 ```{julia}
-damselfly = @sellke_network begin
-    @description "Stochastic Nisbet-Gurney Type-5 Damselfly model"
-    @flow f(t) = f0 => r * max(0.0, f) * (1 - max(0.0, f) / K) - Af * max(0.0, f) / (Kf + max(0.0, f)) * L
-    (eps * Af * max(0.0, f) / (Kf + max(0.0, f)), ~ Dirac(m)), L --> A
-    μL, L --> ∅
+phys_delay = @sellke_network begin
+    @description "Compact physiological maturation with (rate, ~ Dirac(m))"
+    @flow f(t) = 1.5 => 0.4 * (2.0 - f) - 0.05 * f * L
+    (0.6 * max(0.0, f), ~ Dirac(m)), L --> A
     μA, A --> ∅
-    ρ, A --> A + L
 end
 
-p_damsel = [:f0 => 2.5, :r => 0.8, :K => 10.0, :Af => 1.2, :Kf => 1.5,
-            :eps => 0.6, :m => 2.0, :μL => 0.05, :μA => 0.15, :ρ => 0.6]
-prob_damsel = SellkeProblem(damselfly, [:L => 15, :A => 3], (0.0, 20.0), p_damsel; seed = 9)
-sol_cal = solve(prob_damsel, SellkeHybrid(CalendarTimeInversion()))
-sol_chv = solve(prob_damsel, SellkeHybrid(CHVInversion(; phantom_rate = 0.2)))
-println("CalendarTime end state: L=$(sol_cal[:L][end]), A=$(sol_cal[:A][end]), f=$(round(sol_cal[:f][end]; digits=2))")
-println("CHVInversion end state: L=$(sol_chv[:L][end]), A=$(sol_chv[:A][end]), f=$(round(sol_chv[:f][end]; digits=2))")
+prob_pd = SellkeProblem(phys_delay, [:L => 12, :A => 2], (0.0, 15.0),
+                        [:m => 1.5, :μA => 0.1]; seed = 9)
+sol_pd = solve(prob_pd, SellkeHybrid(CalendarTimeInversion()))
+println("Physiological maturation end state: L=$(sol_pd[:L][end]), A=$(sol_pd[:A][end]), f=$(round(sol_pd[:f][end]; digits=2))")
 ```
 
 ---
@@ -125,7 +121,7 @@ end
 
 npi_masks_vax = @interventions begin
     masks       = scale_param(:β, 0.8; during = (15.0, 35.0))
-    vaccination = transfer_pop(:S => :R, 40; at = 12.0)
+    vaccination = transfer_pop(:S => :V, 40; at = 12.0)
     importation = pulse_pop(:I, 3; at = 28.0)
 end
 
@@ -133,7 +129,7 @@ combined = compose_interventions(npi_lockdown, npi_masks_vax)
 explain(combined)
 ```
 
-Verify conflict detection and apply `combined` directly to a `SellkeProblem`:
+Verify conflict detection and apply `combined` directly to a `SellkeProblem` with a dedicated vaccinated compartment `V` (keeping vaccinated individuals distinct from natural recoveries `R`):
 
 ```{julia}
 try
@@ -150,8 +146,14 @@ sir_base = @reaction_network begin
     γ, I --> R
 end
 
+sir_vax = @reaction_network begin
+    β / N, S + I --> 2I
+    γ, I --> R
+    0.0, V --> V
+end
+
 prob_npi = SellkeProblem(
-    sir_base, [:S => 190, :I => 10, :R => 0], (0.0, 50.0),
+    sir_vax, [:S => 190, :I => 10, :R => 0, :V => 0], (0.0, 50.0),
     [:β => 0.6, :γ => 0.2, :N => 200.0];
     interventions = combined, seed = 77,
 )
@@ -159,8 +161,9 @@ prob_ctrl = remake(prob_npi; interventions = nothing)
 
 sol_npi  = solve(prob_npi)
 sol_ctrl = solve(prob_ctrl)
-println("Control final S      : ", sol_ctrl[:S][end])
-println("Intervention final S : ", sol_npi[:S][end], " (with 40 vaccinated at t=12 & 3 imported at t=28)")
+println("Control final natural recoveries R      : ", sol_ctrl[:R][end])
+println("Intervention final natural recoveries R : ", sol_npi[:R][end],
+        " (with V=$(sol_npi[:V][end]) vaccinated at t=12 & 3 imported at t=28)")
 ```
 
 ---
@@ -211,7 +214,7 @@ println("Remaining susceptibles: S_child=$(sol_age_iv[:S_child][end]), S_adult=$
 
 ---
 
-## 5. Declarative Observation Models & Profile Log-Likelihood
+## 5. Declarative Observation Models & Conditional Log-Likelihood Slice
 
 Keep the latent stochastic trajectory clean and attach surveillance noise afterward via `observe` and `observation_loglikelihood` (written in generic `Real` arithmetic via `SpecialFunctions.loggamma` so it differentiates directly under `ForwardDiff.jl`):
 
@@ -238,7 +241,7 @@ println("NegBin observed cases   : ", dat_nb.counts)
 println("Delayed Poisson cases   : ", dat_del.counts)
 println("Prevalence survey (+/100): ", dat_surv.counts)
 
-# Profile log-likelihood over reporting probability ρ for NegativeBinomialReporting
+# Conditional log-likelihood slice over reporting probability ρ (holding latent trajectory & ϕ fixed)
 ρ_grid = 0.15:0.05:0.60
 lls = [observation_loglikelihood(NegativeBinomialReporting(ρ, 8.0; background = 0.5),
                                  sol_latent, dat_nb.counts; times = bin_edges) for ρ in ρ_grid]

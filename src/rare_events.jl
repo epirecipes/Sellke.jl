@@ -329,7 +329,8 @@ end
 
 function _extract_single_sir_params(prob::SellkeProblem;
                                     allow_susceptibility_kernel::Bool = false,
-                                    allow_infectivity_kernel::Bool = false)
+                                    allow_infectivity_kernel::Bool = false,
+                                    allow_latent_stages::Bool = true)
     sc = prob.report.structural
     ad = sc.adapted
     if _has_problem_flow(prob) || _has_problem_interventions(prob) ||
@@ -364,40 +365,75 @@ function _extract_single_sir_params(prob::SellkeProblem;
     plan = _get_cached_driven_plan(prob.report, prob.exit_grouping)
     length(plan.groups) == 1 ||
         throw(ArgumentError("Requires a single driven infection group."))
+    grp = plan.groups[1]
+    length(grp.outcome_nets) == 1 ||
+        throw(ArgumentError("Requires a single deterministic driven infection outcome (no branching on the susceptible exit)."))
+    drv_dest = grp.outcome_dests[1]
+    drv_net = grp.outcome_nets[1]
+    counter_set = Set(sc.counter_indices)
+    (drv_dest !== nothing && drv_dest != s_idx) ||
+        throw(ArgumentError("Driven susceptible transition must move hosts into a distinct destination compartment."))
+    for (sp, dn) in drv_net
+        sp in counter_set && continue
+        if !((sp == s_idx && dn == -1) || (sp == drv_dest && dn == 1))
+            throw(ArgumentError("Unsupported driven infection stoichiometry `$(ad.species_names[sp]) => $dn`; expected standard 1-to-1 host transition from `:$(ad.species_names[s_idx])` to `:$(ad.species_names[drv_dest])`."))
+        end
+    end
+
     h_buf = zeros(Float64, length(plan.driven_rx_list))
 
     # Find which non-absorbing autonomous species drives infection hazard
     inf_species = Int[]
     β_unit = 0.0
     h_at_I1 = 0.0
-    counter_set = Set(sc.counter_indices)
     abs_sp = findfirst(j -> j != s_idx && !(j in counter_set) &&
                             (!haskey(auto_specs, j) || isempty(auto_specs[j].dists)),
                        1:length(ad.species))
     for a_idx in sc.autonomous
         (haskey(auto_specs, a_idx) && !isempty(auto_specs[a_idx].dists)) || continue
         u_probe = zeros(Float64, length(ad.species))
-        u_probe[s_idx] = 1.0
-        u_probe[a_idx] = 1.0
         if abs_sp !== nothing && abs_sp != a_idx
+            u_probe[s_idx] = 1.0
+            u_probe[a_idx] = 1.0
             u_probe[abs_sp] = max(0.0, Float64(N - 2))
+        else
+            # No absorbing compartment (e.g. I --> ∅): preserve total population N in probe
+            u_probe[s_idx] = max(1.0, Float64(N - 1))
+            u_probe[a_idx] = 1.0
         end
         plan.driven_h_eval(h_buf, u_probe, prob.tspan[1])
         h_tot = sum(h_buf[p] for p in plan.grp_rx_pos[1])
         if h_tot > 0.0
             push!(inf_species, a_idx)
             h_at_I1 = h_tot
-            β_unit = h_tot * sum(u_probe)
-            # Check linearity in I (reject saturating hazards like β*S*I/(1 + c*I))
-            if N >= 3 && abs_sp !== nothing && abs_sp != a_idx
+            β_unit = h_tot * Float64(N)
+            # Check linearity in I and independence from S (rejects saturating hazards and non-conserved β/(S+I))
+            if N >= 3
                 u_probe2 = copy(u_probe)
-                u_probe2[a_idx] = 2.0
-                u_probe2[abs_sp] = max(0.0, Float64(N - 3))
+                if abs_sp !== nothing && abs_sp != a_idx
+                    u_probe2[a_idx] = 2.0
+                    u_probe2[abs_sp] = max(0.0, Float64(N - 3))
+                else
+                    u_probe2[a_idx] = 2.0
+                    u_probe2[s_idx] = max(1.0, Float64(N - 2))
+                end
                 h_buf2 = zeros(Float64, length(plan.driven_rx_list))
                 plan.driven_h_eval(h_buf2, u_probe2, prob.tspan[1])
                 h_tot2 = sum(h_buf2[p] for p in plan.grp_rx_pos[1])
                 if !isapprox(h_tot2, 2.0 * h_tot; rtol = 1e-6, atol = 1e-12)
-                    throw(ArgumentError("Requires infection hazard linear in the infectious count; detected nonlinear hazard."))
+                    throw(ArgumentError("Requires per-susceptible infection hazard linear in the infectious count at constant N; detected nonlinear/non-conserved hazard."))
+                end
+                u_probe_s = copy(u_probe)
+                if abs_sp !== nothing && abs_sp != a_idx
+                    u_probe_s[s_idx] = 2.0
+                    u_probe_s[abs_sp] = max(0.0, Float64(N - 3))
+                else
+                    u_probe_s[s_idx] = 1.0
+                end
+                plan.driven_h_eval(h_buf2, u_probe_s, prob.tspan[1])
+                h_tot_s = sum(h_buf2[p] for p in plan.grp_rx_pos[1])
+                if !isapprox(h_tot_s, h_tot; rtol = 1e-6, atol = 1e-12)
+                    throw(ArgumentError("Requires per-susceptible infection hazard independent of S at constant N (rejected non-conserved denominator such as β/(S+I))."))
                 end
             end
         end
@@ -409,25 +445,35 @@ function _extract_single_sir_params(prob::SellkeProblem;
     # Verify non-infectious active autonomous stages only deterministically feed upstream into i_idx (e.g. E -> I -> R),
     # rejecting downstream/branching stages (e.g. I -> H -> R) that do NOT enter I!
     I0 = prob.u0[i_idx]
+    precursor_set = Set{Int}()
     for a_idx in sc.autonomous
         a_idx == i_idx && continue
         (haskey(auto_specs, a_idx) && !isempty(auto_specs[a_idx].dists)) || continue
+        if !allow_latent_stages
+            throw(ArgumentError("Latent/precursor autonomous compartment `:$(ad.species_names[a_idx])` is not supported here; expected a direct SIR model without latent stages."))
+        end
         sp_a = auto_specs[a_idx]
         # Must deterministically transition into i_idx (single exit whose destination is i_idx)
         if length(sp_a.dists) == 1 && !isempty(sp_a.dest_idxs) && sp_a.dest_idxs[1] == i_idx
+            push!(precursor_set, a_idx)
             I0 += prob.u0[a_idx]
         else
             throw(ArgumentError("Unsupported multi-stage autonomous compartment `:$(ad.species_names[a_idx])` that does not deterministically feed into `:$(ad.species_names[i_idx])`."))
         end
     end
+    if !(drv_dest == i_idx || (drv_dest in precursor_set))
+        throw(ArgumentError("Driven infection reaction moves `:$(ad.species_names[s_idx])` into `:$(ad.species_names[drv_dest])`, which does not enter the infectious compartment `:$(ad.species_names[i_idx])`."))
+    end
 
     spec = auto_specs[i_idx]
     length(spec.dists) == 1 ||
         throw(ArgumentError("Requires a single exit distribution from the infectious compartment."))
-    if !isempty(spec.dest_idxs) && spec.dest_idxs[1] == s_idx
+    r_dest = isempty(spec.dest_idxs) ? nothing : spec.dest_idxs[1]
+    if r_dest !== nothing && r_dest == s_idx
         throw(ArgumentError("Requires an SIR/SEIR model without direct re-entry from infectious to susceptible."))
     end
-    return (S0 = S0, I0 = I0, N = N, β = β_unit, h_at_I1 = h_at_I1, dwell_dist = spec.dists[1])
+    return (S0 = S0, I0 = I0, N = N, β = β_unit, h_at_I1 = h_at_I1,
+            dwell_dist = spec.dists[1], i_idx = i_idx, r_idx = r_dest)
 end
 
 """
@@ -703,9 +749,12 @@ function rare_event_exceedance_posterior(prob::SellkeProblem, k::Integer,
     p_val = prob.report.param_values[ad.parameters[pidx]]
     (isfinite(p_val) && p_val > 0.0 && p.h_at_I1 > 0.0) ||
         throw(ArgumentError("`rare_event_exceedance_posterior` requires positive baseline value for `:$param` and positive infection hazard."))
-    # Verify infection hazard scales linearly in `param` (no additive offset or nonlinear dependence)
+    # Verify infection hazard scales linearly in `param` and `param` does not alter `dwell_dist`
     prob_half = SciMLBase.remake(prob; p = [param => 0.5 * p_val])
     p_half = _extract_single_sir_params(prob_half)
+    if p_half.dwell_dist != p.dwell_dist
+        throw(ArgumentError("`rare_event_exceedance_posterior` requires `:$param` to scale transmission only, without altering the infectious dwell distribution (`$(p.dwell_dist)` vs `$(p_half.dwell_dist)`)."))
+    end
     if !isapprox(p_half.h_at_I1, 0.5 * p.h_at_I1; rtol = 1e-6, atol = 1e-12)
         throw(ArgumentError("`rare_event_exceedance_posterior` requires per-susceptible infection hazard linear in `:$param` (got h(0.5*$param)/h($param) = $(p_half.h_at_I1 / p.h_at_I1))."))
     end

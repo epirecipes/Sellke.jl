@@ -44,6 +44,7 @@ struct GaussianSellkeNoise <: AbstractSellkeNoise
     n_sub_comp::Int
     n_sub_ext::Int
     n_branch::Int
+    strict::Bool
     function GaussianSellkeNoise(z::AbstractVector{<:Real}, n_thresh::Integer, n_dwell::Integer;
                                  fallback::SellkeNoise = SellkeNoise(1, 1),
                                  n_founders::Integer = 0,
@@ -54,7 +55,8 @@ struct GaussianSellkeNoise <: AbstractSellkeNoise
                                  n_stages::Integer = 1,
                                  n_sub_comp::Integer = 1,
                                  n_sub_ext::Integer = 0,
-                                 n_branch::Integer = 0)
+                                 n_branch::Integer = 0,
+                                 strict::Bool = false)
         nt = Int(n_thresh)
         nd = Int(n_dwell)
         (nt >= 0 && nd >= 0) || throw(ArgumentError("n_thresh and n_dwell must be >= 0."))
@@ -68,12 +70,13 @@ struct GaussianSellkeNoise <: AbstractSellkeNoise
         nsc = max(0, Int(n_sub_comp))
         nse = max(0, Int(n_sub_ext))
         nb = max(0, Int(n_branch))
-        return new(zv, nt, nd, fallback, nf, nc, ng, cs, na, ns, nsc, nse, nb)
+        return new(zv, nt, nd, fallback, nf, nc, ng, cs, na, ns, nsc, nse, nb, strict)
     end
 end
 
 function GaussianSellkeNoise(z::AbstractVector{<:Real}, dims::NamedTuple;
-                             fallback::SellkeNoise = SellkeNoise(1, 1))
+                             fallback::SellkeNoise = SellkeNoise(1, 1),
+                             strict::Bool = false)
     return GaussianSellkeNoise(
         z, dims.n_thresh, dims.n_dwell;
         fallback = fallback,
@@ -86,6 +89,7 @@ function GaussianSellkeNoise(z::AbstractVector{<:Real}, dims::NamedTuple;
         n_sub_comp = get(dims, :n_sub_comp, 1),
         n_sub_ext = get(dims, :n_sub_ext, 0),
         n_branch = get(dims, :n_branch, 0),
+        strict = strict,
     )
 end
 
@@ -147,7 +151,8 @@ next_replicate(noise::GaussianSellkeNoise, rep::Integer) =
                         n_stages = noise.n_stages,
                         n_sub_comp = noise.n_sub_comp,
                         n_sub_ext = noise.n_sub_ext,
-                        n_branch = noise.n_branch)
+                        n_branch = noise.n_branch,
+                        strict = noise.strict)
 
 @inline _noise_seed(noise::GaussianSellkeNoise)::UInt64 = noise.fallback.seed
 @inline _noise_replicate(noise::GaussianSellkeNoise)::UInt64 = noise.fallback.replicate
@@ -155,6 +160,11 @@ next_replicate(noise::GaussianSellkeNoise, rep::Integer) =
 @inline function _std_norm_cdf(z::Float64)::Float64
     u = 0.5 * SpecialFunctions.erfc(-z * 0.7071067811865475)  # 1 / sqrt(2)
     return clamp(u, 2.220446049250313e-16, 1.0 - 2.220446049250313e-16)
+end
+
+@inline function _std_norm_neglogccdf(z::Float64)::Float64
+    e = -Float64(Distributions.logccdf(Distributions.Normal(), z))
+    return e > 0.0 ? e : 1e-300
 end
 
 @inline function _gaussian_agent_slot(noise::GaussianSellkeNoise, cls::Int, lo::Int)::Int
@@ -213,9 +223,11 @@ end
             0
         elseif sub >= 1000
             ext_i = sub - 1000
-            ext_i >= 1 ? (noise.n_sub_comp + ext_i) : -1
-        else
+            (1 <= ext_i <= noise.n_sub_ext) ? (noise.n_sub_comp + ext_i) : -1
+        elseif 1 <= sub <= noise.n_sub_comp
             sub
+        else
+            -1
         end
         sub_idx < 0 && return 0
         stage_idx = s - 1
@@ -315,10 +327,24 @@ end
     return draw_uniform(w.inner.fallback, lane, entity_id, sub_id, step)
 end
 
+@inline function draw_exp(w::_CensusNoiseWrapper, lane::UInt64,
+                          entity_id::Integer, sub_id::Integer, step::Integer)::Float64
+    idx = _record_census!(w, lane, entity_id, sub_id, step)
+    if idx > 0
+        return _std_norm_neglogccdf(@inbounds w.inner.z[idx])
+    end
+    return draw_exp(w.inner.fallback, lane, entity_id, sub_id, step)
+end
+
 function _validate_gaussian_lane_census!(prob::SellkeProblem, resolved_alg, dims::NamedTuple,
                                          seed::Integer;
                                          allow_frozen_fallback::Bool = false,
                                          kwargs...)
+    # Always require a noise-tape-consuming Sellke solver (reject SellkeChainBinomial, DeterministicSellke, etc.)
+    if !(resolved_alg isa Union{SellkeOrderStat, SellkeIndividual, SellkeHybrid,
+                                SellkeDiscrete, SellkeRTC, SellkeNetwork})
+        throw(ArgumentError("GaussianSellkeNoise inference requires a noise-tape Sellke solver (`SellkeOrderStat`, `SellkeIndividual`, `SellkeHybrid`, `SellkeDiscrete`, `SellkeRTC`, or `SellkeNetwork`); got `$(typeof(resolved_alg))`, which ignores the Gaussian latent tape `z`."))
+    end
     allow_frozen_fallback && return nothing
     sc = prob.report.structural
     ad = sc.adapted
@@ -336,6 +362,17 @@ function _validate_gaussian_lane_census!(prob::SellkeProblem, resolved_alg, dims
     end
     if prob.initial_condition !== :fresh
         throw(ArgumentError("GaussianSellkeNoise inference requires `initial_condition = :fresh` (`:init` lane is not mapped). Pass `allow_frozen_fallback = true` to override."))
+    end
+    # Reject StatePulse (:pulse) and carry_autonomous (:carry) interventions statically
+    alg_ivs = resolved_alg isa SellkeHybrid ? resolved_alg.interventions : ScheduledIntervention[]
+    compiled_ivs = _resolve_problem_interventions(prob, alg_ivs)
+    for iv in compiled_ivs
+        if !isempty(iv.state_pulses)
+            throw(ArgumentError("GaussianSellkeNoise inference does not map state-pulse intervention lane `:pulse` (`transfer_pop` / `pulse_pop`). Pass `allow_frozen_fallback = true` only if you intentionally want conditional inference."))
+        end
+        if iv.carry_autonomous
+            throw(ArgumentError("GaussianSellkeNoise inference does not map autonomous quantile-carry lane `:carry` (`carry_autonomous = true`). Pass `allow_frozen_fallback = true` only if you intentionally want conditional inference."))
+        end
     end
     # Reject SIRS / re-entry into driven species (unmapped LANE_REENTRY / unbounded agent slots)
     driven_set = Set(sc.driven)
@@ -373,6 +410,10 @@ end
 
 @inline function philox_word(noise::GaussianSellkeNoise, lane::UInt64,
                              entity_id::UInt64, sub_id::UInt64, step::Integer)::UInt64
+    if noise.strict
+        lname = get(_LANE_NAMES, lane, Symbol("lane_", lane))
+        throw(ArgumentError("GaussianSellkeNoise (strict=true) encountered unmapped Philox lane `:$lname` (entity=$entity_id, sub=$sub_id, step=$step). Pass `allow_frozen_fallback = true` to explicitly opt into conditional inference."))
+    end
     return philox_word(noise.fallback, lane, entity_id, sub_id, step)
 end
 
@@ -382,7 +423,24 @@ end
     if idx > 0
         return _std_norm_cdf(@inbounds noise.z[idx])
     end
+    if noise.strict
+        lname = get(_LANE_NAMES, lane, Symbol("lane_", lane))
+        throw(ArgumentError("GaussianSellkeNoise (strict=true) encountered unmapped/out-of-range uniform draw on lane `:$lname` (entity=$entity_id, sub=$sub_id, step=$step, D=$(length(noise.z))). Increase `latent_dim` or pass `allow_frozen_fallback = true`."))
+    end
     return draw_uniform(noise.fallback, lane, entity_id, sub_id, step)
+end
+
+@inline function draw_exp(noise::GaussianSellkeNoise, lane::UInt64,
+                          entity_id::Integer, sub_id::Integer, step::Integer)::Float64
+    idx = _gaussian_coord(noise, lane, entity_id, sub_id, step)
+    if idx > 0
+        return _std_norm_neglogccdf(@inbounds noise.z[idx])
+    end
+    if noise.strict
+        lname = get(_LANE_NAMES, lane, Symbol("lane_", lane))
+        throw(ArgumentError("GaussianSellkeNoise (strict=true) encountered unmapped/out-of-range exponential draw on lane `:$lname` (entity=$entity_id, sub=$sub_id, step=$step, D=$(length(noise.z))). Increase `latent_dim` or pass `allow_frozen_fallback = true`."))
+    end
+    return draw_exp(noise.fallback, lane, entity_id, sub_id, step)
 end
 
 # ---------------------------------------------------------------------------
@@ -402,7 +460,7 @@ Posterior output of [`ncp_elliptical_slice`](@ref) or [`ncp_smc`](@ref):
 - `accept_rate`: parameter-proposal acceptance rate
 - `mean_ess_evals`: average likelihood evaluations per Elliptical Slice Sampling step
 - `method`: `:ncp_ess` or `:ncp_smc`
-- `log_evidence`: unbiased log marginal likelihood (`NaN` for `:ncp_ess`, finite for `:ncp_smc`)
+- `log_evidence`: consistent log marginal likelihood estimate (`NaN` for `:ncp_ess`, finite for `:ncp_smc`)
 - `temperatures`: adaptive tempering schedule (`Float64[]` for `:ncp_ess`)
 """
 struct NCPInferenceResult
@@ -650,7 +708,7 @@ function ncp_elliptical_slice(prob::SellkeProblem,
             p_pairs[j] = p_names[j] => θ[j]
         end
         pr = SciMLBase.remake(prob; p = p_pairs)
-        gn = GaussianSellkeNoise(z, dims; fallback = fb_noise)
+        gn = GaussianSellkeNoise(z, dims; fallback = fb_noise, strict = !allow_frozen_fallback)
         sol = SciMLBase.solve(pr, resolved_alg; noise = gn, kwargs...)
         ll = Float64(loglik_fn(sol))
         return isfinite(ll) ? ll : -Inf
@@ -766,9 +824,15 @@ end
 
 function _resolve_obs_times(prob::SellkeProblem, obs_model::AbstractObservationModel,
                             obs_data::NamedTuple, y_vec, mode::Symbol)
+    if !(obs_model isa PrevalenceSurvey) && mode === :incidence && hasproperty(obs_data, :bin_edges)
+        edges = Float64.(collect(obs_data.bin_edges))
+        if length(edges) == length(y_vec) + 1
+            return edges
+        end
+    end
     ts = Float64.(collect(obs_data.times))
     if !(obs_model isa PrevalenceSurvey) && mode === :incidence && length(ts) == length(y_vec)
-        # observe(...; mode = :incidence) stores right bin edges; reconstruct left edge
+        # Fallback for hand-constructed NamedTuples storing right bin edges without :bin_edges
         t_left = if length(ts) >= 2
             max(prob.tspan[1], 2.0 * ts[1] - ts[2])
         else
@@ -861,7 +925,7 @@ function ncp_smc(prob::SellkeProblem,
             p_pairs[j] = p_names[j] => θ[j]
         end
         pr = SciMLBase.remake(prob; p = p_pairs)
-        gn = GaussianSellkeNoise(z, dims; fallback = fb_noise)
+        gn = GaussianSellkeNoise(z, dims; fallback = fb_noise, strict = !allow_frozen_fallback)
         sol = SciMLBase.solve(pr, resolved_alg; noise = gn, kwargs...)
         ll = Float64(loglik_fn(sol))
         return isfinite(ll) ? ll : -Inf
@@ -1142,7 +1206,7 @@ function _reconstruct_orderstat_thresholds!(z::Vector{Float64}, dims::NamedTuple
                 pos = _gaussian_coord(gn_tmp, LANE_Q_ORD, grp.class_idx, grp.group_local - 1, inf_k)
                 if pos > 0
                     Dk = max(1e-15, acc_B)
-                    z[pos] = _std_norm_invcdf(-expm1(-Dk))
+                    z[pos] = Float64(Distributions.invlogccdf(Distributions.Normal(), -Dk))
                 end
                 acc_B = 0.0
             end
@@ -1154,7 +1218,7 @@ function _reconstruct_orderstat_thresholds!(z::Vector{Float64}, dims::NamedTuple
         pos_tail = _gaussian_coord(gn_tmp, LANE_Q_ORD, grp.class_idx, grp.group_local - 1, inf_k + 1)
         if pos_tail > 0
             D_tail = max(0.0, acc_B) + (-log(max(1e-15, rand(rng))))
-            z[pos_tail] = _std_norm_invcdf(-expm1(-D_tail))
+            z[pos_tail] = Float64(Distributions.invlogccdf(Distributions.Normal(), -D_tail))
         end
     end
     # Remaining untouched thresholds drawn fresh from N(0, 1)
@@ -1180,10 +1244,12 @@ function _centered_or_asis_mcmc(prob::SellkeProblem,
                                 init_params = nothing,
                                 allow_frozen_fallback::Bool = false,
                                 kwargs...)::NCPInferenceResult
-    if haskey(kwargs, :saveat) && kwargs[:saveat] !== nothing
-        throw(ArgumentError("`$(mode_alg)` requires full event-time trajectories for exact inverse-Sellke threshold reconstruction; do not pass `saveat` (evaluate observations inside `loglik_fn` / `obs_model` instead)."))
+    if (haskey(kwargs, :saveat) && kwargs[:saveat] !== nothing) ||
+       (haskey(prob.kwargs, :saveat) && prob.kwargs[:saveat] !== nothing)
+        throw(ArgumentError("`$(mode_alg)` requires full event-time trajectories for exact inverse-Sellke threshold reconstruction; do not pass `saveat` on the problem or call (evaluate observations inside `loglik_fn` / `obs_model` instead)."))
     end
-    if haskey(kwargs, :save_everystep) && kwargs[:save_everystep] == false
+    if (haskey(kwargs, :save_everystep) && kwargs[:save_everystep] == false) ||
+       (haskey(prob.kwargs, :save_everystep) && prob.kwargs[:save_everystep] == false)
         throw(ArgumentError("`$(mode_alg)` requires `save_everystep = true` for exact inverse-Sellke threshold reconstruction."))
     end
     ns = Int(n_samples)
@@ -1210,7 +1276,7 @@ function _centered_or_asis_mcmc(prob::SellkeProblem,
     p_names = Symbol[first(pr) for pr in priors]
     p_dists = UnivariateDistribution[last(pr) for pr in priors]
     bijs = [_make_bijection(d) for d in p_dists]
-    rng = Random.Xoshiro(UInt64(seed) ⊻ 0xbf58476d1ce4e5b9)
+    rng = Random.Xoshiro((seed % UInt64) ⊻ 0xbf58476d1ce4e5b9)
 
     # Verify inferred parameters enter driven hazards only (do not alter autonomous dwell exits,
     # since _reconstruct_orderstat_thresholds! inverts LANE_Q_ORD while holding LANE_DWELL fixed)
@@ -1262,7 +1328,7 @@ function _centered_or_asis_mcmc(prob::SellkeProblem,
     @inline function sim_and_ll(θ::Vector{Float64}, z::Vector{Float64})
         pmap = _make_pmap(θ)
         pr = SciMLBase.remake(prob; p = pmap)
-        gn = GaussianSellkeNoise(z, dims; fallback = fb_noise)
+        gn = GaussianSellkeNoise(z, dims; fallback = fb_noise, strict = !allow_frozen_fallback)
         sol = SciMLBase.solve(pr, SellkeOrderStat(); noise = gn, save_events = true, kwargs...)
         ll = Float64(loglik_fn(sol))
         return (sol, isfinite(ll) ? ll : -Inf)
@@ -1342,7 +1408,15 @@ function _centered_or_asis_mcmc(prob::SellkeProblem,
                 pr_new = SciMLBase.remake(prob; p = _make_pmap(θ_cur))
                 _reconstruct_orderstat_thresholds!(z_cur, dims, pr_new, sol_cur, rng)
                 sol_re, ll_re = sim_and_ll(θ_cur, z_cur)
-                if sol_re.n_events != sol_cur.n_events || sol_re.u[end] != sol_cur.u[end]
+                replay_ok = (sol_re.n_events == sol_cur.n_events) &&
+                            (sol_re.u[end] == sol_cur.u[end]) &&
+                            (sol_re.events !== nothing && sol_cur.events !== nothing) &&
+                            (sol_re.events.reaction_ids == sol_cur.events.reaction_ids) &&
+                            (length(sol_re.events.times) == length(sol_cur.events.times)) &&
+                            all(k -> abs(sol_re.events.times[k] - sol_cur.events.times[k]) <=
+                                     1e-7 * (1.0 + abs(sol_cur.events.times[k])),
+                                eachindex(sol_cur.events.times))
+                if !replay_ok
                     throw(ErrorException("$(mode_alg): inverse-Sellke threshold reconstruction failed to replay exact event trajectory (expected $(sol_cur.n_events) events / end state $(sol_cur.u[end]), got $(sol_re.n_events) / $(sol_re.u[end]))."))
                 end
                 sol_cur, ll_cur = sol_re, ll_re

@@ -254,6 +254,12 @@ function score_function_gradient(prob::SellkeProblem, param::Symbol, f;
                                  fd_eps::Float64 = 1e-6)::GradientEstimate
     t0 = time()
     ad = prob.report.structural.adapted
+    if _has_problem_flow(prob) || _has_problem_interventions(prob) ||
+       _has_infectivity_kernels(ad) || _has_susceptibility_kernels(ad)
+        throw(ArgumentError("`score_function_gradient` does not support `@flow`, `@interventions`, `@infectivity`, or `@susceptibility` models; use `coupled_fd_gradient`."))
+    end
+    isfinite(Float64(prob.tspan[2])) ||
+        throw(ArgumentError("`score_function_gradient` requires a finite horizon `tspan[2]`; got $(prob.tspan[2])."))
     pvec = _prob_pvec(prob)
     pidx = findfirst(==(param), ad.parameter_names)
     pidx === nothing && throw(ArgumentError("Parameter :$param not found in $(ad.parameter_names)."))
@@ -305,8 +311,10 @@ function score_function_gradient(prob::SellkeProblem, param::Symbol, f;
                 deriv_rgf!(drates, u_float, pvec, ta)
                 da_tot = 0.0
                 @inbounds for j in 1:n_rx
-                    if rates[j] > 0.0 || drates[j] > 0.0
+                    if rates[j] > 0.0
                         da_tot += drates[j]
+                    elseif drates[j] != 0.0
+                        throw(DomainError(pval, "score_function_gradient is invalid at support-changing parameter boundary :$param = $pval (reaction #$j has propensity 0 with nonzero derivative $(drates[j])); use `auxiliary_path_gradient` or `coupled_fd_gradient`."))
                     end
                 end
                 return da_tot * dt
@@ -324,8 +332,10 @@ function score_function_gradient(prob::SellkeProblem, param::Symbol, f;
                     deriv_rgf!(drates, u_float, pvec, tq)
                     da_q = 0.0
                     @inbounds for j in 1:n_rx
-                        if rates[j] > 0.0 || drates[j] > 0.0
+                        if rates[j] > 0.0
                             da_q += drates[j]
+                        elseif drates[j] != 0.0
+                            throw(DomainError(pval, "score_function_gradient is invalid at support-changing parameter boundary :$param = $pval (reaction #$j has propensity 0 with nonzero derivative $(drates[j])); use `auxiliary_path_gradient` or `coupled_fd_gradient`."))
                         end
                     end
                     acc += half * gl_w[q] * da_q
@@ -520,6 +530,12 @@ function coupled_fd_gradient(prob::SellkeProblem, param::Symbol, f;
                              alg = SellkeAuto())::GradientEstimate
     t0 = time()
     ad = prob.report.structural.adapted
+    if _has_problem_flow(prob) || _has_problem_interventions(prob) ||
+       _has_infectivity_kernels(ad) || _has_susceptibility_kernels(ad)
+        throw(ArgumentError("`score_function_gradient` does not support `@flow`, `@interventions`, `@infectivity`, or `@susceptibility` models; use `coupled_fd_gradient`."))
+    end
+    isfinite(Float64(prob.tspan[2])) ||
+        throw(ArgumentError("`score_function_gradient` requires a finite horizon `tspan[2]`; got $(prob.tspan[2])."))
     pvec = _prob_pvec(prob)
     pidx = findfirst(==(param), ad.parameter_names)
     pidx === nothing && throw(ArgumentError("Parameter :$param not found in $(ad.parameter_names)."))
@@ -543,7 +559,7 @@ function coupled_fd_gradient(prob::SellkeProblem, param::Symbol, f;
         t_start, t_end = Float64(prob.tspan[1]), Float64(prob.tspan[2])
 
         for r in 1:n_replicates
-            rng = Random.Xoshiro(UInt64(seed) * 0x9e3779b97f4a7c15 + UInt64(r))
+            rng = Random.Xoshiro((seed % UInt64) * 0x9e3779b97f4a7c15 + UInt64(r))
             u_hi, u_lo = _run_split_coupled_ctmc(rgf!, has_params, net_stoich, u0, u0, p_hi, p_lo, t_start, t_end, rng)
             v_hi = Float64(f(u_hi))
             v_lo = Float64(f(u_lo))
@@ -553,7 +569,7 @@ function coupled_fd_gradient(prob::SellkeProblem, param::Symbol, f;
         return _make_gradient_estimate(param, :coupled_fd_split, vals, grads, t0)
     elseif coupling === :sellke || coupling === :independent
         use_alg = alg isa SellkeAuto ? _select_coupled_alg(prob, alg) : alg
-        seed_lo = coupling === :sellke ? UInt64(seed) : (UInt64(seed) ⊻ 0x517cc1b727220a95)
+        seed_lo = coupling === :sellke ? (seed % UInt64) : ((seed % UInt64) ⊻ 0x517cc1b727220a95)
         for r in 1:n_replicates
             sol_hi = solve(remake(prob; p = p_hi_map, noise = SellkeNoise(seed, r)), use_alg)
             sol_lo = solve(remake(prob; p = p_lo_map, noise = SellkeNoise(seed_lo, r)), use_alg)
@@ -618,7 +634,7 @@ function auxiliary_path_gradient(prob::SellkeProblem, param::Symbol, f_state;
     dra = zeros(Float64, n_rx)
 
     for r in 1:n_replicates
-        rng = Random.Xoshiro(UInt64(seed) * 0xbf58476d1ce4e5b9 + UInt64(r))
+        rng = Random.Xoshiro((seed % UInt64) * 0xbf58476d1ce4e5b9 + UInt64(r))
         # Simulate base trajectory and record holding intervals (t_m, dt_m, state_m, da_m)
         u = copy(u0)
         t = t_start
@@ -642,7 +658,13 @@ function auxiliary_path_gradient(prob::SellkeProblem, param::Symbol, f_state;
                 rj = ra[j] > 0.0 ? ra[j] : 0.0
                 ra[j] = rj
                 tot_rate += rj
-                daj = (rj > 0.0 || dra[j] > 0.0) ? dra[j] : 0.0
+                daj = if rj > 0.0
+                    dra[j]
+                elseif dra[j] > 0.0 && all(k -> u[k] + net_stoich[j][k] >= 0, 1:n_sp)
+                    dra[j]
+                else
+                    0.0
+                end
                 da[j] = daj
                 w_seg += abs(daj)
             end
@@ -998,7 +1020,7 @@ function randomized_cavity_gradient(W::AbstractMatrix{<:Real},
             Q_vec[i] = draw_exp(noise, LANE_Q_IND, i, 0, 1)
             D_vec[i] = draw_exp(noise, LANE_DWELL, i, 0, 1)
         end
-        rng_idx = Random.Xoshiro(UInt64(seed) * 0x94d049bb133111eb + UInt64(r))
+        rng_idx = Random.Xoshiro((seed % UInt64) * 0x94d049bb133111eb + UInt64(r))
         chosen = if k_use == n_sus
             sus_nodes
         else

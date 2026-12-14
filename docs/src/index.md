@@ -23,4 +23,8 @@ sprob = SDEProblem(prob; expand_erlang = true)                    # chemical Lan
 
 ## Executable Quarto Vignettes
 
-Browse the full 14-part progressive tutorial series on the [Vignettes](vignettes.md) page—covering basic SIR, structural classification, non-exponential DSLs, heterogeneity, open populations & shedding, Philox4x64 coupling & Rao–Blackwellised inference, transmission trees, continuous-hazard PDMPs/CHV, networks & households, experimental modules, discrete-time Sellke simulation, problem converters, competing-clock extensions & stochastic Nisbet–Gurney models, and the high-level DSL v2 (`@for`, `@flow`, `@interventions`, `stratify`, and declarative observation models).
+Browse the full 29-vignette, 8-part progressive curriculum on the [Vignettes](vignettes.md) page—covering:
+- **Parts I–II (Core Modeling & DSL):** basic SIR, structural classification, non-exponential DSLs, heterogeneity, `@for`/`@flow`/`@interventions`/`stratify`/observations, competing clocks & stochastic Nisbet–Gurney models, and open populations & shedding.
+- **Parts III–IV (Coupling, Hybrid Engines & Converters):** Philox4x64 coupling & Rao–Blackwellised final-size inference, transmission trees, continuous-hazard PDMPs/CHV, structured networks & households, problem converters, and experimental modules.
+- **Parts V–VI (Theory, Scaling Limits, Inference & Gradients):** deterministic & QMC Sellke, Laplace-Sellke susceptibility calculus, non-Markovian Volterra FLLN/FCLT, non-centered Bayesian inference (`NCP-ESS`, `NCP-SMC`, `ASIS`), epistemic–aleatoric Sobol' sensitivity, coupled counterfactuals, Rao–Blackwellised rare-event IS, stochastic gradients & network cavity, and continuous waning immunity.
+- **Parts VII–VIII (Discrete-Time Sellke & Case Study):** exact discrete-time Sellke & chain-binomial duality, discrete oracles, gradients, DKW bands & episode MCMC, and an end-to-end non-Markovian hospital outbreak case study.

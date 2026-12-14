@@ -35,7 +35,7 @@ q_exact = [sum(1.0 / (S0 - j + 1) for j in 1:k) for k in 1:S0]
 println("Max error vs. exact harmonic numbers (S0 = $S0): ", maximum(abs.(q_harm .- q_exact)))
 ```
 
-Compare how `dwell_mode = :stratified` preserves both the mean and variance of a `Gamma(2, 2.5)` infectious period, whereas `dwell_mode = :mean` collapses variance to zero:
+Compare how `dwell_mode = :stratified` closely approximates both the mean and variance of a `Gamma(2, 2.5)` infectious period at finite $n = 256$, whereas `dwell_mode = :mean` collapses variance to zero:
 
 ```{julia}
 d_gam = Gamma(2.0, 2.5)  # mean = 5.0, var = 12.5
@@ -152,9 +152,10 @@ mc_se   = std(mc_vals) / sqrt(length(mc_vals))
 
 println("Final size expectation (N = 200, R0 = 2.0, M = 128):")
 println("  Randomized QMC (8 shifts) : ", round(qres.mean; digits = 2), " ± ", round(qres.se; digits = 2),
-        "  (95% CI: [", round(qres.ci95[1]; digits = 2), ", ", round(qres.ci95[2]; digits = 2), "], VRF = ",
-        round(qres.vrf_vs_mc; digits = 2), "x)")
-println("  Plain Sellke Monte Carlo  : ", round(mc_mean; digits = 2), " ± ", round(mc_se; digits = 2))
+        "  (95% CI: [", round(qres.ci95[1]; digits = 2), ", ", round(qres.ci95[2]; digits = 2),
+        "], internal VRF = ", round(qres.vrf_vs_mc; digits = 2), "x)")
+println("  Plain Sellke Monte Carlo  : ", round(mc_mean; digits = 2), " ± ", round(mc_se; digits = 2),
+        "  (external VRF = ", round((mc_se / qres.se)^2; digits = 2), "x)")
 ```
 
 ---
@@ -174,3 +175,4 @@ println("  Plain Sellke Monte Carlo  : ", round(mc_mean; digits = 2), " ± ", ro
 - Sellke, T. (1983). On the asymptotic distribution of the size of a stochastic epidemic. *Journal of Applied Probability*, 20(2), 390–394. `https://doi.org/10.2307/3213811`
 - Ball, F. (1986). A unified approach to the distribution of total size and total area under the trajectory of infectives in epidemic models. *Advances in Applied Probability*, 18(2), 289–310. `https://doi.org/10.2307/1427301`
 - Reinert, G. (1995). The asymptotic evolution of the general stochastic epidemic. *Annals of Applied Probability*, 5(4), 1061–1086. `https://doi.org/10.1214/aoap/1177004606`
+- Beentjes, C. H. L., & Baker, R. E. (2019). Quasi-Monte Carlo methods applied to tau-leaping in stochastic biological systems. *Bulletin of Mathematical Biology*, 81(8), 2931–2959. `https://doi.org/10.1007/s11538-018-0442-2`

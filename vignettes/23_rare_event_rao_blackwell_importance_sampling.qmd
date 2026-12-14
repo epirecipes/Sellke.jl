@@ -12,7 +12,7 @@ Estimating rare epidemic tail probabilities $p = \mathbb{P}(Z \ge k)$ — such a
    A strictly nonnegative log-space Binomial interval DP directly in hazard increments $\Delta H_j = H_j - H_{j-1}$ evaluates this probability **exactly without alternating-sign cancellation** down to $10^{-300}$ — eliminating 100% of Monte Carlo variance from all $S_0$ thresholds.
 2. **Joint Cramér–Chernoff Saddlepoint Dwell Tilting (`method = :rb_esscher`):** Because threshold RB already absorbs the threshold deviation, the asymptotically efficient conditional dwell tilt is NOT $R_0(\theta) = 1$, but the joint Cramér–Chernoff saddlepoint (cf. Siegmund 1976; Bucklew 2004):
    $$\frac{\mu^*}{\mu_0} = \frac{\alpha_{\mathrm{eff}} + 1}{\alpha_{\mathrm{eff}} + R_{\mathrm{eff}}}, \qquad \alpha_{\mathrm{eff}} = \frac{\mu_0^2}{\mathrm{Var}(\tau)},$$
-   which is an exact exponential Esscher tilt for `Exponential` ($\alpha = 1$) and `Gamma(α, θ)`, uses moment-matched scale/location importance tilting for `Weibull` and `LogNormal`, and naturally vanishes ($\mu^* = \mu_0$) for deterministic `Dirac` dwells (evaluated **exactly in 1 step with zero SE**!).
+   which is an exact exponential Esscher tilt for `Exponential` ($\alpha = 1$) and `Gamma(α, θ)`, uses moment-matched scale/location importance tilting for `Weibull` and `LogNormal` (where `LogNormal` lacks a finite MGF so tilting shifts the log-scale location), and naturally vanishes ($\mu^* = \mu_0$) for deterministic `Dirac` dwells (evaluated **exactly in 1 step with zero SE**!).
 3. **Stopping-Time Order-Statistic IS (`method = :stopping_is`):** Tilts Rényi spacings $D_m \sim \mathrm{Exp}(\lambda)$ up to stopping time $m = k$ and applies 1-step lookahead RB on the final $k$-th crossing (eliminating weight variance on that final crossing).
 4. **Parameter-Space RB (`rare_event_exceedance_posterior`):** Integrates out an uncertain transmission rate $\beta \sim \pi(\beta)$ analytically via $\bar{F}_\pi(\beta_{\mathrm{crit}})$.
 
@@ -92,7 +92,7 @@ for (name, d) in dwells
 end
 ```
 
-Look at the scientific takeaway: holding $R_0 = 0.40$ and $\mathbb{E}[\tau] = 1.0$ fixed, moving from constant infectious periods (`Dirac`) to exponentially distributed infectious periods (`Exponential`) increases the probability of a $\ge 20$-case stuttering chain by roughly **an order of magnitude** (~$6\times$ in the branching-process tail limit, even sharper at deeper thresholds $k$) — and `:rb_esscher` resolves every single regime to a few percent relative error in under a second!
+Look at the scientific takeaway: holding $R_0 = 0.40$ and $\mathbb{E}[\tau] = 1.0$ fixed, moving from constant infectious periods (`Dirac`) to exponentially distributed infectious periods (`Exponential`) increases the probability of a $\ge 20$-case stuttering chain by roughly **an order of magnitude** ($\approx 7.4\times$ in the infinite-population branching limit and $\approx 10.6\times$ at finite $S_0 = 100$) — and `:rb_esscher` resolves every single regime to a few percent relative error in under a second!
 
 ---
 
@@ -108,11 +108,12 @@ end
 
 prob_sub = SellkeProblem(sir, [:S => 60, :I => 1, :R => 0], (0.0, 100.0), [:β => 0.55, :γ => 1.0])
 r_fixed  = rare_event_final_size(prob_sub, 10; method = :rb_esscher, n_samples = 1000, seed = 11)
-r_post   = rare_event_exceedance_posterior(prob_sub, 10, Gamma(4.0, 0.15); n_samples = 1000, seed = 3)
+# Prior with the exact same mean E[β] = 0.55 to isolate Jensen's inequality from parameter uncertainty
+r_post   = rare_event_exceedance_posterior(prob_sub, 10, Gamma(4.0, 0.55 / 4.0); n_samples = 1000, seed = 3)
 
-println("Fixed β = 0.55                      : P(Z >= 10) = ",
+println("Fixed β = 0.55                         : P(Z >= 10) = ",
         round(r_fixed.prob; sigdigits = 4), " ± ", round(r_fixed.se; sigdigits = 2))
-println("Uncertain β ~ Gamma(4, 0.15) [mean 0.6]: P(Z >= 10) = ",
+println("Uncertain β ~ Gamma(4, 0.55/4) [E=0.55]: P(Z >= 10) = ",
         round(r_post.prob; sigdigits = 4), " ± ", round(r_post.se; sigdigits = 2),
         " (rel err = ", round(100 * r_post.rel_error; digits = 1), "%)")
 ```
@@ -122,7 +123,7 @@ println("Uncertain β ~ Gamma(4, 0.15) [mean 0.6]: P(Z >= 10) = ",
 ## Relation to Exact Final-Size Oracles & Scope
 
 - **Classical threshold foundation:** The conditional order-statistic identity $\mathbb{P}(Z \ge k \mid \boldsymbol{\tau}) = \mathbb{P}(Q_{(1)} \le H_1, \dots, Q_{(k)} \le H_k)$ follows directly from Sellke (1983) and Ball (1986). For closed single-type epidemics with moderate $S_0$, exact final-size distributions can also be computed deterministically without Monte Carlo via Ball's (1986) triangular linear system, Lefèvre & Picard's (1990) Gontcharoff polynomials, Ball & O'Neill's (1999) final-state recursions, or the numerical methods reviewed by House, Ross & Sirl (2013).
-- **When RB importance sampling excels:** Naive triangular linear solves suffer severe alternating-sign cancellation for large $S_0$ in standard floating-point arithmetic, whereas the nonnegative log-space Binomial DP (`rb_order_stat_logprob`) stays strictly positive down to $10^{-300}$, combines directly with Esscher dwell tilting for arbitrary non-exponential dwell distributions, and runs in $k$ outer stages ($O(k^2)$–$O(k^3)$ total DP work) independent of how large $S_0$ is.
+- **When RB importance sampling excels:** Naive triangular linear solves suffer severe alternating-sign cancellation for large $S_0$ in standard floating-point arithmetic, whereas the nonnegative log-space Binomial DP (`rb_order_stat_logprob`) stays strictly positive down to $10^{-300}$, combines directly with Esscher dwell tilting for arbitrary non-exponential dwell distributions, and runs in $O(k^3)$ total DP work independent of how large $S_0$ is.
 - **Scope caveat:** The exact final-size reduction applies to closed-population epidemics with exchangeable susceptible thresholds and monotone cumulative pressure (no waning re-entry or competing non-infection exits).
 
 ## References

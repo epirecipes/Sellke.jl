@@ -6,7 +6,7 @@ engine: julia
 
 ## Exact Event-Driven Network Sellke (`SellkeNetwork`)
 
-In structured populations, each susceptible individual $i$ experiences a **personalized** infection hazard $\lambda_i(t)$ determined by their currently infectious neighbours. `SellkeNetwork(contact)` implements the indexed `MutableBinaryMinHeap` algorithm of Bootsma & van Boven (2026), lazily advancing each node's accumulated pressure only when its local hazard changes—supporting **non-exponential infectious periods**, **SIRS re-entry**, and **`TransmissionTree`** recording!
+In structured populations, each susceptible individual $i$ experiences a **personalized** infection hazard $\lambda_i(t)$ determined by their currently infectious neighbours. `SellkeNetwork(contact)` implements the event-driven network Sellke algorithm of Bootsma & van Boven (2026) using an indexed min-heap (`MutableBinaryMinHeap`), lazily advancing each node's accumulated pressure only when its local hazard changes—supporting **non-exponential infectious periods**, **SIRS re-entry**, and **`TransmissionTree`** recording!
 
 ## Contact Networks via `Graphs.jl`
 

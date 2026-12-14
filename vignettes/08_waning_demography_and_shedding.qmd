@@ -75,11 +75,20 @@ rep_shed = classify(rn_shed, p_shed; allow_shed_species = true)
 println("Default classification          : ", rep_base.level)
 println("With allow_shed_species = true  : ", rep_shed.level)
 
+# Resolve symbolic initial counts safely (rn_shed orders species as [:S, :W, :I, :R])
+ad_shed = rep_shed.structural.adapted
+u0_vec  = resolve_u0(ad_shed, u0_shed)
+s_idx   = findfirst(==(:S), ad_shed.species_names)
+i_idx   = findfirst(==(:I), ad_shed.species_names)
+w_idx   = findfirst(==(:W), ad_shed.species_names)
+@assert u0_vec[s_idx] == 38 && u0_vec[i_idx] == 2 && u0_vec[w_idx] == 0
+
 # Verify Level-1 compound-Poisson final size agrees with full SellkeRTC trajectories
 M = 1_500
-z_l1  = mean(final_size(rep_shed, [38, 2, 0, 0]; noise = SellkeNoise(503, r)).total_infected for r in 1:M)
-z_rtc = mean(38 - simulate_rtc(rep_base, [38, 2, 0, 0], (0.0, 300.0); seed = 504, replicate = r, saveat = [300.0]).u[end][1] for r in 1:M)
+z_l1  = mean(final_size(rep_shed, u0_vec; noise = SellkeNoise(503, r)).total_infected for r in 1:M)
+z_rtc = mean(u0_vec[s_idx] - simulate_rtc(rep_base, u0_vec, (0.0, 300.0); seed = 504, replicate = r, saveat = [300.0]).u[end][s_idx] for r in 1:M)
 println("Mean final size: Level-1 exact shed = $(round(z_l1; digits=2))  vs.  full SellkeRTC = $(round(z_rtc; digits=2))")
+@assert abs(z_l1 - z_rtc) < 2.0
 ```
 
 ## References

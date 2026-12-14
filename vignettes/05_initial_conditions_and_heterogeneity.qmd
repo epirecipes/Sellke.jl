@@ -46,7 +46,7 @@ for (label, ic) in [
 end
 ```
 
-Notice how `InitialHistory` (where founders have only $1.5$ days of infectiousness remaining) and `:equilibrium` (mean residual $3.0$ days) produce dramatically smaller epidemics than `:fresh` ($6.0$ days), while `GrowthAge(0.25)` tilts initial ages younger (closer to newly infected cases in a growing wave)!
+Notice how `InitialHistory` (where founders have only $1.5$ days of infectiousness remaining) and `:equilibrium` (mean residual $3.0$ days) produce noticeably smaller epidemics than `:fresh` ($6.0$ days), while `GrowthAge(0.25)` tilts initial ages younger (closer to newly infected cases in a growing wave)!
 
 ## Multi-Type Populations (WAIFW Mixing Matrices)
 
@@ -96,7 +96,7 @@ for (label, ks, ki) in [("Near-homogeneous (k=100)", 100.0, 100.0),
 end
 ```
 
-Susceptibility heterogeneity lowers the herd-immunity threshold (shifting the endemic/final size down), while superspreading infectivity ($k_i = 0.2$) increases extinction probability—both captured exactly without discretization!
+Susceptibility heterogeneity lowers the herd-immunity threshold (shifting the final size down), while superspreading infectivity ($k_i = 0.2$) increases extinction probability—both captured exactly without discretization!
 
 ## References
 

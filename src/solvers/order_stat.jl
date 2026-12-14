@@ -140,6 +140,10 @@ function _order_stat_inner_loop!(
             na = u[groups[g_id].src_sp]
             hg = group_h[g_id]
             (na > 0 && hg > 0.0) || continue
+            if !isfinite(group_B[g_id])
+                grp_l = groups[g_id]
+                group_B[g_id] = draw_exp(noise, LANE_Q_ORD, grp_l.class_idx, grp_l.group_local - 1, group_fire_idx[g_id])
+            end
             dt_g = group_B[g_id] / (Float64(na) * hg)
             if dt_g < dt_drv
                 dt_drv = dt_g
@@ -228,7 +232,7 @@ function _order_stat_inner_loop!(
                 if hg > 0.0
                     group_Λ[g_id] += hg * dt_min
                     na = u[groups[g_id].src_sp]
-                    if na > 0
+                    if na > 0 && isfinite(group_B[g_id])
                         val = group_B[g_id] - Float64(na) * hg * dt_min
                         group_B[g_id] = val < 0.0 ? 0.0 : val
                     end
@@ -258,7 +262,6 @@ function _order_stat_inner_loop!(
             grp = groups[g_star]
             rank_g = group_fire_idx[g_star]
             group_fire_idx[g_star] += 1
-            group_B[g_star] = draw_exp(noise, LANE_Q_ORD, grp.class_idx, grp.group_local - 1, group_fire_idx[g_star])
             eid = pack_entity_id(g_star, rank_g)
 
             n_out = length(grp.outcome_nets)
@@ -280,6 +283,12 @@ function _order_stat_inner_loop!(
             dest = grp.outcome_dests[out_idx]
             @inbounds for (si, dn) in net
                 u[si] += dn
+            end
+            # Draw next Rényi spacing only while susceptible pool remains non-empty
+            if u[grp.src_sp] > 0
+                group_B[g_star] = draw_exp(noise, LANE_Q_ORD, grp.class_idx, grp.group_local - 1, group_fire_idx[g_star])
+            else
+                group_B[g_star] = Inf
             end
 
             if dest !== nothing && is_auto[dest]
@@ -466,7 +475,8 @@ function _simulate_order_stat(report::CompilationReport,
     entry_fire_idx = isempty(entry_rxs) ? Int[] : ones(Int, length(entry_rxs))
 
     nG = length(groups)
-    group_B = Float64[draw_exp(noise, LANE_Q_ORD, groups[g].class_idx, groups[g].group_local - 1, 1) for g in 1:nG]
+    group_B = Float64[u0[groups[g].src_sp] > 0 ?
+        draw_exp(noise, LANE_Q_ORD, groups[g].class_idx, groups[g].group_local - 1, 1) : Inf for g in 1:nG]
     group_fire_idx = ones(Int, nG)
     group_h = zeros(Float64, nG)
     group_Λ = zeros(Float64, nG)

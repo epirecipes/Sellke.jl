@@ -8,9 +8,9 @@ subtitle: "Exact multi-compartment Kermack–McKendrick renewal FLLN (to_volterr
 For Markovian models, large-$N$ fluid and fluctuation limits are ordinary and stochastic differential equations (`to_ode_problem`, `to_sde_problem`). For **non-Markovian** epidemics with arbitrary passage times (`Gamma`, `Weibull`, `LogNormal`, `Dirac`), `@branch` routing, or age-of-infection `@infectivity` kernels, **Pang & Pardoux (2022)** and **Forien, Pang & Pardoux (2022–2025)** proved that:
 
 1. **Functional Law of Large Numbers (`to_volterra_flln`):** The large-$N$ trajectory converges to a deterministic multi-compartment **Volterra / Kermack–McKendrick renewal system** (eliminating Erlang phase-type approximation error; only numerical quadrature step `dt` remains).
-2. **Functional Central Limit Theorem (`to_volterra_fclt`):** The scaled fluctuation process $\hat{U}^N(t) = N^{-1/2}(U^N(t) - \bar{u}(t))$ converges to a **Gaussian-driven Stochastic Volterra Integral Equation (SVIE)** with two orthogonal noise sources:
+2. **Functional Central Limit Theorem (`to_volterra_fclt`):** In count coordinates (where $\bar{u}(t) = N \bar{x}(t)$ is the count-scaled FLLN), the fluctuation process $\hat{U}^N(t) = N^{-1/2}(U^N(t) - \bar{u}(t))$ converges to a **Gaussian-driven Stochastic Volterra Integral Equation (SVIE)** with two orthogonal noise sources:
    - Poissonian infection-channel Brownian martingales, and
-   - Exact non-Markovian cohort survival covariance $\mathrm{Cov}(\mathbf{1}\{\tau > t\}, \mathbf{1}\{\tau > s\}) = \bar{F}(t \vee s)(1 - \bar{F}(t \wedge s))$, which vanishes identically for `Dirac` dwells and reduces to the Chemical Langevin SDE for `Exponential` dwells!
+   - Exact non-Markovian cohort survival covariance $\mathrm{Cov}(\mathbf{1}\{\tau > t\}, \mathbf{1}\{\tau > s\}) = \bar{F}(t \vee s)(1 - \bar{F}(t \wedge s))$, which vanishes identically for `Dirac` dwells and reduces to the linear-noise Gaussian diffusion (van Kampen / Kurtz FCLT) for `Exponential` dwells!
 
 ---
 
@@ -117,7 +117,7 @@ Notice how `to_volterra_fclt` captures both the sharper deterministic wave *and*
 - Reinert, G. (1995). The asymptotic evolution of the general stochastic epidemic. *Annals of Applied Probability*, 5(4), 1061–1086. `https://doi.org/10.1214/aoap/1177004606`
 - Pang, G., & Pardoux, E. (2022). Functional limit theorems for non-Markovian epidemic models. *Annals of Applied Probability*, 32(3), 1615–1665. `https://doi.org/10.1214/21-AAP1717`
 - Forien, R., Pang, G., & Pardoux, E. (2022). Multi-patch multi-group epidemic model with varying infectivity. *Probability, Uncertainty and Quantitative Risk*, 7(4), 333–364. `https://doi.org/10.3934/puqr.2022019`
-- Forien, R., Pang, G., Pardoux, E., & Zotsa-Ngoufack, A.-B. (2025). Stochastic epidemic models with varying infectivity and susceptibility. *Annals of Applied Probability*, 35(3), 2175–2216. `https://doi.org/10.1214/25-AAP2170`
+- Forien, R., Pang, G., Pardoux, E., & Zotsa-Ngoufack, A.-B. (2025). Stochastic epidemic models with varying infectivity and waning immunity. *Annals of Applied Probability*, 35(3), 2175–2216. `https://doi.org/10.1214/25-AAP2170`
 - Anderson, D. F. (2007). A modified next reaction method for simulating chemical systems with time dependent propensities and delays. *Journal of Chemical Physics*, 127, 214107. `https://doi.org/10.1063/1.2799998`
-- Prescott, T. P., & Baker, R. E. (2020). Multifidelity approximate Bayesian computation. *SIAM/ASA Journal on Uncertainty Quantification*, 8(1), 114–138. `https://doi.org/10.1137/19M1245655`
+- Prescott, T. P., & Baker, R. E. (2020). Multifidelity approximate Bayesian computation. *SIAM/ASA Journal on Uncertainty Quantification*, 8(1), 114–138. `https://doi.org/10.1137/18M1229742`
 - Steele, T. P., & Warne, D. J. (2026). Simulation and inference methods for non-Markovian stochastic reaction networks. *PLOS Computational Biology*, 22(8), e1014687. `https://doi.org/10.1371/journal.pcbi.1014687`

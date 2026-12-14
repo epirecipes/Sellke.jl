@@ -117,6 +117,6 @@ println("  Stochastic waning + age kernel  : total inf = ", s_het.total_infectio
 
 ## References
 
-- Forien, R., Pang, G., Pardoux, E., & Zotsa-Ngoufack, A.-B. (2025). Stochastic epidemic models with varying infectivity and susceptibility. *Annals of Applied Probability*, 35(3), 2175–2216. `https://doi.org/10.1214/25-AAP2170`
+- Forien, R., Pang, G., Pardoux, E., & Zotsa-Ngoufack, A.-B. (2025). Stochastic epidemic models with varying infectivity and waning immunity. *Annals of Applied Probability*, 35(3), 2175–2216. `https://doi.org/10.1214/25-AAP2170`
 - Forien, R., & Pardoux, E. (2026). Stochastic epidemic model with varying infectivity and waning immunity: the law of large numbers with unbounded infectivity. Preprint `https://arxiv.org/abs/2606.11845`
 - Sellke, T. (1983). On the asymptotic distribution of the size of a stochastic epidemic. *Journal of Applied Probability*, 20(2), 390–394. `https://doi.org/10.2307/3213811`

@@ -1,5 +1,5 @@
 #!/usr/bin/env julia
-# Single-source manifest for the Sellke.jl 7-part, 29-vignette curriculum.
+# Single-source manifest for the Sellke.jl 8-part, 29-vignette curriculum.
 # Running `julia vignettes/manifest.jl` validates file presence and regenerates
 # both `vignettes/index.qmd` and `docs/src/vignettes.md`.
 
@@ -8,7 +8,11 @@ struct VignetteEntry
     stem::String
     title::String
     capabilities::String
+    prereqs::String
 end
+
+VignetteEntry(num::Int, stem::String, title::String, capabilities::String) =
+    VignetteEntry(num, stem, title, capabilities, "")
 
 struct VignettePart
     numeral::String
@@ -218,26 +222,36 @@ const VIGNETTE_PARTS = [
     ),
     VignettePart(
         "Part VII",
-        "Discrete-Time Sellke & Applied Case Study",
-        "Exact discrete-time Sellke and Reed–Frost simulation, exact DTMC sensitivity oracles, weak derivatives, empirical-process bounds, discrete episode MCMC, and a continuous-time structured-facility testing control case study.",
+        "Discrete-Time Sellke",
+        "Exact discrete-time Sellke and Reed–Frost simulation, exact DTMC sensitivity oracles, weak derivatives, empirical-process bounds, and native discrete episode MCMC.",
         [
             VignetteEntry(
                 27,
                 "27_discrete_time_sellke",
                 "Discrete-Time Sellke Simulation",
                 "`SellkeDiscrete`, `reed_frost_rate`, `:exp_survival` & `:probability` Reed–Frost modes, continuous-vs-discrete coupling, discrete renewal, open demography, discrete networks & households",
+                "1–2, 4, 12",
             ),
             VignetteEntry(
                 28,
                 "28_discrete_oracles_gradients_and_fluctuations",
                 "Discrete-Time Sellke Oracles, Weak Derivatives, Empirical-Process Bounds & Episode MCMC",
                 "Exact DTMC transition-matrix & sensitivity oracle (`build_discrete_sir_oracle`, `discrete_oracle_propagate`), single-episode boundary & Binomial local weak-derivative gradients (`discrete_boundary_gradient`, `discrete_score_gradient`, `discrete_weak_derivative_gradient`), mutually exclusive competing exits (`discrete_competing_exit`), Massart (1990) DKW band (`discrete_dkw_band`), discrete fluctuation covariance (`discrete_fluctuation_covariance`), discrete network cavity, native discrete episode pCN MCMC (`discrete_episode_mcmc`)",
+                "3, 22, 25, 27",
             ),
+        ],
+    ),
+    VignettePart(
+        "Part VIII",
+        "Applied Case Studies",
+        "End-to-end continuous-time operational outbreak modeling combining non-Markovian natural history, structured congregate contact layers, reactive interventions, and imperfect surveillance.",
+        [
             VignetteEntry(
                 29,
                 "29_mass_asymptomatic_testing_and_control",
                 "State-Triggered & Mass Asymptomatic Testing Control in Structured Settings",
                 "Non-Markovian presymptomatic/asymptomatic facility outbreaks (`@branch`), scheduled vs. state-triggered mass testing & isolation (`@interventions`), frequency vs. sensitivity vs. turnaround delay, `MultiLayer` nested cell-and-wing cohorting, imperfect `PrevalenceSurvey` screening",
+                "4, 6–7, 12, 21",
             ),
         ],
     ),
@@ -250,9 +264,9 @@ const MATURITY_TABLE = """
 |---|---|---|
 | Core continuous & discrete Sellke engines (`SellkeOrderStat`, `SellkeIndividual`, `SellkeHybrid`, `SellkeRTC`, `SellkeNetwork`, `SellkeDiscrete`, `SellkeChainBinomial`) | 1–2, 4–12, 15, 27, 29 | Production core; validated against exact CTMC/DTMC oracles (`03`, `28`) |
 | Exact small-population CTMC/DTMC & Ball (1986) oracles | 3, 28 | Exact finite-state reference benchmarks (`BigFloat` support for Ball final size) |
-| Continuous waning (`SellkeWaning`), low-rank mixing (`LowRankContact`, `build_epn`), Volterra FLLN/FCLT | 9, 13, 18 | Exact individual-based solvers and mean-field/Gaussian limits for their documented model classes |
-| Coupling, Sobol' GSA, expectation gradients, cavity, rare-event IS | 14, 19–23 | Strictly unbiased score/auxiliary-path/cavity/RB-IS methods plus `O(h²)`-biased coupled FD on supported model families; see each vignette for scope guards |
-| Non-centered, centered & ASIS Sellke MCMC / SMC | 25, 26, 28 | Research-grade inference workflows; `centered_da_mcmc` & `asis_sellke_mcmc` target closed Markovian models, while `ncp_elliptical_slice`, `ncp_smc` & `discrete_episode_mcmc` target closed homogeneous models whose randomness lies in the mapped threshold, dwell & branch lanes (enforced by lane census) |
+| Continuous waning (`SellkeWaning`), low-rank mixing (`LowRankContact`, `build_epn`), Volterra FLLN/FCLT | 9, 13, 18 | Validated individual-based solvers and mean-field/Gaussian scaling limits on their documented model classes (acyclic DAGs for FCLT; finite-step `dt`/`dt_max` numerical discretization) |
+| Coupling, Sobol' GSA, expectation gradients, cavity, rare-event IS | 14, 19–23 | Unbiased score (autonomous Markov), auxiliary-path, cavity, and RB-IS estimators plus `O(h²)`-biased coupled FD and non-Markov FD score on supported model families; see each vignette for scope guards |
+| Non-centered, centered & ASIS Sellke MCMC / SMC | 25, 26, 28 | Research-grade inference workflows; `centered_da_mcmc` & `asis_sellke_mcmc` target single-driven-class closed Markovian models (`SellkeOrderStat`), while `ncp_elliptical_slice`, `ncp_smc` & `discrete_episode_mcmc` target closed homogeneous models mapped onto threshold, dwell & branch lanes (with strict runtime lane enforcement) |
 | `Sellke.Experimental` (`LowRankMixing`, `DSASpec`) | 13, 24 | Prototype / mean-field research modules (clearly namespaced under `Sellke.Experimental`) |
 
 ## Which Engine or Method Should I Use?
@@ -292,7 +306,8 @@ function render_tables(; link_prefix::AbstractString, link_ext::AbstractString)
         println(io, "|--:|---|---|")
         for e in part.entries
             href = "$(link_prefix)$(e.stem)$(link_ext)"
-            println(io, "| $(e.num) | [$(e.title)]($(href)) | $(e.capabilities) |")
+            pr_str = isempty(e.prereqs) ? "" : " *(Builds on: $(e.prereqs))*"
+            println(io, "| $(e.num) | [$(e.title)]($(href))$(pr_str) | $(e.capabilities) |")
         end
         println(io)
     end
@@ -307,10 +322,10 @@ function generate_all()
     index_qmd = """
     ---
     title: "Sellke.jl Vignettes"
-    subtitle: "A 7-Part Curriculum from Stochastic SIR Basics to Non-Markovian Inference, Networks, and Discrete-Time Control"
+    subtitle: "An 8-Part Curriculum from Stochastic SIR Basics to Non-Markovian Inference, Networks, Discrete-Time Theory, and Applied Outbreak Control"
     ---
 
-    Welcome to the **Sellke.jl** vignette series ($(n) executable Quarto `.qmd` notebooks using the Julia engine). The series is organized into seven thematic parts progressing from foundational simulation and exact oracle validation through non-Markovian dynamics, structured populations, asymptotic limits, coupling/differentiation, Bayesian inference, and discrete-time epidemic control.
+    Welcome to the **Sellke.jl** vignette series ($(n) executable Quarto `.qmd` notebooks using the Julia engine). The series is organized into eight thematic parts progressing from foundational simulation and exact oracle validation through non-Markovian dynamics, structured populations, asymptotic limits, coupling/differentiation, Bayesian inference, discrete-time Sellke theory, and applied outbreak control.
 
     ## Curriculum
 
@@ -328,7 +343,7 @@ function generate_all()
     docs_md = """
     # Vignettes
 
-    The vignettes are $(n) executable Quarto documents (Julia engine) in the `vignettes/` directory of the repository, organized into seven parts. They are rendered by the Documentation workflow and bundled into this site; the links below open the rendered HTML pages. To render them locally:
+    The vignettes are $(n) executable Quarto documents (Julia engine) in the `vignettes/` directory of the repository, organized into eight parts. They are rendered by the Documentation workflow and bundled into this site; the links below open the rendered HTML pages. To render them locally:
 
     ```sh
     cd vignettes

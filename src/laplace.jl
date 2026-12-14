@@ -119,10 +119,15 @@ end
 """
     DegreePGF(dist::DiscreteUnivariateDistribution)
 
-Configuration-model network degree PGF unified with the Sellke Laplace calculus:
-`L_D(H) = G_D(exp(-H)) = E[exp(-D H)]` where `H = -log(θ)` is the cumulative
-edge-level log-survival hazard. Supports `Poisson`, `NegativeBinomial`, `Binomial`,
-`Geometric`, and `DiscreteNonParametric` in closed form.
+Annealed degree-as-frailty Laplace transform `L_D(H) = G_D(exp(-H)) = E[exp(-D H)]`
+using the degree distribution PGF (treating node degree `D` as a static susceptibility
+frailty). Supports `Poisson`, `NegativeBinomial`, `Binomial`, `Geometric`, and
+`DiscreteNonParametric` in closed form.
+
+Note: Passing `DegreePGF` to [`laplace_final_size`](@ref) or [`laplace_sellke_ode`](@ref)
+solves the annealed degree-as-frailty mean-field model; exact configuration-model bond
+percolation additionally uses the excess-degree generating function
+[`excess_degree_pgf`](@ref) `G_1(exp(-H))` (Newman 2002; Miller 2011).
 """
 struct DegreePGF{D<:DiscreteUnivariateDistribution} <: AbstractSusceptibilityMap
     dist::D
@@ -626,17 +631,17 @@ Returns `0.0` when `R0 <= 1`.
 function herd_immunity_threshold(m::AbstractSusceptibilityMap, R0::Real)::Float64
     r0 = Float64(R0)
     (isfinite(r0) && r0 >= 0.0) || throw(ArgumentError("R0 must be finite and >= 0; got $R0."))
-    r0 <= 1.0 && return 0.0
     if m isa HomogeneousSusceptibility
-        return 1.0 - 1.0 / r0
+        return r0 <= 1.0 ? 0.0 : 1.0 - 1.0 / r0
     elseif m isa GammaFrailty
-        return 1.0 - r0^(-Float64(m.k) / (Float64(m.k) + 1.0))
+        return r0 <= 1.0 ? 0.0 : 1.0 - r0^(-Float64(m.k) / (Float64(m.k) + 1.0))
     end
-    # General completely-monotone or bivariate map: R_eff(H) = R0 * (-Φ'(H)) / (-Φ'(0))
+    # Validate finite positive initial hazard BEFORE R0 <= 1 early return for consistency with laplace_final_size
     d0 = -infectivity_laplace_deriv(m, 0.0)
     if !(isfinite(d0) && d0 > 0.0)
         throw(ArgumentError("`herd_immunity_threshold` requires finite positive initial susceptibility hazard 0 < -Φ'(0) < ∞; got $d0 for `$(typeof(m))`."))
     end
+    r0 <= 1.0 && return 0.0
     f(H) = r0 * (-infectivity_laplace_deriv(m, H) / d0) - 1.0
     # Bracket root H_crit > 0
     hi = 1.0
@@ -648,18 +653,6 @@ function herd_immunity_threshold(m::AbstractSusceptibilityMap, R0::Real)::Float6
     return clamp(1.0 - Float64(survival_laplace(m, H_crit)), 0.0, 1.0)
 end
 
-"""
-    laplace_final_size(m::AbstractSusceptibilityMap, R0::Real;
-                       s0::Real = 1.0, i0::Real = 0.0)
-
-Solve the exact generalized Sellke macroscopic final-size fixed-point equation:
-- Univariate susceptibility (`B ≡ 1`, `R0 = β * E[A] / γ`):
-  `h* = (R0 / E[A]) * (s0 * (1 - L_A(h*)) + i0)`, final attack rate `z* = s0 * (1 - L_A(h*))`.
-- Correlated `BivariateTraitLaplace` (`R0 = β * E[A B] / γ`):
-  `h* = (R0 / E[A B]) * (s0 * (E[B] - Φ(h*)) + i0 * E[B])`, `z* = s0 * (1 - L_A(h*))`.
-
-Returns `(final_size, total_hazard, susceptible_final, hit)`.
-"""
 function _solve_laplace_fixed_point(m::AbstractSusceptibilityMap, scale_β::Float64,
                                     s0f::Float64, i0f::Float64)
     eb = mean_infectivity(m)
@@ -681,25 +674,55 @@ function _solve_laplace_fixed_point(m::AbstractSusceptibilityMap, scale_β::Floa
             # g(0) = scale_β * i0f * eb > 0, g(h_max) <= 0, concave => unique positive root on [0, h_max]
             h = g(0.0) <= 0.0 ? 0.0 : Roots.find_zero(g, (0.0, h_max), Roots.Brent(); xatol = 1e-14, xrtol = 1e-13)
         else
-            # Non-monotone / multi-hit maps can have multiple roots when i0 > 0:
-            # monotone fixed-point iteration h_{k+1} = F(h_k) from h_0 = 0 converges upward
-            # to the smallest positive root (the physical equilibrium reached from seed i0).
-            F_iter(x) = scale_β * (s0f * delta_phi(x) + i0f * eb)
-            h_lo = 0.0
-            for _ in 1:400
-                h_nxt = F_iter(h_lo)
-                if abs(h_nxt - h_lo) <= 1e-13 * (1.0 + h_nxt)
-                    h_lo = h_nxt
+            # Non-monotone / multi-hit maps can have multiple roots when i0 > 0 (and near-fold
+            # bottlenecks where monotone fixed-point iteration stalls slowly with g(h) > 0).
+            # 1. Scan upward on a dense hybrid log+linear grid from 0 to h_max to bracket the
+            #    FIRST sign change g(x_prev) > 0 && g(x_cur) <= 0, solved to machine accuracy via Brent.
+            # 2. Also run monotone iteration F_iter from 0: only accept h_fp if it ACTUALLY
+            #    converges to a certified root |g(h_fp)| <= 1e-10*(1+h_fp) strictly below h_scan
+            #    (catching sub-grid fold pairs without ever stalling at a non-root bottleneck!).
+            n_lin = 512
+            n_log = 256
+            grid = Vector{Float64}(undef, n_lin + n_log + 2)
+            grid[1] = 0.0
+            @inbounds for k in 1:n_lin
+                grid[1 + k] = h_max * (k / n_lin)
+            end
+            @inbounds for k in 1:n_log
+                grid[1 + n_lin + k] = h_max * exp(-28.0 * (k / n_log))
+            end
+            grid[end] = h_max
+            sort!(grid)
+
+            h_scan = h_max
+            prev_x = 0.0
+            prev_v = g(0.0)
+            for x in grid
+                x <= prev_x && continue
+                v = g(x)
+                if prev_v > 0.0 && v <= 0.0
+                    h_scan = Roots.find_zero(g, (prev_x, x), Roots.Brent(); xatol = 1e-14, xrtol = 1e-13)
                     break
                 end
-                h_lo = h_nxt
+                prev_x = x
+                prev_v = v
             end
-            # Polish smallest root with Brent on tight bracket if possible
-            hi_pol = min(h_max, h_lo + max(1e-6, 1e-3 * max(1.0, h_lo)))
-            if g(h_lo) >= 0.0 && g(hi_pol) <= 0.0
-                h = Roots.find_zero(g, (h_lo, hi_pol), Roots.Brent(); xatol = 1e-14, xrtol = 1e-13)
-            else
-                h = h_lo
+
+            F_iter(x) = scale_β * (s0f * delta_phi(x) + i0f * eb)
+            h_fp = 0.0
+            fp_conv = false
+            for _ in 1:400
+                h_nxt = F_iter(h_fp)
+                if abs(h_nxt - h_fp) <= 1e-13 * (1.0 + h_nxt)
+                    h_fp = h_nxt
+                    fp_conv = abs(g(h_fp)) <= 1e-10 * (1.0 + h_fp)
+                    break
+                end
+                h_fp = h_nxt
+            end
+            h = (fp_conv && h_fp < h_scan) ? h_fp : h_scan
+            if !(abs(g(h)) <= 1e-8 * (1.0 + h))
+                throw(ErrorException("_solve_laplace_fixed_point failed to certify root residual (h=$h, g(h)=$(g(h)))."))
             end
         end
     elseif is_completely_monotone(m)
@@ -766,6 +789,18 @@ function laplace_final_size_by_scale(m::AbstractSusceptibilityMap, scale_β::Rea
     return _solve_laplace_fixed_point(m, sb, s0f, i0f)
 end
 
+"""
+    laplace_final_size(m::AbstractSusceptibilityMap, R0::Real;
+                       s0::Real = 1.0, i0::Real = 0.0)
+
+Solve the exact generalized Sellke macroscopic final-size fixed-point equation:
+- Univariate susceptibility (`B ≡ 1`, `R0 = β * E[A] / γ`):
+  `h* = (R0 / E[A]) * (s0 * (1 - L_A(h*)) + i0)`, final attack rate `z* = s0 * (1 - L_A(h*))`.
+- Correlated `BivariateTraitLaplace` (`R0 = β * E[A B] / γ`):
+  `h* = (R0 / E[A B]) * (s0 * (E[B] - Φ(h*)) + i0 * E[B])`, `z* = s0 * (1 - L_A(h*))`.
+
+Returns `(final_size, total_hazard, susceptible_final, hit)`.
+"""
 function laplace_final_size(m::AbstractSusceptibilityMap, R0::Real;
                             s0::Real = 1.0, i0::Real = 0.0)
     r0 = Float64(R0)
@@ -831,39 +866,48 @@ function laplace_sellke_ode(m::AbstractSusceptibilityMap, β::Real, γ::Real,
 
     eb = mean_infectivity(m)
     H = 0.0
-    I_count = i0f
-    I_eff = i0f * eb
+    # Singularity-free conservation coordinates:
+    #   V_c(t) = I_count(t) + S0 * L_A(H(t))    => dV_c/dt = -γ * I_count
+    #   V_e(t) = I_eff(t)   + S0 * Φ(H(t))      => dV_e/dt = -γ * I_eff
+    #   dH/dt  = β * I_eff
+    # Eliminates L'(H) and Φ'(H) completely so singular initial hazards (e.g. Weibull(α < 1))
+    # integrate smoothly without Inf/NaN at H = 0 while conserving S + I + R == S0 + I0!
+    V_c = i0f + s0f * Float64(survival_laplace(m, 0.0))
+    V_e = i0f * eb + s0f * Float64(infectivity_laplace(m, 0.0))
 
-    @inline function rhs(h_val, i_c, i_e)
-        dH = βf * i_e
-        dIc = -s0f * Float64(survival_laplace_deriv(m, h_val)) * dH - γf * i_c
-        dIe = -s0f * Float64(infectivity_laplace_deriv(m, h_val)) * dH - γf * i_e
-        return dH, dIc, dIe
+    @inline function rhs(h_val, vc_val, ve_val)
+        ic = max(0.0, vc_val - s0f * Float64(survival_laplace(m, h_val)))
+        ie = max(0.0, ve_val - s0f * Float64(infectivity_laplace(m, h_val)))
+        return βf * ie, -γf * ic, -γf * ie
     end
 
-    # Sub-step for numerical stability when rates are large
-    sub = max(1, ceil(Int, h_grid * (βf * (s0f * mean_sus_inf_product(m) + i0f * eb) + γf) / 0.1))
+    # Sub-step for numerical stability when rates are large (guard non-finite E[AB] e.g. Weibull(0.5))
+    eab = mean_sus_inf_product(m)
+    rate_est = (isfinite(eab) && eab > 0.0) ? (βf * (s0f * eab + i0f * eb) + γf) : (βf * (s0f + i0f) * eb + γf)
+    sub = clamp(ceil(Int, h_grid * rate_est / 0.1), 1, 10_000)
     hs = h_grid / sub
 
     for n in 0:n_steps
         t_cur = t0 + n * h_grid
         ts[n + 1] = t_cur
         S_cur = s0f * Float64(survival_laplace(m, H))
+        I_cur = max(0.0, V_c - S_cur)
+        Ieff_cur = max(0.0, V_e - s0f * Float64(infectivity_laplace(m, H)))
         S_vec[n + 1] = S_cur
-        I_vec[n + 1] = max(0.0, I_count)
-        Ieff_vec[n + 1] = max(0.0, I_eff)
-        R_vec[n + 1] = max(0.0, (s0f + i0f) - S_cur - max(0.0, I_count))
+        I_vec[n + 1] = I_cur
+        Ieff_vec[n + 1] = Ieff_cur
+        R_vec[n + 1] = max(0.0, (s0f + i0f) - S_cur - I_cur)
         H_vec[n + 1] = H
         heff_vec[n + 1] = Float64(effective_hazard(m, H))
         n == n_steps && break
         for _ in 1:sub
-            k1H, k1Ic, k1Ie = rhs(H, I_count, I_eff)
-            k2H, k2Ic, k2Ie = rhs(max(0.0, H + 0.5 * hs * k1H), max(0.0, I_count + 0.5 * hs * k1Ic), max(0.0, I_eff + 0.5 * hs * k1Ie))
-            k3H, k3Ic, k3Ie = rhs(max(0.0, H + 0.5 * hs * k2H), max(0.0, I_count + 0.5 * hs * k2Ic), max(0.0, I_eff + 0.5 * hs * k2Ie))
-            k4H, k4Ic, k4Ie = rhs(max(0.0, H + hs * k3H), max(0.0, I_count + hs * k3Ic), max(0.0, I_eff + hs * k3Ie))
+            k1H, k1Vc, k1Ve = rhs(H, V_c, V_e)
+            k2H, k2Vc, k2Ve = rhs(max(0.0, H + 0.5 * hs * k1H), V_c + 0.5 * hs * k1Vc, V_e + 0.5 * hs * k1Ve)
+            k3H, k3Vc, k3Ve = rhs(max(0.0, H + 0.5 * hs * k2H), V_c + 0.5 * hs * k2Vc, V_e + 0.5 * hs * k2Ve)
+            k4H, k4Vc, k4Ve = rhs(max(0.0, H + hs * k3H), V_c + hs * k3Vc, V_e + hs * k3Ve)
             H = max(H, H + (hs / 6.0) * (k1H + 2k2H + 2k3H + k4H))
-            I_count = max(0.0, I_count + (hs / 6.0) * (k1Ic + 2k2Ic + 2k3Ic + k4Ic))
-            I_eff = max(0.0, I_eff + (hs / 6.0) * (k1Ie + 2k2Ie + 2k3Ie + k4Ie))
+            V_c = V_c + (hs / 6.0) * (k1Vc + 2k2Vc + 2k3Vc + k4Vc)
+            V_e = V_e + (hs / 6.0) * (k1Ve + 2k2Ve + 2k3Ve + k4Ve)
         end
     end
     return (t = ts, S = S_vec, I = I_vec, I_eff = Ieff_vec, R = R_vec, H = H_vec, h_eff = heff_vec)
@@ -1040,16 +1084,77 @@ function dwell_laplace(d::UnivariateDistribution, s::Real)::Float64
             acc += ps[i] * exp(-sf * Float64(xs[i]))
         end
         return acc
+    elseif d isa Weibull
+        α, θ = Float64(Distributions.shape(d)), Float64(Distributions.scale(d))
+        if α == 1.0
+            return (1.0 + sf * θ) > 0.0 ? 1.0 / (1.0 + sf * θ) : Inf
+        elseif sf < 0.0 && α < 1.0
+            return Inf
+        end
+        gl_x = (-0.8611363115940526, -0.3399810435848563, 0.3399810435848563, 0.8611363115940526)
+        gl_w = ( 0.3478548451374538,  0.6521451548625461, 0.6521451548625461, 0.3478548451374538)
+        if α > 1.0
+            # Smooth change of variable u = (T / θ) => E[exp(-s T)] = ∫_0^∞ α u^(α-1) exp(-s θ u - u^α) du
+            # Zero endpoint singularity at u = 0 for all α > 1!
+            u_peak = sf < 0.0 ? ((-sf * θ) / α)^(1.0 / (α - 1.0)) : 0.0
+            if sf < 0.0 && (!isfinite(u_peak) || (-sf * θ * u_peak - u_peak^α) > 705.0)
+                return Inf
+            end
+            acc = 0.0
+            # Integrate from 0 past u_peak with fine panels until tail < 1e-14 * acc
+            u_cur = 0.0
+            du_base = max(0.05, min(0.25, u_peak > 0.0 ? u_peak / 8.0 : 0.15))
+            du_step = du_base
+            for _ in 1:8000
+                mid = u_cur + 0.5 * du_step
+                half = 0.5 * du_step
+                panel = 0.0
+                @inbounds for q in 1:4
+                    u = mid + half * gl_x[q]
+                    val = α * (u^(α - 1.0)) * exp(-sf * θ * u - u^α)
+                    isfinite(val) || return Inf
+                    panel += half * gl_w[q] * val
+                end
+                acc += panel
+                u_cur += du_step
+                if u_cur > max(u_peak + 2.0, 4.0) && panel <= 1e-14 * max(acc, 1e-300)
+                    return acc
+                end
+                if u_cur > u_peak + 3.0
+                    du_step = min(du_step * 1.15, 2.0)
+                end
+            end
+            return acc
+        else
+            # 0 < α < 1 and sf > 0: integrate in t = u^α ∈ [0, ∞), where exp(-s θ t^(1/α) - t) decays super-exponentially
+            inv_α = 1.0 / α
+            acc = 0.0
+            t_cur = 0.0
+            dt_step = 0.1
+            for _ in 1:4000
+                mid = t_cur + 0.5 * dt_step
+                half = 0.5 * dt_step
+                panel = 0.0
+                @inbounds for q in 1:4
+                    t = mid + half * gl_x[q]
+                    val = exp(-sf * θ * (t^inv_α) - t)
+                    panel += half * gl_w[q] * val
+                end
+                acc += panel
+                t_cur += dt_step
+                if t_cur > 10.0 && panel <= 1e-14 * max(acc, 1e-300)
+                    return acc
+                end
+                dt_step = min(dt_step * 1.15, 4.0)
+            end
+            return acc
+        end
     else
         # Check known MGF divergence for s < 0 (heavy-tailed distributions)
         if sf < 0.0
-            if d isa LogNormal || (d isa Weibull && Float64(Distributions.shape(d)) < 1.0) ||
-               d isa Pareto || d isa Cauchy
+            if d isa LogNormal || d isa Pareto || d isa Cauchy
                 return Inf
-            elseif d isa Weibull && Float64(Distributions.shape(d)) == 1.0
-                θ = Float64(Distributions.scale(d))
-                return (1.0 + sf * θ) > 0.0 ? 1.0 / (1.0 + sf * θ) : Inf
-            elseif !isfinite(Float64(Distributions.maximum(d))) && !(d isa Weibull)
+            elseif !isfinite(Float64(Distributions.maximum(d)))
                 # Conservative divergence check in upper tail: if -s * Q(1 - 10^-k) - k*log(10) grows, MGF diverges
                 q6 = Float64(Distributions.quantile(d, 1.0 - 1e-6))
                 q9 = Float64(Distributions.quantile(d, 1.0 - 1e-9))

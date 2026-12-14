@@ -546,25 +546,31 @@ end
     return acc
 end
 
-@inline function _cantor_pair(a::Int, b::Int)::Int
-    s = a + b
-    return ((s * (s + 1)) >> 1) + b
-end
-
 @inline function _det_draw_index(entity_id::Integer, sub_id::Integer, step::Integer)::Int
-    lo = max(0, Int(UInt64(entity_id) & 0x0000_ffff_ffff_ffff))
-    cls = max(0, Int(UInt64(entity_id) >> 48))
-    s = max(0, Int(step) - 1)
-    sub = max(0, Int(sub_id))
-    # Preserve exact 1-based sequential van der Corput order for single-stream draws
-    # while remaining strictly injective across (cls, lo, sub, step) for all multi-class/multi-stage draws.
-    if cls == 0 && sub == 0 && s == 0 && lo >= 1
-        return lo
+    u_eid = UInt64(entity_id)
+    lo = u_eid & 0x0000_ffff_ffff_ffff
+    cls = u_eid >> 48
+    s = UInt64(max(0, Int(step) - 1))
+    sub = UInt64(max(0, Int(sub_id)))
+    (lo < (UInt64(1) << 28)) ||
+        throw(ArgumentError("_det_draw_index: entity local ID $lo exceeds 28-bit limit ($(1 << 28))."))
+    (cls < (UInt64(1) << 15)) ||
+        throw(ArgumentError("_det_draw_index: entity class $cls exceeds 15-bit limit ($(1 << 15))."))
+    (s < (UInt64(1) << 8)) ||
+        throw(ArgumentError("_det_draw_index: stage index $(s + 1) exceeds 8-bit limit ($(1 << 8))."))
+    (sub < (UInt64(1) << 11)) ||
+        throw(ArgumentError("_det_draw_index: sub_id $sub exceeds 11-bit limit ($(1 << 11))."))
+    # Bit-packed 62-bit injective layout:
+    #   bits  0..27 : lo  (28 bits, up to 268M agents per class; preserves exact 1-based van der Corput order!)
+    #   bits 28..42 : cls (15 bits, up to 32,767 classes)
+    #   bits 43..50 : s   (8 bits, up to 256 stages)
+    #   bits 51..61 : sub (11 bits, up to 2048 sub-IDs including 1000+ external exits)
+    #   bit  62     : sentinel for (cls=0, lo=0, sub=0, s=0) so index is always >= 1
+    tag = (sub << 23) | (s << 15) | cls
+    if tag == 0 && lo == 0
+        return Int(UInt64(1) << 62)
     end
-    p1 = _cantor_pair(lo, s)
-    p2 = _cantor_pair(cls, sub)
-    idx = _cantor_pair(p1, p2) + 1
-    return idx >= 1 ? idx : 1
+    return Int((tag << 28) | lo)
 end
 
 @inline function philox_word(noise::DeterministicSellkeNoise, lane::UInt64,

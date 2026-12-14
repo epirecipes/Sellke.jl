@@ -112,5 +112,5 @@ println("Posterior E[β | Z=$z_obs]     = $(round(post_mean; digits=3)) ± $(rou
 - Cook, A. R., Gibson, G. J., Gottwald, T. R., & Gilligan, C. A. (2008). Constructing the effect of alternative intervention strategies on historic epidemics. *Journal of the Royal Society Interface*, 5(27), 1203–1213. `https://doi.org/10.1098/rsif.2008.0030`
 - Salmon, J. K., Moraes, M. A., Dror, R. O., & Shaw, D. E. (2011). Parallel random numbers: As easy as 1, 2, 3. *Proceedings of SC11*, 1–12. `https://doi.org/10.1145/2063384.2063405`
 - Anderson, D. F. (2012). An efficient finite difference method for parameter sensitivities of continuous time Markov chains. *SIAM Journal on Numerical Analysis*, 50(5), 2237–2258. `https://doi.org/10.1137/110849079`
-- Neal, P. (2012). Efficient likelihood-free Bayesian computation for household epidemics. *Statistics and Computing*, 22(6), 1239–1256. `https://doi.org/10.1007/s11222-011-9316-2`
+- Neal, P. (2012). Efficient likelihood-free Bayesian computation for household epidemics. *Statistics and Computing*, 22(6), 1239–1256. `https://doi.org/10.1007/s11222-010-9216-x`
 - Kypraios, T., Neal, P., & Prangle, D. (2017). A tutorial introduction to Bayesian inference for stochastic epidemic models using Approximate Bayesian Computation. *Mathematical Biosciences*, 287, 42–53. `https://doi.org/10.1016/j.mbs.2016.07.001`

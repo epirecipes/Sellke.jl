@@ -177,8 +177,8 @@ function sellke_sobol(prob::SellkeProblem,
     resolved_alg = _select_coupled_alg(prob, alg)
 
     # Generate independent parameter matrices A, B (Nb × n_p) via deterministic Philox
-    seed_a = UInt64(seed)
-    seed_b = (UInt64(seed) * 0x9e3779b97f4a7c15) ⊻ 0xbf58476d1ce4e5b9
+    seed_a = seed % UInt64
+    seed_b = ((seed % UInt64) * 0x9e3779b97f4a7c15) ⊻ 0xbf58476d1ce4e5b9
     seed_b == seed_a && (seed_b += UInt64(1))
     seed_pA = seed_a ⊻ 0x94d049bb133111eb
     seed_pB = seed_b ⊻ 0x2545f4914f6cdd1d
@@ -385,6 +385,18 @@ Automatically uses `SellkeOrderStat` when both models qualify for monotone
 Fréchet–Hoeffding coupling, or entity-keyed `SellkeIndividual`/`SellkeHybrid`/`SellkeNetwork`
 when interventions or structure require individual identity.
 """
+function _has_state_pulse_interventions(prob::SellkeProblem)::Bool
+    ivs = _resolve_problem_interventions(prob, ScheduledIntervention[])
+    return any(iv -> !isempty(iv.state_pulses), ivs)
+end
+
+function _with_force_per_agent(alg::SellkeHybrid)
+    return SellkeHybrid(alg.inversion;
+                        continuous_flow = alg.continuous_flow,
+                        interventions = alg.interventions,
+                        force_per_agent = true)
+end
+
 function compare_interventions(prob_base::SellkeProblem, prob_alt::SellkeProblem, summary_fn;
                                alg = SellkeAuto(),
                                n_replicates::Integer = 200,
@@ -396,12 +408,19 @@ function compare_interventions(prob_base::SellkeProblem, prob_alt::SellkeProblem
     alg_base = _select_coupled_alg(prob_base, alg)
     alg_alt = _select_coupled_alg(prob_alt, alg)
     # Ensure both sides use the same threshold lane (LANE_Q_ORD vs LANE_Q_IND) and entity
-    # numbering for maximal monotone coupling when one side requires SellkeHybrid (e.g. interventions).
-    if alg isa SellkeAuto && typeof(alg_base) != typeof(alg_alt)
-        if alg_alt isa SellkeHybrid && (alg_base isa SellkeOrderStat || alg_base isa SellkeIndividual)
-            alg_base = alg_alt
-        elseif alg_base isa SellkeHybrid && (alg_alt isa SellkeOrderStat || alg_alt isa SellkeIndividual)
-            alg_alt = alg_base
+    # numbering for maximal monotone coupling when one side requires SellkeHybrid or StatePulse.
+    has_pulse = _has_state_pulse_interventions(prob_base) || _has_state_pulse_interventions(prob_alt)
+    if alg isa SellkeAuto
+        if typeof(alg_base) != typeof(alg_alt)
+            if alg_alt isa SellkeHybrid && (alg_base isa SellkeOrderStat || alg_base isa SellkeIndividual)
+                alg_base = SellkeHybrid(alg_alt.inversion; force_per_agent = has_pulse || alg_alt.force_per_agent)
+            elseif alg_base isa SellkeHybrid && (alg_alt isa SellkeOrderStat || alg_alt isa SellkeIndividual)
+                alg_alt = SellkeHybrid(alg_base.inversion; force_per_agent = has_pulse || alg_base.force_per_agent)
+            end
+        end
+        if has_pulse
+            alg_base isa SellkeHybrid && (alg_base = _with_force_per_agent(alg_base))
+            alg_alt isa SellkeHybrid && (alg_alt = _with_force_per_agent(alg_alt))
         end
     end
 
@@ -604,6 +623,15 @@ function retrospective_counterfactual(prob::SellkeProblem,
     if !isempty(_compile_driven_thresholds(prob.report))
         throw(ArgumentError("`retrospective_counterfactual` requires standard Exp(1) driven Sellke thresholds (not custom `[threshold]` distributions)."))
     end
+    if _has_problem_flow(prob)
+        throw(ArgumentError("`retrospective_counterfactual` does not currently support `@flow` / `ContinuousFlow` problems because continuous state `xc(t_intervene)` is not transferred into the post-intervention `remake`."))
+    end
+    if !(prob.initial_condition === :fresh || prob.initial_condition isa InitialHistory) && !allow_approximate_ages
+        throw(ArgumentError("`retrospective_counterfactual` requires `initial_condition = :fresh` or `InitialHistory` (random initial-age specifications such as `$(typeof(prob.initial_condition))` cannot be deterministically reconstructed from event ledgers). Pass `allow_approximate_ages = true` to override."))
+    end
+    if observed_sol.observation_mode !== :full_events && !allow_approximate_ages
+        throw(ArgumentError("`retrospective_counterfactual` requires an `observed_sol` saved at full event resolution (`saveat = nothing`), or pass `allow_approximate_ages = true` to accept piecewise-constant state interpolation."))
+    end
     if _get_cached_has_nonexp(prob.report) && observed_sol.events === nothing && !allow_approximate_ages
         throw(ArgumentError("`retrospective_counterfactual` on non-Markovian models requires `observed_sol` simulated with `save_events = true` (or pass `allow_approximate_ages = true` to restart ages as `:fresh`)."))
     end
@@ -706,7 +734,7 @@ function simulate_split_coupled(prob_base::SellkeProblem, prob_alt::SellkeProble
     t = Float64(prob_base.tspan[1])
     t_end = Float64(prob_base.tspan[2])
 
-    rng = Random.Xoshiro(UInt64(seed) * 0x9e3779b97f4a7c15 + UInt64(replicate))
+    rng = Random.Xoshiro((seed % UInt64) * 0x9e3779b97f4a7c15 + (replicate % UInt64))
     fa = zeros(Float64, n_sp)
     fb = zeros(Float64, n_sp)
     ra = zeros(Float64, n_rx)
@@ -879,7 +907,7 @@ function compare_couplings(prob_base::SellkeProblem, prob_alt::SellkeProblem,
             end
         elseif cpl === :independent
             alg = has_iv_or_flow ? SellkeHybrid() : SellkeOrderStat()
-            seed_alt = UInt64(seed) ⊻ 0x517cc1b727220a95
+            seed_alt = (seed % UInt64) ⊻ 0x517cc1b727220a95
             for r in 1:M
                 sb = solve(remake(prob_base; noise = SellkeNoise(seed, r)), alg)
                 sa = solve(remake(prob_alt;  noise = SellkeNoise(seed_alt, r)), alg)

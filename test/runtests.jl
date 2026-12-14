@@ -33,6 +33,7 @@ const ALL_TEST_FILES = [
     "test_oracles_gradients_cavity.jl",
     "test_discrete_methods.jl",
     "test_review_v8_regressions.jl",
+    "test_review_v9_regressions.jl",
 ]
 
 selected = isempty(ARGS) ? ALL_TEST_FILES : ARGS

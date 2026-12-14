@@ -119,7 +119,7 @@ println("Open SIR final state at t=150: S=", sol_open[:S][end],
 Pass any `AbstractContactStructure` (`NetworkContact`, `Households`, `MultiLayer`, `SpatialKernel`) directly via `SellkeDiscrete(; dt = ..., contact = ...)`. With `save_transmission_tree = true`, every child is guaranteed to have a strictly positive discrete generation time ($t_{\text{inf}}(\text{child}) > t_{\text{inf}}(\text{parent})$):
 
 ```{julia}
-# Ring + shortcuts contact network (N = 100)
+# 2-nearest-neighbour ring contact network (N = 100)
 N_net = 100
 out_nb = [[(mod1(i + d, N_net), 1.0) for d in (-2, -1, 1, 2)] for i in 1:N_net]
 net = NetworkContact(N_net, out_nb)

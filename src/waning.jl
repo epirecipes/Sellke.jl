@@ -539,7 +539,8 @@ function SciMLBase.solve(prob::SellkeProblem, alg::SellkeWaning;
                          replicate::Union{Nothing, Integer} = nothing,
                          kwargs...)
     p = _extract_single_sir_params(prob; allow_susceptibility_kernel = true,
-                                   allow_infectivity_kernel = true)
+                                   allow_infectivity_kernel = true,
+                                   allow_latent_stages = false)
     ad = prob.report.structural.adapted
     meta = ad.system_metadata
     p_sym = Dict{Symbol, Float64}(ad.parameter_names[i] => prob.report.param_values[ad.parameters[i]]
@@ -570,6 +571,9 @@ function SciMLBase.solve(prob::SellkeProblem, alg::SellkeWaning;
         throw(ArgumentError("`@susceptibility` declared on unknown species `:$(sus_kernel.species)`; model species are $(ad.species_names)."))
     if r_idx in sc.driven || (haskey(auto_specs, r_idx) && !isempty(auto_specs[r_idx].dists))
         throw(ArgumentError("`@susceptibility` species `:$(sus_kernel.species)` must be the recovered (absorbing) compartment, not a driven or active infectious stage."))
+    end
+    if p.r_idx !== r_idx
+        throw(ArgumentError("`solve(prob, SellkeWaning())` requires the infectious compartment `:$(ad.species_names[p.i_idx])` to recover into `@susceptibility` species `:$(sus_kernel.species)` (got `:$(p.r_idx === nothing ? :∅ : ad.species_names[p.r_idx])`)."))
     end
     R0_init = prob.u0[r_idx]
 

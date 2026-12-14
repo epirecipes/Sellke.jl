@@ -201,39 +201,72 @@ function continuum_sellke(prob::SellkeProblem;
     R0_init = max(0.0, N - S0 - I0)
 
     # Extract per-susceptible infection hazard per infectious individual β_eff = λ(u) / (S * I)
-    # and verify linearity in I (rejects saturating / nonlinear hazards)
-    u_probe = zeros(Float64, length(ad.species))
-    u_probe[s_idx] = 1.0
-    u_probe[i_idx] = 1.0
-    # Preserve total population N in normalized mass-action denominators (β*S*I/N) using an absorbing non-counter species
+    # and verify exact SIR stoichiometry, linearity in I, and S-invariance at constant N
+    plan = _get_cached_driven_plan(prob.report, prob.exit_grouping)
+    length(plan.groups) == 1 ||
+        throw(ArgumentError("`continuum_sellke(prob)` requires a single driven exit group."))
+    grp = plan.groups[1]
+    length(grp.outcome_nets) == 1 ||
+        throw(ArgumentError("`continuum_sellke(prob)` requires a single deterministic driven infection outcome."))
+    drv_dest = grp.outcome_dests[1]
+    drv_net = grp.outcome_nets[1]
     counter_set = Set(sc.counter_indices)
+    drv_dest == i_idx ||
+        throw(ArgumentError("`continuum_sellke(prob)` requires the driven infection reaction to move `:$(ad.species_names[s_idx])` into `:$(ad.species_names[i_idx])` (got `:$(drv_dest === nothing ? :∅ : ad.species_names[drv_dest])`)."))
+    for (sp, dn) in drv_net
+        sp in counter_set && continue
+        if !((sp == s_idx && dn == -1) || (sp == i_idx && dn == 1))
+            throw(ArgumentError("`continuum_sellke(prob)` detected unsupported infection stoichiometry `$(ad.species_names[sp]) => $dn`."))
+        end
+    end
+
+    u_probe = zeros(Float64, length(ad.species))
+    # Preserve total population N in normalized mass-action denominators (β*S*I/N) using an absorbing non-counter species
     abs_sp = findfirst(k -> k != s_idx && k != i_idx && !(k in counter_set) &&
                             (!haskey(auto_specs, k) || isempty(auto_specs[k].dists)),
                        1:length(ad.species))
     if abs_sp !== nothing
+        u_probe[s_idx] = 1.0
+        u_probe[i_idx] = 1.0
         u_probe[abs_sp] = max(0.0, N - 2.0)
+    else
+        u_probe[s_idx] = max(1.0, N - 1.0)
+        u_probe[i_idx] = 1.0
     end
-    N_probe = sum(u_probe)
-    plan = _get_cached_driven_plan(prob.report, prob.exit_grouping)
-    length(plan.groups) == 1 ||
-        throw(ArgumentError("`continuum_sellke(prob)` requires a single driven exit group."))
     h_vals = zeros(Float64, length(plan.driven_rx_list))
     plan.driven_h_eval(h_vals, u_probe, prob.tspan[1])
     h_tot = sum(h_vals[p] for p in plan.grp_rx_pos[1])
-    # Verify linear dependence on I when N >= 3 and absorbing species exists
-    if N >= 3.0 && abs_sp !== nothing
+    # Verify linear dependence on I and independence from S at constant N
+    if N >= 3.0
         u_probe2 = copy(u_probe)
-        u_probe2[i_idx] = 2.0
-        u_probe2[abs_sp] = max(0.0, N - 3.0)
+        if abs_sp !== nothing
+            u_probe2[i_idx] = 2.0
+            u_probe2[abs_sp] = max(0.0, N - 3.0)
+        else
+            u_probe2[i_idx] = 2.0
+            u_probe2[s_idx] = max(1.0, N - 2.0)
+        end
         h_vals2 = zeros(Float64, length(plan.driven_rx_list))
         plan.driven_h_eval(h_vals2, u_probe2, prob.tspan[1])
         h_tot2 = sum(h_vals2[p] for p in plan.grp_rx_pos[1])
         if h_tot > 0.0 && !isapprox(h_tot2, 2.0 * h_tot; rtol = 1e-6, atol = 1e-12)
-            throw(ArgumentError("`continuum_sellke(prob)` requires infection hazard linear in `I`; detected nonlinear hazard (h(I=2)/h(I=1) = $(h_tot2 / h_tot))."))
+            throw(ArgumentError("`continuum_sellke(prob)` requires infection hazard linear in `I` at constant N; detected nonlinear/non-conserved hazard (h(I=2)/h(I=1) = $(h_tot2 / h_tot))."))
+        end
+        u_probe_s = copy(u_probe)
+        if abs_sp !== nothing
+            u_probe_s[s_idx] = 2.0
+            u_probe_s[abs_sp] = max(0.0, N - 3.0)
+        else
+            u_probe_s[s_idx] = 1.0
+        end
+        plan.driven_h_eval(h_vals2, u_probe_s, prob.tspan[1])
+        h_tot_s = sum(h_vals2[p] for p in plan.grp_rx_pos[1])
+        if h_tot > 0.0 && !isapprox(h_tot_s, h_tot; rtol = 1e-6, atol = 1e-12)
+            throw(ArgumentError("`continuum_sellke(prob)` requires per-susceptible infection hazard independent of S at constant N (rejected non-conserved denominator such as β/(S+I))."))
         end
     end
-    # h_tot is per-capita hazard per susceptible when I = 1 and population = N_probe
-    β_macro = h_tot * N_probe
+    # h_tot is per-capita hazard per susceptible when I = 1 and total population = N
+    β_macro = h_tot * N
 
     # Extract infectious dwell distribution and optional @infectivity kernel
     spec = auto_specs[i_idx]
@@ -305,11 +338,11 @@ end
                  seed::Integer = 1, max_qmc_dim::Integer = 32,
                  kwargs...) -> QMCEnsembleResult
 
-Run a Cranley–Patterson randomized Halton QMC ensemble of `M` trajectories split
-across `n_shifts` independent random shifts (`m_per_shift = M ÷ n_shifts` points per
-shift). Every shift produces an unbiased QMC estimate; the variance across shift means
-provides an exact unbiased standard error and empirical Variance Reduction Factor (VRF)
-versus plain Monte Carlo.
+Run a Cranley–Patterson randomized Halton QMC ensemble of `total = (M ÷ n_shifts) * n_shifts`
+trajectories split across `n_shifts` independent random shifts (`m_per_shift = M ÷ n_shifts`
+points per shift). Every shift produces an unbiased QMC estimate; `se^2` is an unbiased
+estimator of `Var(mean)` across independent shifts, and `mc_se_equiv` / `vrf_vs_mc` provide
+an internal plain-MC baseline computed from the pooled QMC replicate variance.
 """
 function qmc_ensemble(prob::SellkeProblem, summary_fn, M::Integer;
                       alg = SellkeAuto(),

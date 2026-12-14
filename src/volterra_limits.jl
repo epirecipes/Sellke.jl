@@ -239,6 +239,12 @@ function _volterra_ineligible_reason(prob::SellkeProblem)::Union{Nothing, String
         if spec.policy === :composite && !isempty(spec.ext_dists)
             return "Volterra FLLN/FCLT converters do not currently support `:composite` autonomous exits with external competing risks."
         end
+        if spec.policy === :competing && length(spec.dists) > 1
+            dirac_vals = Float64[Float64(d.value) for d in spec.dists if d isa Dirac]
+            if length(dirac_vals) > length(unique(dirac_vals))
+                return "Volterra FLLN/FCLT converters do not support competing `Dirac` exits with coincident atoms (tie-breaking depends on reaction order)."
+            end
+        end
     end
     return nothing
 end
@@ -364,13 +370,29 @@ function to_volterra_flln(prob::SellkeProblem; dt::Real = 0.05)::VolterraFLLNSol
         end
     end
 
-    # Detect whether autonomous graph has any cycle requiring fixed-point sweeps at step n
+    # Detect whether autonomous graph has any cycle requiring exact within-step linear solve
     auto_pos = Dict{Int, Int}(a => idx for (idx, a) in enumerate(auto_list))
     has_auto_cycle = any(a -> any(dest -> haskey(auto_pos, dest) && auto_pos[dest] <= auto_pos[a],
                                   kernels[a].dests), auto_list)
+    n_auto = length(auto_list)
+    lu_cyc = nothing
+    rhs_cyc = has_auto_cycle ? Vector{Float64}(undef, n_auto) : Float64[]
+    if has_auto_cycle
+        A_cyc = Matrix{Float64}(I, n_auto, n_auto)
+        for (src_i, a) in enumerate(auto_list)
+            k = kernels[a]
+            for (di, dest) in enumerate(k.dests)
+                if dest > 0 && haskey(auto_pos, dest)
+                    A_cyc[auto_pos[dest], src_i] -= k.p_mid[1, di]
+                end
+            end
+        end
+        abs(det(A_cyc)) > 1e-12 ||
+            throw(ArgumentError("to_volterra_flln: autonomous cycle dwell is far shorter than dt=$h (singular within-step matrix det=$(det(A_cyc))); reduce `dt` to resolve the cycle timescale."))
+        lu_cyc = lu(A_cyc)
+    end
     driven_auto_in = zeros(Float64, n_sp)
     nonauto_base = zeros(Float64, n_sp)
-    in_prev = zeros(Float64, n_sp)
 
     driven_flux = zeros(Float64, n_steps, n_drx)
     auto_influx = zeros(Float64, n_steps, n_sp)
@@ -439,17 +461,10 @@ function to_volterra_flln(prob::SellkeProblem; dt::Real = 0.05)::VolterraFLLNSol
                 end
             end
 
-            # Solve step-n autonomous influx: 1 topological pass for DAGs, fixed-point sweep for cycles
-            for sp in 1:n_sp
-                auto_influx[n, sp] = driven_auto_in[sp]
-            end
-            max_sweeps = has_auto_cycle ? 12 : 1
-            for sweep in 1:max_sweeps
-                if has_auto_cycle
-                    for a in auto_list
-                        in_prev[a] = auto_influx[n, a]
-                        auto_influx[n, a] = driven_auto_in[a]
-                    end
+            # Solve step-n autonomous influx: 1 topological pass for DAGs, exact linear solve (I - M_1)x = rhs for cycles
+            if !has_auto_cycle
+                for sp in 1:n_sp
+                    auto_influx[n, sp] = driven_auto_in[sp]
                 end
                 for a in auto_list
                     k = kernels[a]
@@ -460,18 +475,32 @@ function to_volterra_flln(prob::SellkeProblem; dt::Real = 0.05)::VolterraFLLNSol
                         @inbounds for j in 1:(n - 1)
                             out_ad += auto_influx[j, a] * k.p_mid[n - j + 1, di]
                         end
-                        a_in_n = has_auto_cycle ? in_prev[a] : auto_influx[n, a]
-                        out_ad += a_in_n * k.p_mid[1, di]
+                        out_ad += auto_influx[n, a] * k.p_mid[1, di]
                         auto_influx[n, dest] += out_ad
                     end
                 end
-                if has_auto_cycle
-                    max_diff = 0.0
-                    for a in auto_list
-                        d_a = abs(auto_influx[n, a] - in_prev[a])
-                        d_a > max_diff && (max_diff = d_a)
+            else
+                for (i_a, a) in enumerate(auto_list)
+                    rhs_cyc[i_a] = driven_auto_in[a]
+                end
+                for a in auto_list
+                    k = kernels[a]
+                    u0a = u0_f[a]
+                    for (di, dest) in enumerate(k.dests)
+                        dest > 0 && is_active_auto[dest] || continue
+                        out_hist = u0a * k.p_init[n, di]
+                        @inbounds for j in 1:(n - 1)
+                            out_hist += auto_influx[j, a] * k.p_mid[n - j + 1, di]
+                        end
+                        rhs_cyc[auto_pos[dest]] += out_hist
                     end
-                    max_diff <= 1e-13 && break
+                end
+                x_cyc = lu_cyc \ rhs_cyc
+                for sp in 1:n_sp
+                    auto_influx[n, sp] = 0.0
+                end
+                for (i_a, a) in enumerate(auto_list)
+                    auto_influx[n, a] = max(0.0, x_cyc[i_a])
                 end
             end
 
@@ -539,7 +568,8 @@ Captures BOTH orthogonal Gaussian fluctuation sources:
 1. Poissonian infection-channel Brownian martingale (`Var = ΔC̄_r[n]`).
 2. Exact non-Markovian cohort survival covariance `Cov(1{τ > t}, 1{τ > s}) = F̄(t)(1 - F̄(s))`
    via sequential conditional-exit Gaussian thinning (which vanishes identically for `Dirac`
-   sojourns and reduces to the Chemical Langevin SDE for `Exponential` sojourns!).
+   sojourns and reduces to the linear-noise Gaussian diffusion (van Kampen / Kurtz FCLT) for
+   `Exponential` sojourns!).
 """
 function to_volterra_fclt(prob::SellkeProblem;
                           dt::Real = 0.25,
@@ -557,6 +587,12 @@ function to_volterra_fclt(prob::SellkeProblem;
     auto_list = st.auto_list
     is_active_auto = st.is_active_auto
     n_drx = length(plan.driven_rx_list)
+
+    auto_pos = Dict{Int, Int}(a => idx for (idx, a) in enumerate(auto_list))
+    if any(a -> any(dest -> haskey(auto_pos, dest) && auto_pos[dest] <= auto_pos[a],
+                    kernels[a].dests), auto_list)
+        throw(ArgumentError("`to_volterra_fclt` currently requires an acyclic autonomous compartment graph (DAG); detected an autonomous cycle. Use `to_volterra_flln` for the deterministic limit or `SellkeIndividual`/`SellkeOrderStat` for stochastic paths."))
+    end
 
     # Reconstruct effective infectivity-weighted FLLN trajectory u_eff_bar[n] for exact @infectivity linearization
     u0_f = Float64.(prob.u0)
@@ -685,7 +721,7 @@ function to_volterra_fclt(prob::SellkeProblem;
     end
 
     paths = Array{Float64, 3}(undef, n_steps + 1, n_sp, M)
-    rng = Random.Xoshiro(UInt64(seed) ⊻ 0x2545f4914f6cdd1d)
+    rng = Random.Xoshiro((seed % UInt64) ⊻ 0x2545f4914f6cdd1d)
 
     # Helper to draw exact zero-sum centered multinomial Gaussian routing noise for a single cohort
     @inline function _add_cohort_multinomial_noise!(tot_out::Vector{Float64}, nd::Int,

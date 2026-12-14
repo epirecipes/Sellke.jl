@@ -11,7 +11,7 @@ $$Y = f\big(\theta,\; \mathbf{U}_{\mathrm{thresholds}},\; \mathbf{U}_{\mathrm{dw
 
 This vignette demonstrates three capabilities unlocked by `SplitSellkeNoise` (`mix_noise`):
 
-1. **Per-Lane Epistemic–Aleatoric Sobol’ Decomposition (`sellke_sobol`):** Extending variance-based global sensitivity analysis for stochastic simulators (Sobol' 1993; Jansen 1999; Janon et al. 2014; Le Maître, Knio & Moraes 2015; Hart, Alexanderian & Gremaud 2017; Kouye et al. 2022) to Sellke noise lanes, separates total output variance into epistemic parameter uncertainty ($\mathrm{Var}_\theta(\mathbb{E}[Y \mid \theta])$), total aleatoric stochasticity ($\mathbb{E}_\theta[\mathrm{Var}(Y \mid \theta)]$), and *individual stochastic mechanisms* (`:thresholds`, `:dwell`, `:branch`, `:het_sus`, `:het_inf`) with bootstrap 95% confidence intervals.
+1. **Per-Lane Epistemic–Aleatoric Sobol’ Decomposition (`sellke_sobol`):** Extending variance-based global sensitivity analysis for stochastic simulators (Sobol' 1993; Jansen 1999; Janon et al. 2014; Le Maître, Knio & Moraes 2015; Hart, Alexanderian & Gremaud 2017; Kouye et al. 2024) to Sellke noise lanes, separates total output variance into epistemic parameter uncertainty ($\mathrm{Var}_\theta(\mathbb{E}[Y \mid \theta])$), total aleatoric stochasticity ($\mathbb{E}_\theta[\mathrm{Var}(Y \mid \theta)]$), and *individual stochastic mechanisms* (`:thresholds`, `:dwell`, `:branch`, `:het_sus`, `:het_inf`) with bootstrap 95% confidence intervals.
 2. **Prospective Coupled Counterfactuals (`compare_interventions`):** Evaluates paired `@interventions` under shared `SellkeNoise` seeds (cf. Anderson 2012; Bootsma & van Boven 2026) and reports exact paired CIs, correlation, and empirical Variance Reduction Factor (VRF).
 3. **History-Conditioned Policy Contrasts (`retrospective_counterfactual`):** Motivated by historical outbreak intervention analyses (Cook et al. 2008; Neri et al. 2014), audits realized Sellke thresholds via `sellke_residuals`, reconstructs exact state counts and active infective ages at `t_intervene` into an `InitialHistory`, and runs Sellke-coupled post-`t_intervene` continuations comparing baseline vs. alternative policies.
 
@@ -112,8 +112,11 @@ end
 cf_vax = compare_interventions(prob_sirv, nothing, iv_pulse_vax,
                                sol -> Float64(sol[:R][end] + sol[:I][end] - 10);
                                n_replicates = 120, seed = 19)
-println("Day-8 pulse vaccination of 30 susceptibles (averted natural infections):")
+println("Day-8 pulse vaccination of 30 susceptibles (Δ = alt - base natural infections):")
 println(cf_vax)
+println("  Natural infections averted (-Δ): ", round(-cf_vax.mean_diff; digits = 2),
+        " ± ", round(cf_vax.se_diff; digits = 2))
+@assert cf_vax.vrf > 3.0
 ```
 
 Because `Sellke.jl` isolates random pulse selection onto dedicated `LANE_PULSE`, even instantaneous `transfer_pop` vaccination pulses keep every remaining susceptible's personal threshold and sojourn time locked across the coupled pair!
@@ -175,7 +178,7 @@ println(retro)
 - Sobol', I. M. (1993). Sensitivity estimates for nonlinear mathematical models. *Mathematical Modelling and Computational Experiments*, 1(4), 407–414.
 - Jansen, M. J. W. (1999). Analysis of variance designs for model output. *Computer Physics Communications*, 117(1–2), 35–43. `https://doi.org/10.1016/S0010-4655(98)00154-4`
 - Janon, A., Klein, T., Lagnoux, A., Nodet, M., & Prieur, C. (2014). Asymptotic normality and efficiency of two Sobol index estimators. *ESAIM: Probability and Statistics*, 18, 342–364. `https://doi.org/10.1051/ps/2013040`
-- Le Maître, O. P., Knio, O. M., & Moraes, A. (2015). Variance decomposition in stochastic simulators. *Journal of Chemical Physics*, 142, 244115. `https://doi.org/10.1063/1.4922905`
+- Le Maître, O. P., Knio, O. M., & Moraes, A. (2015). Variance decomposition in stochastic simulators. *Journal of Chemical Physics*, 142, 244115. `https://doi.org/10.1063/1.4922922`
 - Hart, J. L., Alexanderian, A., & Gremaud, P. A. (2017). Efficient computation of Sobol' indices for stochastic models. *SIAM Journal on Scientific Computing*, 39(4), A1514–A1530. `https://doi.org/10.1137/16M106193X`
-- Kouye, H. M., Mazo, G., Prieur, C., & Vergu, E. (2022). Performing global sensitivity analysis on simulations of a stochastic epidemic model with a large number of parameters. Preprint `https://arxiv.org/abs/2202.07277`
+- Kouye, H. M., Mazo, G., Prieur, C., & Vergu, E. (2024). Performing global sensitivity analysis on simulations of a continuous-time Markov chain model motivated by epidemiology. *Computational and Applied Mathematics*, 43(7), 409. `https://doi.org/10.1007/s40314-024-02897-y`
 - Bootsma, M. C. J., & van Boven, M. (2026). Efficient stochastic epidemic simulation via the Sellke construction. *medRxiv* preprint. `https://doi.org/10.64898/2026.07.16.26358219`

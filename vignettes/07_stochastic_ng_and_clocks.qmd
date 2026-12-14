@@ -103,7 +103,7 @@ println("Mid-flight carry -> final R = $(sol_carry[:R][end]), severity = $(round
 
 ## 4. Non-Markovian Path Log-Likelihood (`loglikelihood_sellke_path`)
 
-With `save_events = true`, `SellkeIndividual()` and `SellkeHybrid()` record each individual's compartment entry time, initial age, and right-censored active sojourns at $t_{\text{end}}$ inside `sol.events`. `loglikelihood_sellke_path(sol, pmap)` evaluates the exact continuous-time individual-labelled path log-likelihood for arbitrary `CompetingRisks`, `@branch`, `:composite`, and time-dependent non-exponential models—and preserves generic `Real` types (such as `ForwardDiff.Dual`) for exact score gradients $\nabla_\theta \ell(\theta)$:
+With `save_events = true`, `SellkeIndividual()` and `SellkeHybrid()` record each individual's compartment entry time, initial age, and right-censored active sojourns at $t_{\text{end}}$ inside `sol.events`. `loglikelihood_sellke_path(sol, pmap)` evaluates the exact continuous-time individual-labelled path log-likelihood for arbitrary `CompetingRisks`, `@branch`, `:composite`, and time-dependent non-exponential models—preserving generic `Real` types (compatible with `ForwardDiff.Dual` when desired, or simple central finite differences as illustrated below):
 
 ```{julia}
 gamma_sir = @sellke_network begin
@@ -116,7 +116,7 @@ p_true = [:β => 0.45, :k => 3.0, :θ => 1.5, :N => 100.0]
 prob_ll = SellkeProblem(gamma_sir, [:S => 92, :I => 8, :R => 0], (0.0, 25.0), p_true; seed = 303)
 sol_ll = solve(prob_ll, SellkeIndividual(); save_events = true)
 
-# Profile log-likelihood over transmission rate β and Gamma shape k
+# Conditional log-likelihood slice over transmission rate β (holding k, θ fixed)
 println("Log-likelihood at true (β=0.45, k=3.0) : ", round(loglikelihood_sellke_path(sol_ll); digits = 3))
 for β_try in (0.25, 0.45, 0.70)
     ll_b = loglikelihood_sellke_path(sol_ll, [:β => β_try])
@@ -167,7 +167,7 @@ println("Total events simulated          : ", sol_bf.n_events)
 
 ### Model 2: Larval Competition (Type-3 Delay — Driven Mortality vs. Fixed Maturation)
 
-Adults $A$ produce larvae $L$ at rate $q A$. Larvae face quadratic density-dependent mortality $\alpha L^2$ competing directly against a fixed maturation delay $\tau = 28$ days. In `Sellke.jl`, we annotate maturation with **`[threshold = Dirac(tau)]`**, giving each larva both a Sellke $\mathrm{Exp}(1)$ mortality threshold against $\int \alpha L(s)\,ds$ and an exact calendar-time maturation threshold $\tau$ inside the same `_DrivenClassPool`:
+Adults $A$ produce larvae $L$ at rate $q A$. Larvae face quadratic density-dependent mortality $\alpha L^2$ competing directly against a fixed maturation delay $\tau = 28$ days. In `Sellke.jl`, we annotate maturation with **`[threshold = Dirac(tau)]`**, giving each larva both a Sellke $\mathrm{Exp}(1)$ mortality threshold against $\int \alpha L(s)\,ds$ and an exact calendar-time maturation threshold $\tau$ on the same driven compartment:
 
 ```{julia}
 larval_comp = @sellke_network begin
@@ -276,6 +276,7 @@ println("Blythe–Nisbet–Gurney Damselfly (cv=0.3) -> final (A, L)=$(sol_bng.u
 
 ## References
 
+- Gurney, W. S. C., Blythe, S. P., & Nisbet, R. M. (1980). Nicholson's blowflies revisited. *Nature*, 287, 17–21. `https://doi.org/10.1038/287017a0`
 - Nisbet, R. M., & Gurney, W. S. C. (1983). The systematic formulation of population models for insects with dynamically varying instar duration. *Theoretical Population Biology*, 23(1), 114–135. `https://doi.org/10.1016/0040-5809(83)90008-4`
 - Gurney, W. S. C., Nisbet, R. M., & Lawton, J. H. (1983). The systematic formulation of tractable single-species population models incorporating age structure. *Journal of Animal Ecology*, 52(2), 479–495. `https://doi.org/10.2307/4567`
 - Blythe, S. P., Nisbet, R. M., & Gurney, W. S. C. (1984). The dynamics of population models with distributed maturation periods. *Theoretical Population Biology*, 25(3), 289–311. `https://doi.org/10.1016/0040-5809(84)90011-X`

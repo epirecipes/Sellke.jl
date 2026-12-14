@@ -260,7 +260,7 @@ function discrete_score_gradient(S0::Int, I0::Int, β::Real, γ::Real, K::Int;
     scores = Vector{Float64}(undef, n_replicates)
 
     for r in 1:n_replicates
-        rng = Random.Xoshiro(UInt64(seed) * 0x9e3779b97f4a7c15 + UInt64(r))
+        rng = Random.Xoshiro((seed % UInt64) * 0x9e3779b97f4a7c15 + UInt64(r))
         s, i, rec = S0, I0, R0_init
         sc = 0.0
         for _ in 1:K
@@ -351,7 +351,7 @@ function discrete_weak_derivative_gradient(S0::Int, I0::Int, β::Real, γ::Real,
     w_hist = Vector{Float64}(undef, K)
 
     for r in 1:n_replicates
-        rng = Random.Xoshiro(UInt64(seed) * 0xbf58476d1ce4e5b9 + UInt64(r))
+        rng = Random.Xoshiro((seed % UInt64) * 0xbf58476d1ce4e5b9 + UInt64(r))
         s, i, rec = S0, I0, R0_init
         W_tot = 0.0
         for k in 1:K
@@ -515,6 +515,8 @@ function discrete_episode_mcmc(prob::SellkeProblem,
                                priors::AbstractVector{<:Pair{Symbol, <:UnivariateDistribution}},
                                loglik_fn::Function;
                                dt::Real = 1.0,
+                               hazard_mode::Symbol = :exp_survival,
+                               within_step::Symbol = :ordered,
                                n_samples::Integer = 300,
                                burnin::Integer = 100,
                                thin::Integer = 1,
@@ -529,6 +531,8 @@ function discrete_episode_mcmc(prob::SellkeProblem,
     nb = Int(burnin)
     th = max(1, Int(thin))
     np = length(priors)
+    (ns >= 4 && nb >= 0 && np >= 1) ||
+        throw(ArgumentError("discrete_episode_mcmc requires n_samples >= 4, burnin >= 0, and >= 1 prior."))
     ρ = Float64(pcn_rho)
     (0.0 <= ρ < 1.0) || throw(ArgumentError("pcn_rho must lie in [0, 1); got $pcn_rho."))
     sρ = sqrt(1.0 - ρ * ρ)
@@ -537,7 +541,7 @@ function discrete_episode_mcmc(prob::SellkeProblem,
     p_dists = UnivariateDistribution[last(pr) for pr in priors]
     bijs = [_make_bijection(d) for d in p_dists]
     rng = Random.Xoshiro((seed % UInt64) ⊻ 0x94d049bb133111eb)
-    alg = SellkeDiscrete(; dt = Float64(dt))
+    alg = SellkeDiscrete(; dt = Float64(dt), hazard_mode = hazard_mode, within_step = within_step)
 
     dims = if latent_dim === :auto
         gaussian_noise_dim(prob)
@@ -558,7 +562,7 @@ function discrete_episode_mcmc(prob::SellkeProblem,
             p_pairs[j] = p_names[j] => θ[j]
         end
         pr = SciMLBase.remake(prob; p = p_pairs)
-        gn = GaussianSellkeNoise(z, dims; fallback = fb_noise)
+        gn = GaussianSellkeNoise(z, dims; fallback = fb_noise, strict = !allow_frozen_fallback)
         sol = SciMLBase.solve(pr, alg; noise = gn, kwargs...)
         ll = Float64(loglik_fn(sol))
         return isfinite(ll) ? ll : -Inf
@@ -726,7 +730,7 @@ function verify_discrete_dkw_coverage(S0::Int, I0::Int, β::Real, γ::Real, K::I
     sup_errs = Vector{Float64}(undef, n_replicates)
     covered = 0
     for r in 1:n_replicates
-        rng = Random.Xoshiro(UInt64(seed) * 0x9e3779b97f4a7c15 + UInt64(r))
+        rng = Random.Xoshiro((seed % UInt64) * 0x9e3779b97f4a7c15 + UInt64(r))
         s, i = S0, I0
         H = 0.0
         sup_e = 0.0

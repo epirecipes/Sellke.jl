@@ -34,7 +34,8 @@ facility_rn = @sellke_network begin
     end
     (~ Gamma(3.0, 1.0 / (3.0 * γ_a))),   Ia --> R
     (~ Gamma(2.0, 1.0 / (2.0 * γ_p))),   Ip --> Is
-    (~ Weibull(2.0, 1.0 / (0.8862269254527579 * γ_s))), Is --> R
+    # Weibull(2, scale) has mean scale * Γ(3/2) = scale * √π / 2 => scale = 2 / (√π * γ_s)
+    (~ Weibull(2.0, 2.0 / (sqrt(pi) * γ_s))), Is --> R
     τ_screen,                             Ia --> Q
     τ_screen,                             Ip --> Q
     τ_screen,                             Is --> Q
@@ -56,7 +57,7 @@ prob_base = SellkeProblem(facility_rn, u0_fac, (0.0, 80.0), p_fac)
 
 ## 2. Scheduled Mass Testing Policies: Frequency, Sensitivity & Turnaround Delay
 
-A mass asymptomatic testing campaign run every $\Delta_{\text{test}}$ days with assay sensitivity $\mathrm{sens} \in (0, 1]$ and turnaround delay $d_{\text{lag}}$ days activates a 1-day isolation hazard $\tau_{\text{screen}} = -\log(1 - \mathrm{sens})$ after each test's turnaround window. Setting `carry_autonomous = true` ensures that **already-infectious hosts are screened immediately when the window opens** (giving detection probability $1 - e^{-\tau_{\text{screen}}} = \mathrm{sens}$ for any host infectious across the window) and that the screening clock is removed when the window closes:
+A mass asymptomatic testing campaign run every $\Delta_{\text{test}}$ days with assay sensitivity $\mathrm{sens} \in (0, 1]$ and turnaround delay $d_{\text{lag}}$ days is approximated here by activating a 1-day isolation hazard $\tau_{\text{screen}} = -\log(1 - \mathrm{sens})$ after each test's turnaround window. Setting `carry_autonomous = true` ensures that **already-infectious hosts are screened immediately when the window opens** (giving detection probability $1 - e^{-\tau_{\text{screen}}} = \mathrm{sens}$ for any host infectious across the window) and that the screening clock is removed when the window closes. Note that this is a continuous-hazard window approximation (all hosts infectious during the post-turnaround window experience the hazard, rather than tracking an explicit swab-day cohort awaiting lab results; see Scope & Caveats for the explicit awaiting-result compartment alternative):
 
 ```{julia}
 function build_testing_program(interval::Float64, sens::Float64, turnaround::Float64;
@@ -80,9 +81,12 @@ function build_testing_program(interval::Float64, sens::Float64, turnaround::Flo
     return InterventionProgram(atoms)
 end
 
+# Ceteris-paribus factorial rows isolating turnaround lag (1d vs 3d), frequency (7d vs 3.5d),
+# and sensitivity (65% vs 85%) one factor at a time:
 policies = [
-    ("Weekly, sens=85%, 1d lag    ", build_testing_program(7.0, 0.85, 1.0)),
-    ("Weekly, sens=85%, 3d lag    ", build_testing_program(7.0, 0.85, 3.0)),
+    ("Weekly,   sens=85%, 3d lag  ", build_testing_program(7.0, 0.85, 3.0)),
+    ("Weekly,   sens=85%, 1d lag  ", build_testing_program(7.0, 0.85, 1.0)),
+    ("Twice-wk, sens=85%, 1d lag  ", build_testing_program(3.5, 0.85, 1.0)),
     ("Twice-wk, sens=65%, 0.5d lag", build_testing_program(3.5, 0.65, 0.5)),
     ("Twice-wk, sens=85%, 0.5d lag", build_testing_program(3.5, 0.85, 0.5)),
 ]
@@ -121,9 +125,9 @@ for r in 1:M_trig
     sol_b = solve(remake(prob_base; noise = nr), SellkeHybrid())
     push!(cases_none, (N_fac - 2) - sol_b[:S][end])
 
-    # Find first time symptomatic prevalence Is >= 2
+    # Find first time symptomatic prevalence Is >= 2 (with guard so TimeSpan remains valid < 80.0)
     idx_trig = findfirst(>=(2), sol_b[:Is])
-    if idx_trig === nothing
+    if idx_trig === nothing || sol_b.t[idx_trig] + 1.0 >= 80.0
         push!(cases_trig, (N_fac - 2) - sol_b[:S][end])
     else
         t_trig = sol_b.t[idx_trig]
@@ -167,29 +171,43 @@ end
 N_ml = 128
 cells = [collect((4k - 3):(4k)) for k in 1:32]     # 32 cells of 4 residents (8 cells per wing)
 wings = [collect((32w - 31):(32w)) for w in 1:4]   # 4 wings of 32 residents (strict nesting!)
+@assert all(c -> any(w -> issubset(c, w), wings), cells)
 
 ml_open = MultiLayer(N_ml, [
     (groups = cells, β = 0.90, freq_dep = true),
     (groups = wings, β = 0.35, freq_dep = true),
 ]; β_global = 0.08)
 
-# Wing-cohorting lockdown: eliminates cross-wing mixing (β_global = 0.0) & halves wing contact
+# Pure wing cohorting (eliminates cross-wing mixing β_global = 0.0, holding wing contact fixed)
+ml_cohort_only = MultiLayer(N_ml, [
+    (groups = cells, β = 0.90, freq_dep = true),
+    (groups = wings, β = 0.35, freq_dep = true),
+]; β_global = 0.0)
+
+# Wing cohorting + halved within-wing mixing
 ml_cohort = MultiLayer(N_ml, [
     (groups = cells, β = 0.90, freq_dep = true),
     (groups = wings, β = 0.18, freq_dep = true),
 ]; β_global = 0.0)
 
 prob_ml = SellkeProblem(net_rn, [:S => N_ml - 2, :I => 2, :R => 0], (0.0, 70.0), [:β => 1.0, :γ => 0.18])
-z_open   = [(N_ml - 2) - solve(remake(prob_ml; noise = SellkeNoise(2903, r)),
-                               SellkeNetwork(ml_open; initial_infected = [1, 2]))[:S][end] for r in 1:60]
-z_cohort = [(N_ml - 2) - solve(remake(prob_ml; noise = SellkeNoise(2903, r)),
-                               SellkeNetwork(ml_cohort; initial_infected = [1, 2]))[:S][end] for r in 1:60]
+z_open        = [(N_ml - 2) - solve(remake(prob_ml; noise = SellkeNoise(2903, r)),
+                                    SellkeNetwork(ml_open; initial_infected = [1, 2]))[:S][end] for r in 1:60]
+z_cohort_only = [(N_ml - 2) - solve(remake(prob_ml; noise = SellkeNoise(2903, r)),
+                                    SellkeNetwork(ml_cohort_only; initial_infected = [1, 2]))[:S][end] for r in 1:60]
+z_cohort      = [(N_ml - 2) - solve(remake(prob_ml; noise = SellkeNoise(2903, r)),
+                                    SellkeNetwork(ml_cohort; initial_infected = [1, 2]))[:S][end] for r in 1:60]
+# Strict wing confinement check: at most 32 - 2 = 30 secondary cases possible in the seeded wing!
+@assert maximum(z_cohort_only) <= 30 && maximum(z_cohort) <= 30
 
 println("MultiLayer facility (32 cells nested in 4 wings, N = $N_ml, M = 60 paired runs):")
-println("  Open facility mean cases    : ", round(mean(z_open); digits = 1))
-println("  Wing-cohorted mean cases    : ", round(mean(z_cohort); digits = 1))
-println("  Cases averted by cohorting  : ", round(mean(z_open .- z_cohort); digits = 1),
-        " ± ", round(std(z_open .- z_cohort) / sqrt(60); digits = 1))
+println("  Open facility mean cases              : ", round(mean(z_open); digits = 1))
+println("  Wing cohorting only (β_global = 0)    : ", round(mean(z_cohort_only); digits = 1),
+        "  (averted = ", round(mean(z_open .- z_cohort_only); digits = 1), " ± ",
+        round(std(z_open .- z_cohort_only) / sqrt(60); digits = 1), ")")
+println("  Wing cohorting + 50% wing reduction   : ", round(mean(z_cohort); digits = 1),
+        "  (averted = ", round(mean(z_open .- z_cohort); digits = 1), " ± ",
+        round(std(z_open .- z_cohort) / sqrt(60); digits = 1), ")")
 
 # Simulate weekly imperfect prevalence screening (50 residents tested per week, sens=80%, spec=99.5%)
 sol_one = solve(remake(prob_ml; noise = SellkeNoise(2903, 4)),

@@ -12,7 +12,7 @@ $$\frac{S(t)}{S_0} = \mathbb{E}\big[e^{-A H(t)}\big] = \mathcal{L}_A\!\big(H(t)\
 Because $-h_{\mathrm{eff}}'(H) = \mathrm{Var}(A \mid T > t) \ge 0$, high-susceptibility individuals are infected and depleted first—recovering classical power-law and heterogeneous SIR reductions (Novozhilov 2008; Britton, Ball & Trapman 2020; Izyumtseva et al. 2026). Conversely, relaxing the exponential threshold itself to a general tolerance distribution $Q_i \sim F_Q$ (Streftaris & Gibson 2012) allows **increasing** effective hazard (multi-hit or cumulative-damage infection) that cannot be represented as any static frailty mixture. Replacing $e^{-H}$ with $\mathcal{L}_A(H)$ (and its bivariate generalization $\Phi(H) = \mathbb{E}[B e^{-A H}]$) brings five established results under one unified API:
 
 1. **Exact low-dimensional closures** for infinite-dimensional susceptibility heterogeneity (`GammaFrailty`, `InverseGaussianFrailty`, `TweedieFrailty`; Novozhilov 2008; Izyumtseva et al. 2026) and vaccination models (`AllOrNothingVaccine`, `LeakyVaccine`) without discretizing into $K$ risk strata.
-2. **Unification with configuration-model networks (`DegreePGF`):** a degree probability generating function $G_D(\theta) = \mathbb{E}[\theta^D]$ evaluated at $\theta = e^{-H}$ is literally $\mathcal{L}_D(H)$, with excess-degree PGF $G_1(e^{-H}) = e^H (-\mathcal{L}_D'(H))/\mathbb{E}[D]$ (Kenah & Robins 2007; Miller 2011).
+2. **Network degree PGFs & annealed degree-as-frailty (`DegreePGF`):** a degree probability generating function $G_D(\theta) = \mathbb{E}[\theta^D]$ evaluated at $\theta = e^{-H}$ is literally $\mathcal{L}_D(H)$ (representing the annealed degree-as-frailty approximation when passed to `laplace_final_size`), while `excess_degree_pgf` exposes the excess-degree PGF $G_1(e^{-H}) = e^H (-\mathcal{L}_D'(H))/\mathbb{E}[D]$ needed for exact configuration-model bond percolation (Kenah & Robins 2007; Miller 2011).
 3. **Correlated susceptibility–infectivity traits (`BivariateTraitLaplace`):** quantifying $R_0$ amplification via $\mathbb{E}[AB] = \mathbb{E}[A]\mathbb{E}[B] + \mathrm{Cov}(A, B)$ and exact final-size / ODE closures (House 2014; Ball 2026).
 4. **Bernstein’s theorem (`is_completely_monotone`, `diagnose_frailty_vs_multihit`):** distinguishing static frailty (completely monotone $\bar{F}$, decreasing $h_{\mathrm{eff}}$) from cumulative dose-response / multi-hit non-exponential tolerance (`MultiHitThreshold`, increasing $h_{\mathrm{eff}}$; Streftaris & Gibson 2012).
 5. **Non-Markovian Laplace–Sellke renewal (`laplace_renewal_trajectory`) & dual dwell Laplace transforms (`dwell_laplace`, `branching_extinction_prob`, `euler_lotka_r`).**
@@ -35,9 +35,9 @@ maps = [
     ("Tweedie (20% immune, k = 1.0)",     TweedieFrailty(0.20, 1.0)),
     ("All-or-nothing vaccine (60%, 80%)", AllOrNothingVaccine(0.60, 0.80)),
     ("Leaky vaccine (60%, 80%)",          LeakyVaccine(0.60, 0.80)),
-    ("Poisson network PGF (λ = 4)",       DegreePGF(Poisson(4.0))),
-    ("NegBin network PGF (r=1, p=0.2)",   DegreePGF(NegativeBinomial(1.0, 0.2))),
-    ("Correlated Gamma (k=0.5, ρ=0.8)",   BivariateTraitLaplace(; sus_shape = 0.5, corr = 0.8)),
+    ("Poisson annealed degree (λ = 4)",     DegreePGF(Poisson(4.0))),
+    ("NegBin annealed degree (r=1,p=0.2)",  DegreePGF(NegativeBinomial(1.0, 0.2))),
+    ("Correlated Gamma (k=0.5, w=0.8)",     BivariateTraitLaplace(; sus_shape = 0.5, corr = 0.8)),
 ]
 
 println(rpad("Susceptibility Map", 36), " |  HIT   | Final Size | Completely Monotone?")
@@ -57,7 +57,7 @@ Notice how `GammaFrailty(0.5)` lowers the herd-immunity threshold from $66.7\%$ 
 
 ## 2. Unifying Network Degree PGFs & Selection Depletion
 
-For a configuration-model network with degree distribution $D$, `DegreePGF(D)` evaluates $G_0(e^{-H}) = \mathcal{L}_D(H)$ and the excess-degree PGF $G_1(e^{-H}) = e^H(-\mathcal{L}_D'(H))/\mathbb{E}[D]$ (`excess_degree_pgf`). For a `Poisson(λ)` graph, $G_1 \equiv G_0$ identically; for an overdispersed `NegativeBinomial` graph, high-degree hubs are depleted faster ($G_1 < G_0$):
+For a degree distribution $D$, `DegreePGF(D)` evaluates $G_0(e^{-H}) = \mathcal{L}_D(H)$ (used in `laplace_final_size` as an annealed degree-as-frailty model) alongside the excess-degree PGF $G_1(e^{-H}) = e^H(-\mathcal{L}_D'(H))/\mathbb{E}[D]$ (`excess_degree_pgf`, used in configuration-model edge-percolation closures). For a `Poisson(λ)` graph, $G_1 \equiv G_0$ identically; for an overdispersed `NegativeBinomial` graph, high-degree hubs are depleted faster ($G_1 < G_0$):
 
 ```{julia}
 dp_pois = DegreePGF(Poisson(4.0))
@@ -78,7 +78,7 @@ end
 
 ## 3. Correlated $(A, B)$ Traits & $R_0$ Amplification
 
-With `BivariateTraitLaplace`, susceptibility $A$ and infectivity $B$ can be modeled either via discrete risk/core groups or via the closed-form correlated Gamma–Gamma shared-factor model where $\mathbb{E}[AB] = \mathbb{E}[B](1 + \rho / k)$:
+With `BivariateTraitLaplace`, susceptibility $A$ and infectivity $B$ can be modeled either via discrete risk/core groups or via the closed-form linear-regression Gamma model $\mathbb{E}[B \mid A] = \mu_B (1 - \rho + \rho A)$ (where mixing weight `corr = ρ ∈ [0, 1]` yields $\mathbb{E}[AB] = \mu_B(1 + \rho / k)$):
 
 ```{julia}
 for ρ in (0.0, 0.4, 0.8)
@@ -177,6 +177,7 @@ end
 
 ## References
 
+- Bernstein, S. (1928). Sur les fonctions absolument monotones. *Acta Mathematica*, 52(1), 1–66. `https://doi.org/10.1007/BF02592679`
 - Sellke, T. (1983). On the asymptotic distribution of the size of a stochastic epidemic. *Journal of Applied Probability*, 20(2), 390–394. `https://doi.org/10.2307/3213811`
 - Novozhilov, A. S. (2008). On the spread of epidemics in a closed heterogeneous population. *Mathematical Biosciences*, 215(2), 177–185. `https://doi.org/10.1016/j.mbs.2008.07.010`
 - Streftaris, G., & Gibson, G. J. (2012). Non-exponential tolerance to infection in epidemic systems—modeling, inference, and assessment. *Biostatistics*, 13(4), 580–593. `https://doi.org/10.1093/biostatistics/kxs011`
@@ -185,5 +186,5 @@ end
 - Kenah, E., & Robins, J. M. (2007). Second look at the spread of epidemics on networks. *Physical Review E*, 76, 036113. `https://doi.org/10.1103/PhysRevE.76.036113`
 - Miller, J. C. (2011). A note on a paper by Erik Volz: SIR dynamics in random networks. *Journal of Mathematical Biology*, 62, 349–358. `https://doi.org/10.1007/s00285-010-0337-9`
 - Ball, F. (2026). The final outcome of SIR epidemics with infectivity profiles. *Journal of Applied Probability*, 63(4), 1458–1480. `https://doi.org/10.1017/jpr.2026.10085`
-- Mohammed, I., Robertson, C., & Gomes, M. G. M. (2025). Distinguishing individual variation in susceptibility from time-varying contact rates in epidemic models. Preprint `https://arxiv.org/abs/2510.22791`
+- Mohammed, I., Robertson, C., & Gomes, M. G. M. (2025). On the simultaneous inference of susceptibility distributions and intervention effects from epidemic curves. Preprint `https://arxiv.org/abs/2510.22791`
 - Izyumtseva, O., KhudaBukhsh, W. R., Gomes, M. G. M., & Rempała, G. A. (2026). From individual-based stochastic epidemics to heterogeneous SIR equations. Preprint `https://arxiv.org/abs/2608.22122` (`https://doi.org/10.48550/arXiv.2608.22122`)

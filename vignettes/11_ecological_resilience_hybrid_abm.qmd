@@ -22,7 +22,7 @@ This vignette builds a heterogeneous ecological resilience hybrid agent-based mo
 
 ## 1. Exogenous Physiology + Mortality Hybrid Model (`@flow` + `SellkeHybrid`)
 
-Model a cohort of $N = 100$ organisms with continuous physiological stress $s(t)$ and energy $e(t)$ declared via `@flow`, stratified into stress-tolerant (`T`) and stress-sensitive (`V`) genotypes, exposed to a seasonal environment $E(t)$ and a sudden mid-summer heatwave intervention (`@interventions`):
+Model a cohort of $N = 100$ organisms with continuous physiological stress $s(t)$ and energy $e(t)$ declared via `@flow`, stratified into stress-tolerant (`T`) and stress-sensitive (`V`) genotypes, exposed to a baseline environment $E_0 = 0.5$ punctuated by a sudden mid-summer heatwave intervention (`@interventions`, $E = 2.2$ on days $6$–$12$):
 
 ```{julia}
 using Sellke, Catalyst, Distributions, SciMLBase, Statistics
@@ -103,10 +103,10 @@ mc_alive = map(1:300) do r
 end
 
 println("Heatwave survival validation (exogenous E(t)):")
-println("  Exact analytical E[Alive(20)] : ", round(exact_hw.expected_alive; digits = 3))
-println("  SellkeHybrid MC  E[Alive(20)] : ", round(mean(mc_alive); digits = 3),
+println("  Midpoint-ODE reference E[Alive(20)] : ", round(exact_hw.expected_alive; digits = 3))
+println("  SellkeHybrid MC        E[Alive(20)] : ", round(mean(mc_alive); digits = 3),
         " ± ", round(std(mc_alive) / sqrt(length(mc_alive)); digits = 3))
-println("  Exact sensitivity ∂E[Alive]/∂η_s = ", round(exact_hw.d_alive_dηs; digits = 3))
+println("  Midpoint-ODE ∂E[Alive]/∂η_s         = ", round(exact_hw.d_alive_dηs; digits = 3))
 ```
 
 ---
@@ -155,11 +155,13 @@ mf_res = run_mean_field_resource(12.0, 1.0)
 N_mf, R_mf = mf_res.N_mf, mf_res.R_mf
 
 surv_R = [stoch_R[i] for i in eachindex(stoch_R) if stoch_alive[i] > 0.0]
+ext_R  = [stoch_R[i] for i in eachindex(stoch_R) if stoch_alive[i] == 0.0]
 println("Shared-resource feedback ABM (N0 = 12, T = 25):")
 println("  Exact stochastic PDMP : E[Alive] = ", round(mean(stoch_alive); digits = 3),
         " ± ", round(std(stoch_alive) / sqrt(M_res); digits = 3),
-        ", E[R(25)] (all) = ", round(mean(stoch_R); digits = 3),
-        ", E[R(25) | Alive > 0] = ", isempty(surv_R) ? NaN : round(mean(surv_R); digits = 3))
+        ", E[R(25)] (all) = ", round(mean(stoch_R); digits = 3))
+println("                          E[R(25) | Alive > 0] = ", isempty(surv_R) ? NaN : round(mean(surv_R); digits = 3),
+        ", E[R(25) | Alive == 0] = ", isempty(ext_R) ? NaN : round(mean(ext_R); digits = 3))
 println("  Naive mean-field ODE  : N_mf     = ", round(N_mf; digits = 3),
         ", R_mf(25) = ", round(R_mf; digits = 3))
 println("  Fraction with total collapse (Alive == 0): ",
@@ -173,7 +175,7 @@ Notice how the stochastic PDMP separates cleanly from the naive deterministic cl
 ## Scope & Caveats
 
 - **Exogenous vs. endogenous marginalization:** Analytic survival $e^{-H_i(T)}$ is exact when hazards depend solely on exogenous forcing $E(t)$ (Section 2), and fails as a deterministic closure once agents interact through a shared stochastic resource (Section 3).
-- **Coupled ecological counterfactuals:** Pairing baseline and heatwave scenarios on the same `SellkeNoise` tape yields a valid population-averaged contrast (whose empirical VRF should be inspected directly, since order-statistic interleaving across two mortality classes can reduce correlation compared to single-class per-agent coupling), and individual-level counterfactual survival depends on the structural invariance assumption that latent stress thresholds do not change under the intervention.
+- **Coupled ecological counterfactuals:** Pairing baseline and heatwave scenarios on the same `SellkeNoise` tape yields a valid population-averaged contrast (whose empirical VRF should always be inspected alongside the paired CI), and individual-level counterfactual survival depends on the structural invariance assumption that latent stress thresholds do not change under the intervention.
 
 ## References
 

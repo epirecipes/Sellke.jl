@@ -456,7 +456,7 @@ function observe(obs::AbstractObservationModel, sol::SellkeSolution;
             expected[k] = nt_k * p_pos
             counts[k] = nt_k == 0 ? 0 : rand(rng, Binomial(nt_k, p_pos))
         end
-        return (times = ts, counts = counts, expected = expected, true_signal = prev)
+        return (times = ts, counts = counts, expected = expected, true_signal = prev, bin_edges = ts)
     elseif obs isa DelayedReporting
         raw_sig = _extract_signal_from_solution(sol, ts; species = species, mode = mode, direction = direction)
         w_f = Float64[Float64(w) for w in obs.delay_weights]
@@ -464,12 +464,12 @@ function observe(obs::AbstractObservationModel, sol::SellkeSolution;
         del_sig = _convolve_signal(raw_sig, w_f)
         counts, expected = _draw_from_base(obs.base, del_sig, rng)
         obs_times = mode === :incidence ? ts[2:end] : ts
-        return (times = obs_times, counts = counts, expected = expected, true_signal = del_sig)
+        return (times = obs_times, counts = counts, expected = expected, true_signal = del_sig, bin_edges = ts)
     else
         sig = _extract_signal_from_solution(sol, ts; species = species, mode = mode, direction = direction)
         counts, expected = _draw_from_base(obs, sig, rng)
         obs_times = mode === :incidence ? ts[2:end] : ts
-        return (times = obs_times, counts = counts, expected = expected, true_signal = sig)
+        return (times = obs_times, counts = counts, expected = expected, true_signal = sig, bin_edges = ts)
     end
 end
 
@@ -559,6 +559,11 @@ function observation_loglikelihood(obs::AbstractObservationModel,
                                    direction::Symbol = :auto)
     ts = Float64[Float64(t) for t in times]
     if obs isa PrevalenceSurvey
+        if species !== nothing
+            sp_chk = species isa Symbol ? species : _species_symbol(species)
+            sp_chk === obs.species ||
+                throw(ArgumentError("PrevalenceSurvey is configured for species `:$(obs.species)` but `species = :$sp_chk` was passed."))
+        end
         length(y_obs) == length(ts) ||
             throw(ArgumentError("PrevalenceSurvey `y_obs` length ($(length(y_obs))) must match `times` length ($(length(ts)))."))
         prev = _extract_prevalence_ratios(obs, sol, ts)
