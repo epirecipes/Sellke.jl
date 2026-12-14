@@ -1,0 +1,161 @@
+---
+title: "16. Laplace-Transform Susceptibility, Frailty, Network PGFs & Renewal Calculus"
+subtitle: "Replacing exp(-H) with L_A(H): exact closures for heterogeneous frailty, vaccination architectures, configuration-model degree PGFs, correlated (A, B) traits, Bernstein multi-hit diagnostics, and non-Markovian renewal dynamics"
+---
+
+## Overview
+
+In the homogeneous Sellke construction, an individual escapes cumulative hazard $H(t)$ with probability $e^{-H(t)}$. When individuals carry heterogeneous nonnegative susceptibility frailty $A_i \sim \mu_A$, the marginal survival probability is the **Laplace–Stieltjes transform** of $\mu_A$:
+
+$$\frac{S(t)}{S_0} = \mathbb{E}\big[e^{-A H(t)}\big] = \mathcal{L}_A\!\big(H(t)\big), \qquad h_{\mathrm{eff}}(H) = -\frac{d}{dH}\ln \mathcal{L}_A(H) = \mathbb{E}[A \mid T > t].$$
+
+Because $-h_{\mathrm{eff}}'(H) = \mathrm{Var}(A \mid T > t) \ge 0$, high-susceptibility individuals are infected and depleted first. Replacing $e^{-H}$ with $\mathcal{L}_A(H)$ (and its bivariate generalization $\Phi(H) = \mathbb{E}[B e^{-A H}]$) unlocks:
+
+1. **Exact low-dimensional closures** for infinite-dimensional susceptibility heterogeneity (`GammaFrailty`, `InverseGaussianFrailty`, `TweedieFrailty`) and vaccination models (`AllOrNothingVaccine`, `LeakyVaccine`) without discretizing into $K$ risk strata.
+2. **Unification with configuration-model networks (`DegreePGF`):** a degree probability generating function $G_D(\theta) = \mathbb{E}[\theta^D]$ evaluated at $\theta = e^{-H}$ is literally $\mathcal{L}_D(H)$, with excess-degree PGF $G_1(e^{-H}) = e^H (-\mathcal{L}_D'(H))/\mathbb{E}[D]$.
+3. **Correlated susceptibility–infectivity traits (`BivariateTraitLaplace`):** quantifying $R_0$ amplification via $\mathbb{E}[AB] = \mathbb{E}[A]\mathbb{E}[B] + \mathrm{Cov}(A, B)$ and exact final-size / ODE closures.
+4. **Bernstein’s theorem (`is_completely_monotone`, `diagnose_frailty_vs_multihit`):** distinguishing static frailty (completely monotone $\bar{F}$, decreasing $h_{\mathrm{eff}}$) from cumulative dose-response / multi-hit infection (`MultiHitThreshold`, increasing $h_{\mathrm{eff}}$).
+5. **Non-Markovian Laplace–Sellke renewal (`laplace_renewal_trajectory`) & dual dwell Laplace transforms (`dwell_laplace`, `branching_extinction_prob`, `euler_lotka_r`).**
+
+---
+
+## 1. Susceptibility Maps, Herd Immunity & Exact Final Sizes
+
+Compare exact herd-immunity thresholds (`herd_immunity_threshold`) and final attack rates (`laplace_final_size`) at matched $R_0 = 3.0$ across heterogeneous frailty, vaccination architectures, degree PGFs, and correlated $(A, B)$ traits:
+
+```{julia}
+using Sellke, Distributions, Statistics
+
+R0 = 3.0
+maps = [
+    ("Homogeneous (A ≡ 1)",               HomogeneousSusceptibility()),
+    ("Gamma frailty (CV² = 1, k = 1.0)",  GammaFrailty(1.0)),
+    ("Gamma frailty (CV² = 2, k = 0.5)",  GammaFrailty(0.5)),
+    ("Inverse Gaussian (σ² = 2.0)",       InverseGaussianFrailty(2.0)),
+    ("Tweedie (20% immune, k = 1.0)",     TweedieFrailty(0.20, 1.0)),
+    ("All-or-nothing vaccine (60%, 80%)", AllOrNothingVaccine(0.60, 0.80)),
+    ("Leaky vaccine (60%, 80%)",          LeakyVaccine(0.60, 0.80)),
+    ("Poisson network PGF (λ = 4)",       DegreePGF(Poisson(4.0))),
+    ("NegBin network PGF (r=1, p=0.2)",   DegreePGF(NegativeBinomial(1.0, 0.2))),
+    ("Correlated Gamma (k=1, ρ=0.8)",     BivariateTraitLaplace(; sus_shape = 1.0, corr = 0.8)),
+]
+
+println(rpad("Susceptibility Map", 36), " |  HIT   | Final Size | Completely Monotone?")
+println("-"^84)
+for (label, m) in maps
+    fs = laplace_final_size(m, R0)
+    println(rpad(label, 36), " | ",
+            lpad(string(round(100 * fs.hit; digits = 1), "%"), 6), " | ",
+            lpad(string(round(100 * fs.final_size; digits = 1), "%"), 10), " | ",
+            is_completely_monotone(m))
+end
+```
+
+Notice how `GammaFrailty(0.5)` lowers the herd-immunity threshold from $66.7\%$ to $1 - 3^{-1/3} = 30.7\%$ and how positive susceptibility–infectivity correlation ($\rho = 0.8$) drops it even further.
+
+---
+
+## 2. Unifying Network Degree PGFs & Selection Depletion
+
+For a configuration-model network with degree distribution $D$, `DegreePGF(D)` evaluates $G_0(e^{-H}) = \mathcal{L}_D(H)$ and the excess-degree PGF $G_1(e^{-H}) = e^H(-\mathcal{L}_D'(H))/\mathbb{E}[D]$ (`excess_degree_pgf`). For a `Poisson(λ)` graph, $G_1 \equiv G_0$ identically; for an overdispersed `NegativeBinomial` graph, high-degree hubs are depleted faster ($G_1 < G_0$):
+
+```{julia}
+dp_pois = DegreePGF(Poisson(4.0))
+dp_nb   = DegreePGF(NegativeBinomial(1.0, 0.2))  # same mean degree = 4.0, much higher variance
+
+for H in (0.1, 0.5, 1.0)
+    println("H = $H:")
+    println("  Poisson(4)  : G0 = ", round(survival_laplace(dp_pois, H); digits = 4),
+            ", G1 = ", round(excess_degree_pgf(dp_pois, H); digits = 4),
+            ", h_eff = ", round(effective_hazard(dp_pois, H); digits = 4))
+    println("  NegBin(1,.2): G0 = ", round(survival_laplace(dp_nb, H); digits = 4),
+            ", G1 = ", round(excess_degree_pgf(dp_nb, H); digits = 4),
+            ", h_eff = ", round(effective_hazard(dp_nb, H); digits = 4))
+end
+```
+
+---
+
+## 3. Correlated $(A, B)$ Traits & $R_0$ Amplification
+
+With `BivariateTraitLaplace`, susceptibility $A$ and infectivity $B$ can be modeled either via discrete risk/core groups or via the closed-form correlated Gamma–Gamma shared-factor model where $\mathbb{E}[AB] = \mathbb{E}[B](1 + \rho / k)$:
+
+```{julia}
+for ρ in (0.0, 0.4, 0.8)
+    m = BivariateTraitLaplace(; sus_shape = 0.5, inf_mean = 1.0, corr = ρ)
+    # Fixed per-contact baseline β/γ = 1.5 -> effective R0 = 1.5 * E[A B]
+    R0_eff = 1.5 * mean_sus_inf_product(m)
+    fs = laplace_final_size(m, R0_eff)
+    println("corr = $ρ : E[AB] = ", round(mean_sus_inf_product(m); digits = 2),
+            ", R0_eff = ", round(R0_eff; digits = 2),
+            ", HIT = ", round(100 * fs.hit; digits = 1), "%",
+            ", final size = ", round(100 * fs.final_size; digits = 1), "%")
+end
+
+# Discrete two-group core / general-population mixture
+m_core = BivariateTraitLaplace([0.85, 0.15], [0.5, 3.5], [0.5, 4.0])
+ode_core = laplace_sellke_ode(m_core, 0.25, 0.20, (0.0, 120.0); S0 = 0.995, I0 = 0.005)
+println("Core-group mixture ODE: final attack = ", round(100 * (0.995 - ode_core.S[end]); digits = 1),
+        "%, peak I = ", round(100 * maximum(ode_core.I); digits = 1), "%")
+```
+
+---
+
+## 4. Bernstein’s Theorem: Static Frailty vs. Multi-Hit Cooperative Infection
+
+By Bernstein’s theorem, a survival function $\bar{F}(H)$ can be represented as $\mathbb{E}[e^{-AH}]$ for some nonnegative frailty $A$ **if and only if** $\bar{F}$ is completely monotone (implying $-h_{\mathrm{eff}}'(H) \ge 0$). A multi-hit dose threshold (`MultiHitThreshold(Gamma(3, 0.5))` or `MultiHitThreshold(Weibull(2.5, 1.5))`) exhibits an **increasing** effective hazard ($-h_{\mathrm{eff}}'(H) < 0$), which `diagnose_frailty_vs_multihit` detects directly from an observed $(H, S(H))$ curve:
+
+```{julia}
+H_grid = collect(range(0.0, 2.5; length = 25))
+candidates = [
+    ("GammaFrailty(0.8)",      GammaFrailty(0.8)),
+    ("LeakyVaccine(0.6, 0.7)", LeakyVaccine(0.6, 0.7)),
+    ("Homogeneous",            HomogeneousSusceptibility()),
+    ("MultiHit Gamma(3,0.5)",  MultiHitThreshold(Gamma(3.0, 0.5))),
+    ("MultiHit Weibull(2.5)",  MultiHitThreshold(Weibull(2.5, 1.5))),
+]
+
+for (name, m) in candidates
+    S_grid = [survival_laplace(m, h) for h in H_grid]
+    diag = diagnose_frailty_vs_multihit(H_grid, S_grid)
+    println(rpad(name, 24), " -> ", rpad(string(diag.classification), 20),
+            " (slope = ", round(diag.slope; digits = 4),
+            ", -h_eff'(1.0) = ", round(remaining_susceptibility_var(m, 1.0); digits = 4), ")")
+end
+```
+
+---
+
+## 5. Non-Markovian Laplace–Sellke Renewal & Dual Dwell Laplace Transforms
+
+`laplace_renewal_trajectory` combines any susceptibility map $\mathcal{L}_A(H)$ with arbitrary non-exponential infectious-period distributions and optional age-of-infection infectivity kernels $k(a)$. Simultaneously, `dwell_laplace`, `branching_extinction_prob`, and `euler_lotka_r` provide the dual dwell-time Laplace calculus:
+
+```{julia}
+m_frail = GammaFrailty(1.0)
+γ = 0.2
+β = 2.5 * γ
+
+ren_exp = laplace_renewal_trajectory(m_frail, β, Exponential(1 / γ), (0.0, 120.0); S0 = 0.995, I0 = 0.005)
+ren_gam = laplace_renewal_trajectory(m_frail, β, Gamma(4.0, 1 / (4γ)), (0.0, 120.0); S0 = 0.995, I0 = 0.005)
+ren_ker = laplace_renewal_trajectory(m_frail, β, Gamma(4.0, 1 / (4γ)), (0.0, 120.0);
+                                     S0 = 0.995, I0 = 0.005, infectivity = a -> 2.0 * (a / 5.0) * exp(1.0 - a / 5.0))
+
+println("GammaFrailty(k=1) non-Markovian renewal trajectories (R0 = 2.5):")
+println("  Exponential dwells        : final attack = ", round(0.995 - ren_exp.S[end]; digits = 3),
+        ", peak I = ", round(maximum(ren_exp.I); digits = 3))
+println("  Gamma(4) dwells           : final attack = ", round(0.995 - ren_gam.S[end]; digits = 3),
+        ", peak I = ", round(maximum(ren_gam.I); digits = 3))
+println("  Gamma(4) + peaked kernel  : final attack = ", round(0.995 - ren_ker.S[end]; digits = 3),
+        ", peak I = ", round(maximum(ren_ker.I); digits = 3))
+
+println("\nDual dwell Laplace calculus (mean dwell = 5.0, R0 = 2.5):")
+for (name, d) in [("Exponential(5)", Exponential(5.0)),
+                  ("Gamma(4, 1.25)", Gamma(4.0, 1.25)),
+                  ("Dirac(5)",       Dirac(5.0))]
+    q = branching_extinction_prob(d, 0.5)
+    r = euler_lotka_r(d, 2.5)
+    println("  ", rpad(name, 15), " : L_τ(0.2) = ", round(dwell_laplace(d, 0.2); digits = 4),
+            ", extinction q = ", round(q; digits = 4),
+            ", Euler–Lotka r = ", round(r; digits = 4))
+end
+```

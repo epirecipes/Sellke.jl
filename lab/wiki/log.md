@@ -2,9 +2,9 @@
 
 Chronological log of planning, literature synthesis, architecture decisions, and implementation progress for **Sellke.jl** (newest first).
 
-## 2026-12-13 (Four Theoretical Modules & Vignette 15: Deterministic/QMC Sellke, Laplace Frailty/PGF, Rare-Event RB & Epistemic–Aleatoric Sobol' GSA)
+## 2026-12-13 (Four Theoretical Modules & Vignettes 15–18: Deterministic/QMC Sellke, Laplace Frailty/PGF, Rare-Event RB & Epistemic–Aleatoric Sobol' GSA)
 
-- Implemented and verified all four theoretical extension modules in `Sellke.jl` plus executable Vignette 15 (`vignettes/15_deterministic_laplace_rare_events_gsa.qmd`):
+- Implemented and verified all four theoretical extension modules in `Sellke.jl` with four dedicated executable vignettes (`vignettes/15_deterministic_and_qmc_sellke.qmd`, `vignettes/16_laplace_transform_frailty_and_renewal.qmd`, `vignettes/17_rare_event_rao_blackwell_importance_sampling.qmd`, `vignettes/18_global_sensitivity_and_coupled_counterfactuals.qmd`):
   - **Noise abstraction (`src/noise.jl`, `src/problem.jl`, `src/solvers/*.jl`):** Introduced `AbstractSellkeNoise` with zero-overhead `SellkeNoise`, `isbits` `SplitSellkeNoise` (`mix_noise` with `UInt32` lane bitmask), `DeterministicSellkeNoise` (harmonic/midpoint/median thresholds + van der Corput stratified/mean/median sojourns), and `QMCSellkeNoise` (Cranley–Patterson randomized Halton across leading coordinates + Philox tail fallback); parameterized `SellkeProblem{RS, U, P, T, R, N<:AbstractSellkeNoise}`.
   - **Deterministic & QMC Sellke (`src/deterministic.jl`):** `DeterministicSellke` algorithm, `deterministic_sellke`, `continuum_sellke`, `qmc_ensemble`.
   - **Laplace-transform susceptibility, frailty, network PGF & renewal calculus (`src/laplace.jl`):** `HomogeneousSusceptibility`, `GammaFrailty`, `InverseGaussianFrailty`, `TweedieFrailty`, `AllOrNothingVaccine`, `LeakyVaccine`, `DegreePGF` (with exact $e^H$ chain-rule `excess_degree_pgf`), `MultiHitThreshold`, `BivariateTraitLaplace`, `herd_immunity_threshold`, `laplace_final_size`, `laplace_sellke_ode`, `laplace_renewal_trajectory`, `dwell_laplace`, `branching_extinction_prob`, `euler_lotka_r`, and Bernstein-theorem `diagnose_frailty_vs_multihit`.
@@ -13,7 +13,7 @@ Chronological log of planning, literature synthesis, architecture decisions, and
 - **Verification (100% GREEN):**
   - New test suite `test/test_theory_advances.jl`: **429 / 429 PASS**.
   - Full unfiltered `Pkg.test()` (`--threads=2`, all 23 test files): **`32,546 / 32,546` PASS** (`4m53.7s`, `0` failures, `0` errors).
-  - Vignette 15 (`vignettes/15_deterministic_laplace_rare_events_gsa.qmd`) executed cleanly via `QuartoNotebookRunner` (`54s`); `docs/make.jl` clean (`16s`).
+  - Vignettes 15–18 (`15_deterministic_and_qmc_sellke.qmd`, `16_laplace_transform_frailty_and_renewal.qmd`, `17_rare_event_rao_blackwell_importance_sampling.qmd`, `18_global_sensitivity_and_coupled_counterfactuals.qmd`) all executed cleanly via `QuartoNotebookRunner` (`2m8s`); `docs/make.jl` clean.
 
 ## 2026-12-13 (Research Roadmap & `epirecipes/EpiPapers.jl` Private Manuscript Repo)
 

@@ -1,0 +1,158 @@
+---
+title: "15. Truly Deterministic & Quasi-Monte Carlo Sellke Trajectories"
+subtitle: "Zero-variance harmonic expected order statistics, midpoint quantiles, van der Corput stratified sojourns, continuum renewal limits, and Cranley–Patterson randomized Halton QMC ensembles"
+---
+
+## Overview
+
+In the classical Sellke (1983) construction, an epidemic trajectory is *conditionally* deterministic once random resistance thresholds $\mathbf{Q}$ and infectious durations $\boldsymbol{\tau}$ are drawn. Going one step further, replacing pseudo-random draws with structured deterministic or low-discrepancy sequences yields **truly deterministic, zero-variance Sellke trajectories** and **Quasi-Monte Carlo (QMC) ensembles** across any `SellkeProblem`:
+
+1. **Harmonic & Midpoint Order-Statistic Thresholds (`DeterministicSellke`):** using Rényi's exact identity $Q_{(k)} = \sum_{j=1}^k E_j / (S_0 - j + 1)$ with $E_j \equiv 1$ produces the exact expected order statistics $q_k^{\mathrm{harm}} = H_{S_0} - H_{S_0 - k}$, whose spacing $\Delta q_k = (S_0 - k + 1)^{-1}$ yields the exact expected inter-infection waiting time while keeping integer counts.
+2. **Stratified vs. Mean Sojourns (`dwell_mode = :stratified` vs. `:mean`):** collapsing random sojourns to a constant $\mathbb{E}[\tau]$ alters wave shape via Jensen's inequality; assigning van der Corput radical-inverse quantiles $\phi_2(i) \in (0, 1)$ preserves full sojourn dispersion across every cohort.
+3. **Continuum Measure-Valued Sellke (`continuum_sellke`):** passing from empirical threshold/sojourn measures to their continuum limits directly recovers the exact deterministic Kermack–McKendrick renewal equation.
+4. **Randomized QMC Ensembles (`QMCSellkeNoise`, `qmc_ensemble`):** driving leading high-variance Sellke coordinates with Cranley–Patterson shifted Halton points delivers unbiased expectation estimates with shift-based standard errors and empirical Variance Reduction Factors (VRFs).
+
+---
+
+## 1. Low-Discrepancy Primitives & Exact Harmonic Thresholds
+
+`Sellke.jl` provides `van_der_corput(n, base)` and `halton_point(n, dim)` alongside `DeterministicSellkeNoise`. Every prefix $1:k$ of the van der Corput sequence stratifies $(0, 1)$ with $O(\log k / k)$ discrepancy:
+
+```{julia}
+using Sellke, Catalyst, Distributions, SciMLBase, Statistics
+
+println("First 8 van der Corput base-2 points: ", [van_der_corput(k, 2) for k in 1:8])
+println("First 6 Halton (base 2, base 3) pairs:")
+for k in 1:6
+    println("  k = $k : (", round(halton_point(k, 1); digits = 4), ", ", round(halton_point(k, 2); digits = 4), ")")
+end
+
+# Verify exact harmonic order statistics Q_(k) = H_{S0} - H_{S0 - k}
+S0 = 20
+dn = DeterministicSellkeNoise(; threshold_mode = :harmonic, dwell_mode = :stratified, n_sus = S0)
+q_harm = cumsum([draw_exp(dn, LANE_Q_ORD, 1, 0, k) / (S0 - k + 1) for k in 1:S0])
+q_exact = [sum(1.0 / (S0 - j + 1) for j in 1:k) for k in 1:S0]
+println("Max error vs. exact harmonic numbers (S0 = $S0): ", maximum(abs.(q_harm .- q_exact)))
+```
+
+Compare how `dwell_mode = :stratified` preserves both the mean and variance of a `Gamma(2, 2.5)` infectious period, whereas `dwell_mode = :mean` collapses variance to zero:
+
+```{julia}
+d_gam = Gamma(2.0, 2.5)  # mean = 5.0, var = 12.5
+dn_mean = DeterministicSellkeNoise(; threshold_mode = :harmonic, dwell_mode = :mean, n_sus = 256)
+strat_draws = [draw_dwell(dn, d_gam, UInt64(i), 0, 1) for i in 1:256]
+mean_draws  = [draw_dwell(dn_mean, d_gam, UInt64(i), 0, 1) for i in 1:256]
+
+println("True Gamma(2, 2.5)  : mean = ", mean(d_gam), ", var = ", var(d_gam))
+println(":stratified (n=256) : mean = ", round(mean(strat_draws); digits = 3), ", var = ", round(var(strat_draws); digits = 3))
+println(":mean       (n=256) : mean = ", round(mean(mean_draws); digits = 3),  ", var = ", round(var(mean_draws); digits = 3))
+```
+
+---
+
+## 2. Deterministic Finite-$N$ Trajectories vs. Continuum Sellke
+
+Run `solve(prob, DeterministicSellke(...))` (or `deterministic_sellke(prob; ...)`) on a Markovian SIR model ($N = 1000$, $R_0 = 2.5$) and compare against the exact continuum measure-valued Sellke limit `continuum_sellke`:
+
+```{julia}
+sir = @reaction_network begin
+    β / (S + I + R), S + I --> 2I
+    γ, I --> R
+end
+
+N = 1000
+prob_sir = SellkeProblem(sir, [:S => N - 20, :I => 20, :R => 0], (0.0, 80.0),
+                         [:β => 0.35, :γ => 0.14])
+
+sol_harm_strat = solve(prob_sir, DeterministicSellke(; threshold_mode = :harmonic, dwell_mode = :stratified))
+sol_mid_strat  = deterministic_sellke(prob_sir; threshold_mode = :midpoint, dwell_mode = :stratified)
+sol_harm_mean  = deterministic_sellke(prob_sir; threshold_mode = :harmonic, dwell_mode = :mean)
+sol_med_strat  = deterministic_sellke(prob_sir; threshold_mode = :median, dwell_mode = :stratified)
+cont_sir       = continuum_sellke(prob_sir; dt = 0.05)
+
+println("SIR comparison (N = $N, R0 = 2.5):")
+println("  Continuum Sellke (FLLN)       : attack = ", round((N - 20) - cont_sir.S[end]; digits = 1),
+        ", peak I = ", round(maximum(cont_sir.I); digits = 1))
+println("  Harmonic + Stratified dwells  : attack = ", (N - 20) - sol_harm_strat[:S][end],
+        ", peak I = ", maximum(sol_harm_strat[:I]))
+println("  Midpoint + Stratified dwells  : attack = ", (N - 20) - sol_mid_strat[:S][end],
+        ", peak I = ", maximum(sol_mid_strat[:I]))
+println("  Harmonic + Mean dwells (Dirac): attack = ", (N - 20) - sol_harm_mean[:S][end],
+        ", peak I = ", maximum(sol_harm_mean[:I]), "  <- distorted sharper peak!")
+println("  Median   + Stratified dwells  : attack = ", (N - 20) - sol_med_strat[:S][end],
+        ", peak I = ", maximum(sol_med_strat[:I]))
+```
+
+### Convergence Scaling with Population Size $N$
+
+Because harmonic and midpoint thresholds match the exact empirical CDF up to $O(1/N)$, deterministic Sellke trajectories converge rapidly to the continuum attack rate as $N$ grows:
+
+```{julia}
+z_inf = 1.0 - cont_sir.S[end] / (N - 20)
+println("Attack-fraction convergence toward continuum limit (", round(z_inf; digits = 4), "):")
+for N_k in (100, 500, 2000)
+    I0_k = max(2, round(Int, 0.02 * N_k))
+    S0_k = N_k - I0_k
+    pr_k = SellkeProblem(sir, [:S => S0_k, :I => I0_k, :R => 0], (0.0, 80.0), [:β => 0.35, :γ => 0.14])
+    sd = deterministic_sellke(pr_k; threshold_mode = :harmonic, dwell_mode = :stratified)
+    zk = (S0_k - sd[:S][end]) / S0_k
+    println("  N = ", lpad(string(N_k), 4), " : z_det = ", round(zk; digits = 4),
+            " (|err| = ", round(abs(zk - z_inf); digits = 4), ")")
+end
+```
+
+---
+
+## 3. Non-Markovian Models & Time-Varying `@interventions`
+
+Both `deterministic_sellke` and `continuum_sellke` work seamlessly on non-exponential `@sellke_network` models, and `deterministic_sellke` automatically dispatches to `SellkeHybrid` when `@interventions` are present:
+
+```{julia}
+sir_gamma = @sellke_network begin
+    β / (S + I + R), S + I --> 2I
+    (~ Gamma(4.0, 1.0 / (4.0 * γ))), I --> R
+end
+
+prob_gam = SellkeProblem(sir_gamma, [:S => 500, :I => 10, :R => 0], (0.0, 80.0),
+                         [:β => 0.35, :γ => 0.14])
+det_gam  = deterministic_sellke(prob_gam)
+cont_gam = continuum_sellke(prob_gam; dt = 0.05)
+
+println("Gamma(k=4) SIR (N = 510):")
+println("  Continuum renewal : final size = ", round(500 - cont_gam.S[end]; digits = 1),
+        ", peak I = ", round(maximum(cont_gam.I); digits = 1))
+println("  Deterministic     : final size = ", 500 - det_gam[:S][end],
+        ", peak I = ", maximum(det_gam[:I]))
+
+# Deterministic counterfactual under a temporary transmission reduction
+iv_mit = @interventions begin
+    scale_param(:β, 0.55; during = TimeSpan(10.0, 35.0))
+end
+prob_gam_iv = remake(prob_gam; interventions = iv_mit)
+det_gam_iv  = deterministic_sellke(prob_gam_iv)
+println("  Deterministic w/ 45% mitigation on [10, 35]: final size = ", 500 - det_gam_iv[:S][end],
+        ", peak I = ", maximum(det_gam_iv[:I]))
+```
+
+---
+
+## 4. Cranley–Patterson Randomized QMC Ensembles
+
+When you want **unbiased stochastic expectations** (e.g., $\mathbb{E}[Z]$ or $\mathbb{E}[\max_t I(t)]$ in small populations where finite-$N$ extinction matters), `qmc_ensemble` replaces pseudo-random draws in the leading `max_qmc_dim` high-impact Sellke coordinates with Cranley–Patterson shifted Halton sequences across `n_shifts` independent shifts:
+
+```{julia}
+prob_small = SellkeProblem(sir, [:S => 190, :I => 10, :R => 0], (0.0, 80.0),
+                           [:β => 0.30, :γ => 0.15])
+
+qres = qmc_ensemble(prob_small, sol -> 190 - sol[:S][end], 128;
+                    n_shifts = 8, seed = 42, max_qmc_dim = 32)
+mc_vals = [190 - solve(prob_small, SellkeOrderStat(); seed = 99, replicate = r)[:S][end] for r in 1:128]
+mc_mean = mean(mc_vals)
+mc_se   = std(mc_vals) / sqrt(length(mc_vals))
+
+println("Final size expectation (N = 200, R0 = 2.0, M = 128):")
+println("  Randomized QMC (8 shifts) : ", round(qres.mean; digits = 2), " ± ", round(qres.se; digits = 2),
+        "  (95% CI: [", round(qres.ci95[1]; digits = 2), ", ", round(qres.ci95[2]; digits = 2), "], VRF = ",
+        round(qres.vrf_vs_mc; digits = 2), "x)")
+println("  Plain Sellke Monte Carlo  : ", round(mc_mean; digits = 2), " ± ", round(mc_se; digits = 2))
+```

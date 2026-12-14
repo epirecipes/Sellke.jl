@@ -1,0 +1,118 @@
+---
+title: "17. Rao–Blackwellized Rare-Event Sellke Importance Sampling"
+subtitle: "Exact nonnegative log-space order-statistic DP, joint Cramér–Chernoff saddlepoint Esscher dwell tilting, stopping-time Rényi IS, and parameter-space exceedance Rao–Blackwellization"
+---
+
+## Overview
+
+Estimating rare epidemic tail probabilities $p = \mathbb{P}(Z \ge k)$ — such as stuttering-chain outbreaks when $R_0 < 1$, zoonotic spillover breakthroughs, or post-intervention escapes where $p \in [10^{-12}, 10^{-4}]$ — requires $O(1/p)$ samples under plain Monte Carlo. `Sellke.jl` stacks **four complementary variance-reduction layers**:
+
+1. **Exact Analytic Threshold Rao–Blackwellization (`rb_order_stat_logprob` / `rb_order_stat_prob`):** Given cumulative hazards $H_1 \le \dots \le H_k$ determined solely by the first $I_0 + k - 1$ dwell times $\boldsymbol{\tau}$, Sellke's exact final-size theorem states
+   $$\mathbb{P}(Z \ge k \mid \boldsymbol{\tau}) = \mathbb{P}\!\big(Q_{(1)} \le H_1, \dots, Q_{(k)} \le H_k\big).$$
+   A strictly nonnegative log-space Binomial interval DP directly in hazard increments $\Delta H_j = H_j - H_{j-1}$ evaluates this probability **exactly without alternating-sign cancellation** down to $10^{-300}$ — eliminating 100% of Monte Carlo variance from all $S_0$ thresholds.
+2. **Joint Cramér–Chernoff Saddlepoint Dwell Tilting (`method = :rb_esscher`):** Because threshold RB already absorbs the threshold deviation, the optimal conditional dwell tilt is NOT $R_0(\theta) = 1$, but the joint Cramér–Chernoff saddlepoint:
+   $$\frac{\mu^*}{\mu_0} = \frac{\alpha_{\mathrm{eff}} + 1}{\alpha_{\mathrm{eff}} + R_{\mathrm{eff}}}, \qquad \alpha_{\mathrm{eff}} = \frac{\mu_0^2}{\mathrm{Var}(\tau)},$$
+   which is exact for `Exponential` ($\alpha = 1$) and `Gamma(α, θ)`, and naturally vanishes ($\mu^* = \mu_0$) for deterministic `Dirac` dwells (evaluated **exactly in 1 step with zero SE**!).
+3. **Stopping-Time Order-Statistic IS (`method = :stopping_is`):** Tilts Rényi spacings $D_m \sim \mathrm{Exp}(\lambda)$ up to stopping time $m = k$ and applies 1-step lookahead RB on the $k$-th crossing (zero tail weight variance).
+4. **Parameter-Space RB (`rare_event_exceedance_posterior`):** Integrates out an uncertain transmission rate $\beta \sim \pi(\beta)$ analytically via $\bar{F}_\pi(\beta_{\mathrm{crit}})$.
+
+---
+
+## 1. Exact Log-Space Order-Statistic Probability
+
+Verify `rb_order_stat_prob` against closed-form small-$k$ formulas and demonstrate zero-cancellation stability in extreme tails:
+
+```{julia}
+using Sellke, Catalyst, Distributions, Statistics
+
+# k = 1 exact: P(Q_(1) <= H1) = 1 - exp(-n * H1)
+p1_dp    = rb_order_stat_prob([0.2], 10)
+p1_exact = 1 - exp(-2.0)
+println("k = 1, n = 10 : DP = ", p1_dp, ", exact = ", p1_exact, ", |err| = ", abs(p1_dp - p1_exact))
+
+# k = 2, n = 2 exact: (1 - e^{-h1}) * (1 + e^{-h1} - 2 e^{-h2})
+h1, h2 = 0.3, 0.7
+p2_dp    = rb_order_stat_prob([h1, h2], 2)
+p2_exact = (1 - exp(-h1)) * (1 + exp(-h1) - 2 * exp(-h2))
+println("k = 2, n = 2  : DP = ", p2_dp, ", exact = ", p2_exact, ", |err| = ", abs(p2_dp - p2_exact))
+
+# Extreme tail stability: H = 1e-4 * (1:10), n = 50 -> log probability ~ -58 (p ~ 1e-25)
+H_extreme = [1e-4 * j for j in 1:10]
+lp_extreme = rb_order_stat_logprob(H_extreme, 50)
+println("Extreme tail (k = 10, n = 50, H_j = 1e-4*j): log P = ", round(lp_extreme; digits = 3),
+        "  (P = ", round(exp(lp_extreme); sigdigits = 3), ")")
+```
+
+---
+
+## 2. Four-Method Benchmark on a Subcritical Outbreak
+
+Compare `:naive_mc`, `:stopping_is`, `:rb_plain`, and `:rb_esscher` on a subcritical Markovian SIR outbreak ($R_0 = 0.55$, $S_0 = 60$, $I_0 = 1$, $k = 10$):
+
+```{julia}
+println("Subcritical SIR (R0 = 0.55, S0 = 60, I0 = 1, target Z >= 10):")
+for meth in (:naive_mc, :stopping_is, :rb_plain, :rb_esscher)
+    M = meth === :naive_mc ? 25_000 : 1_500
+    r = rare_event_final_size(60, 1, 0.55, Exponential(1.0), 10;
+                              N = 61, method = meth, n_samples = M, seed = 11)
+    println("  ", rpad(string(meth), 12), " (M=", lpad(string(M), 5), "): P = ",
+            round(r.prob; sigdigits = 4), " ± ", round(r.se; sigdigits = 2),
+            "  (rel err = ", round(100 * r.rel_error; digits = 1), "%, VRF = ",
+            round(r.vrf_vs_mc; digits = 1), "x)")
+end
+```
+
+All four estimators agree within standard errors, while `:rb_esscher` achieves dramatic variance reduction using $16\times$ fewer samples than naive Monte Carlo.
+
+---
+
+## 3. Deep Non-Markovian Rare Events ($p \sim 10^{-11}\text{–}10^{-7}$)
+
+Push into the deep rare-event regime ($R_0 = 0.40$, $S_0 = 100$, $I_0 = 1$, $k = 20$) where plain Monte Carlo would require $10^9+$ simulations to observe a single hit. Notice how sojourn dispersion dramatically increases tail outbreak risk even at identical $R_0 = 0.40$ and mean infectious period $1.0$:
+
+```{julia}
+println("Deep rare-event exceedance P(Z >= 20) at R0 = 0.40 (S0 = 100, mean dwell = 1.0):")
+dwells = [
+    ("Dirac(1.0) [exact]",   Dirac(1.0)),
+    ("Gamma(4, 0.25)",       Gamma(4.0, 0.25)),
+    ("Gamma(3, 1/3)",        Gamma(3.0, 1.0 / 3.0)),
+    ("Weibull(CV = 0.52)",   weibull_mean_cv(1.0, 0.52)),
+    ("LogNormal(CV = 0.53)", LogNormal(-0.125, 0.5)),
+    ("Exponential(1.0)",     Exponential(1.0)),
+]
+
+for (name, d) in dwells
+    r = rare_event_final_size(100, 1, 0.40, d, 20;
+                              N = 101, method = :rb_esscher, n_samples = 1500, seed = 5)
+    println("  ", rpad(name, 22), ": P = ", round(r.prob; sigdigits = 3),
+            " ± ", round(r.se; sigdigits = 2),
+            "  (rel err = ", round(100 * r.rel_error; digits = 1),
+            "%, tilt = ", round(r.tilt_param; digits = 3),
+            ", VRF = ", round(r.vrf_vs_mc; sigdigits = 2), "x)")
+end
+```
+
+Look at the scientific takeaway: holding $R_0 = 0.40$ and $\mathbb{E}[\tau] = 1.0$ fixed, moving from constant infectious periods (`Dirac`) to exponentially distributed infectious periods (`Exponential`) increases the probability of a $\ge 20$-case stuttering chain by **several orders of magnitude** — and `:rb_esscher` resolves every single regime to a few percent relative error in under a second!
+
+---
+
+## 4. Direct `SellkeProblem` Dispatch & Parameter-Space RB
+
+Both `rare_event_final_size` and `rare_event_exceedance_posterior` accept a `SellkeProblem` directly. Under parameter uncertainty $\beta \sim \pi(\beta)$, `rare_event_exceedance_posterior` integrates out $\beta$ analytically on every Sellke tape via $\bar{F}_\pi(\beta_{\mathrm{crit}})$:
+
+```{julia}
+sir = @reaction_network begin
+    β / (S + I + R), S + I --> 2I
+    γ, I --> R
+end
+
+prob_sub = SellkeProblem(sir, [:S => 60, :I => 1, :R => 0], (0.0, 100.0), [:β => 0.55, :γ => 1.0])
+r_fixed  = rare_event_final_size(prob_sub, 10; method = :rb_esscher, n_samples = 1000, seed = 11)
+r_post   = rare_event_exceedance_posterior(prob_sub, 10, Gamma(4.0, 0.15); n_samples = 1000, seed = 3)
+
+println("Fixed β = 0.55                      : P(Z >= 10) = ",
+        round(r_fixed.prob; sigdigits = 4), " ± ", round(r_fixed.se; sigdigits = 2))
+println("Uncertain β ~ Gamma(4, 0.15) [mean 0.6]: P(Z >= 10) = ",
+        round(r_post.prob; sigdigits = 4), " ± ", round(r_post.se; sigdigits = 2),
+        " (rel err = ", round(100 * r_post.rel_error; digits = 1), "%)")
+```

@@ -1,0 +1,149 @@
+---
+title: "18. Epistemic–Aleatoric Global Sensitivity Analysis & Coupled Counterfactuals"
+subtitle: "Zero-allocation per-lane Philox mixing (SplitSellkeNoise), Pick-Freeze Janon/Jansen Sobol' decomposition across parameters and stochastic mechanisms, prospective intervention coupling, and residual-audited retrospective counterfactuals"
+---
+
+## Overview
+
+In standard Gillespie/SSA simulators, perturbing a parameter or intervention desynchronizes the single RNG stream, turning global sensitivity analysis and counterfactual estimation into noisy Monte Carlo exercises. Because `Sellke.jl` keys every random primitive deterministically by `(seed, replicate, lane, entity_id, visit_idx)`, any `SellkeProblem` is an explicit deterministic map:
+
+$$Y = f\big(\theta,\; \mathbf{U}_{\mathrm{thresholds}},\; \mathbf{U}_{\mathrm{dwell}},\; \mathbf{U}_{\mathrm{branch}},\; \mathbf{U}_{\mathrm{het\_sus}},\; \mathbf{U}_{\mathrm{het\_inf}},\; \mathbf{U}_{\mathrm{pulse}}\big).$$
+
+This vignette demonstrates three capabilities unlocked by `SplitSellkeNoise` (`mix_noise`):
+
+1. **Per-Lane Epistemic–Aleatoric Sobol’ Decomposition (`sellke_sobol`):** Separates total output variance into epistemic parameter uncertainty ($\mathrm{Var}_\theta(\mathbb{E}[Y \mid \theta])$), total aleatoric stochasticity ($\mathbb{E}_\theta[\mathrm{Var}(Y \mid \theta)]$), and *individual stochastic mechanisms* (`:thresholds`, `:dwell`, `:branch`, `:het_sus`, `:het_inf`) with bootstrap 95% confidence intervals.
+2. **Prospective Coupled Counterfactuals (`compare_interventions`):** Evaluates paired `@interventions` under shared `SellkeNoise` seeds and reports exact paired CIs, correlation, and empirical Variance Reduction Factor (VRF).
+3. **Retrospective Conditioned Counterfactuals (`retrospective_counterfactual`):** Given an observed non-Markovian outbreak, audits realized Sellke thresholds via `sellke_residuals`, reconstructs active infective ages into an `InitialHistory`, and simulates conditioned post-intervention counterfactuals.
+
+---
+
+## 1. Zero-Allocation Per-Lane Mixing (`SplitSellkeNoise`)
+
+`mix_noise(a, b; lanes)` returns an `isbits` `SplitSellkeNoise` tape that swaps only the selected Philox lane group(s) from `a` to `b` while holding every other lane bit-for-bit identical across all `Sellke.jl` solvers:
+
+```{julia}
+using Sellke, Catalyst, Distributions, SciMLBase, Statistics
+
+a = SellkeNoise(10, 1)
+b = SellkeNoise(99, 1)
+m_dwell = mix_noise(a, b; lanes = :dwell)
+
+println("isbits(SplitSellkeNoise) = ", isbits(m_dwell))
+println("Thresholds lane matches `a`? ", draw_exp(m_dwell, LANE_Q_ORD, 1, 0, 1) == draw_exp(a, LANE_Q_ORD, 1, 0, 1))
+println("Dwell lane matches `b`?      ", draw_exp(m_dwell, LANE_DWELL, 1, 0, 1) == draw_exp(b, LANE_DWELL, 1, 0, 1))
+println("Available lane groups: ", sort(collect(keys(SELLKE_LANE_GROUPS))))
+```
+
+---
+
+## 2. Epistemic–Aleatoric Sobol’ Decomposition
+
+Decompose total variance in final attack size of an SIR outbreak ($N = 200$) across both uncertain parameters (`β`, `γ`) and individual stochastic lanes (`:thresholds`, `:dwell`):
+
+```{julia}
+sir = @reaction_network begin
+    β / (S + I + R), S + I --> 2I
+    γ, I --> R
+end
+
+prob_sir = SellkeProblem(sir, [:S => 190, :I => 10, :R => 0], (0.0, 80.0),
+                         [:β => 0.35, :γ => 0.14])
+
+sob_final = sellke_sobol(prob_sir,
+                         [:β => Uniform(0.24, 0.48), :γ => Uniform(0.10, 0.18)],
+                         sol -> 190 - sol[:S][end];
+                         n_samples = 128, lanes = [:thresholds, :dwell],
+                         seed = 42, bootstrap = 100)
+println(sob_final)
+```
+
+We can also inspect **purely aleatoric** variance decomposition (`param_priors = Pair{Symbol, UnivariateDistribution}[]`) on a non-Markovian branching `@sellke_network` (`lanes = :auto` automatically detects `:thresholds`, `:dwell`, and `:branch`!):
+
+```{julia}
+seir_branch = @sellke_network begin
+    β_a / (S + E + Ia + Is + R), S + Ia --> E + Ia
+    β_s / (S + E + Ia + Is + R), S + Is --> E + Is
+    @branch E begin
+        p_a,     ~ Gamma(3.0, 1.0), E --> Ia
+        1 - p_a, ~ Gamma(3.0, 1.0), E --> Is
+    end
+    (~ Gamma(2.0, 2.0)),   Ia --> R
+    (~ Weibull(2.0, 6.0)), Is --> R
+end
+
+prob_br = SellkeProblem(seir_branch, [:S => 160, :E => 0, :Ia => 4, :Is => 4, :R => 0],
+                        (0.0, 80.0), [:β_a => 0.20, :β_s => 0.45, :p_a => 0.5])
+
+sob_ale = sellke_sobol(prob_br, Pair{Symbol, UnivariateDistribution}[],
+                       sol -> 160 - sol[:S][end];
+                       n_samples = 96, lanes = :auto, seed = 7, bootstrap = 100)
+println(sob_ale)
+```
+
+---
+
+## 3. Prospective Coupled Counterfactuals (`compare_interventions`)
+
+Compare a baseline scenario against two `@interventions` policies under shared `SellkeNoise` seeds. Notice how `compare_interventions` reports both the paired effect CI and the empirical VRF $\frac{\widehat{\mathrm{Var}}(Y_{\mathrm{base}}) + \widehat{\mathrm{Var}}(Y_{\mathrm{alt}})}{\widehat{\mathrm{Var}}(Y_{\mathrm{alt}} - Y_{\mathrm{base}})}$:
+
+```{julia}
+iv_moderate = @interventions begin
+    scale_param(:β, 0.80; during = TimeSpan(5.0, 80.0))
+end
+
+iv_pulse_vax = @interventions begin
+    transfer_pop(:S, :R, 30; at = TimeInstant(8.0))
+end
+
+cf_mod = compare_interventions(prob_sir, nothing, iv_moderate,
+                               sol -> 190 - sol[:S][end];
+                               n_replicates = 120, seed = 19)
+println("20% sustained transmission reduction:")
+println(cf_mod)
+
+cf_vax = compare_interventions(prob_sir, nothing, iv_pulse_vax,
+                               sol -> sol[:R][end] - (sol.t[end] >= 8.0 ? 30 : 0);
+                               n_replicates = 120, seed = 19)
+println("Day-8 pulse vaccination of 30 susceptibles (averted natural infections):")
+println(cf_vax)
+```
+
+Because `Sellke.jl` isolates random pulse selection onto dedicated `LANE_PULSE`, even instantaneous `transfer_pop` vaccination pulses keep every remaining susceptible's personal threshold and sojourn time locked across the coupled pair!
+
+---
+
+## 4. Retrospective Conditioned Counterfactuals
+
+To ask *"what would have happened in **this specific observed outbreak** if we had intervened on day 10?"*, `retrospective_counterfactual`:
+
+1. Audits the realized Sellke thresholds $\hat{Q}_i = A_i(T_i; \theta)$ via `sellke_residuals(observed_sol)`.
+2. Reconstructs the exact ages $t_{\mathrm{int}} - T_i^{\mathrm{enter}}$ of all currently infected individuals into an `InitialHistory`, so non-Markovian residual sojourns are properly conditioned on having survived to $t_{\mathrm{int}}$.
+3. Runs coupled forward counterfactual trajectories from `t_intervene` to `tspan[2]` comparing the counterfactual `@interventions` against the conditioned baseline:
+
+```{julia}
+sir_gamma = @sellke_network begin
+    β / (S + I + R), S + I --> 2I
+    (~ Gamma(4.0, 1.0 / (4.0 * γ))), I --> R
+end
+
+prob_obs = SellkeProblem(sir_gamma, [:S => 300, :I => 8, :R => 0], (0.0, 80.0),
+                         [:β => 0.38, :γ => 0.14])
+obs_sol = solve(prob_obs, SellkeIndividual(); seed = 101, save_events = true)
+
+iv_early = @interventions begin
+    scale_param(:β, 0.70; during = TimeSpan(10.0, 80.0))
+end
+
+retro = retrospective_counterfactual(prob_obs, obs_sol, 10.0, iv_early,
+                                     sol -> sol[:R][end] + sol[:I][end];
+                                     n_replicates = 100, seed = 55)
+
+println("Observed final cases : ", round(Int, retro.observed_summary))
+println("Exact state at t=10  : S = ", retro.u_at_intervention[1],
+        ", I = ", retro.u_at_intervention[2], ", R = ", retro.u_at_intervention[3])
+println("Active I ages at t=10: n = ", length(retro.conditioned_ages.ages[:I]),
+        ", mean age = ", round(mean(retro.conditioned_ages.ages[:I]); digits = 2))
+println("Sellke residual audit: ", length(retro.residuals.uncensored),
+        " uncensored, ", length(retro.residuals.censored), " censored")
+println(retro)
+```

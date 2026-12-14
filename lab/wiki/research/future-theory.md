@@ -209,7 +209,7 @@ $$\widehat{\Delta} = \frac{1}{M} \sum_{m=1}^M \Big(Y(\mathrm{int}_1; \omega_m) -
 
 ## Module Architecture (First Four Pillars)
 
-Before drafting manuscripts in `epirecipes/EpiPapers.jl`, the first four theoretical pillars are implemented directly in `Sellke.jl` with a dedicated executable vignette (`vignettes/15_deterministic_laplace_rare_events_gsa.qmd`):
+Before drafting manuscripts in `epirecipes/EpiPapers.jl`, the first four theoretical pillars are implemented directly in `Sellke.jl` with four dedicated executable vignettes (`vignettes/15_deterministic_and_qmc_sellke.qmd`, `vignettes/16_laplace_transform_frailty_and_renewal.qmd`, `vignettes/17_rare_event_rao_blackwell_importance_sampling.qmd`, and `vignettes/18_global_sensitivity_and_coupled_counterfactuals.qmd`):
 
 1. **Noise Abstraction (`src/noise.jl`):**
    - `abstract type AbstractSellkeNoise end` with concrete `isbits` subtypes: `SellkeNoise` (unchanged hot path), `SplitSellkeNoise` (`UInt32` lane-bitmask mixing via `mix_noise`), `DeterministicSellkeNoise` (harmonic/midpoint/median thresholds + van der Corput stratified/mean/median sojourns), and `QMCSellkeNoise` (Cranley–Patterson randomized Halton low-discrepancy noise across leading coordinates).
