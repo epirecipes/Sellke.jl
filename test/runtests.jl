@@ -30,6 +30,7 @@ const ALL_TEST_FILES = [
     "test_inference_ncp.jl",
     "test_lowrank_epn.jl",
     "test_volterra_limits.jl",
+    "test_oracles_gradients_cavity.jl",
 ]
 
 selected = isempty(ARGS) ? ALL_TEST_FILES : ARGS

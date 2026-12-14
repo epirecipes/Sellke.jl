@@ -773,3 +773,367 @@ function ncp_smc(prob::SellkeProblem,
     return ncp_smc(prob, priors, obs_model, y_vec, ts;
                    species = species, mode = mode, kwargs...)
 end
+
+# ---------------------------------------------------------------------------
+# 3. Centered DA-MCMC & Ancillarity–Sufficiency Interweaving (ASIS)
+#    (Neal & Roberts 2005; Yu & Meng 2011; Rippler 2025/2026)
+# ---------------------------------------------------------------------------
+
+@inline function _std_norm_invcdf(u::Float64)::Float64
+    return Float64(Distributions.quantile(Distributions.Normal(), clamp(u, 1e-15, 1.0 - 1e-15)))
+end
+
+# Reconstruct GaussianSellkeNoise threshold coordinates z[1:n_thresh] under parameter vector `p_new`
+# so that SellkeOrderStat reproduces the exact realized infection times of `sol` while drawing
+# exact conditional tail thresholds for uninfected susceptibles (memoryless Exp(1) tail).
+function _reconstruct_orderstat_thresholds!(z::Vector{Float64}, n_thresh::Int, n_dwell::Int,
+                                            prob_new::SellkeProblem, sol::SellkeSolution,
+                                            rng::AbstractRNG)
+    report = prob_new.report
+    sc = report.structural
+    ad = sc.adapted
+    length(sc.driven) == 1 ||
+        throw(ArgumentError("Centered/ASIS exact threshold inversion requires a single driven susceptible class."))
+    s_idx = sc.driven[1]
+    S0 = Int(prob_new.u0[s_idx])
+    plan = _get_cached_driven_plan(report, prob_new.exit_grouping)
+    g_ids = plan.groups_by_class[s_idx]
+    length(g_ids) == 1 ||
+        throw(ArgumentError("Centered/ASIS exact threshold inversion requires a single driven exit group on the susceptible class."))
+    grp = plan.groups[g_ids[1]]
+    rx_set = Set(grp.rx_idxs)
+
+    rgf!, has_params = _get_param_propensity_rgf(ad)
+    pvec_new = _prob_pvec(prob_new)
+    n_sp = length(ad.species_names)
+    n_rx = length(ad.reactions)
+    rates = zeros(Float64, n_rx)
+    u_float = zeros(Float64, n_sp)
+    gn_tmp = GaussianSellkeNoise(z, n_thresh, n_dwell)
+
+    ts = sol.t
+    us = sol.u
+    n_pts = length(ts)
+
+    acc_B = 0.0
+    inf_k = 0
+    for idx in 1:(n_pts - 1)
+        dt = ts[idx + 1] - ts[idx]
+        u_cur = us[idx]
+        u_nxt = us[idx + 1]
+        if dt > 0.0 && u_cur[s_idx] > 0
+            @inbounds for j in 1:n_sp
+                u_float[j] = Float64(u_cur[j])
+            end
+            _eval_prop_pvec!(rgf!, has_params, rates, u_float, pvec_new, ts[idx])
+            tot_a = 0.0
+            for r in rx_set
+                tot_a += max(0.0, rates[r])
+            end
+            acc_B += tot_a * dt
+        end
+        dS = Int(u_cur[s_idx]) - Int(u_nxt[s_idx])
+        if dS > 0
+            for _ in 1:dS
+                inf_k += 1
+                pos = _gaussian_coord(gn_tmp, LANE_Q_ORD, grp.class_idx, grp.group_local - 1, inf_k)
+                if pos > 0
+                    Dk = max(1e-15, acc_B)
+                    z[pos] = _std_norm_invcdf(-expm1(-Dk))
+                end
+                acc_B = 0.0
+            end
+        end
+    end
+
+    # First uninfected susceptible conditioned on surviving remaining cumulative pressure
+    if inf_k < S0
+        pos_tail = _gaussian_coord(gn_tmp, LANE_Q_ORD, grp.class_idx, grp.group_local - 1, inf_k + 1)
+        if pos_tail > 0
+            D_tail = max(0.0, acc_B) + (-log(max(1e-15, rand(rng))))
+            z[pos_tail] = _std_norm_invcdf(-expm1(-D_tail))
+        end
+    end
+    # Remaining untouched thresholds drawn fresh from N(0, 1)
+    for k in (inf_k + 2):S0
+        pos = _gaussian_coord(gn_tmp, LANE_Q_ORD, grp.class_idx, grp.group_local - 1, k)
+        if pos > 0
+            z[pos] = randn(rng)
+        end
+    end
+    return z
+end
+
+function _centered_or_asis_mcmc(prob::SellkeProblem,
+                                priors::AbstractVector{<:Pair{Symbol, <:UnivariateDistribution}},
+                                loglik_fn::Function,
+                                mode_alg::Symbol;
+                                n_samples::Integer = 400,
+                                burnin::Integer = 150,
+                                thin::Integer = 1,
+                                proposal_scale::Real = 0.25,
+                                latent_dim = :auto,
+                                seed::Integer = 1,
+                                init_params = nothing,
+                                kwargs...)::NCPInferenceResult
+    ns = Int(n_samples)
+    nb = Int(burnin)
+    th = max(1, Int(thin))
+    np = length(priors)
+    (ns >= 4 && nb >= 0 && np >= 1) ||
+        throw(ArgumentError("Requires n_samples >= 4, burnin >= 0, and >= 1 prior."))
+
+    ad = prob.report.structural.adapted
+    sc = prob.report.structural
+    length(sc.driven) == 1 ||
+        throw(ArgumentError("`$mode_alg` requires a single driven susceptible class (e.g., SIR/SEIR)."))
+    is_markov = _is_pure_markov(prob)
+    pvec_base = _prob_pvec(prob)
+
+    p_names = Symbol[first(pr) for pr in priors]
+    p_dists = UnivariateDistribution[last(pr) for pr in priors]
+    bijs = [_make_bijection(d) for d in p_dists]
+    rng = Random.Xoshiro(UInt64(seed) ⊻ 0xbf58476d1ce4e5b9)
+
+    dims = if latent_dim === :auto
+        gaussian_noise_dim(prob)
+    elseif latent_dim isa NamedTuple
+        latent_dim
+    else
+        d_int = Int(latent_dim)
+        (n_thresh = d_int ÷ 2, n_dwell = d_int - d_int ÷ 2, total_dim = d_int)
+    end
+    D = dims.total_dim
+    fb_noise = SellkeNoise(seed, 1)
+
+    function _make_pmap(θ::Vector{Float64})
+        pmap = [ad.parameter_names[i] => pvec_base[i] for i in eachindex(ad.parameter_names)]
+        for j in 1:np
+            pidx = findfirst(==(p_names[j]), ad.parameter_names)
+            pidx === nothing && throw(ArgumentError("Parameter :$(p_names[j]) not found."))
+            pmap[pidx] = p_names[j] => θ[j]
+        end
+        return pmap
+    end
+
+    @inline function sim_and_ll(θ::Vector{Float64}, z::Vector{Float64})
+        pmap = _make_pmap(θ)
+        pr = SciMLBase.remake(prob; p = pmap)
+        gn = GaussianSellkeNoise(z, dims.n_thresh, dims.n_dwell; fallback = fb_noise)
+        sol = SciMLBase.solve(pr, SellkeOrderStat(); noise = gn, save_events = true, kwargs...)
+        ll = Float64(loglik_fn(sol))
+        return (sol, isfinite(ll) ? ll : -Inf)
+    end
+
+    @inline function eval_path_ll(sol::SellkeSolution, θ::Vector{Float64})::Float64
+        pmap = _make_pmap(θ)
+        ll = is_markov ? loglikelihood_jump_path(sol, pmap) : loglikelihood_sellke_path(sol, pmap)
+        return isfinite(ll) ? Float64(ll) : -Inf
+    end
+
+    @inline function eval_lp_jac(η::Vector{Float64})
+        θ = Vector{Float64}(undef, np)
+        lp = 0.0
+        lj = 0.0
+        for j in 1:np
+            xj, jval = _from_unconstrained(bijs[j], η[j])
+            θ[j] = xj
+            lp += Float64(Distributions.logpdf(p_dists[j], xj))
+            lj += jval
+        end
+        return (θ, lp, lj)
+    end
+
+    # Initialize
+    θ_cur = init_params !== nothing ? Float64[Float64(init_params[j]) for j in 1:np] :
+            Float64[Float64(mean(d)) for d in p_dists]
+    η_cur = [_to_unconstrained(bijs[j], θ_cur[j]) for j in 1:np]
+    θ_cur, lp_cur, lj_cur = eval_lp_jac(η_cur)
+    z_cur = randn(rng, D)
+    sol_cur, ll_cur = sim_and_ll(θ_cur, z_cur)
+    for _ in 1:40
+        isfinite(ll_cur) && break
+        z_cur = randn(rng, D)
+        sol_cur, ll_cur = sim_and_ll(θ_cur, z_cur)
+    end
+    isfinite(ll_cur) || throw(ArgumentError("Could not find finite initial observation log-likelihood."))
+
+    step_c = fill(Float64(proposal_scale), np)
+    step_nc = fill(Float64(proposal_scale), np)
+    n_prop = 0
+    n_acc = 0
+    tot_ess_evals = 0
+    tot_ess_steps = 0
+
+    total_iters = nb + ns * th
+    samples = Matrix{Float64}(undef, ns, np)
+    logliks = Vector{Float64}(undef, ns)
+    logpriors = Vector{Float64}(undef, ns)
+    keep_idx = 0
+
+    for it in 1:total_iters
+        # 1. Trajectory update: ESS on z | (θ, y_obs)
+        ll_cur, ev_cnt = _ess_step!(z_cur, ll_cur, zp -> sim_and_ll(θ_cur, zp)[2], rng)
+        sol_cur, ll_cur = sim_and_ll(θ_cur, z_cur)
+        tot_ess_evals += ev_cnt
+        tot_ess_steps += 1
+
+        # 2. Centered parameter update: θ | (X = sol_cur, y_obs) holding trajectory fixed
+        path_ll_cur = eval_path_ll(sol_cur, θ_cur)
+        η_prop = copy(η_cur)
+        for j in 1:np
+            η_prop[j] += step_c[j] * randn(rng)
+        end
+        θ_prop, lp_prop, lj_prop = eval_lp_jac(η_prop)
+        n_prop += 1
+        acc_c = false
+        if isfinite(lp_prop)
+            path_ll_prop = eval_path_ll(sol_cur, θ_prop)
+            log_α = (path_ll_prop + lp_prop + lj_prop) - (path_ll_cur + lp_cur + lj_cur)
+            if isfinite(log_α) && log(rand(rng)) < log_α
+                η_cur = η_prop
+                θ_cur = θ_prop
+                lp_cur = lp_prop
+                lj_cur = lj_prop
+                # Exact inverse-Sellke threshold reconstruction for θ_prop on fixed trajectory sol_cur
+                pr_new = SciMLBase.remake(prob; p = _make_pmap(θ_cur))
+                _reconstruct_orderstat_thresholds!(z_cur, dims.n_thresh, dims.n_dwell, pr_new, sol_cur, rng)
+                sol_cur, ll_cur = sim_and_ll(θ_cur, z_cur)
+                n_acc += 1
+                acc_c = true
+            end
+        end
+        if it <= nb
+            adj = exp((acc_c ? 0.70 : -0.30) / sqrt(Float64(it) + 10.0))
+            for j in 1:np
+                step_c[j] = clamp(step_c[j] * adj, 1e-3, 3.0)
+            end
+        end
+
+        # 3. For ASIS: also perform a Non-Centered parameter update θ | (z_cur, y_obs)
+        if mode_alg === :asis_sellke_mcmc
+            η_prop2 = copy(η_cur)
+            for j in 1:np
+                η_prop2[j] += step_nc[j] * randn(rng)
+            end
+            θ_prop2, lp_prop2, lj_prop2 = eval_lp_jac(η_prop2)
+            n_prop += 1
+            acc_nc = false
+            if isfinite(lp_prop2)
+                sol_prop2, ll_prop2 = sim_and_ll(θ_prop2, z_cur)
+                log_α2 = (ll_prop2 + lp_prop2 + lj_prop2) - (ll_cur + lp_cur + lj_cur)
+                if isfinite(log_α2) && log(rand(rng)) < log_α2
+                    η_cur = η_prop2
+                    θ_cur = θ_prop2
+                    lp_cur = lp_prop2
+                    lj_cur = lj_prop2
+                    sol_cur = sol_prop2
+                    ll_cur = ll_prop2
+                    n_acc += 1
+                    acc_nc = true
+                end
+            end
+            if it <= nb
+                adj2 = exp((acc_nc ? 0.70 : -0.30) / sqrt(Float64(it) + 10.0))
+                for j in 1:np
+                    step_nc[j] = clamp(step_nc[j] * adj2, 1e-3, 3.0)
+                end
+            end
+        end
+
+        if it > nb && ((it - nb) % th == 0)
+            keep_idx += 1
+            for j in 1:np
+                samples[keep_idx, j] = θ_cur[j]
+            end
+            logliks[keep_idx] = ll_cur
+            logpriors[keep_idx] = lp_cur
+        end
+    end
+
+    return _summarize_ncp(p_names, samples, logliks, logpriors,
+                          n_acc / max(1, n_prop), tot_ess_evals / max(1, tot_ess_steps),
+                          mode_alg, NaN, Float64[], nothing)
+end
+
+"""
+    centered_da_mcmc(prob::SellkeProblem, priors, obs_model, obs_data;
+                     n_samples = 400, burnin = 150, seed = 1, kwargs...) -> NCPInferenceResult
+
+Centered Data-Augmentation MCMC for partially observed single-driven-class
+epidemics: alternates Elliptical Slice Sampling over latent trajectories `X | (θ, y_obs)`
+with **centered** parameter updates `θ | (X, y_obs)` holding the realized jump path fixed
+(evaluated via exact `loglikelihood_jump_path` / `loglikelihood_sellke_path` followed by
+exact inverse-Sellke threshold reconstruction).
+
+Strong when observations tightly constrain the realized trajectory (where global
+non-centering can slow down); compare with [`ncp_elliptical_slice`](@ref) and
+[`asis_sellke_mcmc`](@ref).
+"""
+function centered_da_mcmc(prob::SellkeProblem,
+                          priors::AbstractVector{<:Pair{Symbol, <:UnivariateDistribution}},
+                          loglik_fn::Function; kwargs...)::NCPInferenceResult
+    return _centered_or_asis_mcmc(prob, priors, loglik_fn, :centered_da_mcmc; kwargs...)
+end
+
+function centered_da_mcmc(prob::SellkeProblem,
+                          priors::AbstractVector{<:Pair{Symbol, <:UnivariateDistribution}},
+                          obs_model::AbstractObservationModel,
+                          y_obs::AbstractVector{<:Real},
+                          obs_times::AbstractVector{<:Real};
+                          species = nothing, mode::Symbol = :incidence, kwargs...)::NCPInferenceResult
+    ll_fn = _make_obs_ll_fn(obs_model, y_obs, obs_times; species = species, mode = mode)
+    return centered_da_mcmc(prob, priors, ll_fn; kwargs...)
+end
+
+function centered_da_mcmc(prob::SellkeProblem,
+                          priors::AbstractVector{<:Pair{Symbol, <:UnivariateDistribution}},
+                          obs_model::AbstractObservationModel,
+                          obs_data::NamedTuple;
+                          species = nothing, mode::Symbol = :incidence, kwargs...)::NCPInferenceResult
+    y_vec = hasproperty(obs_data, :counts) ? obs_data.counts :
+            hasproperty(obs_data, :y) ? obs_data.y :
+            throw(ArgumentError("obs_data NamedTuple must have a `:counts` (or `:y`) field."))
+    ts = _resolve_obs_times(prob, obs_model, obs_data, y_vec, mode)
+    return centered_da_mcmc(prob, priors, obs_model, y_vec, ts;
+                            species = species, mode = mode, kwargs...)
+end
+
+"""
+    asis_sellke_mcmc(prob::SellkeProblem, priors, obs_model, obs_data;
+                     n_samples = 400, burnin = 150, seed = 1, kwargs...) -> NCPInferenceResult
+
+Ancillarity–Sufficiency Interweaving Strategy (ASIS; Yu & Meng 2011) for Sellke
+epidemics: interweaves a **centered** `θ | X` update (exact path likelihood +
+inverse-Sellke threshold reconstruction) with a **non-centered** `θ | z` update
+(fixed `GaussianSellkeNoise` tape) and Elliptical Slice Sampling over `z`, combining
+strong mixing under *both* weak/noisy and tight/high-precision surveillance data.
+"""
+function asis_sellke_mcmc(prob::SellkeProblem,
+                          priors::AbstractVector{<:Pair{Symbol, <:UnivariateDistribution}},
+                          loglik_fn::Function; kwargs...)::NCPInferenceResult
+    return _centered_or_asis_mcmc(prob, priors, loglik_fn, :asis_sellke_mcmc; kwargs...)
+end
+
+function asis_sellke_mcmc(prob::SellkeProblem,
+                          priors::AbstractVector{<:Pair{Symbol, <:UnivariateDistribution}},
+                          obs_model::AbstractObservationModel,
+                          y_obs::AbstractVector{<:Real},
+                          obs_times::AbstractVector{<:Real};
+                          species = nothing, mode::Symbol = :incidence, kwargs...)::NCPInferenceResult
+    ll_fn = _make_obs_ll_fn(obs_model, y_obs, obs_times; species = species, mode = mode)
+    return asis_sellke_mcmc(prob, priors, ll_fn; kwargs...)
+end
+
+function asis_sellke_mcmc(prob::SellkeProblem,
+                          priors::AbstractVector{<:Pair{Symbol, <:UnivariateDistribution}},
+                          obs_model::AbstractObservationModel,
+                          obs_data::NamedTuple;
+                          species = nothing, mode::Symbol = :incidence, kwargs...)::NCPInferenceResult
+    y_vec = hasproperty(obs_data, :counts) ? obs_data.counts :
+            hasproperty(obs_data, :y) ? obs_data.y :
+            throw(ArgumentError("obs_data NamedTuple must have a `:counts` (or `:y`) field."))
+    ts = _resolve_obs_times(prob, obs_model, obs_data, y_vec, mode)
+    return asis_sellke_mcmc(prob, priors, obs_model, y_vec, ts;
+                            species = species, mode = mode, kwargs...)
+end

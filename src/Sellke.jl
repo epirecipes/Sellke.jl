@@ -12,6 +12,7 @@ using DataStructures
 using Roots
 using RecipesBase
 using Random
+using LinearAlgebra
 
 RuntimeGeneratedFunctions.init(@__MODULE__)
 
@@ -44,6 +45,8 @@ include("waning.jl")
 include("inference_ncp.jl")
 include("lowrank_epn.jl")
 include("volterra_limits.jl")
+include("oracles.jl")
+include("gradients.jl")
 include("plotting.jl")
 include("experimental.jl")
 
@@ -112,16 +115,23 @@ export SellkeMetadataKey, SellkeSystemMetadata, FlowSpec,
        rare_event_final_size, rare_event_exceedance_posterior,
        SellkeSobolResult, sellke_sobol, CounterfactualResult, compare_interventions,
        RetrospectiveResult, retrospective_counterfactual,
+       SplitCoupledResult, simulate_split_coupled, CouplingComparisonRow, compare_couplings,
        AbstractWaningCurve, ExponentialWaning, HillWaning, DelayedExponentialWaning, CallableWaning,
        SellkeWaning, WaningSellkeSolution, simulate_waning, waning_endemic_equilibrium, waning_flln,
        GaussianSellkeNoise, gaussian_noise_dim, NCPInferenceResult,
-       ncp_elliptical_slice, ncp_smc,
+       ncp_elliptical_slice, ncp_smc, centered_da_mcmc, asis_sellke_mcmc,
        LowRankContact, activity_driven_contact, sbm_lowrank_contact, LowRankSolution, simulate_lowrank,
        AbstractCorrelatedTraits, GaussianCopulaTraits, GammaLinearTraits, DiscreteTraitMixture,
        draw_correlated_traits, final_size_correlated_traits, simulate_correlated_traits,
        EpidemicPercolationNetwork, build_epn, epn_out_component, epn_in_component,
        epn_component_summary, epn_ensemble_stats,
        VolterraFLLNSolution, VolterraFCLTSolution, can_convert_volterra,
-       to_volterra_flln, to_volterra_fclt
+       to_volterra_flln, to_volterra_fclt,
+       ExactCTMCOracle, build_ctmc_oracle, build_network_sir_ctmc_oracle,
+       ctmc_transient, ctmc_absorption, ctmc_sensitivity, ball_final_size_exact,
+       EventSensitivityResult, local_event_sensitivities, hybrid_saltation_sensitivity,
+       GradientEstimate, score_function_gradient, coupled_fd_gradient, auxiliary_path_gradient,
+       CavityResult, network_sir_cavity_exact, randomized_cavity_gradient,
+       MessagePassingSolution, network_sir_message_passing
 
 end # module Sellke

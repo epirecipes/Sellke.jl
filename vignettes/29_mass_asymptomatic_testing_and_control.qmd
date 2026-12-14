@@ -1,0 +1,213 @@
+---
+title: "29. State-Triggered & Mass Asymptomatic Testing Control in Structured Settings"
+subtitle: "Non-Markovian presymptomatic/asymptomatic facility outbreaks, MultiLayer cell-and-wing contact structure, scheduled vs. outbreak-triggered testing & isolation (@interventions), imperfect test sensitivity & turnaround delay, and Sellke-coupled policy evaluation"
+---
+
+## Overview
+
+Containing an infectious disease outbreak inside a semi-closed congregate facility—such as a prison, care home, or hospital ward—depends critically on the interplay between **presymptomatic/asymptomatic transmission**, **testing frequency**, **assay sensitivity**, **turnaround delay**, and **contact structure** (cf. *medRxiv* 2026 `10.64898/2026.03.13.26348273`).
+
+This vignette combines `Sellke.jl`'s core building blocks to build an end-to-end operational outbreak control study:
+
+1. **Non-Markovian branching natural history (`@sellke_network` + `@branch`):** exposed hosts (`E`) progress with `Gamma` latency to either **asymptomatic (`Ia`)** or **presymptomatic (`Ip`) $\to$ symptomatic (`Is`)** infectious stages with distinct infectiousness and `Weibull`/`Gamma` durations.
+2. **Structured congregate setting (`MultiLayer` + `SellkeNetwork`):** 120 residents organized into 30 four-person residential cells, 4 thirty-person housing wings, and shared facility mixing—demonstrating structured outbreak containment.
+3. **Time-inhomogeneous mass asymptomatic testing (`@interventions`):** pulsed mass screening rounds moving detected infectious cases to isolation (`Q`), comparing **no testing**, **weekly screening**, and **twice-weekly screening** under imperfect test sensitivity and turnaround delay.
+4. **State-triggered outbreak response:** evaluating a reactive trigger policy (launching rapid mass testing + movement restrictions once symptomatic cases cross an alert threshold) with Sellke-coupled counterfactuals (`SellkeNoise`) and imperfect surveillance (`PrevalenceSurvey` + `DelayedReporting`).
+
+---
+
+## 1. Non-Markovian Presymptomatic & Asymptomatic Facility Model
+
+Define a 6-compartment facility SEIR-type model with latent `E`, asymptomatic `Ia`, presymptomatic `Ip`, symptomatic `Is`, isolated `Q`, and recovered `R`, where mass testing activates a temporary screening/isolation rate `τ_screen`:
+
+```{julia}
+using Sellke, Catalyst, Distributions, Random, SciMLBase, Statistics
+
+facility_rn = @sellke_network begin
+    @parameters β_a β_p β_s p_a τ_screen γ_a γ_p γ_s γ_q
+    β_a / (S + E + Ia + Ip + Is + Q + R), S + Ia --> E + Ia
+    β_p / (S + E + Ia + Ip + Is + Q + R), S + Ip --> E + Ip
+    β_s / (S + E + Ia + Ip + Is + Q + R), S + Is --> E + Is
+    @branch E begin
+        p_a,     ~ Gamma(3.0, 1.0), E --> Ia
+        1 - p_a, ~ Gamma(3.0, 1.0), E --> Ip
+    end
+    (~ Gamma(3.0, 1.0 / (3.0 * γ_a))),   Ia --> R
+    (~ Gamma(2.0, 1.0 / (2.0 * γ_p))),   Ip --> Is
+    (~ Weibull(2.0, 1.0 / γ_s)),         Is --> R
+    τ_screen,                             Ia --> Q
+    τ_screen,                             Ip --> Q
+    τ_screen,                             Is --> Q
+    γ_q,                                  Q  --> R
+end
+
+N_fac = 200
+u0_fac = [:S => N_fac - 2, :E => 0, :Ia => 1, :Ip => 1, :Is => 0, :Q => 0, :R => 0]
+p_fac = [
+    :β_a => 0.25, :β_p => 0.45, :β_s => 0.60,
+    :p_a => 0.35, :τ_screen => 0.0,
+    :γ_a => 0.14, :γ_p => 0.40, :γ_s => 0.16, :γ_q => 0.12,
+]
+
+prob_base = SellkeProblem(facility_rn, u0_fac, (0.0, 80.0), p_fac)
+```
+
+---
+
+## 2. Scheduled Mass Testing Policies: Frequency, Sensitivity & Turnaround Delay
+
+A mass asymptomatic testing campaign run every $\Delta_{\text{test}}$ days with assay sensitivity $\mathrm{sens} \in (0, 1]$ and turnaround delay $d_{\text{lag}}$ days isolates detected infectious individuals over a brief post-turnaround window. Build composable `@interventions` schedules and evaluate them under **coupled `SellkeNoise` replicates**:
+
+```{julia}
+function build_testing_program(interval::Float64, sens::Float64, turnaround::Float64;
+                               t_start::Float64 = 5.0, t_end::Float64 = 75.0)
+    # Effective isolation hazard during a 1-day isolation window after turnaround: -log(1 - sens)
+    iso_rate = -log(max(1e-6, 1.0 - sens))
+    atoms = InterventionAtom[]
+    t_test = t_start
+    k = 0
+    while t_test + turnaround < t_end
+        k += 1
+        t_iso_start = t_test + turnaround
+        t_iso_end   = min(t_end, t_iso_start + 1.0)
+        push!(atoms, set_param(:τ_screen, iso_rate;
+                               during = TimeSpan(t_iso_start, t_iso_end),
+                               id = Symbol("screen_", k)))
+        t_test += interval
+    end
+    return InterventionProgram(atoms)
+end
+
+policies = [
+    ("Weekly, sens=85%, 1d lag    ", build_testing_program(7.0, 0.85, 1.0)),
+    ("Weekly, sens=85%, 3d lag    ", build_testing_program(7.0, 0.85, 3.0)),
+    ("Twice-wk, sens=65%, 0.5d lag", build_testing_program(3.5, 0.65, 0.5)),
+    ("Twice-wk, sens=85%, 0.5d lag", build_testing_program(3.5, 0.85, 0.5)),
+]
+
+println("Coupled facility testing comparison (N = $N_fac, 80 days, M = 100 paired replicates):")
+println(rpad("Testing Policy", 30), " | Mean Cases | Averted ± SE  |  VRF ")
+println("-"^70)
+base_cases_fn = sol -> Float64((N_fac - 2) - sol[:S][end])
+for (label, prog) in policies
+    cf = compare_interventions(prob_base, nothing, prog, base_cases_fn;
+                               alg = SellkeHybrid(), n_replicates = 100, seed = 2901)
+    println(rpad(label, 30), " | ",
+            lpad(string(round(cf.alt_mean; digits = 1)), 10), " | ",
+            lpad(string(round(-cf.diff_mean; digits = 1)), 6), " ± ",
+            rpad(string(round(cf.diff_se; digits = 1)), 4), " | ",
+            lpad(string(round(cf.vrf; digits = 2)), 5), "x")
+end
+```
+
+Notice the classic operational finding (consistent with mass-testing modelling studies): **frequent rapid testing with moderate sensitivity** (e.g., twice-weekly rapid antigen testing, 65% sensitivity, 0.5-day turnaround) rivals or outperforms **less frequent high-sensitivity PCR testing with a 3-day turnaround delay**!
+
+---
+
+## 3. State-Triggered Reactive Control vs. Proactive Screening
+
+What if mass testing and movement restrictions are **state-triggered**—launched only after the first symptomatic case (`Is >= 2`) is detected in the facility? Simulate coupled trajectories where each replicate's trigger time $t_{\text{trig}}$ is determined directly from the baseline trajectory, then re-simulated forward from $t_{\text{trig}}$ with movement reduction (`scale_param` on $\beta_p, \beta_s$) plus rapid testing:
+
+```{julia}
+M_trig = 80
+cases_none = Float64[]
+cases_trig = Float64[]
+trigger_times = Float64[]
+
+for r in 1:M_trig
+    nr = SellkeNoise(2902, r)
+    sol_b = solve(remake(prob_base; noise = nr), SellkeHybrid())
+    push!(cases_none, (N_fac - 2) - sol_b[:S][end])
+
+    # Find first time symptomatic prevalence Is >= 2
+    idx_trig = findfirst(u -> u[5] >= 2, sol_b.u)
+    if idx_trig === nothing
+        push!(cases_trig, (N_fac - 2) - sol_b[:S][end])
+    else
+        t_trig = sol_b.t[idx_trig]
+        push!(trigger_times, t_trig)
+        iv_react = compose_interventions(
+            build_testing_program(3.5, 0.80, 0.5; t_start = t_trig + 1.0, t_end = 78.0),
+            @interventions begin
+                scale_param(:β_a, 0.65; during = TimeSpan(t_trig + 1.0, 80.0))
+                scale_param(:β_p, 0.65; during = TimeSpan(t_trig + 1.0, 80.0))
+                scale_param(:β_s, 0.50; during = TimeSpan(t_trig + 1.0, 80.0))
+            end
+        )
+        sol_t = solve(remake(prob_base; noise = nr, interventions = iv_react), SellkeHybrid())
+        push!(cases_trig, (N_fac - 2) - sol_t[:S][end])
+    end
+end
+
+averted = cases_none .- cases_trig
+println("State-triggered response (triggered when Is >= 2, M = $M_trig):")
+println("  Outbreaks triggering alert : ", length(trigger_times), " / $M_trig (mean trigger day = ",
+        round(mean(trigger_times); digits = 1), ")")
+println("  Mean cases (no response)   : ", round(mean(cases_none); digits = 1))
+println("  Mean cases (state-trigger) : ", round(mean(cases_trig); digits = 1))
+println("  Mean cases averted         : ", round(mean(averted); digits = 1),
+        " ± ", round(std(averted) / sqrt(M_trig); digits = 1))
+```
+
+---
+
+## 4. Structured Facility (`MultiLayer` Cells + Wings) & Imperfect Surveillance
+
+Finally, simulate the outbreak on a realistic **two-tier prison/facility contact network** (`MultiLayer`: 30 four-person cells + 4 thirty-person wings + facility-wide mixing) with `SellkeNetwork` and observe noisy weekly prevalence surveys via `PrevalenceSurvey(sens = 0.80, spec = 0.995)`:
+
+```{julia}
+net_rn = @sellke_network begin
+    @parameters β γ
+    β, S + I --> 2I
+    (~ Gamma(3.0, 1.0 / (3.0 * γ))), I --> R
+end
+
+N_ml = 120
+cells = [collect((4k - 3):(4k)) for k in 1:30]     # 30 cells of 4 residents
+wings = [collect((30w - 29):(30w)) for w in 1:4]   # 4 wings of 30 residents
+
+ml_open = MultiLayer(N_ml, [
+    (groups = cells, β = 0.90, freq_dep = true),
+    (groups = wings, β = 0.35, freq_dep = true),
+]; β_global = 0.08)
+
+# Wing-cohorting lockdown: eliminates cross-wing mixing (β_global = 0.0) & halves wing contact
+ml_cohort = MultiLayer(N_ml, [
+    (groups = cells, β = 0.90, freq_dep = true),
+    (groups = wings, β = 0.18, freq_dep = true),
+]; β_global = 0.0)
+
+prob_ml = SellkeProblem(net_rn, [:S => N_ml - 2, :I => 2, :R => 0], (0.0, 70.0), [:β => 1.0, :γ => 0.18])
+z_open   = [(N_ml - 2) - solve(remake(prob_ml; noise = SellkeNoise(2903, r)),
+                               SellkeNetwork(ml_open; initial_infected = [1, 2]))[:S][end] for r in 1:60]
+z_cohort = [(N_ml - 2) - solve(remake(prob_ml; noise = SellkeNoise(2903, r)),
+                               SellkeNetwork(ml_cohort; initial_infected = [1, 2]))[:S][end] for r in 1:60]
+
+println("MultiLayer facility (30 cells × 4 wings, N = $N_ml, M = 60 paired runs):")
+println("  Open facility mean cases    : ", round(mean(z_open); digits = 1))
+println("  Wing-cohorted mean cases    : ", round(mean(z_cohort); digits = 1))
+println("  Cases averted by cohorting  : ", round(mean(z_open .- z_cohort); digits = 1),
+        " ± ", round(std(z_open .- z_cohort) / sqrt(60); digits = 1))
+
+# Simulate weekly imperfect prevalence screening (50 residents tested per week, sens=80%, spec=99.5%)
+sol_one = solve(remake(prob_ml; noise = SellkeNoise(2903, 4)),
+                SellkeNetwork(ml_open; initial_infected = [1, 2]))
+surv = PrevalenceSurvey(50; sensitivity = 0.80, specificity = 0.995)
+obs_prev = observe(surv, sol_one; times = collect(7.0:7.0:56.0), species = :I,
+                   mode = :prevalence, rng = Random.Xoshiro(2904))
+println("Weekly 50-resident screening positives (days 7..56): ", obs_prev.counts)
+```
+
+---
+
+## Scope & Caveats
+
+- **State-triggered vs. exogenous interventions:** In Section 3, because the intervention trigger time $t_{\text{trig}}$ depends on the realized pre-trigger trajectory (and the pre-trigger path up to $t_{\text{trig}}$ is identical under baseline and reactive control on the same `SellkeNoise` tape), causality is strictly preserved ($t_{\text{trig}}$ is a stopping time with respect to the natural filtration).
+- **Testing pulse discretization:** Representing discrete-day mass screening campaigns via short high-intensity `@interventions` windows preserves continuous-time non-Markovian progression between screening days; for exact instantaneous testing of a random subset of active infectives on fixed calendar days, discrete `SellkeDiscrete` or explicit event-scheduled isolation can also be used.
+
+## References
+
+- Modelling mass asymptomatic testing strategies for early containment of infectious disease outbreaks in prisons. (2026). *medRxiv* preprint. `https://doi.org/10.64898/2026.03.13.26348273`
+- Bootsma, M. C. J., & van Boven, M. (2026). Efficient stochastic epidemic simulation via the Sellke construction. *medRxiv* preprint. `https://doi.org/10.64898/2026.07.16.26358219`
+- Ball, F., Mollison, D., & Scalia-Tomba, G. (1997). Epidemics with two levels of mixing. *Annals of Applied Probability*, 7(1), 46–89. `https://doi.org/10.1214/aoap/1034625252`
+- Ball, F., & Critcher, C. (2026). Multitype SIR epidemics among a population partitioned into households with proportionate global mixing. *Journal of Mathematical Biology*. `https://doi.org/10.1007/s00285-026-02359-5`

@@ -1,0 +1,1045 @@
+# ===========================================================================
+# Differentiable Sellke ABMs, Unbiased Stochastic Gradients,
+# Exact Individual Cavity Marginalization & Network Message Passing
+# (Sheppard et al. 2012; Anderson 2012; Gupta & Khammash 2013, 2014;
+#  Kong et al. 2024; Karrer & Newman 2010; Wilkinson & Sharkey 2014)
+# ===========================================================================
+
+# ---------------------------------------------------------------------------
+# 1. Local Fixed-Tape Event-Time & Saltation Derivatives (Derivative Type 1)
+# ---------------------------------------------------------------------------
+
+"""
+    EventSensitivityResult
+
+Local pathwise event-time derivatives along a fixed `SellkeNoise` tape:
+- `event_times`: realized jump times along the base trajectory
+- `event_time_derivs`: central fixed-tape derivatives `dT_k / dθ` when event sequence is stable
+- `is_stable`: `true` iff both `θ ± eps` produce the identical discrete reaction sequence
+- `min_competing_gap`: smallest inter-event gap `min_k (T_{k+1} - T_k)` (diagnostics for near-ties)
+- `naive_count_deriv`: `(C(T; θ+eps) - C(T; θ-eps)) / (2*eps)` on the fixed tape — typically `0.0`
+  on stable traces, illustrating why naive pathwise AD on discrete counts fails for `∇E[C(T)]`
+"""
+struct EventSensitivityResult
+    param::Symbol
+    event_times::Vector{Float64}
+    event_time_derivs::Vector{Float64}
+    is_stable::Bool
+    min_competing_gap::Float64
+    naive_count_deriv::Float64
+    final_count::Int
+end
+
+function Base.show(io::IO, r::EventSensitivityResult)
+    print(io, "EventSensitivityResult(:$(r.param), n_events=$(length(r.event_times)), ",
+          "stable=$(r.is_stable), min_gap=$(round(r.min_competing_gap; sigdigits=3)), ",
+          "naive_count_deriv=$(round(r.naive_count_deriv; sigdigits=3)))")
+end
+
+"""
+    local_event_sensitivities(prob::SellkeProblem, param::Symbol;
+                              alg = SellkeOrderStat(), noise = prob.noise,
+                              eps::Float64 = 1e-6) -> EventSensitivityResult
+
+Compute local fixed-tape event-time sensitivities `dT_k / dθ` along a single
+Sellke noise tape, while explicitly checking discrete event-order stability and
+reporting `naive_count_deriv` (which vanishes almost everywhere on stable traces,
+confirming that local event AD does not equal the statistical gradient `∇E[C(T)]`).
+"""
+function local_event_sensitivities(prob::SellkeProblem, param::Symbol;
+                                   alg = SellkeOrderStat(),
+                                   noise::AbstractSellkeNoise = prob.noise,
+                                   eps::Float64 = 1e-6)::EventSensitivityResult
+    ad = prob.report.structural.adapted
+    pvec = _prob_pvec(prob)
+    pidx = findfirst(==(param), ad.parameter_names)
+    pidx === nothing && throw(ArgumentError("Parameter :$param not found in $(ad.parameter_names)."))
+    pval = pvec[pidx]
+    h = max(eps, eps * abs(pval))
+
+    p_map_base = [ad.parameter_names[i] => pvec[i] for i in eachindex(ad.parameter_names)]
+    p_map_hi = copy(p_map_base); p_map_hi[pidx] = param => (pval + h)
+    p_map_lo = copy(p_map_base); p_map_lo[pidx] = param => (pval - h)
+
+    pr_b  = remake(prob; noise = noise)
+    pr_hi = remake(prob; p = p_map_hi, noise = noise)
+    pr_lo = remake(prob; p = p_map_lo, noise = noise)
+
+    sol_b  = solve(pr_b,  alg; save_events = true)
+    sol_hi = solve(pr_hi, alg; save_events = true)
+    sol_lo = solve(pr_lo, alg; save_events = true)
+
+    ev_b  = sol_b.events
+    ev_hi = sol_hi.events
+    ev_lo = sol_lo.events
+
+    stable = (length(ev_b.reaction_ids) == length(ev_hi.reaction_ids) == length(ev_lo.reaction_ids)) &&
+             (ev_b.reaction_ids == ev_hi.reaction_ids) &&
+             (ev_b.reaction_ids == ev_lo.reaction_ids)
+
+    times_b = copy(ev_b.times)
+    derivs = if stable
+        (ev_hi.times .- ev_lo.times) ./ (2.0 * h)
+    else
+        fill(NaN, length(times_b))
+    end
+
+    min_gap = length(times_b) >= 2 ? minimum(diff(times_b)) : Inf
+    s_idx = isempty(prob.report.structural.driven) ? 1 : prob.report.structural.driven[1]
+    c_b  = prob.u0[s_idx] - sol_b.u[end][s_idx]
+    c_hi = prob.u0[s_idx] - sol_hi.u[end][s_idx]
+    c_lo = prob.u0[s_idx] - sol_lo.u[end][s_idx]
+    naive_d = (c_hi - c_lo) / (2.0 * h)
+
+    return EventSensitivityResult(param, times_b, derivs, stable, min_gap, naive_d, c_b)
+end
+
+"""
+    hybrid_saltation_sensitivity(a, b, β, η, c, d, Q; y0 = 0.0, T = 2.0) -> NamedTuple
+
+Exact analytical & saltation-matrix sensitivity oracle for the canonical hybrid
+threshold-crossing system (Kong et al. 2024; Experiment C of
+`Differentiable_Sellke_Agent_Based_Models.md`):
+
+- Pre-event flow (`t < t*`): `y'(t) = a`, `H'(t) = β * exp(η * y(t))`, `y(0) = y0`, `H(0) = 0`.
+- Crossing guard: `g(t, y, H) = H(t*) - Q = 0`.
+- Reset map: `y(t*+) = c * y(t*-) + d`.
+- Post-event flow (`t > t*`): `y'(t) = b`.
+
+Returns exact crossing time `t_star`, final state `y_T`, saltation matrix `Ξ`,
+exact sensitivities `(dt_star_dβ, dt_star_dη, dyT_dβ, dyT_dη, dyT_dc, dyT_dd)`,
+and checks agreement with the saltation formula `δy+ = c*δy- + (c*a - b)*δt*`.
+"""
+function hybrid_saltation_sensitivity(a::Real, b::Real, β::Real, η::Real,
+                                      c::Real, d::Real, Q::Real;
+                                      y0::Real = 0.0, T::Real = 2.0)
+    af, bf, βf, ηf, cf, df, Qf, y0f, Tf = Float64.((a, b, β, η, c, d, Q, y0, T))
+    (βf > 0.0 && Qf > 0.0 && Tf > 0.0) || throw(ArgumentError("Requires β > 0, Q > 0, T > 0."))
+
+    # Exact cumulative hazard H(t) = ∫_0^t β exp(η (y0 + a s)) ds
+    k = ηf * af
+    if abs(k) < 1e-12
+        rate0 = βf * exp(ηf * y0f)
+        t_star = Qf / rate0
+        crossed = t_star < Tf
+        y_minus = y0f + af * t_star
+        h_dot = rate0
+        # ∂H/∂β = H/β, ∂H/∂η = y0*H + a*rate0*t^2/2
+        dH_dβ = Qf / βf
+        dH_dη = y0f * Qf + 0.5 * af * rate0 * t_star^2
+    else
+        # H(t) = (β * exp(η*y0) / k) * (exp(k*t) - 1) = Q
+        arg = 1.0 + (k * Qf) / (βf * exp(ηf * y0f))
+        if arg <= 0.0
+            return (crossed = false, t_star = Inf, y_T = y0f + af * Tf,
+                    dt_star_dβ = 0.0, dt_star_dη = 0.0,
+                    dyT_dβ = 0.0, dyT_dη = 0.0, dyT_dc = 0.0, dyT_dd = 0.0,
+                    saltation_y = 1.0)
+        end
+        t_star = log(arg) / k
+        crossed = t_star < Tf
+        y_minus = y0f + af * t_star
+        h_dot = βf * exp(ηf * y_minus)
+        dH_dβ = Qf / βf
+        # ∂H/∂η = (β exp(η y0) / k) * [y0 (exp(k t) - 1) + a t exp(k t) - (a / k)(exp(k t) - 1)]
+        ek = exp(k * t_star)
+        dH_dη = (y0f - af / k) * Qf + (βf * exp(ηf * y0f) / k) * (af * t_star * ek)
+    end
+
+    if !crossed
+        return (crossed = false, t_star = t_star, y_T = y0f + af * Tf,
+                dt_star_dβ = 0.0, dt_star_dη = 0.0,
+                dyT_dβ = 0.0, dyT_dη = 0.0, dyT_dc = 0.0, dyT_dd = 0.0,
+                saltation_y = 1.0)
+    end
+
+    y_plus = cf * y_minus + df
+    y_T = y_plus + bf * (Tf - t_star)
+
+    # Implicit differentiation of H(t*, θ) = Q: dt*/dθ = -(∂H/∂θ) / H'(t*)
+    dt_star_dβ = -dH_dβ / h_dot
+    dt_star_dη = -dH_dη / h_dot
+
+    # Saltation update at fixed t*+: δy(t*+) = c*δy(t*-) + (c*a - b)*δt* (here δy(t*-) = 0 wrt β, η)
+    jump_vel = cf * af - bf
+    dyT_dβ = jump_vel * dt_star_dβ
+    dyT_dη = jump_vel * dt_star_dη
+    dyT_dc = y_minus
+    dyT_dd = 1.0
+
+    # Full 2x2 saltation matrix Ξ on state [y; H] at guard g(y, H) = H - Q = 0:
+    # f^- = [a; h_dot], f^+ = [b; 0], R(y, H) = [c*y + d; H], ∇g = [0, 1]
+    # Ξ = D_x R + ((f^+ - D_x R * f^-) * ∇g') / (∇g' * f^-)
+    #   = [c   (b - c*a)/h_dot;  0   0]
+    saltation_mat = [cf (bf - cf * af) / h_dot; 0.0 0.0]
+
+    return (crossed = true, t_star = t_star, y_minus = y_minus, y_plus = y_plus, y_T = y_T,
+            dt_star_dβ = dt_star_dβ, dt_star_dη = dt_star_dη,
+            dyT_dβ = dyT_dβ, dyT_dη = dyT_dη, dyT_dc = dyT_dc, dyT_dd = dyT_dd,
+            saltation_matrix = saltation_mat)
+end
+
+# ---------------------------------------------------------------------------
+# 2. Statistically Unbiased Expectation Gradients (Derivative Type 2)
+# ---------------------------------------------------------------------------
+
+"""
+    GradientEstimate
+
+Monte Carlo estimate of an expected functional `E[f(X)]` and its parameter
+gradient `∂E[f(X)] / ∂θ`:
+- `param::Symbol`: differentiated parameter
+- `method::Symbol`: `:score_function`, `:coupled_fd_sellke`, `:coupled_fd_split`,
+  `:coupled_fd_independent`, `:auxiliary_path`, `:cavity_score`, or `:randomized_cavity`
+- `value::Float64`: estimated `E[f(X)]`
+- `value_se::Float64`: standard error of `value`
+- `gradient::Float64`: estimated `∂E[f(X)] / ∂θ`
+- `se::Float64`: Monte Carlo standard error of `gradient`
+- `ci95::Tuple{Float64, Float64}`: 95% confidence interval for `gradient`
+- `n_replicates::Int`: number of Monte Carlo replicates
+- `wall_seconds::Float64`: elapsed wall-clock time
+"""
+struct GradientEstimate
+    param::Symbol
+    method::Symbol
+    value::Float64
+    value_se::Float64
+    gradient::Float64
+    se::Float64
+    ci95::Tuple{Float64, Float64}
+    n_replicates::Int
+    wall_seconds::Float64
+end
+
+function Base.show(io::IO, g::GradientEstimate)
+    print(io, "GradientEstimate(:$(g.param), :$(g.method), E[f]=$(round(g.value; sigdigits=4))±$(round(g.value_se; sigdigits=2)), ",
+          "∂E[f]/∂θ=$(round(g.gradient; sigdigits=4))±$(round(g.se; sigdigits=2)), M=$(g.n_replicates))")
+end
+
+function _make_gradient_estimate(param::Symbol, method::Symbol,
+                                 vals::Vector{Float64}, grads::Vector{Float64},
+                                 t0::Float64)::GradientEstimate
+    M = length(grads)
+    vm = sum(vals) / M
+    vse = M > 1 ? sqrt(sum((v - vm)^2 for v in vals) / (M * (M - 1))) : 0.0
+    gm = sum(grads) / M
+    gse = M > 1 ? sqrt(sum((g - gm)^2 for g in grads) / (M * (M - 1))) : 0.0
+    return GradientEstimate(param, method, vm, vse, gm, gse,
+                            (gm - 1.959963984540054 * gse, gm + 1.959963984540054 * gse),
+                            M, time() - t0)
+end
+
+"""
+    score_function_gradient(prob::SellkeProblem, param::Symbol, f;
+                            n_replicates::Int = 2000, seed::Integer = 1,
+                            alg = SellkeAuto(), control_variate::Bool = true,
+                            fd_eps::Float64 = 1e-6) -> GradientEstimate
+
+Unbiased complete-path likelihood-ratio / score-function estimator of
+`∂E[f(sol)] / ∂θ = E[(f(sol) - b) * ∂ℓ(sol; θ) / ∂θ]`, using exact CTMC jump-path
+log-likelihood (`loglikelihood_jump_path`) for Markovian models or exact
+non-Markovian Sellke path log-likelihood (`loglikelihood_sellke_path`) when
+non-exponential dwell times are present. Subtracting the sample mean baseline
+`b = mean(f)` (when `control_variate = true`) leaves the estimator unbiased while
+substantially reducing variance.
+"""
+function score_function_gradient(prob::SellkeProblem, param::Symbol, f;
+                                 n_replicates::Int = 2000,
+                                 seed::Integer = 1,
+                                 alg = SellkeAuto(),
+                                 control_variate::Bool = true,
+                                 fd_eps::Float64 = 1e-6)::GradientEstimate
+    t0 = time()
+    ad = prob.report.structural.adapted
+    pvec = _prob_pvec(prob)
+    pidx = findfirst(==(param), ad.parameter_names)
+    pidx === nothing && throw(ArgumentError("Parameter :$param not found in $(ad.parameter_names)."))
+    pval = pvec[pidx]
+    h = max(fd_eps, fd_eps * abs(pval))
+
+    p_hi = [ad.parameter_names[i] => (i == pidx ? pval + h : pvec[i]) for i in eachindex(ad.parameter_names)]
+    p_lo = [ad.parameter_names[i] => (i == pidx ? pval - h : pvec[i]) for i in eachindex(ad.parameter_names)]
+
+    is_markov = _is_pure_markov(prob)
+    use_alg = if alg isa SellkeAuto
+        is_markov ? SellkeOrderStat() : SellkeIndividual()
+    else
+        alg
+    end
+
+    vals = Vector{Float64}(undef, n_replicates)
+    scores = Vector{Float64}(undef, n_replicates)
+    for r in 1:n_replicates
+        pr = remake(prob; noise = SellkeNoise(seed, r))
+        sol = solve(pr, use_alg; save_events = true)
+        vals[r] = Float64(f(sol))
+        ll_hi = is_markov ? loglikelihood_jump_path(sol, p_hi) : loglikelihood_sellke_path(sol, p_hi)
+        ll_lo = is_markov ? loglikelihood_jump_path(sol, p_lo) : loglikelihood_sellke_path(sol, p_lo)
+        scores[r] = (ll_hi - ll_lo) / (2.0 * h)
+    end
+
+    baseline = control_variate ? (sum(vals) / n_replicates) : 0.0
+    grads = [(vals[r] - baseline) * scores[r] for r in 1:n_replicates]
+    return _make_gradient_estimate(param, :score_function, vals, grads, t0)
+end
+
+# Internal single-trajectory exact CTMC simulator for split-coupled pairs (Anderson 2012)
+function _run_split_coupled_ctmc(rgf!, has_params::Bool,
+                                 net_stoich::Vector{Vector{Int}},
+                                 u0_a::Vector{Int}, u0_b::Vector{Int},
+                                 p_a::Vector{Float64}, p_b::Vector{Float64},
+                                 t_start::Float64, t_end::Float64,
+                                 rng::AbstractRNG)
+    n_sp = length(u0_a)
+    n_rx = length(net_stoich)
+    ua = copy(u0_a)
+    ub = copy(u0_b)
+    fa = zeros(Float64, n_sp)
+    fb = zeros(Float64, n_sp)
+    ra = zeros(Float64, n_rx)
+    rb = zeros(Float64, n_rx)
+    t = t_start
+
+    while t < t_end
+        @inbounds for k in 1:n_sp
+            fa[k] = Float64(ua[k])
+            fb[k] = Float64(ub[k])
+        end
+        _eval_prop_pvec!(rgf!, has_params, ra, fa, p_a, t)
+        _eval_prop_pvec!(rgf!, has_params, rb, fb, p_b, t)
+
+        tot = 0.0
+        @inbounds for r in 1:n_rx
+            a = ra[r] > 0.0 ? ra[r] : 0.0
+            b = rb[r] > 0.0 ? rb[r] : 0.0
+            ra[r] = a
+            rb[r] = b
+            tot += max(a, b)   # min(a,b) + (a-b)+ + (b-a)+ = max(a,b)
+        end
+        tot <= 0.0 && break
+
+        dt = -log(rand(rng)) / tot
+        t += dt
+        t > t_end && break
+
+        u_draw = rand(rng) * tot
+        acc = 0.0
+        @inbounds for r in 1:n_rx
+            a = ra[r]; b = rb[r]
+            c_shared = min(a, b)
+            acc += c_shared
+            if u_draw <= acc
+                ns = net_stoich[r]
+                for k in 1:n_sp
+                    ua[k] += ns[k]
+                    ub[k] += ns[k]
+                end
+                break
+            end
+            if a > b
+                acc += (a - b)
+                if u_draw <= acc
+                    ns = net_stoich[r]
+                    for k in 1:n_sp
+                        ua[k] += ns[k]
+                    end
+                    break
+                end
+            elseif b > a
+                acc += (b - a)
+                if u_draw <= acc
+                    ns = net_stoich[r]
+                    for k in 1:n_sp
+                        ub[k] += ns[k]
+                    end
+                    break
+                end
+            end
+        end
+    end
+    return ua, ub
+end
+
+"""
+    coupled_fd_gradient(prob::SellkeProblem, param::Symbol, f;
+                        h::Float64 = 1e-2, coupling::Symbol = :sellke,
+                        n_replicates::Int = 2000, seed::Integer = 1,
+                        alg = SellkeAuto()) -> GradientEstimate
+
+Central finite-difference gradient estimator `(f(X(θ+h)) - f(X(θ-h))) / (2h)`
+supporting three coupling schemes:
+- `coupling = :sellke`: shared `SellkeNoise` tape (works for Markovian & non-Markovian models).
+- `coupling = :split`: Anderson (2012) split-coupled Poisson clocks with shared propensity
+  `min(a_j(x), b_j(y))` (for autonomous Markovian CTMCs; `f` receives final count vector `u_end::Vector{Int}`
+  or a `SellkeSolution` when `coupling != :split`).
+- `coupling = :independent`: independent random streams (variance baseline).
+
+Note: for `coupling = :split`, `f` must accept a `Vector{Int}` final state (or supply
+`f_state` via `f(u::Vector{Int})`). For `:sellke` and `:independent`, `f` accepts a
+`SellkeSolution` (and if `f` expects `Vector{Int}`, pass `sol -> f(sol.u[end])`).
+"""
+function coupled_fd_gradient(prob::SellkeProblem, param::Symbol, f;
+                             h::Float64 = 1e-2,
+                             coupling::Symbol = :sellke,
+                             n_replicates::Int = 2000,
+                             seed::Integer = 1,
+                             alg = SellkeAuto())::GradientEstimate
+    t0 = time()
+    ad = prob.report.structural.adapted
+    pvec = _prob_pvec(prob)
+    pidx = findfirst(==(param), ad.parameter_names)
+    pidx === nothing && throw(ArgumentError("Parameter :$param not found in $(ad.parameter_names)."))
+    pval = pvec[pidx]
+    h > 0.0 || throw(ArgumentError("Step size h must be > 0; got $h."))
+
+    p_hi_map = [ad.parameter_names[i] => (i == pidx ? pval + h : pvec[i]) for i in eachindex(ad.parameter_names)]
+    p_lo_map = [ad.parameter_names[i] => (i == pidx ? pval - h : pvec[i]) for i in eachindex(ad.parameter_names)]
+
+    vals = Vector{Float64}(undef, n_replicates)
+    grads = Vector{Float64}(undef, n_replicates)
+
+    if coupling === :split
+        (ad.is_autonomous && _is_pure_markov(prob)) ||
+            throw(ArgumentError("`coupling = :split` requires an autonomous Markovian CTMC model."))
+        rgf!, has_params = _get_param_propensity_rgf(ad)
+        net_stoich = _dense_net_stoich(ad)
+        p_hi = copy(pvec); p_hi[pidx] = pval + h
+        p_lo = copy(pvec); p_lo[pidx] = pval - h
+        u0 = Int.(prob.u0)
+        t_start, t_end = Float64(prob.tspan[1]), Float64(prob.tspan[2])
+
+        for r in 1:n_replicates
+            rng = Random.Xoshiro(UInt64(seed) * 0x9e3779b97f4a7c15 + UInt64(r))
+            u_hi, u_lo = _run_split_coupled_ctmc(rgf!, has_params, net_stoich, u0, u0, p_hi, p_lo, t_start, t_end, rng)
+            v_hi = Float64(f(u_hi))
+            v_lo = Float64(f(u_lo))
+            vals[r] = 0.5 * (v_hi + v_lo)
+            grads[r] = (v_hi - v_lo) / (2.0 * h)
+        end
+        return _make_gradient_estimate(param, :coupled_fd_split, vals, grads, t0)
+    elseif coupling === :sellke || coupling === :independent
+        use_alg = alg isa SellkeAuto ? _select_coupled_alg(prob, alg) : alg
+        seed_lo = coupling === :sellke ? UInt64(seed) : (UInt64(seed) ⊻ 0x517cc1b727220a95)
+        for r in 1:n_replicates
+            sol_hi = solve(remake(prob; p = p_hi_map, noise = SellkeNoise(seed, r)), use_alg)
+            sol_lo = solve(remake(prob; p = p_lo_map, noise = SellkeNoise(seed_lo, r)), use_alg)
+            v_hi = Float64(f(sol_hi))
+            v_lo = Float64(f(sol_lo))
+            vals[r] = 0.5 * (v_hi + v_lo)
+            grads[r] = (v_hi - v_lo) / (2.0 * h)
+        end
+        meth = coupling === :sellke ? :coupled_fd_sellke : :coupled_fd_independent
+        return _make_gradient_estimate(param, meth, vals, grads, t0)
+    else
+        throw(ArgumentError("Unknown coupling :$coupling; expected :sellke, :split, or :independent."))
+    end
+end
+
+"""
+    auxiliary_path_gradient(prob::SellkeProblem, param::Symbol, f_state;
+                            n_replicates::Int = 1000, seed::Integer = 1,
+                            fd_eps::Float64 = 1e-6) -> GradientEstimate
+
+Unbiased Gupta–Khammash (2013, 2014) generator / auxiliary-path sensitivity
+estimator for autonomous Markovian CTMCs:
+
+```text
+∂E[f(X(T))] / ∂θ = E[ ∫_0^T ∑_k (∂a_k(X(s))/∂θ) (E[f(X(T)) | X(s)+ν_k] - E[f(X(T)) | X(s)]) ds ]
+```
+
+Samples a random perturbation epoch `s*` weighted by `|∂a_k(X(s))/∂θ| ds` along
+each base trajectory, launches a split-coupled continuation pair `(X^+, X^0)` from
+`(X(s*) + ν_k, X(s*))` to `T`, and returns an unbiased zero-step-size gradient
+estimate for any bounded terminal-state functional `f_state(u_end::Vector{Int})`.
+"""
+function auxiliary_path_gradient(prob::SellkeProblem, param::Symbol, f_state;
+                                 n_replicates::Int = 1000,
+                                 seed::Integer = 1,
+                                 fd_eps::Float64 = 1e-6)::GradientEstimate
+    t0 = time()
+    ad = prob.report.structural.adapted
+    (ad.is_autonomous && _is_pure_markov(prob)) ||
+        throw(ArgumentError("`auxiliary_path_gradient` requires an autonomous Markovian CTMC model."))
+    pvec = _prob_pvec(prob)
+    pidx = findfirst(==(param), ad.parameter_names)
+    pidx === nothing && throw(ArgumentError("Parameter :$param not found in $(ad.parameter_names)."))
+    pval = pvec[pidx]
+    h = max(fd_eps, fd_eps * abs(pval))
+
+    rgf!, has_params = _get_param_propensity_rgf(ad)
+    net_stoich = _dense_net_stoich(ad)
+    n_sp = length(ad.species_names)
+    n_rx = length(net_stoich)
+
+    p_base = copy(pvec)
+    p_hi = copy(pvec); p_hi[pidx] = pval + h
+    p_lo = copy(pvec); p_lo[pidx] = pval - h
+    u0 = Int.(prob.u0)
+    t_start, t_end = Float64(prob.tspan[1]), Float64(prob.tspan[2])
+
+    vals = Vector{Float64}(undef, n_replicates)
+    grads = Vector{Float64}(undef, n_replicates)
+
+    fa = zeros(Float64, n_sp)
+    ra = zeros(Float64, n_rx)
+    rhi = zeros(Float64, n_rx)
+    rlo = zeros(Float64, n_rx)
+
+    for r in 1:n_replicates
+        rng = Random.Xoshiro(UInt64(seed) * 0xbf58476d1ce4e5b9 + UInt64(r))
+        # Simulate base trajectory and record holding intervals (t_m, dt_m, state_m, da_m)
+        u = copy(u0)
+        t = t_start
+        seg_t = Float64[]
+        seg_dt = Float64[]
+        seg_u = Vector{Vector{Int}}()
+        seg_da = Vector{Vector{Float64}}()
+        total_weight = 0.0
+
+        while t < t_end
+            @inbounds for k in 1:n_sp
+                fa[k] = Float64(u[k])
+            end
+            _eval_prop_pvec!(rgf!, has_params, ra, fa, p_base, t)
+            _eval_prop_pvec!(rgf!, has_params, rhi, fa, p_hi, t)
+            _eval_prop_pvec!(rgf!, has_params, rlo, fa, p_lo, t)
+
+            tot_rate = 0.0
+            da = Vector{Float64}(undef, n_rx)
+            w_seg = 0.0
+            @inbounds for j in 1:n_rx
+                rj = ra[j] > 0.0 ? ra[j] : 0.0
+                ra[j] = rj
+                tot_rate += rj
+                daj = (max(0.0, rhi[j]) - max(0.0, rlo[j])) / (2.0 * h)
+                da[j] = daj
+                w_seg += abs(daj)
+            end
+
+            dt = tot_rate > 0.0 ? (-log(rand(rng)) / tot_rate) : Inf
+            dt_clipped = min(dt, t_end - t)
+            if w_seg > 0.0 && dt_clipped > 0.0
+                push!(seg_t, t)
+                push!(seg_dt, dt_clipped)
+                push!(seg_u, copy(u))
+                push!(seg_da, da)
+                total_weight += w_seg * dt_clipped
+            end
+
+            t += dt
+            t >= t_end && break
+
+            # Execute base jump
+            u_draw = rand(rng) * tot_rate
+            acc = 0.0
+            @inbounds for j in 1:n_rx
+                acc += ra[j]
+                if u_draw <= acc
+                    ns = net_stoich[j]
+                    for k in 1:n_sp
+                        u[k] += ns[k]
+                    end
+                    break
+                end
+            end
+        end
+
+        vals[r] = Float64(f_state(u))
+        if total_weight <= 0.0
+            grads[r] = 0.0
+            continue
+        end
+
+        # Sample (segment m*, reaction k*) proportional to |da_k(u_m)| * dt_m
+        pick = rand(rng) * total_weight
+        acc = 0.0
+        m_star = length(seg_t)
+        k_star = 1
+        found = false
+        for m in eachindex(seg_t)
+            dtm = seg_dt[m]
+            dam = seg_da[m]
+            for j in 1:n_rx
+                w = abs(dam[j]) * dtm
+                w > 0.0 || continue
+                acc += w
+                if pick <= acc
+                    m_star = m
+                    k_star = j
+                    found = true
+                    break
+                end
+            end
+            found && break
+        end
+
+        s_star = seg_t[m_star] + rand(rng) * seg_dt[m_star]
+        u_base_s = seg_u[m_star]
+        u_pert_s = u_base_s .+ net_stoich[k_star]
+        sgn = seg_da[m_star][k_star] >= 0.0 ? 1.0 : -1.0
+
+        # Launch exact split-coupled continuation pair (X^+, X^0) from s* to T
+        u_plus, u_zero = _run_split_coupled_ctmc(rgf!, has_params, net_stoich, u_pert_s, u_base_s,
+                                                 p_base, p_base, s_star, t_end, rng)
+        grads[r] = total_weight * sgn * (Float64(f_state(u_plus)) - Float64(f_state(u_zero)))
+    end
+
+    return _make_gradient_estimate(param, :auxiliary_path, vals, grads, t0)
+end
+
+# ---------------------------------------------------------------------------
+# 3. Exact Network SIR Cavity Identity, Randomized Cavity Gradients &
+#    Dynamic Message Passing (Karrer & Newman 2010; Wilkinson & Sharkey 2014)
+# ---------------------------------------------------------------------------
+
+# Internal fast labelled Markov network SIR simulator supporting clamping node `clamped_node`
+# susceptible forever and returning cumulative cavity hazards, node infection indicators,
+# and exact cavity path scores for global β_scale and γ_scale.
+function _sim_network_sir_markov(W::Matrix{Float64}, γ::Vector{Float64},
+                                 init_infected::Vector{Int}, T::Float64,
+                                 Q_vec::Vector{Float64}, D_vec::Vector{Float64};
+                                 clamped_node::Int = 0)
+    N = length(γ)
+    state = zeros(Int8, N)   # 0=S, 1=I, 2=R
+    inf_time = fill(Inf, N)
+    rec_time = fill(Inf, N)
+    H = zeros(Float64, N)
+    λ = zeros(Float64, N)
+
+    for j in init_infected
+        j == clamped_node && continue
+        state[j] = 1
+        inf_time[j] = 0.0
+        rec_time[j] = γ[j] > 0.0 ? (D_vec[j] / γ[j]) : Inf
+        @inbounds for i in 1:N
+            if i != j
+                λ[i] += W[i, j]
+            end
+        end
+    end
+
+    t = 0.0
+    n_inf_events = 0
+    n_rec_events = 0
+    int_inf_rate = 0.0
+    int_rec_rate = 0.0
+
+    while t < T
+        t_next = T
+        ev_type = 0  # 1=inf, 2=rec
+        ev_node = 0
+
+        @inbounds for i in 1:N
+            if state[i] == 0 && i != clamped_node && λ[i] > 0.0
+                rem_q = Q_vec[i] - H[i]
+                cand = rem_q <= 0.0 ? t : (t + rem_q / λ[i])
+                if cand < t_next
+                    t_next = cand
+                    ev_type = 1
+                    ev_node = i
+                end
+            elseif state[i] == 1
+                cand = rec_time[i]
+                if cand < t_next
+                    t_next = cand
+                    ev_type = 2
+                    ev_node = i
+                end
+            end
+        end
+
+        dt = t_next - t
+        if dt > 0.0
+            @inbounds for i in 1:N
+                if state[i] == 0
+                    H[i] += λ[i] * dt
+                    if i != clamped_node
+                        int_inf_rate += λ[i] * dt
+                    end
+                elseif state[i] == 1
+                    int_rec_rate += γ[i] * dt
+                end
+            end
+        end
+        t = t_next
+        ev_type == 0 && break
+
+        if ev_type == 1
+            state[ev_node] = 1
+            inf_time[ev_node] = t
+            rec_time[ev_node] = γ[ev_node] > 0.0 ? (t + D_vec[ev_node] / γ[ev_node]) : Inf
+            n_inf_events += 1
+            @inbounds for i in 1:N
+                if i != ev_node
+                    λ[i] += W[i, ev_node]
+                end
+            end
+        else
+            state[ev_node] = 2
+            n_rec_events += 1
+            @inbounds for i in 1:N
+                if i != ev_node
+                    λ[i] = max(0.0, λ[i] - W[i, ev_node])
+                end
+            end
+        end
+    end
+
+    # Complete-path scores w.r.t. β_scale (at 1) and γ_scale (at 1) on the cavity/full graph:
+    # ℓ = ∑ log(β_scale * λ_ev) - β_scale * ∫ λ_tot dt + ∑ log(γ_scale * γ_ev) - γ_scale * ∫ γ_tot dt
+    score_β = Float64(n_inf_events) - int_inf_rate
+    score_γ = Float64(n_rec_events) - int_rec_rate
+
+    return (state = state, inf_time = inf_time, H = H,
+            score_β = score_β, score_γ = score_γ)
+end
+
+"""
+    CavityResult
+
+Result of exact individual cavity marginalization on a Markov network SIR model:
+- `node_probs_indicator`: plain indicator Monte Carlo estimates `P(T_i <= T)`
+- `node_probs_cavity`: Rao–Blackwellized cavity estimates `E[1 - exp(-H_i^{(-i)}(T))]`
+- `node_se_indicator`, `node_se_cavity`: per-node Monte Carlo standard errors
+- `expected_infected_indicator`, `expected_infected_cavity`: total expected secondary infections
+- `se_indicator`, `se_cavity`: standard errors of total secondary infections
+- `pathwise_identity_matches`: number of `(replicate, node)` checks where
+  `1{T_i <= T} == 1{Q_i <= H_i^{(-i)}(T)}` held identically on the same noise tape
+- `pathwise_identity_total`: total `(replicate, node)` checks performed
+"""
+struct CavityResult
+    node_probs_indicator::Vector{Float64}
+    node_probs_cavity::Vector{Float64}
+    node_se_indicator::Vector{Float64}
+    node_se_cavity::Vector{Float64}
+    expected_infected_indicator::Float64
+    expected_infected_cavity::Float64
+    se_indicator::Float64
+    se_cavity::Float64
+    pathwise_identity_matches::Int
+    pathwise_identity_total::Int
+end
+
+function Base.show(io::IO, r::CavityResult)
+    print(io, "CavityResult(E[C(T)] ind=$(round(r.expected_infected_indicator; digits=4))±$(round(r.se_indicator; digits=4)), ",
+          "cavity=$(round(r.expected_infected_cavity; digits=4))±$(round(r.se_cavity; digits=4)), ",
+          "pathwise_id=$(r.pathwise_identity_matches)/$(r.pathwise_identity_total))")
+end
+
+"""
+    network_sir_cavity_exact(W::AbstractMatrix{<:Real}, γ::AbstractVector{<:Real},
+                             init_infected::AbstractVector{<:Integer}, T::Real;
+                             n_replicates::Int = 1000, seed::Integer = 1) -> CavityResult
+
+Verify the exact SIR pathwise cavity identity `{T_i <= T} = {Q_i <= H_i^{(-i)}(T)}`
+and compare plain indicator Monte Carlo against Rao–Blackwellized all-agent cavity
+marginalization `E[1 - exp(-H_i^{(-i)}(T))]` on a weighted directed/undirected
+network `W` (`W[i, j]` = transmission rate from infected `j` to susceptible `i`).
+"""
+function network_sir_cavity_exact(W::AbstractMatrix{<:Real},
+                                  γ::AbstractVector{<:Real},
+                                  init_infected::AbstractVector{<:Integer},
+                                  T::Real;
+                                  n_replicates::Int = 1000,
+                                  seed::Integer = 1)::CavityResult
+    N = size(W, 1)
+    size(W, 2) == N || throw(ArgumentError("W must be square."))
+    length(γ) == N || throw(ArgumentError("γ length != N."))
+    Wf = Float64.(W)
+    γf = Float64.(γ)
+    Tf = Float64(T)
+    init_vec = Int.(collect(init_infected))
+    init_set = Set(init_vec)
+    sus_nodes = [i for i in 1:N if !(i in init_set)]
+
+    ind_mat = zeros(Float64, n_replicates, N)
+    cav_mat = zeros(Float64, n_replicates, N)
+    matches = 0
+    total_checks = 0
+
+    Q_vec = Vector{Float64}(undef, N)
+    D_vec = Vector{Float64}(undef, N)
+
+    for r in 1:n_replicates
+        noise = SellkeNoise(seed, r)
+        for i in 1:N
+            Q_vec[i] = draw_exp(noise, LANE_Q_IND, i, 0, 1)
+            D_vec[i] = draw_exp(noise, LANE_DWELL, i, 0, 1)
+        end
+        full_res = _sim_network_sir_markov(Wf, γf, init_vec, Tf, Q_vec, D_vec; clamped_node = 0)
+        for i in init_vec
+            ind_mat[r, i] = 0.0
+            cav_mat[r, i] = 0.0
+        end
+        for i in sus_nodes
+            was_inf = full_res.state[i] != 0
+            ind_mat[r, i] = was_inf ? 1.0 : 0.0
+            cav_res = _sim_network_sir_markov(Wf, γf, init_vec, Tf, Q_vec, D_vec; clamped_node = i)
+            Hi = cav_res.H[i]
+            cav_mat[r, i] = 1.0 - exp(-Hi)
+            # Exact pathwise cavity identity: {T_i <= T} <=> {Q_i <= H_i^{(-i)}(T)}
+            # (with tiny float tolerance for exact-boundary crossings)
+            if was_inf == (Q_vec[i] <= Hi + 1e-12) || (abs(Q_vec[i] - Hi) <= 1e-10)
+                matches += 1
+            end
+            total_checks += 1
+        end
+    end
+
+    node_ind = vec(sum(ind_mat; dims = 1)) ./ n_replicates
+    node_cav = vec(sum(cav_mat; dims = 1)) ./ n_replicates
+    node_se_ind = [sqrt(sum((ind_mat[r, i] - node_ind[i])^2 for r in 1:n_replicates) / (n_replicates * (n_replicates - 1))) for i in 1:N]
+    node_se_cav = [sqrt(sum((cav_mat[r, i] - node_cav[i])^2 for r in 1:n_replicates) / (n_replicates * (n_replicates - 1))) for i in 1:N]
+
+    tot_ind = [sum(@view ind_mat[r, :]) for r in 1:n_replicates]
+    tot_cav = [sum(@view cav_mat[r, :]) for r in 1:n_replicates]
+    m_ind = sum(tot_ind) / n_replicates
+    m_cav = sum(tot_cav) / n_replicates
+    se_ind = sqrt(sum((x - m_ind)^2 for x in tot_ind) / (n_replicates * (n_replicates - 1)))
+    se_cav = sqrt(sum((x - m_cav)^2 for x in tot_cav) / (n_replicates * (n_replicates - 1)))
+
+    return CavityResult(node_ind, node_cav, node_se_ind, node_se_cav,
+                        m_ind, m_cav, se_ind, se_cav, matches, total_checks)
+end
+
+"""
+    randomized_cavity_gradient(W::AbstractMatrix{<:Real}, γ::AbstractVector{<:Real},
+                               init_infected::AbstractVector{<:Integer}, T::Real;
+                               param::Symbol = :β_scale,
+                               n_replicates::Int = 1000, k_cavity::Int = 1,
+                               seed::Integer = 1,
+                               control_variate::Bool = true) -> GradientEstimate
+
+Unbiased randomized-index cavity gradient estimator for expected secondary
+infections `∂E[C(T)] / ∂θ` (`param = :β_scale` or `:γ_scale`) on any weighted
+network `W`:
+
+```text
+∂P(T_i <= T)/∂θ = E[ exp(-H_i^{(-i)}(T)) * (∂H_i^{(-i)}(T)/∂θ)|_path + (1 - exp(-H_i^{(-i)}(T)) - b_i) * S^{(-i)}(θ) ]
+```
+
+Draws `k_cavity` initially susceptible nodes per replicate without replacement
+(set `k_cavity = length(sus_nodes)` for full all-agent cavity marginalization),
+evaluating both the zero-variance pathwise survival derivative and the cavity
+score term.
+"""
+function randomized_cavity_gradient(W::AbstractMatrix{<:Real},
+                                    γ::AbstractVector{<:Real},
+                                    init_infected::AbstractVector{<:Integer},
+                                    T::Real;
+                                    param::Symbol = :β_scale,
+                                    n_replicates::Int = 1000,
+                                    k_cavity::Int = 1,
+                                    seed::Integer = 1,
+                                    control_variate::Bool = true)::GradientEstimate
+    t0 = time()
+    (param === :β_scale || param === :γ_scale) ||
+        throw(ArgumentError("`param` must be :β_scale or :γ_scale; got :$param."))
+    N = size(W, 1)
+    Wf = Float64.(W)
+    γf = Float64.(γ)
+    Tf = Float64(T)
+    init_vec = Int.(collect(init_infected))
+    init_set = Set(init_vec)
+    sus_nodes = [i for i in 1:N if !(i in init_set)]
+    n_sus = length(sus_nodes)
+    k_use = min(max(1, k_cavity), n_sus)
+    scale_k = n_sus / k_use
+
+    # Store per-(replicate, slot) components to apply per-node control variate cleanly
+    node_p_sum = zeros(Float64, N)
+    node_cnt = zeros(Int, N)
+    picked_nodes = Matrix{Int}(undef, n_replicates, k_use)
+    p_vals = Matrix{Float64}(undef, n_replicates, k_use)
+    path_derivs = Matrix{Float64}(undef, n_replicates, k_use)
+    scores = Matrix{Float64}(undef, n_replicates, k_use)
+
+    Q_vec = Vector{Float64}(undef, N)
+    D_vec = Vector{Float64}(undef, N)
+
+    for r in 1:n_replicates
+        noise = SellkeNoise(seed, r)
+        for i in 1:N
+            Q_vec[i] = draw_exp(noise, LANE_Q_IND, i, 0, 1)
+            D_vec[i] = draw_exp(noise, LANE_DWELL, i, 0, 1)
+        end
+        rng_idx = Random.Xoshiro(UInt64(seed) * 0x94d049bb133111eb + UInt64(r))
+        chosen = if k_use == n_sus
+            sus_nodes
+        else
+            perm = Random.randperm(rng_idx, n_sus)
+            [sus_nodes[perm[s]] for s in 1:k_use]
+        end
+
+        for s in 1:k_use
+            node = chosen[s]
+            cav = _sim_network_sir_markov(Wf, γf, init_vec, Tf, Q_vec, D_vec; clamped_node = node)
+            Hi = cav.H[node]
+            pi = 1.0 - exp(-Hi)
+            picked_nodes[r, s] = node
+            p_vals[r, s] = pi
+            # Fixed-path derivative of H_i^{(-i)}(T) w.r.t. β_scale is Hi; w.r.t. γ_scale is 0
+            path_derivs[r, s] = param === :β_scale ? (exp(-Hi) * Hi) : 0.0
+            scores[r, s] = param === :β_scale ? cav.score_β : cav.score_γ
+            node_p_sum[node] += pi
+            node_cnt[node] += 1
+        end
+    end
+
+    node_b = [node_cnt[i] > 0 ? (node_p_sum[i] / node_cnt[i]) : 0.0 for i in 1:N]
+
+    vals = Vector{Float64}(undef, n_replicates)
+    grads = Vector{Float64}(undef, n_replicates)
+    for r in 1:n_replicates
+        v_acc = 0.0
+        g_acc = 0.0
+        for s in 1:k_use
+            node = picked_nodes[r, s]
+            pi = p_vals[r, s]
+            b = control_variate ? node_b[node] : 0.0
+            v_acc += pi
+            g_acc += path_derivs[r, s] + (pi - b) * scores[r, s]
+        end
+        vals[r] = scale_k * v_acc
+        grads[r] = scale_k * g_acc
+    end
+
+    meth = k_use == n_sus ? :cavity_score : :randomized_cavity
+    return _make_gradient_estimate(param, meth, vals, grads, t0)
+end
+
+"""
+    MessagePassingSolution
+
+Dynamic cavity message-passing solution (Karrer & Newman 2010; Wilkinson & Sharkey 2014)
+for Markov network SIR:
+- `t::Vector{Float64}`: time grid
+- `S::Matrix{Float64}`: `(length(t) × N)` marginal node susceptibility probabilities `s_i(t)`
+- `expected_infected::Vector{Float64}`: expected cumulative secondary infections `∑_{i ∈ S0} (1 - s_i(t))`
+"""
+struct MessagePassingSolution
+    t::Vector{Float64}
+    S::Matrix{Float64}
+    expected_infected::Vector{Float64}
+end
+
+"""
+    network_sir_message_passing(W::AbstractMatrix{<:Real}, γ::AbstractVector{<:Real},
+                                init_infected::AbstractVector{<:Integer},
+                                tspan::Tuple{Real, Real};
+                                dt::Float64 = 0.02) -> MessagePassingSolution
+
+Solve the dynamic cavity message-passing ODEs of Karrer & Newman (2010) and
+Wilkinson & Sharkey (2014) for Markov network SIR using RK4:
+
+- Exact on all trees (directed or undirected);
+- Provable upper bound on marginal infection probabilities on networks with loops.
+"""
+function network_sir_message_passing(W::AbstractMatrix{<:Real},
+                                     γ::AbstractVector{<:Real},
+                                     init_infected::AbstractVector{<:Integer},
+                                     tspan::Tuple{Real, Real};
+                                     dt::Float64 = 0.02)::MessagePassingSolution
+    N = size(W, 1)
+    size(W, 2) == N || throw(ArgumentError("W must be square."))
+    length(γ) == N || throw(ArgumentError("γ length != N."))
+    Wf = Float64.(W)
+    γf = Float64.(γ)
+    t0, t1 = Float64(tspan[1]), Float64(tspan[2])
+    (t1 >= t0 && dt > 0.0) || throw(ArgumentError("Invalid tspan or dt."))
+
+    init_set = Set(Int.(init_infected))
+    s0 = [i in init_set ? 0.0 : 1.0 for i in 1:N]
+
+    # Collect directed edges e = (j -> i) with W[i, j] > 0
+    edges = Tuple{Int, Int, Float64}[]
+    in_edges = [Int[] for _ in 1:N]
+    for i in 1:N, j in 1:N
+        if i != j && Wf[i, j] > 0.0
+            push!(edges, (j, i, Wf[i, j]))
+            push!(in_edges[i], length(edges))
+        end
+    end
+    E = length(edges)
+
+    # State vector y = [θ_1..θ_E, φ_1..φ_E]
+    y = zeros(Float64, 2E)
+    for e in 1:E
+        j, _, _ = edges[e]
+        y[e] = 1.0                              # θ_{i <- j}(0) = 1
+        y[E + e] = (j in init_set) ? 1.0 : 0.0  # φ_{i <- j}(0)
+    end
+
+    function rhs!(dy::Vector{Float64}, yv::Vector{Float64})
+        # First compute dθ_e = -W_{ij} φ_e
+        @inbounds for e in 1:E
+            _, _, wij = edges[e]
+            dy[e] = -wij * yv[E + e]
+        end
+        # Then compute dφ_e = -(W_{ij} + γ_j) φ_e - ds_{j <- i}/dt
+        @inbounds for e in 1:E
+            j, i, wij = edges[e]
+            ds_cav = 0.0
+            if s0[j] > 0.0
+                # s_{j <- i} = ∏_{e' = (k -> j), k != i} θ_{e'}
+                # ds_{j <- i}/dt = ∑_{e' = (k -> j), k != i} dθ_{e'} * ∏_{e'' != e', src != i} θ_{e''}
+                inc = in_edges[j]
+                for a in eachindex(inc)
+                    ea = inc[a]
+                    ka = edges[ea][1]
+                    ka == i && continue
+                    prod_other = 1.0
+                    for b in eachindex(inc)
+                        b == a && continue
+                        eb = inc[b]
+                        kb = edges[eb][1]
+                        kb == i && continue
+                        prod_other *= yv[eb]
+                    end
+                    ds_cav += dy[ea] * prod_other
+                end
+            end
+            dy[E + e] = -(wij + γf[j]) * yv[E + e] - ds_cav
+        end
+        return dy
+    end
+
+    n_steps = max(1, ceil(Int, (t1 - t0) / dt))
+    h = (t1 - t0) / n_steps
+    ts = collect(range(t0, t1; length = n_steps + 1))
+    S_mat = zeros(Float64, n_steps + 1, N)
+    exp_inf = zeros(Float64, n_steps + 1)
+
+    function record_row!(row::Int, yv::Vector{Float64})
+        c_sum = 0.0
+        for i in 1:N
+            if s0[i] == 0.0
+                S_mat[row, i] = 0.0
+            else
+                prod_θ = 1.0
+                for e in in_edges[i]
+                    prod_θ *= clamp(yv[e], 0.0, 1.0)
+                end
+                S_mat[row, i] = prod_θ
+                c_sum += (1.0 - prod_θ)
+            end
+        end
+        exp_inf[row] = c_sum
+    end
+
+    record_row!(1, y)
+    k1 = similar(y); k2 = similar(y); k3 = similar(y); k4 = similar(y); yt = similar(y)
+    for step in 1:n_steps
+        rhs!(k1, y)
+        @. yt = y + 0.5 * h * k1
+        rhs!(k2, yt)
+        @. yt = y + 0.5 * h * k2
+        rhs!(k3, yt)
+        @. yt = y + h * k3
+        rhs!(k4, yt)
+        @. y = y + (h / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
+        record_row!(step + 1, y)
+    end
+
+    return MessagePassingSolution(ts, S_mat, exp_inf)
+end

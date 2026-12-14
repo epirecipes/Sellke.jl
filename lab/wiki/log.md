@@ -2,6 +2,18 @@
 
 Chronological log of planning, literature synthesis, architecture decisions, and implementation progress for **Sellke.jl** (newest first).
 
+## 2026-12-13 (Seven Additional Literature-Grounded Vignettes `23`–`29` & Supporting Modules: Exact CTMC Oracles, Differentiable Sellke Gradients, Exact Cavity/Message Passing, Split Coupling & ASIS)
+
+- Implemented clean, reusable supporting library modules in `Sellke.jl` (with `LinearAlgebra` stdlib added to `[deps]` in `Project.toml`) and seven new executable Quarto vignettes (`vignettes/23`–`29`):
+  - **Exact finite-state CTMC & gradient oracles (`src/oracles.jl`, Vignette 23):** `ExactCTMCOracle`, `build_ctmc_oracle`, `build_network_sir_ctmc_oracle`, `ctmc_transient` (`:expm` & `:uniformization`), `ctmc_absorption` (exact `-Q_TT \ Q_TA` & absorption sensitivities), `ctmc_sensitivity` (exact block-exponential sensitivities), and `ball_final_size_exact` (`BigFloat` Ball 1986 non-Markovian oracle).
+  - **Differentiable Sellke ABMs & unbiased expectation gradients (`src/gradients.jl`, Vignette 24):** `local_event_sensitivities` (demonstrating smooth event-time derivatives alongside `naive_count_deriv == 0.0` on stable discrete traces), `hybrid_saltation_sensitivity` (Kong et al. 2024 Experiment C oracle), `score_function_gradient` (exact 2-arg `loglikelihood_jump_path(sol, pmap)` & non-Markovian `loglikelihood_sellke_path`), `coupled_fd_gradient` (`:sellke`, `:split`, `:independent`), and unbiased Gupta–Khammash (2013, 2014) `auxiliary_path_gradient`.
+  - **Exact network SIR cavity marginalization & dynamic message passing (`src/gradients.jl`, Vignette 25):** `network_sir_cavity_exact` (100% pathwise cavity identity verification & Rao–Blackwell SE reduction), `randomized_cavity_gradient` (unbiased $O(k_{\text{cavity}})$ score/pathwise estimator for `:β_scale` and `:γ_scale`), and Karrer–Newman (2010) / Wilkinson–Sharkey (2014) `network_sir_message_passing` (exact on trees, strict upper bound on loops).
+  - **Ecological resilience hybrid ABM (Vignette 26):** Continuous energy/stress physiology (`@flow` + `SellkeHybrid`), genotype-dependent mortality hazards, exact exogenous survival & sensitivities vs. coupled shared-resource depletion feedback where naive mean-field closure diverges.
+  - **Multi-coupling & Anderson (2012) split-coupling benchmark (`src/sensitivity.jl`, Vignette 27):** `simulate_split_coupled` and `compare_couplings` benchmarking `:independent`, `:order_stat`, `:individual`, and `:split` across monotone interventions, `StatePulse` vaccination, and non-monotone seasonal rebounds (`VRF < 1`).
+  - **Centered DA-MCMC & Yu–Meng (2011) ASIS interweaving (`src/inference_ncp.jl`, Vignette 28):** `centered_da_mcmc` and `asis_sellke_mcmc` (exact path likelihood + inverse-Sellke threshold reconstruction verified to `< 1e-10`), contrasting mixing under weak/noisy vs. tight/high-precision surveillance data.
+  - **State-triggered & mass asymptomatic testing control in structured facilities (Vignette 29):** Non-Markovian `@branch` presymptomatic/asymptomatic facility outbreaks, scheduled vs. state-triggered `@interventions` testing/isolation, frequency vs. sensitivity vs. turnaround delay, `MultiLayer` cell-and-wing cohorting, and imperfect `PrevalenceSurvey` screening.
+- Added `test/test_oracles_gradients_cavity.jl` (**61 / 61 PASS**) and verified all 7 new vignettes (`23`–`29`) via `QuartoNotebookRunner` (**7 / 7 PASS**, `43s`).
+
 ## 2026-12-13 (Prior-Art Literature Audit, Vignette Citations/Caveats & Novelty Re-Scoping)
 
 - Completed full review of three companion literature and specification documents in `lab/reviews/`:

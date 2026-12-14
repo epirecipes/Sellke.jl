@@ -1,0 +1,152 @@
+---
+title: "23. Exact Small-Population Distributional & Gradient Oracles"
+subtitle: "Independent finite-state CTMC enumeration, matrix exponential vs. uniformization, absorbing-chain & Ball (1986) final-size oracles, and exact block-exponential parameter sensitivities"
+---
+
+## Overview
+
+Validating stochastic epidemic simulators—and especially stochastic gradient estimators—against *other* noisy Monte Carlo runs risks circular confirmation or masking small systematic bias behind sampling noise. Following **Sellke_Catalyst_Implementation_Specification (§10.3)** and **Differentiable_Sellke_Agent_Based_Models (§12.2)**, `Sellke.jl` provides an independent finite-state continuous-time Markov chain (CTMC) oracle suite (`ExactCTMCOracle`) that enumerates reachable discrete states directly from reaction stoichiometry and propensities without calling any Sellke solver:
+
+1. **Exact transient distributions (`ctmc_transient`):** computes $p(t) = p(0)^\top e^{t Q}$ via both dense matrix exponential (`:expm`) and exact uniformization (`:uniformization`) with a Poisson tail bound.
+2. **Exact absorbing-chain final-size distributions & sensitivities (`ctmc_absorption`):** solves $-Q_{TT} B = Q_{TA}$ and $\partial_\theta B = -Q_{TT}^{-1}(\partial_\theta Q_{TT}\, B + \partial_\theta Q_{TA})$ directly (never relying on an arbitrary finite horizon $T$).
+3. **Exact non-Markovian final-size oracles (`ball_final_size_exact`):** high-precision `BigFloat` **Ball (1986)** triangular linear solver for arbitrary `Exponential`, `Gamma`, `Erlang`, and `Dirac` infectious periods.
+4. **Exact block-exponential parameter sensitivities (`ctmc_sensitivity`):** evaluates $[p(t), \partial_\theta p(t)] = [p(0), 0] \exp\!\left(t \begin{bmatrix} Q & Q_k \\ 0 & Q \end{bmatrix}\right)$ for both count-state CTMCs (`build_ctmc_oracle`) and labelled network SIR configurations in $\{S,I,R\}^N$ (`build_network_sir_ctmc_oracle`).
+
+---
+
+## 1. Small-Population SIR Oracle: Transient PMF, Uniformization & Absorption
+
+Build an exact CTMC oracle for frequency-dependent SIR ($S_0 = 9$, $I_0 = 1$, $N = 10$, $\beta = 0.60$, $\gamma = 0.25$) and verify `:expm` vs. `:uniformization` and `ctmc_absorption` vs. `ball_final_size_exact`:
+
+```{julia}
+using Sellke, Catalyst, Distributions, LinearAlgebra, SciMLBase, Statistics
+
+sir = @reaction_network begin
+    β / N, S + I --> 2I
+    γ, I --> R
+end
+
+prob = SellkeProblem(sir, [:S => 9, :I => 1, :R => 0], (0.0, 12.0),
+                     [:β => 0.60, :γ => 0.25, :N => 10.0])
+orc = build_ctmc_oracle(prob; params = [:β, :γ])
+println(orc)
+println("Max generator row-sum error : ", round(maximum(abs.(sum(orc.Q; dims = 2))); sigdigits = 2))
+
+# Compare exact matrix exponential vs. exact uniformization at t = 6.0
+p_expm = ctmc_transient(orc, 6.0; method = :expm)
+p_unif = ctmc_transient(orc, 6.0; method = :uniformization)
+println("Max |p_expm(6) - p_unif(6)| : ", round(maximum(abs.(p_expm .- p_unif)); sigdigits = 2))
+
+# Exact absorption final-size PMF vs. Ball (1986) BigFloat oracle
+abs_res = ctmc_absorption(orc; param = :β)
+pz_ball = ball_final_size_exact(9, 1, 0.60, 10.0, Exponential(1 / 0.25))
+max_fs_err = maximum(abs(abs_res.probs[k] - pz_ball[(9 - st[1]) + 1])
+                     for (k, st) in enumerate(abs_res.absorbing_states))
+println("Max |CTMC absorption - Ball(1986)| : ", round(max_fs_err; sigdigits = 2))
+println("Exact E[Z] = ", round(sum(z * pz_ball[z + 1] for z in 0:9); digits = 4),
+        ", ∂E[Z]/∂β = ", round(sum((9 - abs_res.absorbing_states[k][1]) * abs_res.dprobs[k]
+                                  for k in eachindex(abs_res.absorbing_states)); digits = 4))
+```
+
+---
+
+## 2. Exact Block-Exponential Parameter Sensitivities
+
+Compute exact transient expectations and parameter sensitivities $\partial_\beta \mathbb{E}[C(t)]$, $\partial_\gamma \mathbb{E}[C(t)]$, and $\partial_\beta \mathbb{P}(\text{extinct by } t)$ via `ctmc_sensitivity`:
+
+```{julia}
+f_cases   = st -> Float64(9 - st[1])        # cumulative secondary infections C(t) = S0 - S(t)
+f_extinct = st -> (st[2] == 0 ? 1.0 : 0.0)  # extinction indicator 1{I(t) == 0}
+
+println(rpad("Time t", 8), " | E[C(t)] | ∂E[C]/∂β | ∂E[C]/∂γ | P(extinct) | ∂P(ext)/∂β")
+println("-"^70)
+for t_val in (2.0, 4.0, 6.0, 10.0)
+    sb = ctmc_sensitivity(orc, t_val, :β; f = f_cases)
+    sg = ctmc_sensitivity(orc, t_val, :γ; f = f_cases)
+    se = ctmc_sensitivity(orc, t_val, :β; f = f_extinct)
+    println(rpad(string(t_val), 8), " | ",
+            lpad(string(round(sb.expectation; digits = 4)), 7), " | ",
+            lpad(string(round(sb.gradient; digits = 4)), 8), " | ",
+            lpad(string(round(sg.gradient; digits = 4)), 8), " | ",
+            lpad(string(round(se.expectation; digits = 4)), 10), " | ",
+            lpad(string(round(se.gradient; digits = 4)), 10))
+end
+```
+
+---
+
+## 3. Cross-Backend Validation Against Exact Oracles
+
+Verify `SellkeOrderStat`, `SellkeIndividual`, and `SellkeRTC` against the exact finite-state transient distribution at $t = 6.0$ (with explicit Monte Carlo standard errors and total variation distance):
+
+```{julia}
+M = 6000
+prob6 = remake(prob; tspan = (0.0, 6.0))
+exact_EC = ctmc_sensitivity(orc, 6.0, :β; f = f_cases).expectation
+
+# Compute exact marginal PMF of C(6) = 9 - S(6)
+exact_pmf = zeros(Float64, 10)
+for (i, st) in enumerate(orc.states)
+    exact_pmf[(9 - st[1]) + 1] += p_expm[i]
+end
+
+println("Exact E[C(6)] = ", round(exact_EC; digits = 4), "  (M = $M replicates per backend)")
+for (name, alg) in [("SellkeOrderStat ", SellkeOrderStat()),
+                    ("SellkeIndividual", SellkeIndividual()),
+                    ("SellkeRTC       ", SellkeRTC())]
+    cs = [9 - solve(remake(prob6; noise = SellkeNoise(2301, r)), alg)[:S][end] for r in 1:M]
+    emp_pmf = [count(==(z), cs) / M for z in 0:9]
+    tv = 0.5 * sum(abs.(emp_pmf .- exact_pmf))
+    m_c = mean(cs); se_c = std(cs) / sqrt(M)
+    println("  ", name, " : E[C(6)] = ", round(m_c; digits = 4), " ± ", round(se_c; digits = 4),
+            "  (|err| = ", round(abs(m_c - exact_EC); digits = 4), ", TV = ", round(tv; digits = 4), ")")
+end
+```
+
+---
+
+## 4. Non-Markovian Ball (1986) Oracles & Labelled Network CTMC Oracles
+
+Compare how infectious-period dispersion (`Dirac` vs. `Gamma(4)` vs. `Exponential`) alters the exact final-size distribution via `ball_final_size_exact`, and build an exact labelled `{S,I,R}^N` network oracle via `build_network_sir_ctmc_oracle`:
+
+```{julia}
+println("Exact Ball (1986) final-size moments (S0 = 15, I0 = 1, R0 = 2.0, mean dwell = 4.0):")
+for (label, d) in [("Dirac(4.0)      ", Dirac(4.0)),
+                   ("Gamma(4, 1.0)   ", Gamma(4.0, 1.0)),
+                   ("Exponential(4.0)", Exponential(4.0))]
+    pz = ball_final_size_exact(15, 1, 0.50, 16.0, d)
+    ez = sum(z * pz[z + 1] for z in 0:15)
+    vz = sum((z - ez)^2 * pz[z + 1] for z in 0:15)
+    p_ext = pz[1]  # P(Z = 0)
+    println("  ", label, " : E[Z] = ", round(ez; digits = 3),
+            ", SD[Z] = ", round(sqrt(vz); digits = 3),
+            ", P(Z = 0) = ", round(p_ext; digits = 4))
+end
+
+# Exact labelled 5-node star network CTMC oracle (hub = node 1 infected at t = 0)
+W_star = zeros(Float64, 5, 5)
+for leaf in 2:5
+    W_star[leaf, 1] = 0.40
+    W_star[1, leaf] = 0.40
+end
+orc_star = build_network_sir_ctmc_oracle(W_star, fill(0.25, 5), [1])
+s_star = ctmc_sensitivity(orc_star, 5.0, :β_scale; f = st -> Float64(count(i -> st[i] != 0, 2:5)))
+println("\nExact 5-node star CTMC oracle (", length(orc_star.states), " reachable states):")
+println("  E[C(5)] = ", round(s_star.expectation; digits = 4),
+        ", ∂E[C(5)]/∂β_scale = ", round(s_star.gradient; digits = 4))
+```
+
+---
+
+## Scope & Caveats
+
+- **State-space scaling:** Exact finite-state enumeration scales with the number of reachable configurations (e.g., $O(N^2)$ for SIR, $O(3^N)$ for labelled network SIR). Use `build_ctmc_oracle` / `build_network_sir_ctmc_oracle` as gold-standard verification oracles for small populations ($N \le 25$ count-state, $N \le 7$ labelled network), not as large-population simulators.
+- **Self-events:** Off-diagonal entries of $Q$ capture state-changing jumps; zero-net self-events require state augmentation (e.g., an event counter species) to appear in $Q$.
+
+## References
+
+- Sellke, T. (1983). On the asymptotic distribution of the size of a stochastic epidemic. *Journal of Applied Probability*, 20(2), 390–394. `https://doi.org/10.2307/3213811`
+- Ball, F. (1986). A unified approach to the distribution of total size and total area under the trajectory of infectives in epidemic models. *Advances in Applied Probability*, 18(2), 289–310. `https://doi.org/10.2307/1427301`
+- Ball, F., & O'Neill, P. (1999). The distribution of general final state random variables for stochastic epidemic models. *Journal of Applied Probability*, 36(2), 473–491. `https://doi.org/10.1239/jap/1032374466`
+- House, T., Ross, J. V., & Sirl, D. (2013). How big is an outbreak likely to be? Methods for epidemic final-size calculation. *Proceedings of the Royal Society A*, 469, 20120436. `https://doi.org/10.1098/rspa.2012.0436`
+- Ball, F. (2026). The final outcome of SIR epidemics with infectivity profiles. *Journal of Applied Probability*, 63(4), 1458–1480. `https://doi.org/10.1017/jpr.2026.10085`

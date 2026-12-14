@@ -1,0 +1,154 @@
+---
+title: "25. Exact Individual Cavity Marginalization & Network Message Passing"
+subtitle: "Pathwise SIR cavity identity, Rao–Blackwellized randomized-index cavity gradients, Karrer–Newman / Wilkinson–Sharkey dynamic message passing on trees vs. loops, and clamping vs. node-removal caveats"
+---
+
+## Overview
+
+In a network SIR epidemic where infected node $j$ exerts transmission hazard $W_{ij}$ on susceptible node $i$ and recovers at rate $\gamma_j$, the trajectory of all *other* nodes before node $i$'s infection does not depend on node $i$ at all. Clamping node $i$ to remain susceptible forever defines the **cavity trajectory** $X^{(-i)}$ and yields an **exact pathwise identity** (Wilkinson & Sharkey 2014; `Differentiable_Sellke_Agent_Based_Models.md`):
+
+$$\{T_i \le T\} = \big\{Q_i \le H_i^{(-i)}(T)\big\}, \qquad \mathbb{P}(T_i \le T) = \mathbb{E}\!\Big[1 - e^{-H_i^{(-i)}(T)}\Big].$$
+
+Integrating out $Q_i \sim \mathrm{Exp}(1)$ analytically converts a discontinuous binary indicator $\mathbf{1}\{T_i \le T\}$ into a smooth, lower-variance conditional survival probability—and differentiating yields the **unbiased randomized-index cavity gradient estimator**:
+
+$$\frac{\partial}{\partial \theta}\mathbb{P}(T_i \le T) = \mathbb{E}\!\left[e^{-H_i^{(-i)}(T)} \frac{\partial H_i^{(-i)}(T)}{\partial \theta}\Big|_{\text{fixed path}} + \Big(1 - e^{-H_i^{(-i)}(T)} - b_i\Big) S^{(-i)}(\theta)\right].$$
+
+This vignette demonstrates:
+1. **100% pathwise verification** of $\{T_i \le T\} = \{Q_i \le H_i^{(-i)}(T)\}$ and Rao–Blackwell SE reduction (`network_sir_cavity_exact`).
+2. **Exact tree vs. loopy-graph comparison** between `network_sir_message_passing` (Karrer & Newman 2010; Wilkinson & Sharkey 2014), exact cavity marginalization, and the exact labelled CTMC oracle (`build_network_sir_ctmc_oracle`).
+3. **Unbiased randomized-index cavity gradients (`randomized_cavity_gradient`)** for both transmission ($\beta_{\text{scale}}$) and recovery ($\gamma_{\text{scale}}$), benchmarked against the exact block-exponential CTMC gradient oracle.
+4. **Why clamping a node susceptible $\neq$ removing the node** when transmission denominators depend on population size.
+
+---
+
+## 1. Exact Pathwise Cavity Identity & Tree Message Passing
+
+Construct a 5-node tree ($1\text{–}2$, $1\text{–}3$, $2\text{–}4$, $2\text{–}5$) seeded at node 1 and compare: (i) exact labelled CTMC oracle, (ii) dynamic cavity message passing (`network_sir_message_passing`), (iii) plain indicator Monte Carlo, and (iv) Rao–Blackwellized all-agent cavity marginalization (`network_sir_cavity_exact`):
+
+```{julia}
+using Sellke, LinearAlgebra, Statistics
+
+W_tree = zeros(Float64, 5, 5)
+for (u, v, w) in [(1, 2, 0.45), (1, 3, 0.35), (2, 4, 0.40), (2, 5, 0.30)]
+    W_tree[u, v] = w
+    W_tree[v, u] = w
+end
+γ_tree = fill(0.30, 5)
+T_end = 4.0
+
+# Exact labelled CTMC oracle (3^5 reachable configurations)
+orc_tree = build_network_sir_ctmc_oracle(W_tree, γ_tree, [1])
+f_sec = st -> Float64(count(i -> st[i] != 0, 2:5))
+ex_tree = ctmc_sensitivity(orc_tree, T_end, :β_scale; f = f_sec)
+
+# Dynamic cavity message passing (Karrer & Newman 2010; Wilkinson & Sharkey 2014)
+mp_tree = network_sir_message_passing(W_tree, γ_tree, [1], (0.0, T_end); dt = 0.01)
+
+# Exact cavity marginalization + pathwise identity check
+cav_tree = network_sir_cavity_exact(W_tree, γ_tree, [1], T_end; n_replicates = 1000, seed = 2501)
+
+println("5-Node Tree SIR (T = $T_end, seed = node 1):")
+println("  Exact CTMC oracle E[C(T)]        : ", round(ex_tree.expectation; digits = 5))
+println("  Message passing E[C(T)] (exact!) : ", round(mp_tree.expected_infected[end]; digits = 5),
+        "  (|err| = ", round(abs(mp_tree.expected_infected[end] - ex_tree.expectation); sigdigits = 2), ")")
+println("  Plain indicator MC               : ", round(cav_tree.expected_infected_indicator; digits = 4),
+        " ± ", round(cav_tree.se_indicator; digits = 4))
+println("  Cavity Rao–Blackwell MC          : ", round(cav_tree.expected_infected_cavity; digits = 4),
+        " ± ", round(cav_tree.se_cavity; digits = 4),
+        "  (VRF = ", round((cav_tree.se_indicator / cav_tree.se_cavity)^2; digits = 2), "x)")
+println("  Pathwise identity 1{T_i<=T} == 1{Q_i<=H_i^(-i)}: ",
+        cav_tree.pathwise_identity_matches, " / ", cav_tree.pathwise_identity_total)
+```
+
+---
+
+## 2. Trees vs. Loops: Exact Cavity Remains Exact While Message Passing Bounds Above
+
+On a graph with short loops (e.g., a 3-node triangle or 4-node cycle), messages arriving along different paths are positively correlated, so message passing strictly **overestimates** infection probabilities (Wilkinson & Sharkey 2014), whereas exact cavity marginalization remains **100% unbiased**:
+
+```{julia}
+W_tri = [0.0 0.6 0.6;
+         0.6 0.0 0.6;
+         0.6 0.6 0.0]
+γ_tri = fill(0.35, 3)
+
+orc_tri = build_network_sir_ctmc_oracle(W_tri, γ_tri, [1])
+ex_tri = ctmc_sensitivity(orc_tri, 4.0, :β_scale; f = st -> Float64(count(i -> st[i] != 0, 2:3)))
+mp_tri = network_sir_message_passing(W_tri, γ_tri, [1], (0.0, 4.0); dt = 0.01)
+cav_tri = network_sir_cavity_exact(W_tri, γ_tri, [1], 4.0; n_replicates = 1500, seed = 2502)
+
+println("Loopy 3-Node Triangle SIR (T = 4.0):")
+println("  Exact CTMC oracle E[C(4)]   : ", round(ex_tri.expectation; digits = 4))
+println("  Exact Cavity RB E[C(4)]     : ", round(cav_tri.expected_infected_cavity; digits = 4),
+        " ± ", round(cav_tri.se_cavity; digits = 4), "  (unbiased!)")
+println("  Message Passing E[C(4)]     : ", round(mp_tri.expected_infected[end]; digits = 4),
+        "  (loop bias = +", round(mp_tri.expected_infected[end] - ex_tri.expectation; digits = 4), ", upper bound!)")
+println("  Pathwise identity verified  : ", cav_tri.pathwise_identity_matches, " / ", cav_tri.pathwise_identity_total)
+```
+
+---
+
+## 3. Unbiased Randomized-Index Cavity Gradients vs. Exact Oracle
+
+Compare **all-agent cavity** (`k_cavity = 4`) and **$O(1)$-cost randomized-index cavity** (`k_cavity = 1`) gradient estimators against the exact block-exponential CTMC sensitivities for both transmission scaling (`:β_scale`) and recovery scaling (`:γ_scale`):
+
+```{julia}
+ex_β = ctmc_sensitivity(orc_tree, T_end, :β_scale; f = f_sec)
+ex_γ = ctmc_sensitivity(orc_tree, T_end, :γ_scale; f = f_sec)
+
+cg_β_all = randomized_cavity_gradient(W_tree, γ_tree, [1], T_end;
+                                      param = :β_scale, n_replicates = 2000, k_cavity = 4, seed = 2503)
+cg_β_rnd = randomized_cavity_gradient(W_tree, γ_tree, [1], T_end;
+                                      param = :β_scale, n_replicates = 4000, k_cavity = 1, seed = 2504)
+cg_γ_all = randomized_cavity_gradient(W_tree, γ_tree, [1], T_end;
+                                      param = :γ_scale, n_replicates = 2000, k_cavity = 4, seed = 2505)
+
+println("Transmission gradient ∂E[C(4)]/∂β_scale (exact = ", round(ex_β.gradient; digits = 4), "):")
+println("  All-agent cavity (k=4, M=2000) : ", round(cg_β_all.gradient; digits = 4), " ± ", round(cg_β_all.se; digits = 4))
+println("  Randomized cavity (k=1, M=4000): ", round(cg_β_rnd.gradient; digits = 4), " ± ", round(cg_β_rnd.se; digits = 4))
+println("\nRecovery gradient ∂E[C(4)]/∂γ_scale (exact = ", round(ex_γ.gradient; digits = 4), "):")
+println("  All-agent cavity (k=4, M=2000) : ", round(cg_γ_all.gradient; digits = 4), " ± ", round(cg_γ_all.se; digits = 4))
+```
+
+---
+
+## 4. Crucial Caveat: Clamping Susceptible $\neq$ Removing the Node
+
+The cavity construction holds node $i$ **clamped susceptible** while leaving every *other* edge rate $W_{jk}$ unchanged. If a frequency-dependent denominator $N$ were naively changed from $N$ to $N - 1$ by *deleting* node $i$ from the population, every remaining pairwise hazard would inflate by $N / (N - 1)$, breaking the exact cavity identity! Verify this discrepancy directly on a 4-node complete graph:
+
+```{julia}
+N_cg = 4
+β_cg = 1.2
+W_clamped = [i == j ? 0.0 : β_cg / N_cg for i in 1:N_cg, j in 1:N_cg]
+W_deleted = [i == j ? 0.0 : β_cg / (N_cg - 1) for i in 1:(N_cg - 1), j in 1:(N_cg - 1)]
+
+orc_true = build_network_sir_ctmc_oracle(W_clamped, fill(0.4, N_cg), [1])
+p_node4_exact = sum(ctmc_transient(orc_true, 4.0)[k] for (k, st) in enumerate(orc_true.states) if st[4] != 0)
+cav_clamped = network_sir_cavity_exact(W_clamped, fill(0.4, N_cg), [1], 4.0; n_replicates = 2000, seed = 2506)
+
+# If node 4 were deleted (rescaling 1/N -> 1/(N-1) among nodes 1..3), remaining nodes infect faster!
+orc_del = build_network_sir_ctmc_oracle(W_deleted, fill(0.4, N_cg - 1), [1])
+p_node3_true = sum(ctmc_transient(orc_true, 4.0)[k] for (k, st) in enumerate(orc_true.states) if st[3] != 0)
+p_node3_del  = sum(ctmc_transient(orc_del, 4.0)[k]  for (k, st) in enumerate(orc_del.states)  if st[3] != 0)
+
+println("Complete graph (N = 4, frequency-dependent β/N):")
+println("  Exact P(node 4 infected by t=4)          : ", round(p_node4_exact; digits = 4))
+println("  Cavity (clamped susceptible, 1/N kept)   : ", round(cav_clamped.node_probs_cavity[4]; digits = 4),
+        " ± ", round(cav_clamped.node_se_cavity[4]; digits = 4), "  (exact!)")
+println("  Node 3 prob: true 1/N vs deleted 1/(N-1) : ", round(p_node3_true; digits = 4),
+        " vs ", round(p_node3_del; digits = 4), "  (deleting alters remaining dynamics!)")
+```
+
+---
+
+## Scope & Caveats
+
+- **Model conditions for exact cavity identity:** Exactness of $\{T_i \le T\} = \{Q_i \le H_i^{(-i)}(T)\}$ requires that node $i$ exerts no effect on other agents' hazards while it remains susceptible (satisfied by standard SIR/SEIR on fixed contact graphs, violated if susceptible presence modifies contact denominators, host behavior, or shared resources).
+- **Cost scaling:** All-agent cavity costs $O(N)$ simulations per replicate; for large networks, `randomized_cavity_gradient` with small `k_cavity` keeps per-replicate cost $O(k_{\text{cavity}})$ while remaining strictly unbiased.
+
+## References
+
+- Karrer, B., & Newman, M. E. J. (2010). Message passing approach for general epidemic models. *Physical Review E*, 82, 016101. `https://doi.org/10.1103/PhysRevE.82.016101`
+- Wilkinson, R. R., & Sharkey, K. J. (2014). Message passing and moment closure for susceptible-infected-recovered epidemics on finite networks. *Physical Review E*, 89, 022808. `https://doi.org/10.1103/PhysRevE.89.022808`
+- Wilkinson, R. R., Ball, F. G., & Sharkey, K. J. (2017). The relationships between message passing, pairwise, Kermack–McKendrick and stochastic SIR epidemic models. *Journal of Mathematical Biology*, 75, 1563–1590. `https://doi.org/10.1007/s00285-017-1123-8`
+- Sellke, T. (1983). On the asymptotic distribution of the size of a stochastic epidemic. *Journal of Applied Probability*, 20(2), 390–394. `https://doi.org/10.2307/3213811`

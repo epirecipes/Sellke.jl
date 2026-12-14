@@ -1,0 +1,153 @@
+---
+title: "24. The Three Derivatives of a Stochastic Epidemic (Differentiable Sellke ABMs)"
+subtitle: "Separating local event-time & saltation derivatives, unbiased expectation gradients (score, coupled FD, Anderson split-coupling, Gupta–Khammash auxiliary paths), and exact CTMC oracle benchmarks"
+---
+
+## Overview
+
+In differentiable agent-based epidemic modelling, conflating **pathwise differentiation of a single discrete realization** with the **gradient of an expected epidemic outcome** leads to silently wrong gradients (most notoriously, zero almost everywhere for discrete final sizes). Following the mathematical taxonomy in the differentiable Sellke literature (Sheppard et al. 2012; Anderson 2012; Gupta & Khammash 2013, 2014; Kong et al. 2024), `Sellke.jl` keeps three distinct derivatives strictly separate:
+
+1. **Derivative 1 — Local Fixed-Tape Event-Time & Saltation Derivatives (`local_event_sensitivities`, `hybrid_saltation_sensitivity`):** Holding the random Sellke tape fixed on a locally stable event sequence, implicit differentiation of $H_i(T_i; \theta) = Q_i$ gives exact event-time sensitivities $\frac{dT_i}{d\theta} = -\frac{\partial_\theta H_i}{\partial_t H_i}$ and hybrid reset jump updates via the **saltation matrix** $\Xi$. On the exact same tape, discrete counts $C(T)$ are piecewise constant, so their naive pathwise derivative is **`0.0` almost everywhere**!
+2. **Derivative 2 — Statistically Unbiased Expectation Gradients ($\nabla_\theta \mathbb{E}[L(X)]$):**
+   - Complete-path **score / likelihood-ratio estimator** (`score_function_gradient`, using exact `loglikelihood_jump_path` or non-Markovian `loglikelihood_sellke_path` with a zero-mean baseline control variate);
+   - **Coupled finite differences** (`coupled_fd_gradient`) under shared `SellkeNoise` (`:sellke`), **Anderson (2012) split-coupled Poisson clocks** (`:split`), and independent streams (`:independent`);
+   - **Gupta–Khammash (2013, 2014) unbiased generator / auxiliary-path estimator** (`auxiliary_path_gradient`), which has zero finite-difference step-size bias for arbitrary discontinuous terminal functionals.
+3. **Exact Ground-Truth Benchmark (`ctmc_sensitivity`):** Every estimator is validated against the exact block-exponential CTMC sensitivity oracle—reporting bias, Monte Carlo SE, and cost-adjusted variance.
+
+---
+
+## 1. Derivative 1: Local Event-Time Sensitivity & Why Naive Count AD Fails
+
+Evaluate `local_event_sensitivities` on a small stochastic SIR epidemic across 10 fixed Sellke noise tapes. Notice that on every stable tape, event times differentiate smoothly ($\frac{dT_k}{d\beta} < 0$: higher transmission accelerates infection times), yet `naive_count_deriv` on final infections $C(T)$ is identically `0.0`:
+
+```{julia}
+using Sellke, Catalyst, Distributions, SciMLBase, Statistics
+
+sir = @reaction_network begin
+    β / N, S + I --> 2I
+    γ, I --> R
+end
+
+prob = SellkeProblem(sir, [:S => 9, :I => 1, :R => 0], (0.0, 6.0),
+                     [:β => 0.55, :γ => 0.25, :N => 10.0])
+
+n_stable = 0
+n_zero_count_deriv = 0
+for r in 1:12
+    ev = local_event_sensitivities(prob, :β; noise = SellkeNoise(2401, r))
+    if ev.is_stable
+        n_stable += 1
+        ev.naive_count_deriv == 0.0 && (n_zero_count_deriv += 1)
+    end
+    if r <= 5
+        first_d = isempty(ev.event_time_derivs) ? NaN : round(ev.event_time_derivs[1]; digits = 3)
+        println("  tape $r : events=", lpad(string(length(ev.event_times)), 2),
+                ", stable=", rpad(string(ev.is_stable), 5),
+                ", dT_1/dβ=", lpad(string(first_d), 7),
+                ", naive dC(T)/dβ=", ev.naive_count_deriv)
+    end
+end
+println("Stable traces: $n_stable / 12  (naive dC(T)/dβ == 0 on $n_zero_count_deriv / $n_stable stable traces!)")
+```
+
+### Hybrid Saltation Matrix Verification (Kong et al. 2024)
+
+When continuous state dynamics $\dot{y} = a$ jump via a reset map $y^+ = c y^- + d$ at threshold crossing $H(t^*) = Q$ (where $\dot{H} = \beta e^{\eta y}$), post-event sensitivities require the **saltation correction** $\delta y(t^{*+}) = c\,\delta y(t^{*-}) + (c a - b)\,\delta t^*$. Verify `hybrid_saltation_sensitivity` against central finite differences:
+
+```{julia}
+a, b, β_h, η_h, c_h, d_h, Q_h = 0.4, -0.3, 0.5, 0.8, 0.7, 0.25, 0.9
+hs = hybrid_saltation_sensitivity(a, b, β_h, η_h, c_h, d_h, Q_h; y0 = 0.1, T = 3.0)
+eps = 1e-6
+fd_β = (hybrid_saltation_sensitivity(a, b, β_h + eps, η_h, c_h, d_h, Q_h; y0 = 0.1, T = 3.0).y_T -
+        hybrid_saltation_sensitivity(a, b, β_h - eps, η_h, c_h, d_h, Q_h; y0 = 0.1, T = 3.0).y_T) / (2eps)
+fd_η = (hybrid_saltation_sensitivity(a, b, β_h, η_h + eps, c_h, d_h, Q_h; y0 = 0.1, T = 3.0).y_T -
+        hybrid_saltation_sensitivity(a, b, β_h, η_h - eps, c_h, d_h, Q_h; y0 = 0.1, T = 3.0).y_T) / (2eps)
+
+println("Crossing time t* = ", round(hs.t_star; digits = 5), ", terminal y(T) = ", round(hs.y_T; digits = 5))
+println("  ∂y(T)/∂β : saltation = ", round(hs.dyT_dβ; digits = 6), ", central FD = ", round(fd_β; digits = 6))
+println("  ∂y(T)/∂η : saltation = ", round(hs.dyT_dη; digits = 6), ", central FD = ", round(fd_η; digits = 6))
+println("  Saltation matrix Ξ = ", round.(hs.saltation_matrix; digits = 4))
+```
+
+---
+
+## 2. Derivative 2: Unbiased Expectation Gradients vs. Exact CTMC Oracle
+
+Now estimate $\partial_\beta \mathbb{E}[C(6)]$ (where naive local AD returned `0.0`!) using all four statistically valid estimators and benchmark bias, standard error, and wall-clock efficiency against the exact block-exponential CTMC oracle:
+
+```{julia}
+orc = build_ctmc_oracle(prob; params = [:β, :γ])
+f_state = u -> Float64(9 - u[1])
+f_sol   = sol -> Float64(9 - sol.u[end][1])
+exact_β = ctmc_sensitivity(orc, 6.0, :β; f = f_state)
+
+M = 3000
+estimators = [
+    ("Score function (w/ CV)   ", score_function_gradient(prob, :β, f_sol; n_replicates = M, seed = 241)),
+    ("Coupled FD (:sellke)     ", coupled_fd_gradient(prob, :β, f_sol; h = 1e-2, coupling = :sellke, n_replicates = M, seed = 242)),
+    ("Coupled FD (:split)      ", coupled_fd_gradient(prob, :β, f_state; h = 1e-2, coupling = :split, n_replicates = M, seed = 243)),
+    ("Coupled FD (:independent)", coupled_fd_gradient(prob, :β, f_sol; h = 1e-2, coupling = :independent, n_replicates = M, seed = 244)),
+    ("Auxiliary-path (G–K 2013)", auxiliary_path_gradient(prob, :β, f_state; n_replicates = M, seed = 245)),
+]
+
+println("Exact CTMC oracle: E[C(6)] = ", round(exact_β.expectation; digits = 4),
+        ", ∂E[C(6)]/∂β = ", round(exact_β.gradient; digits = 4))
+println()
+println(rpad("Estimator", 26), " |  Estimate  |    SE    |   Bias   |  z-err ")
+println("-"^68)
+for (label, g) in estimators
+    bias = g.gradient - exact_β.gradient
+    zerr = bias / max(1e-12, g.se)
+    println(rpad(label, 26), " | ",
+            lpad(string(round(g.gradient; digits = 4)), 10), " | ",
+            lpad(string(round(g.se; digits = 4)), 8), " | ",
+            lpad(string(round(bias; digits = 4)), 8), " | ",
+            lpad(string(round(zerr; digits = 2)), 6))
+end
+```
+
+Notice the stark contrast:
+- **Independent FD** explodes in variance ($\propto h^{-2}$).
+- **Coupled FD (`:sellke` and `:split`)** dramatically cuts variance, trading a small $O(h^2)$ step-size bias for very small SE.
+- **Score function** and **Gupta–Khammash auxiliary-path** are **strictly unbiased** (zero step-size bias), with auxiliary-path split-coupled continuations achieving substantially lower variance than complete-path score!
+
+---
+
+## 3. Non-Markovian Complete-Path Score Gradient
+
+Because `score_function_gradient` dispatches to `loglikelihood_sellke_path` whenever non-exponential passage times are present, it estimates parameter sensitivities seamlessly for Gamma/Weibull epidemics too:
+
+```{julia}
+sir_gam = @sellke_network begin
+    β / N, S + I --> 2I
+    (~ Gamma(3.0, 1.0 / (3.0 * γ))), I --> R
+end
+prob_gam = SellkeProblem(sir_gam, [:S => 15, :I => 2, :R => 0], (0.0, 10.0),
+                         [:β => 0.45, :γ => 0.25, :N => 17.0])
+f_gam = sol -> Float64(15 - sol[:S][end])
+
+g_nm_score = score_function_gradient(prob_gam, :β, f_gam; n_replicates = 2000, seed = 246)
+g_nm_fd    = coupled_fd_gradient(prob_gam, :β, f_gam; h = 1e-2, coupling = :sellke, n_replicates = 2000, seed = 247)
+println("Non-Markovian Gamma(3) SIR ∂E[C(10)]/∂β:")
+println("  Sellke score gradient : ", round(g_nm_score.gradient; digits = 4), " ± ", round(g_nm_score.se; digits = 4))
+println("  Sellke coupled FD     : ", round(g_nm_fd.gradient; digits = 4), " ± ", round(g_nm_fd.se; digits = 4))
+```
+
+---
+
+## Scope & Caveats
+
+- **Never equate local event AD with $\nabla_\theta \mathbb{E}[L(X)]$:** As shown in Section 1, fixed-tape pathwise derivatives miss discrete crossing-boundary terms (Lee et al. 2018) and return `0` for piecewise-constant count summaries. Always use score, coupled-FD, auxiliary-path, or cavity-marginalized estimators when optimizing expected outcomes.
+- **Step-size bias in coupled FD:** Although `:sellke` and `:split` couplings reduce finite-difference variance dramatically, finite $h$ still introduces $O(h^2)$ bias (and too-small $h$ increases the variance of discrete jumps jumping at rate $O(h)$). Always check sensitivity to $h$ or cross-check with unbiased `auxiliary_path_gradient` / `score_function_gradient`.
+
+## References
+
+- Sheppard, P. W., Rathinam, M., & Khammash, M. (2012). A pathwise derivative approach to the computation of parameter sensitivities in discrete stochastic chemical systems. *Journal of Chemical Physics*, 136, 034115. `https://doi.org/10.1063/1.3677230`
+- Anderson, D. F. (2012). An efficient finite difference method for parameter sensitivities of continuous time Markov chains. *SIAM Journal on Numerical Analysis*, 50(5), 2237–2258. `https://doi.org/10.1137/110849079`
+- Gupta, A., & Khammash, M. (2013). Unbiased estimation of parameter sensitivities for stochastic chemical reaction networks. *SIAM Journal on Scientific Computing*, 35(6), A2598–A2620. `https://doi.org/10.1137/120898747`
+- Gupta, A., & Khammash, M. (2014). An efficient and unbiased method for sensitivity analysis of stochastic reaction networks. *Journal of the Royal Society Interface*, 11, 20140979. `https://doi.org/10.1098/rsif.2014.0979`
+- Lee, W., Yu, H., & Yang, H. (2018). Reparameterization gradient for non-differentiable models. *Advances in Neural Information Processing Systems (NeurIPS)*. `https://arxiv.org/abs/1806.00176`
+- Arya, G., Schauer, M., Schäfer, F., & Rackauckas, C. (2022). Automatic differentiation of programs with discrete randomness. *NeurIPS* (`StochasticAD.jl`). `https://arxiv.org/abs/2210.08572`
+- Kong, N. J., Payne, J. J., Zhu, J., & Johnson, A. M. (2024). Saltation matrices: The essential tool for linearizing hybrid dynamical systems. *Proceedings of the IEEE*. `https://doi.org/10.1109/JPROC.2024.3440211`
+- Quera-Bofarull, A., et al. (2025). Automatic differentiation of agent-based models. Preprint `https://arxiv.org/abs/2509.03303`
+- Gao, Z., Li, S., & An, B. (2026). DEpiABS: Differentiable epidemic agent-based simulator. Preprint `https://arxiv.org/abs/2602.12102`

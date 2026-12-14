@@ -282,7 +282,7 @@ in which case compatible reactions sharing identical net stoichiometry are summe
 Rejects models carrying non-exponential Sellke dwell metadata, heterogeneity,
 non-well-mixed engines, or `saveat`-coarsened trajectories.
 """
-function loglikelihood_jump_path(sol::SellkeSolution; net_jump::Bool = false)::Float64
+function loglikelihood_jump_path(sol::SellkeSolution, pmap = nothing; net_jump::Bool = false)::Float64
     _validate_wellmixed_continuous_solution(sol, "loglikelihood_jump_path")
     adapted = sol.report.structural.adapted
     if _get_cached_has_nonexp(sol.report)
@@ -296,7 +296,7 @@ function loglikelihood_jump_path(sol::SellkeSolution; net_jump::Bool = false)::F
         throw(ArgumentError("`loglikelihood_jump_path` requires homogeneous susceptibility and infectivity."))
     end
 
-    cp = _get_cached_propensities(sol.report)
+    cp = pmap === nothing ? _get_cached_propensities(sol.report) : compile_propensities(adapted, pmap)
     n_rx = length(adapted.reactions)
     rates = Vector{Float64}(undef, n_rx)
 

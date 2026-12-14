@@ -586,3 +586,266 @@ function retrospective_counterfactual(prob::SellkeProblem,
                                seed = seed, kwargs...)
     return RetrospectiveResult(t_int, u_int, ic_hist, res_audit, obs_val, cf)
 end
+
+# ---------------------------------------------------------------------------
+# 4. Anderson (2012) Split-Coupled CTMC Simulation & Multi-Coupling Benchmark
+# ---------------------------------------------------------------------------
+
+"""
+    SplitCoupledResult
+
+Result of a single Anderson (2012) split-coupled CTMC trajectory pair `(prob0, prob1)`
+sharing common propensities `min(a_j(x), b_j(y))` and separate residual propensities
+`(a_j - b_j)_+`, `(b_j - a_j)_+`:
+- `u_base::Vector{Int}`, `u_alt::Vector{Int}`: terminal state vectors at `tspan[2]`
+- `t::Vector{Float64}`: joint jump times (only populated when `save_path = true`)
+- `u_base_path`, `u_alt_path`: joint trajectory histories (when `save_path = true`)
+- `n_shared_events`, `n_base_only_events`, `n_alt_only_events`: exact event split counts
+- `first_divergence_time::Float64`: first time `u_base != u_alt` (`Inf` if paths never diverge)
+"""
+struct SplitCoupledResult
+    u_base::Vector{Int}
+    u_alt::Vector{Int}
+    t::Vector{Float64}
+    u_base_path::Vector{Vector{Int}}
+    u_alt_path::Vector{Vector{Int}}
+    n_shared_events::Int
+    n_base_only_events::Int
+    n_alt_only_events::Int
+    first_divergence_time::Float64
+end
+
+"""
+    simulate_split_coupled(prob_base::SellkeProblem, prob_alt::SellkeProblem;
+                           seed::Integer = 1, replicate::Integer = 1,
+                           save_path::Bool = false) -> SplitCoupledResult
+
+Simulate an exact **Anderson (2012) split-coupled pair** of two autonomous Markovian
+`SellkeProblem`s sharing the same reaction network structure (possibly differing in
+parameters `p` or initial states `u0`), driving shared reaction events at rate
+`min(a_j(x), b_j(y))` and unmatched residual events at rates `(a_j - b_j)_+` and
+`(b_j - a_j)_+`.
+"""
+function simulate_split_coupled(prob_base::SellkeProblem, prob_alt::SellkeProblem;
+                                seed::Integer = 1,
+                                replicate::Integer = 1,
+                                save_path::Bool = false)::SplitCoupledResult
+    ad0 = prob_base.report.structural.adapted
+    ad1 = prob_alt.report.structural.adapted
+    (ad0.is_autonomous && ad1.is_autonomous &&
+     _is_pure_markov(prob_base) && _is_pure_markov(prob_alt)) ||
+        throw(ArgumentError("`simulate_split_coupled` requires autonomous Markovian CTMC problems."))
+    (ad0.species_names == ad1.species_names && length(ad0.reactions) == length(ad1.reactions)) ||
+        throw(ArgumentError("`simulate_split_coupled` requires matching species and reactions."))
+
+    rgf!, has_params = _get_param_propensity_rgf(ad0)
+    net_stoich = _dense_net_stoich(ad0)
+    n_sp = length(ad0.species_names)
+    n_rx = length(net_stoich)
+    ua = Int.(copy(prob_base.u0))
+    ub = Int.(copy(prob_alt.u0))
+    pa = _prob_pvec(prob_base)
+    pb = _prob_pvec(prob_alt)
+    t = Float64(prob_base.tspan[1])
+    t_end = Float64(prob_base.tspan[2])
+
+    rng = Random.Xoshiro(UInt64(seed) * 0x9e3779b97f4a7c15 + UInt64(replicate))
+    fa = zeros(Float64, n_sp)
+    fb = zeros(Float64, n_sp)
+    ra = zeros(Float64, n_rx)
+    rb = zeros(Float64, n_rx)
+
+    ts = save_path ? Float64[t] : Float64[]
+    pa_path = save_path ? Vector{Vector{Int}}([copy(ua)]) : Vector{Vector{Int}}()
+    pb_path = save_path ? Vector{Vector{Int}}([copy(ub)]) : Vector{Vector{Int}}()
+
+    n_shared = 0
+    n_base_only = 0
+    n_alt_only = 0
+    first_div = ua == ub ? Inf : t
+
+    while t < t_end
+        @inbounds for k in 1:n_sp
+            fa[k] = Float64(ua[k])
+            fb[k] = Float64(ub[k])
+        end
+        _eval_prop_pvec!(rgf!, has_params, ra, fa, pa, t)
+        _eval_prop_pvec!(rgf!, has_params, rb, fb, pb, t)
+
+        tot = 0.0
+        @inbounds for r in 1:n_rx
+            a = ra[r] > 0.0 ? ra[r] : 0.0
+            b = rb[r] > 0.0 ? rb[r] : 0.0
+            ra[r] = a
+            rb[r] = b
+            tot += max(a, b)
+        end
+        tot <= 0.0 && break
+
+        dt = -log(rand(rng)) / tot
+        t += dt
+        t > t_end && break
+
+        u_draw = rand(rng) * tot
+        acc = 0.0
+        @inbounds for r in 1:n_rx
+            a = ra[r]; b = rb[r]
+            c_shared = min(a, b)
+            acc += c_shared
+            if u_draw <= acc
+                ns = net_stoich[r]
+                for k in 1:n_sp
+                    ua[k] += ns[k]
+                    ub[k] += ns[k]
+                end
+                n_shared += 1
+                break
+            end
+            if a > b
+                acc += (a - b)
+                if u_draw <= acc
+                    ns = net_stoich[r]
+                    for k in 1:n_sp
+                        ua[k] += ns[k]
+                    end
+                    n_base_only += 1
+                    break
+                end
+            elseif b > a
+                acc += (b - a)
+                if u_draw <= acc
+                    ns = net_stoich[r]
+                    for k in 1:n_sp
+                        ub[k] += ns[k]
+                    end
+                    n_alt_only += 1
+                    break
+                end
+            end
+        end
+
+        if isinf(first_div) && ua != ub
+            first_div = t
+        end
+        if save_path
+            push!(ts, t)
+            push!(pa_path, copy(ua))
+            push!(pb_path, copy(ub))
+        end
+    end
+
+    if save_path && (isempty(ts) || ts[end] < t_end)
+        push!(ts, t_end)
+        push!(pa_path, copy(ua))
+        push!(pb_path, copy(ub))
+    end
+
+    return SplitCoupledResult(ua, ub, ts, pa_path, pb_path,
+                              n_shared, n_base_only, n_alt_only, first_div)
+end
+
+"""
+    CouplingComparisonRow
+
+Benchmark summary for one coupling scheme in [`compare_couplings`](@ref):
+- `coupling::Symbol`: `:independent`, `:order_stat`, `:individual`, or `:split`
+- `diff_mean`, `diff_se`, `ci95`: paired contrast `E[f(alt) - f(base)]` and uncertainty
+- `corr`: empirical correlation `Corr(f(base), f(alt))`
+- `vrf`: Variance Reduction Factor `(Var(base) + Var(alt)) / Var(alt - base)` (`< 1` indicates
+  common randomness *hurt* variance!)
+- `wall_seconds`: elapsed wall time
+"""
+struct CouplingComparisonRow
+    coupling::Symbol
+    diff_mean::Float64
+    diff_se::Float64
+    ci95::Tuple{Float64, Float64}
+    corr::Float64
+    vrf::Float64
+    wall_seconds::Float64
+end
+
+"""
+    compare_couplings(prob_base::SellkeProblem, prob_alt::SellkeProblem,
+                      f_state; couplings = [:independent, :order_stat, :individual, :split],
+                      n_replicates::Integer = 400, seed::Integer = 1) -> Vector{CouplingComparisonRow}
+
+Empirically compare variance reduction across coupling schemes on a paired
+intervention contrast `Δ = f_state(u_alt(T)) - f_state(u_base(T))`:
+- `:independent`: independent random streams (reference `VRF ≈ 1.0`)
+- `:order_stat`: Fréchet–Hoeffding order-statistic Sellke coupling (`SellkeOrderStat`)
+- `:individual`: entity-keyed individual Sellke coupling (`SellkeIndividual` / `SellkeHybrid`)
+- `:split`: Anderson (2012) split-coupled Poisson clocks (`simulate_split_coupled`, Markovian only)
+"""
+function compare_couplings(prob_base::SellkeProblem, prob_alt::SellkeProblem,
+                           f_state;
+                           couplings::AbstractVector{Symbol} = [:independent, :order_stat, :individual, :split],
+                           n_replicates::Integer = 400,
+                           seed::Integer = 1)::Vector{CouplingComparisonRow}
+    M = Int(n_replicates)
+    rows = CouplingComparisonRow[]
+
+    has_iv_or_flow = _has_problem_interventions(prob_base) || _has_problem_interventions(prob_alt) ||
+                     _has_problem_flow(prob_base) || _has_problem_flow(prob_alt) ||
+                     !prob_base.report.structural.adapted.is_autonomous ||
+                     !prob_alt.report.structural.adapted.is_autonomous
+
+    for cpl in couplings
+        t0 = time()
+        yb = Vector{Float64}(undef, M)
+        ya = Vector{Float64}(undef, M)
+
+        if cpl === :split
+            for r in 1:M
+                sr = simulate_split_coupled(prob_base, prob_alt; seed = seed, replicate = r)
+                yb[r] = Float64(f_state(sr.u_base))
+                ya[r] = Float64(f_state(sr.u_alt))
+            end
+        elseif cpl === :order_stat
+            alg = has_iv_or_flow ? SellkeHybrid() : SellkeOrderStat()
+            for r in 1:M
+                n_r = SellkeNoise(seed, r)
+                sb = solve(remake(prob_base; noise = n_r), alg)
+                sa = solve(remake(prob_alt;  noise = n_r), alg)
+                yb[r] = Float64(f_state(sb.u[end]))
+                ya[r] = Float64(f_state(sa.u[end]))
+            end
+        elseif cpl === :individual
+            alg = has_iv_or_flow ? SellkeHybrid() : SellkeIndividual()
+            for r in 1:M
+                n_r = SellkeNoise(seed, r)
+                sb = solve(remake(prob_base; noise = n_r), alg)
+                sa = solve(remake(prob_alt;  noise = n_r), alg)
+                yb[r] = Float64(f_state(sb.u[end]))
+                ya[r] = Float64(f_state(sa.u[end]))
+            end
+        elseif cpl === :independent
+            alg = has_iv_or_flow ? SellkeHybrid() : SellkeOrderStat()
+            seed_alt = UInt64(seed) ⊻ 0x517cc1b727220a95
+            for r in 1:M
+                sb = solve(remake(prob_base; noise = SellkeNoise(seed, r)), alg)
+                sa = solve(remake(prob_alt;  noise = SellkeNoise(seed_alt, r)), alg)
+                yb[r] = Float64(f_state(sb.u[end]))
+                ya[r] = Float64(f_state(sa.u[end]))
+            end
+        else
+            throw(ArgumentError("Unknown coupling :$cpl; expected :independent, :order_stat, :individual, or :split."))
+        end
+
+        diffs = ya .- yb
+        mb = sum(yb) / M
+        ma = sum(ya) / M
+        md = sum(diffs) / M
+        vb = sum((x - mb)^2 for x in yb) / max(1, M - 1)
+        va = sum((x - ma)^2 for x in ya) / max(1, M - 1)
+        vd = sum((x - md)^2 for x in diffs) / max(1, M - 1)
+        cov_ba = sum((yb[i] - mb) * (ya[i] - ma) for i in 1:M) / max(1, M - 1)
+        corr = (vb > 0.0 && va > 0.0) ? clamp(cov_ba / sqrt(vb * va), -1.0, 1.0) : 0.0
+        vrf = vd > 0.0 ? (vb + va) / vd : Inf
+        dse = sqrt(vd / M)
+        push!(rows, CouplingComparisonRow(cpl, md, dse,
+                                          (md - 1.959963984540054 * dse, md + 1.959963984540054 * dse),
+                                          corr, vrf, time() - t0))
+    end
+    return rows
+end

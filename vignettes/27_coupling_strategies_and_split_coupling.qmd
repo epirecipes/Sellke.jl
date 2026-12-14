@@ -1,0 +1,148 @@
+---
+title: "27. Coupling Strategies: Order-Statistic, Individual & Anderson Split Coupling"
+subtitle: "Comparing independent runs, Fréchet–Hoeffding order-statistic coupling, entity-keyed individual coupling, and Anderson (2012) split-coupled Poisson clocks across monotone, pulse, and non-monotone seasonal interventions"
+---
+
+## Overview
+
+When estimating an intervention contrast $\Delta = \mathbb{E}[Y(\text{alt}) - Y(\text{base})]$, **any** valid coupling preserves the marginal distribution of each scenario, yet different couplings can yield dramatically different Monte Carlo variances:
+
+$$\mathrm{Var}(\widehat{\Delta}) = \frac{1}{M}\Big(\mathrm{Var}(Y_{\text{base}}) + \mathrm{Var}(Y_{\text{alt}}) - 2\,\mathrm{Cov}(Y_{\text{base}}, Y_{\text{alt}})\Big), \qquad \mathrm{VRF} = \frac{\mathrm{Var}(Y_{\text{base}}) + \mathrm{Var}(Y_{\text{alt}})}{\mathrm{Var}(Y_{\text{alt}} - Y_{\text{base}})}.$$
+
+This vignette benchmarks **four coupling schemes** directly in `Sellke.jl` (`compare_couplings`, `simulate_split_coupled`):
+
+1. **Independent (`:independent`):** reference baseline ($\mathrm{Corr} \approx 0$, $\mathrm{VRF} \approx 1$).
+2. **Order-Statistic Sellke (`:order_stat`):** shares Rényi order-statistic spacings (`SellkeOrderStat`), yielding Fréchet–Hoeffding monotone coupling for well-mixed single-strain models.
+3. **Entity-Keyed Individual Sellke (`:individual`):** shares personal thresholds and dwells keyed by `(entity_id, visit_idx)` (`SellkeIndividual` / `SellkeHybrid`), essential for heterogeneous, network, and `StatePulse` models.
+4. **Anderson (2012) Split-Coupled CTMC (`:split`):** drives shared reaction channels at common rate $\min(a_j(x), b_j(y))$ and unmatched residuals at $(a_j - b_j)_+$, $(b_j - a_j)_+$ (`simulate_split_coupled`).
+
+Crucially, we also construct a **non-monotone seasonal-rebound scenario** where common random numbers produce **negative correlation ($\mathrm{VRF} < 1$)**, illustrating why empirical VRF reporting is mandatory rather than assuming common randomness always helps!
+
+---
+
+## 1. Monotone Transmission Reduction: All Three Couplings Shine
+
+Compare a baseline SIR epidemic ($\beta = 0.45$) against a $20\%$ transmission reduction ($\beta = 0.36$) across all four coupling strategies ($N = 100$, $M = 400$ replicates):
+
+```{julia}
+using Sellke, Catalyst, Distributions, SciMLBase, Statistics
+
+sir = @reaction_network begin
+    β / N, S + I --> 2I
+    γ, I --> R
+end
+
+p_base = SellkeProblem(sir, [:S => 95, :I => 5, :R => 0], (0.0, 50.0),
+                       [:β => 0.45, :γ => 0.20, :N => 100.0])
+p_alt  = remake(p_base; p = [:β => 0.36, :γ => 0.20, :N => 100.0])
+
+rows_mon = compare_couplings(p_base, p_alt, u -> Float64(95 - u[1]);
+                             n_replicates = 400, seed = 2701)
+
+println("Monotone transmission reduction (β: 0.45 -> 0.36, N = 100, M = 400):")
+println(rpad("Coupling", 14), " |  Δ Cases  |   SE   |  Corr  |   VRF")
+println("-"^54)
+for r in rows_mon
+    println(rpad(string(r.coupling), 14), " | ",
+            lpad(string(round(r.diff_mean; digits = 2)), 9), " | ",
+            lpad(string(round(r.diff_se; digits = 2)), 6), " | ",
+            lpad(string(round(r.corr; digits = 3)), 6), " | ",
+            lpad(string(round(r.vrf; digits = 2)), 6), "x")
+end
+```
+
+Inspect a single **Anderson (2012) split-coupled pair** via `simulate_split_coupled` to see exact shared vs. unmatched event counts and the first divergence time:
+
+```{julia}
+sc = simulate_split_coupled(p_base, p_alt; seed = 2701, replicate = 1, save_path = true)
+println("Single split-coupled pair (replicate 1):")
+println("  Final infected (base vs alt) : ", 95 - sc.u_base[1], " vs ", 95 - sc.u_alt[1])
+println("  Shared events                : ", sc.n_shared_events)
+println("  Base-only / Alt-only events  : ", sc.n_base_only_events, " / ", sc.n_alt_only_events)
+println("  First divergence time        : ", round(sc.first_divergence_time; digits = 3))
+```
+
+---
+
+## 2. Instantaneous Pulse Vaccination (`StatePulse` on `LANE_PULSE`)
+
+When an intervention instantaneously transfers 25 susceptibles to `R` on day 6 (`transfer_pop`), naive sequential RNG streams desynchronize completely. Because `Sellke.jl` isolates random pulse selection onto dedicated `LANE_PULSE`, entity-keyed coupling preserves strong positive correlation across all remaining hosts:
+
+```{julia}
+iv_vax = @interventions begin
+    transfer_pop(:S, :R, 25; at = TimeInstant(6.0))
+end
+p_vax = remake(p_base; interventions = iv_vax)
+
+# Count natural infections averted (subtracting the 25 vaccinated individuals)
+rows_vax = compare_couplings(p_base, p_vax, u -> Float64(u[3]);
+                             couplings = [:independent, :individual],
+                             n_replicates = 250, seed = 2702)
+println("Day-6 pulse vaccination (25 susceptibles transferred S -> R):")
+for r in rows_vax
+    println("  ", rpad(string(r.coupling), 12), " : ΔR = ", round(r.diff_mean; digits = 2),
+            " ± ", round(r.diff_se; digits = 2),
+            "  (Corr = ", round(r.corr; digits = 3), ", VRF = ", round(r.vrf; digits = 2), "x)")
+end
+```
+
+---
+
+## 3. Non-Monotone Feedback Warning: When Common Randomness Can Hurt (`VRF < 1`)
+
+In a time-varying seasonal epidemic ($\beta(t) = \beta_0(1 + 0.7 \cos(2\pi t / 40))$), a temporary early lockdown shifts an outbreak out of the low-season trough into a high-season rebound peak. For outcomes like **prevalence at a fixed date $I(35)$**, baseline epidemics that burned fast are already *over* by day 35, whereas delayed lockdown waves are *peaking* on day 35—creating **negative covariance** between paired runs:
+
+```{julia}
+sir_seas = @reaction_network begin
+    (β0 * (1 + amp * cos(2 * pi * t / 40.0))) / N, S + I --> 2I
+    γ, I --> R
+end
+
+p_seas_base = SellkeProblem(sir_seas, [:S => 180, :I => 10, :R => 0], (0.0, 45.0),
+                            [:β0 => 0.42, :amp => 0.65, :γ => 0.18, :N => 190.0])
+iv_temp_lock = @interventions begin
+    scale_param(:β0, 0.35; during = TimeSpan(2.0, 22.0))
+end
+p_seas_lock = remake(p_seas_base; interventions = iv_temp_lock)
+
+# Compare both final size (positive corr) and late-wave prevalence I(38) (potential negative corr!)
+M_s = 160
+I_base_c = Float64[]; I_lock_c = Float64[]
+I_lock_ind = Float64[]
+Z_base_c = Float64[]; Z_lock_c = Float64[]
+for r in 1:M_s
+    sb   = solve(remake(p_seas_base; noise = SellkeNoise(2703, r)), SellkeHybrid())
+    sl_c = solve(remake(p_seas_lock; noise = SellkeNoise(2703, r)), SellkeHybrid())
+    sl_i = solve(remake(p_seas_lock; noise = SellkeNoise(9999, r)), SellkeHybrid())
+    push!(I_base_c, sb(38.0)[2]); push!(I_lock_c, sl_c(38.0)[2]); push!(I_lock_ind, sl_i(38.0)[2])
+    push!(Z_base_c, 180.0 - sb[:S][end]); push!(Z_lock_c, 180.0 - sl_c[:S][end])
+end
+
+corr_Z = cor(Z_base_c, Z_lock_c)
+vrf_Z  = (var(Z_base_c) + var(Z_lock_c)) / var(Z_lock_c .- Z_base_c)
+corr_I = cor(I_base_c, I_lock_c)
+vrf_I  = (var(I_base_c) + var(I_lock_c)) / var(I_lock_c .- I_base_c)
+
+println("Seasonal epidemic w/ temporary days 2–22 lockdown (M = $M_s):")
+println("  Cumulative cases Z(45) : Corr = ", round(corr_Z; digits = 3), ", VRF = ", round(vrf_Z; digits = 2), "x")
+println("  Rebound prevalence I(38): Corr = ", round(corr_I; digits = 3), ", VRF = ", round(vrf_I; digits = 2), "x",
+        vrf_I < 1.0 ? "  <- CRN increased variance!" : "")
+println("  E[I_lock(38) - I_base(38)]: coupled = ", round(mean(I_lock_c .- I_base_c); digits = 2),
+        " ± ", round(std(I_lock_c .- I_base_c) / sqrt(M_s); digits = 2),
+        " vs indep = ", round(mean(I_lock_ind .- I_base_c); digits = 2),
+        " ± ", round(std(I_lock_ind .- I_base_c) / sqrt(M_s); digits = 2))
+```
+
+---
+
+## Scope & Caveats
+
+- **Split coupling vs. Sellke coupling:** Anderson (2012) split coupling operates directly on reaction-channel propensities (ideal for Markovian CTMCs and small parameter perturbations), whereas `SellkeNoise` coupling naturally extends to non-exponential dwell distributions, `@interventions`, `@flow` PDMPs, and structured contact networks (Bootsma & van Boven 2026; Steele & Warne 2026).
+- **Never assume universal variance reduction:** Always inspect empirical correlation and VRF alongside paired confidence intervals—especially for time-shifted, rebounding, or multi-strain feedback interventions.
+
+## References
+
+- Anderson, D. F. (2012). An efficient finite difference method for parameter sensitivities of continuous time Markov chains. *SIAM Journal on Numerical Analysis*, 50(5), 2237–2258. `https://doi.org/10.1137/110849079`
+- Cook, A. R., Gibson, G. J., Gottwald, T. R., & Gilligan, C. A. (2008). Constructing the effect of alternative intervention strategies on historic epidemics. *Journal of the Royal Society Interface*, 5(27), 1203–1213. `https://doi.org/10.1098/rsif.2008.0030`
+- Bootsma, M. C. J., & van Boven, M. (2026). Efficient stochastic epidemic simulation via the Sellke construction. *medRxiv* preprint. `https://doi.org/10.64898/2026.07.16.26358219`
+- Steele, T. P., & Warne, D. J. (2026). Simulation and inference methods for non-Markovian stochastic reaction networks. *PLOS Computational Biology*, 22(8), e1014687. `https://doi.org/10.1371/journal.pcbi.1014687`
