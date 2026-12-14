@@ -2292,6 +2292,7 @@ window.Quarto = {
   <li><a href="#explicit-equivalence-contracts-counts-labelled-coupled" id="toc-explicit-equivalence-contracts-counts-labelled-coupled" class="nav-link" data-scroll-target="#explicit-equivalence-contracts-counts-labelled-coupled">Explicit Equivalence Contracts (<code>:counts</code>, <code>:labelled</code>, <code>:coupled</code>)</a></li>
   <li><a href="#scaling-to-millions-sellkefinalsize-sellkeorderstat" id="toc-scaling-to-millions-sellkefinalsize-sellkeorderstat" class="nav-link" data-scroll-target="#scaling-to-millions-sellkefinalsize-sellkeorderstat">Scaling to Millions: <code>SellkeFinalSize</code> &amp; <code>SellkeOrderStat</code></a></li>
   <li><a href="#reference-random-time-change-engine-sellkertc" id="toc-reference-random-time-change-engine-sellkertc" class="nav-link" data-scroll-target="#reference-random-time-change-engine-sellkertc">Reference Random Time-Change Engine (<code>SellkeRTC</code>)</a></li>
+  <li><a href="#references" id="toc-references" class="nav-link" data-scroll-target="#references">References</a></li>
   </ul>
 </nav>
 </div>
@@ -2351,9 +2352,9 @@ window.Quarto = {
 <h2 class="anchored" data-anchor-id="inspecting-models-across-all-three-tiers">Inspecting Models Across All Three Tiers</h2>
 <p>Let’s compare three distinct epidemiological models:</p>
 <ol type="1">
-<li><strong>SIRS (<code>T10</code>)</strong>: waning immunity <span class="math inline">R \to S</span> re-enters <span class="math inline">D</span>, violating <code>L1.3</code> <span class="math inline">\implies</span> Level 2 (<code>:trajectory</code>).</li>
-<li><strong>Saturating incidence (<code>T12</code>)</strong>: <span class="math inline">\beta I / (1 + \alpha I)</span> is nonlinear in <span class="math inline">I</span>, violating <code>L1.4</code> <span class="math inline">\implies</span> Level 2 (<code>:trajectory</code>).</li>
-<li><strong>Dimerisation (<code>T18</code>)</strong>: <span class="math inline">2X \to Y</span> consumes two individuals simultaneously <span class="math inline">\implies</span> <code>:rtc</code> under <code>:counts</code> (or <code>:unsupported</code> under <code>:labelled</code>).</li>
+<li><strong>SIRS</strong>: waning immunity <span class="math inline">R \to S</span> re-enters <span class="math inline">D</span>, violating acyclicity into driven compartments <span class="math inline">\implies</span> Level 2 (<code>:trajectory</code>).</li>
+<li><strong>Saturating incidence</strong>: <span class="math inline">\beta I / (1 + \alpha I)</span> is nonlinear in <span class="math inline">I</span>, violating hazard linearity <span class="math inline">\implies</span> Level 2 (<code>:trajectory</code>).</li>
+<li><strong>Dimerisation</strong>: <span class="math inline">2X \to Y</span> consumes two individuals simultaneously <span class="math inline">\implies</span> <code>:rtc</code> under <code>:counts</code> (or <code>:unsupported</code> under <code>:labelled</code>).</li>
 </ol>
 <div id="4" class="cell" data-execution_count="1">
 <div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb3"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb3-1"><a href="#cb3-1" aria-hidden="true" tabindex="-1"></a>rn_sirs <span class="op">=</span> <span class="pp">@reaction_network</span> <span class="cf">begin</span></span>
@@ -2429,7 +2430,7 @@ Dimer under :labelled -&gt; unsupported ([&quot;L2.1: higher-order or multi-indi
 <span id="cb7-14"><a href="#cb7-14" aria-hidden="true" tabindex="-1"></a>sol_os <span class="op">=</span> <span class="fu">solve</span>(prob_big, <span class="fu">SellkeOrderStat</span>(); noise <span class="op">=</span> <span class="fu">SellkeNoise</span>(<span class="fl">7</span>, <span class="fl">1</span>))</span>
 <span id="cb7-15"><a href="#cb7-15" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;SellkeOrderStat at N = 10^6 finished in </span><span class="sc">$</span>(sol_os.n_events)<span class="st"> events; final S = </span><span class="sc">$</span>(sol_os[<span class="op">:</span>S][<span class="kw">end</span>])<span class="st">&quot;</span>)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <div class="cell-output cell-output-stdout">
-<pre><code>100 final-size reps at N = 10^6 in 5113.55 ms (mean Z = 1.78)
+<pre><code>100 final-size reps at N = 10^6 in 5115.25 ms (mean Z = 1.78)
 SellkeOrderStat at N = 10^6 finished in 11 events; final S = 999992</code></pre>
 </div>
 </div>
@@ -2446,6 +2447,15 @@ SellkeOrderStat at N = 10^6 finished in 11 events; final S = 999992</code></pre>
 <pre><code>Dimerisation via SellkeRTC: final X = 4, Y = 13</code></pre>
 </div>
 </div>
+</section>
+<section id="references" class="level2">
+<h2 class="anchored" data-anchor-id="references">References</h2>
+<ul>
+<li>Sellke, T. (1983). On the asymptotic distribution of the size of a stochastic epidemic. <em>Journal of Applied Probability</em>, 20(2), 390–394. <code>https://doi.org/10.2307/3213811</code></li>
+<li>Ball, F. (1986). A unified approach to the distribution of total size and total area under the trajectory of infectives in epidemic models. <em>Advances in Applied Probability</em>, 18(2), 289–310. <code>https://doi.org/10.2307/1427301</code></li>
+<li>Anderson, D. F. (2007). A modified next reaction method for simulating chemical systems with time dependent propensities and delays. <em>The Journal of Chemical Physics</em>, 127(21), 214107. <code>https://doi.org/10.1063/1.2799998</code></li>
+<li>Kurtz, T. G. (1980). Representations of Markov processes as multiparameter time changes. <em>The Annals of Probability</em>, 8(4), 682–715. <code>https://doi.org/10.1214/aop/1176994660</code></li>
+</ul>
 </section>
 
 </main>

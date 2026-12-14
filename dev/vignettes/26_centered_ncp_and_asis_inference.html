@@ -7,7 +7,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=yes">
 
 
-<title>7. Transmission Trees, Phylogenies &amp; Diagnostics</title>
+<title>26. Centered vs. Non-Centered vs. Interwoven (ASIS) Inference Under Weak vs. Tight Surveillance Data</title>
 <style>
 
 code{white-space: pre-wrap;}
@@ -2287,10 +2287,12 @@ window.Quarto = {
     <h2 id="toc-title">Table of contents</h2>
    
   <ul>
-  <li><a href="#cause-conditioned-transmissiontree-attribution" id="toc-cause-conditioned-transmissiontree-attribution" class="nav-link active" data-scroll-target="#cause-conditioned-transmissiontree-attribution">Cause-Conditioned <code>TransmissionTree</code> Attribution</a></li>
-  <li><a href="#dated-newick-export-phylodynamics.jl-bridge" id="toc-dated-newick-export-phylodynamics.jl-bridge" class="nav-link" data-scroll-target="#dated-newick-export-phylodynamics.jl-bridge">Dated Newick Export &amp; <code>Phylodynamics.jl</code> Bridge</a></li>
-  <li><a href="#right-censored-sellke_residuals-goodness-of-fit" id="toc-right-censored-sellke_residuals-goodness-of-fit" class="nav-link" data-scroll-target="#right-censored-sellke_residuals-goodness-of-fit">Right-Censored <code>sellke_residuals</code> Goodness-of-Fit</a></li>
-  <li><a href="#exact-ctmc-jump-path-log-likelihood" id="toc-exact-ctmc-jump-path-log-likelihood" class="nav-link" data-scroll-target="#exact-ctmc-jump-path-log-likelihood">Exact CTMC Jump-Path Log-Likelihood</a></li>
+  <li><a href="#overview" id="toc-overview" class="nav-link active" data-scroll-target="#overview">Overview</a></li>
+  <li><a href="#same-outbreak-observed-under-two-surveillance-regimes" id="toc-same-outbreak-observed-under-two-surveillance-regimes" class="nav-link" data-scroll-target="#same-outbreak-observed-under-two-surveillance-regimes">1. Same Outbreak Observed Under Two Surveillance Regimes</a></li>
+  <li><a href="#helper-lag-1-autocorrelation-diagnostic" id="toc-helper-lag-1-autocorrelation-diagnostic" class="nav-link" data-scroll-target="#helper-lag-1-autocorrelation-diagnostic">2. Helper: Lag-1 Autocorrelation Diagnostic</a></li>
+  <li><a href="#regime-a-weak-noisy-data-vs.-regime-b-tight-high-precision-data" id="toc-regime-a-weak-noisy-data-vs.-regime-b-tight-high-precision-data" class="nav-link" data-scroll-target="#regime-a-weak-noisy-data-vs.-regime-b-tight-high-precision-data">3. Regime A (Weak / Noisy Data) vs. Regime B (Tight / High-Precision Data)</a></li>
+  <li><a href="#scope-caveats" id="toc-scope-caveats" class="nav-link" data-scroll-target="#scope-caveats">Scope &amp; Caveats</a></li>
+  <li><a href="#references" id="toc-references" class="nav-link" data-scroll-target="#references">References</a></li>
   </ul>
 </nav>
 </div>
@@ -2298,8 +2300,8 @@ window.Quarto = {
 
 <header id="title-block-header" class="quarto-title-block default">
 <div class="quarto-title">
-<h1 class="title">7. Transmission Trees, Phylogenies &amp; Diagnostics</h1>
-<p class="subtitle lead">O(log I) Fenwick infector attribution, Newick / Phylodynamics export, right-censored Sellke residuals, and exact CTMC log-likelihoods</p>
+<h1 class="title">26. Centered vs. Non-Centered vs. Interwoven (ASIS) Inference Under Weak vs. Tight Surveillance Data</h1>
+<p class="subtitle lead">Comparing global non-centered Sellke ESS (ncp_elliptical_slice), centered DA-MCMC (centered_da_mcmc), and Yu–Meng (2011) Ancillarity–Sufficiency Interweaving (asis_sellke_mcmc) across noisy vs. tightly observed outbreaks</p>
 </div>
 
 
@@ -2316,99 +2318,139 @@ window.Quarto = {
 </header>
 
 
-<section id="cause-conditioned-transmissiontree-attribution" class="level2">
-<h2 class="anchored" data-anchor-id="cause-conditioned-transmissiontree-attribution">Cause-Conditioned <code>TransmissionTree</code> Attribution</h2>
-<p>Passing <code>save_transmission_tree = true</code> to <code>SellkeIndividual</code> (or <code>SellkeNetwork</code>) records the full individual transmission genealogy using a dynamic <span class="math inline">O(\log I)</span> Fenwick tree keyed on a dedicated Philox4x64 lane (<code>LANE_DONOR</code>). Because <code>LANE_DONOR</code> is completely isolated from threshold and dwell lanes, turning tree recording on or off leaves the epidemic trajectory <strong>bit-for-bit invariant</strong>.</p>
-<p>In heterogeneous infectivity models, donor sampling automatically performs <strong>size-biased attribution</strong> proportional to each active infective’s weight <span class="math inline">\iota_j</span>:</p>
+<section id="overview" class="level2">
+<h2 class="anchored" data-anchor-id="overview">Overview</h2>
+<p>A classic pitfall in Bayesian data augmentation for stochastic epidemics is assuming that <strong>non-centered</strong> parameterizations always outperform <strong>centered</strong> ones. As established by <strong>Neal &amp; Roberts (2005)</strong>, <strong>Papaspiliopoulos, Roberts &amp; Sköld (2007)</strong>, <strong>Yu &amp; Meng (2011)</strong>, and the recent discrete non-centering / <strong>Rippler</strong> studies (Neill et al. 2026, <em>Statistics and Computing</em>, <code>arXiv:2504.11836</code>; Neill, Chapman &amp; Jewell 2026, <code>arXiv:2602.10924</code>), mixing efficiency depends sharply on how strongly the surveillance data constrain the latent epidemic trajectory:</p>
+<ul>
+<li><strong>Weak / noisy surveillance data</strong> (low reporting probability, strong overdispersion, coarse reporting bins): the likelihood <span class="math inline">p(y_{\mathrm{obs}} \mid X(\theta, \mathbf{z}))</span> is broad, so <strong>non-centered</strong> updates (<code>ncp_elliptical_slice</code>, holding the Gaussian Sellke tape <span class="math inline">\mathbf{z}</span> fixed) take large, well-mixing moves in <span class="math inline">\theta</span>, whereas centered updates get dragged back by strong <span class="math inline">\theta</span>–<span class="math inline">X</span> dependence.</li>
+<li><strong>Tight / high-precision surveillance data</strong> (high reporting coverage, fine time bins, narrow observation noise): holding a fixed Sellke tape <span class="math inline">\mathbf{z}</span> while proposing <span class="math inline">\theta&#39; \neq \theta</span> shifts the entire trajectory <span class="math inline">X(\theta&#39;, \mathbf{z})</span> outside the razor-thin data corridor, causing global non-centered acceptance to collapse! Conversely, <strong>centered DA-MCMC</strong> (<code>centered_da_mcmc</code>, holding <span class="math inline">X</span> fixed and accepting via exact <code>loglikelihood_jump_path</code> + exact inverse-Sellke threshold reconstruction) mixes effortlessly because <span class="math inline">p(y_{\mathrm{obs}} \mid X)</span> does not change at all.</li>
+<li><strong>Ancillarity–Sufficiency Interweaving (<code>asis_sellke_mcmc</code>; Yu &amp; Meng 2011):</strong> alternates both a centered <span class="math inline">\theta \mid X</span> step and a non-centered <span class="math inline">\theta \mid \mathbf{z}</span> step around every Elliptical Slice Sampling trajectory update—achieving robust mixing in <strong>both</strong> regimes while targeting the exact same posterior <span class="math inline">p(\theta \mid y_{\mathrm{obs}})</span>!</li>
+</ul>
+<hr>
+</section>
+<section id="same-outbreak-observed-under-two-surveillance-regimes" class="level2">
+<h2 class="anchored" data-anchor-id="same-outbreak-observed-under-two-surveillance-regimes">1. Same Outbreak Observed Under Two Surveillance Regimes</h2>
+<p>Simulate one stochastic SIR outbreak (<span class="math inline">N = 100</span>, true <span class="math inline">\beta = 0.42</span>, <span class="math inline">\gamma = 0.18</span>) and generate two synthetic surveillance datasets from the exact same trajectory: 1. <strong>Weak / noisy data:</strong> 6-day bins with 30% reporting and high overdispersion (<code>NegativeBinomialReporting(0.30, 3.0)</code>). 2. <strong>Tight / high-precision data:</strong> 2-day bins with 95% Poisson reporting (<code>PoissonReporting(0.95)</code>).</p>
 <div id="2" class="cell" data-execution_count="1">
-<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb1"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb1-1"><a href="#cb1-1" aria-hidden="true" tabindex="-1"></a><span class="im">using</span> <span class="bu">Catalyst</span></span>
-<span id="cb1-2"><a href="#cb1-2" aria-hidden="true" tabindex="-1"></a><span class="im">using</span> <span class="bu">Distributions</span></span>
-<span id="cb1-3"><a href="#cb1-3" aria-hidden="true" tabindex="-1"></a><span class="im">using</span> <span class="bu">Statistics</span></span>
-<span id="cb1-4"><a href="#cb1-4" aria-hidden="true" tabindex="-1"></a><span class="im">using</span> <span class="bu">Sellke</span></span>
-<span id="cb1-5"><a href="#cb1-5" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb1-6"><a href="#cb1-6" aria-hidden="true" tabindex="-1"></a>het_sir <span class="op">=</span> <span class="pp">@sellke_network</span> <span class="cf">begin</span></span>
-<span id="cb1-7"><a href="#cb1-7" aria-hidden="true" tabindex="-1"></a>    <span class="pp">@parameters</span> β γ k_i N</span>
-<span id="cb1-8"><a href="#cb1-8" aria-hidden="true" tabindex="-1"></a>    <span class="pp">@species</span> <span class="fu">S</span>(t)</span>
-<span id="cb1-9"><a href="#cb1-9" aria-hidden="true" tabindex="-1"></a>    <span class="pp">@species</span> <span class="fu">I</span>(t) [infectivity <span class="op">=</span> <span class="fu">Gamma</span>(k_i, <span class="fl">1</span> <span class="op">/</span> k_i)]</span>
-<span id="cb1-10"><a href="#cb1-10" aria-hidden="true" tabindex="-1"></a>    <span class="pp">@species</span> <span class="fu">R</span>(t)</span>
-<span id="cb1-11"><a href="#cb1-11" aria-hidden="true" tabindex="-1"></a>    β <span class="op">/</span> N, S <span class="op">+</span> I <span class="op">--&gt;</span> <span class="fl">2</span>I</span>
-<span id="cb1-12"><a href="#cb1-12" aria-hidden="true" tabindex="-1"></a>    <span class="op">~</span> <span class="fu">Gamma</span>(<span class="fl">3.0</span>, <span class="fl">1</span> <span class="op">/</span> (<span class="fl">3</span> <span class="op">*</span> γ)), I <span class="op">--&gt;</span> R</span>
-<span id="cb1-13"><a href="#cb1-13" aria-hidden="true" tabindex="-1"></a><span class="cf">end</span></span>
-<span id="cb1-14"><a href="#cb1-14" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb1-15"><a href="#cb1-15" aria-hidden="true" tabindex="-1"></a>prob <span class="op">=</span> <span class="fu">SellkeProblem</span>(het_sir, [<span class="op">:</span>S <span class="op">=&gt;</span> <span class="fl">75</span>, <span class="op">:</span>I <span class="op">=&gt;</span> <span class="fl">2</span>, <span class="op">:</span>R <span class="op">=&gt;</span> <span class="fl">0</span>], (<span class="fl">0.0</span>, <span class="fl">120.0</span>),</span>
-<span id="cb1-16"><a href="#cb1-16" aria-hidden="true" tabindex="-1"></a>                     [<span class="op">:</span>β <span class="op">=&gt;</span> <span class="fl">0.50</span>, <span class="op">:</span>γ <span class="op">=&gt;</span> <span class="fl">0.20</span>, <span class="op">:</span>k_i <span class="op">=&gt;</span> <span class="fl">0.4</span>, <span class="op">:</span>N <span class="op">=&gt;</span> <span class="fl">77.0</span>];</span>
-<span id="cb1-17"><a href="#cb1-17" aria-hidden="true" tabindex="-1"></a>                     noise <span class="op">=</span> <span class="fu">SellkeNoise</span>(<span class="fl">701</span>, <span class="fl">2</span>))</span>
-<span id="cb1-18"><a href="#cb1-18" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb1-19"><a href="#cb1-19" aria-hidden="true" tabindex="-1"></a>sol_no_tree <span class="op">=</span> <span class="fu">solve</span>(prob, <span class="fu">SellkeIndividual</span>(); save_transmission_tree <span class="op">=</span> <span class="cn">false</span>)</span>
-<span id="cb1-20"><a href="#cb1-20" aria-hidden="true" tabindex="-1"></a>sol_tree    <span class="op">=</span> <span class="fu">solve</span>(prob, <span class="fu">SellkeIndividual</span>(); save_transmission_tree <span class="op">=</span> <span class="cn">true</span>)</span>
-<span id="cb1-21"><a href="#cb1-21" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb1-22"><a href="#cb1-22" aria-hidden="true" tabindex="-1"></a><span class="pp">@assert</span> sol_no_tree.t <span class="op">==</span> sol_tree.t <span class="op">&amp;&amp;</span> sol_no_tree.u <span class="op">==</span> sol_tree.u</span>
-<span id="cb1-23"><a href="#cb1-23" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Bit-for-bit trajectory invariance with save_transmission_tree = true verified!&quot;</span>)</span>
-<span id="cb1-24"><a href="#cb1-24" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb1-25"><a href="#cb1-25" aria-hidden="true" tabindex="-1"></a>tree <span class="op">=</span> sol_tree.transmission_tree</span>
-<span id="cb1-26"><a href="#cb1-26" aria-hidden="true" tabindex="-1"></a>offspring <span class="op">=</span> <span class="fu">secondary_cases</span>(tree)</span>
-<span id="cb1-27"><a href="#cb1-27" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Recorded cases in tree : &quot;</span>, <span class="fu">length</span>(tree))</span>
-<span id="cb1-28"><a href="#cb1-28" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Max secondary cases    : &quot;</span>, <span class="fu">maximum</span>(offspring), <span class="st">&quot; (superspreading k_i = 0.4)&quot;</span>)</span>
-<span id="cb1-29"><a href="#cb1-29" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Mean offspring         : &quot;</span>, <span class="fu">round</span>(<span class="fu">mean</span>(offspring); digits <span class="op">=</span> <span class="fl">2</span>))</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb1"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb1-1"><a href="#cb1-1" aria-hidden="true" tabindex="-1"></a><span class="im">using</span> <span class="bu">Sellke</span>, <span class="bu">Catalyst</span>, <span class="bu">Distributions</span>, <span class="bu">Random</span>, <span class="bu">SciMLBase</span>, <span class="bu">Statistics</span></span>
+<span id="cb1-2"><a href="#cb1-2" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb1-3"><a href="#cb1-3" aria-hidden="true" tabindex="-1"></a>sir <span class="op">=</span> <span class="pp">@reaction_network</span> <span class="cf">begin</span></span>
+<span id="cb1-4"><a href="#cb1-4" aria-hidden="true" tabindex="-1"></a>    β <span class="op">/</span> N, S <span class="op">+</span> I <span class="op">--&gt;</span> <span class="fl">2</span>I</span>
+<span id="cb1-5"><a href="#cb1-5" aria-hidden="true" tabindex="-1"></a>    γ, I <span class="op">--&gt;</span> R</span>
+<span id="cb1-6"><a href="#cb1-6" aria-hidden="true" tabindex="-1"></a><span class="cf">end</span></span>
+<span id="cb1-7"><a href="#cb1-7" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb1-8"><a href="#cb1-8" aria-hidden="true" tabindex="-1"></a>prob <span class="op">=</span> <span class="fu">SellkeProblem</span>(sir, [<span class="op">:</span>S <span class="op">=&gt;</span> <span class="fl">90</span>, <span class="op">:</span>I <span class="op">=&gt;</span> <span class="fl">10</span>, <span class="op">:</span>R <span class="op">=&gt;</span> <span class="fl">0</span>], (<span class="fl">0.0</span>, <span class="fl">36.0</span>),</span>
+<span id="cb1-9"><a href="#cb1-9" aria-hidden="true" tabindex="-1"></a>                     [<span class="op">:</span>β <span class="op">=&gt;</span> <span class="fl">0.42</span>, <span class="op">:</span>γ <span class="op">=&gt;</span> <span class="fl">0.18</span>, <span class="op">:</span>N <span class="op">=&gt;</span> <span class="fl">100.0</span>])</span>
+<span id="cb1-10"><a href="#cb1-10" aria-hidden="true" tabindex="-1"></a>sol_true <span class="op">=</span> <span class="fu">solve</span>(prob, <span class="fu">SellkeOrderStat</span>(); seed <span class="op">=</span> <span class="fl">2801</span>)</span>
+<span id="cb1-11"><a href="#cb1-11" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;True outbreak final secondary cases: &quot;</span>, <span class="fl">90</span> <span class="op">-</span> sol_true[<span class="op">:</span>S][<span class="kw">end</span>])</span>
+<span id="cb1-12"><a href="#cb1-12" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb1-13"><a href="#cb1-13" aria-hidden="true" tabindex="-1"></a><span class="co"># Regime A: weak / noisy surveillance</span></span>
+<span id="cb1-14"><a href="#cb1-14" aria-hidden="true" tabindex="-1"></a>obs_weak_model <span class="op">=</span> <span class="fu">NegativeBinomialReporting</span>(<span class="fl">0.30</span>, <span class="fl">3.0</span>; background <span class="op">=</span> <span class="fl">0.10</span>)</span>
+<span id="cb1-15"><a href="#cb1-15" aria-hidden="true" tabindex="-1"></a>y_weak <span class="op">=</span> <span class="fu">observe</span>(obs_weak_model, sol_true; times <span class="op">=</span> <span class="fu">collect</span>(<span class="fl">0.0</span><span class="op">:</span><span class="fl">6.0</span><span class="op">:</span><span class="fl">36.0</span>),</span>
+<span id="cb1-16"><a href="#cb1-16" aria-hidden="true" tabindex="-1"></a>                 mode <span class="op">=</span> <span class="op">:</span>incidence, rng <span class="op">=</span> <span class="bu">Random</span>.<span class="fu">Xoshiro</span>(<span class="fl">2802</span>))</span>
+<span id="cb1-17"><a href="#cb1-17" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb1-18"><a href="#cb1-18" aria-hidden="true" tabindex="-1"></a><span class="co"># Regime B: tight / high-precision surveillance</span></span>
+<span id="cb1-19"><a href="#cb1-19" aria-hidden="true" tabindex="-1"></a>obs_tight_model <span class="op">=</span> <span class="fu">PoissonReporting</span>(<span class="fl">0.95</span>; background <span class="op">=</span> <span class="fl">0.02</span>)</span>
+<span id="cb1-20"><a href="#cb1-20" aria-hidden="true" tabindex="-1"></a>y_tight <span class="op">=</span> <span class="fu">observe</span>(obs_tight_model, sol_true; times <span class="op">=</span> <span class="fu">collect</span>(<span class="fl">0.0</span><span class="op">:</span><span class="fl">2.0</span><span class="op">:</span><span class="fl">36.0</span>),</span>
+<span id="cb1-21"><a href="#cb1-21" aria-hidden="true" tabindex="-1"></a>                  mode <span class="op">=</span> <span class="op">:</span>incidence, rng <span class="op">=</span> <span class="bu">Random</span>.<span class="fu">Xoshiro</span>(<span class="fl">2803</span>))</span>
+<span id="cb1-22"><a href="#cb1-22" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb1-23"><a href="#cb1-23" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Weak data  (6-day NB, 30%): &quot;</span>, y_weak.counts, <span class="st">&quot; (sum = &quot;</span>, <span class="fu">sum</span>(y_weak.counts), <span class="st">&quot;)&quot;</span>)</span>
+<span id="cb1-24"><a href="#cb1-24" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Tight data (2-day Pois, 95%): &quot;</span>, y_tight.counts, <span class="st">&quot; (sum = &quot;</span>, <span class="fu">sum</span>(y_tight.counts), <span class="st">&quot;)&quot;</span>)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <div class="cell-output cell-output-stdout">
-<pre><code>Bit-for-bit trajectory invariance with save_transmission_tree = true verified!
-Recorded cases in tree : 74
-Max secondary cases    : 11 (superspreading k_i = 0.4)
-Mean offspring         : 0.97</code></pre>
+<pre><code>True outbreak final secondary cases: 75
+Weak data  (6-day NB, 30%): [18, 10, 1, 0, 0, 0] (sum = 29)
+Tight data (2-day Pois, 95%): [8, 19, 9, 19, 10, 5, 1, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0] (sum = 75)</code></pre>
 </div>
 </div>
+<hr>
 </section>
-<section id="dated-newick-export-phylodynamics.jl-bridge" class="level2">
-<h2 class="anchored" data-anchor-id="dated-newick-export-phylodynamics.jl-bridge">Dated Newick Export &amp; <code>Phylodynamics.jl</code> Bridge</h2>
-<p><code>to_newick(tree)</code> serializes the transmission tree into a dated binary Newick phylogeny (internal splits at exact transmission times, tips at recovery or censoring times). When <code>Phylodynamics.jl</code> is loaded, <code>to_phylotree(tree)</code> converts directly to a <code>Phylodynamics.PhyloTree</code>:</p>
+<section id="helper-lag-1-autocorrelation-diagnostic" class="level2">
+<h2 class="anchored" data-anchor-id="helper-lag-1-autocorrelation-diagnostic">2. Helper: Lag-1 Autocorrelation Diagnostic</h2>
+<p>Define a lightweight lag-1 autocorrelation diagnostic to pair with <code>Sellke.jl</code>’s built-in Geyer (1992) Initial Monotone Sequence ESS (<code>res.ess_per_param</code>) when comparing mixing efficiency across <code>ncp_elliptical_slice</code>, <code>centered_da_mcmc</code>, and <code>asis_sellke_mcmc</code>:</p>
 <div id="4" class="cell" data-execution_count="1">
-<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb3"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb3-1"><a href="#cb3-1" aria-hidden="true" tabindex="-1"></a>nwk <span class="op">=</span> <span class="fu">to_newick</span>(tree; prefix <span class="op">=</span> <span class="st">&quot;host_&quot;</span>)</span>
-<span id="cb3-2"><a href="#cb3-2" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Newick prefix (first 120 chars): &quot;</span>, <span class="fu">first</span>(nwk, <span class="fu">min</span>(<span class="fl">120</span>, <span class="fu">length</span>(nwk))), <span class="st">&quot;...&quot;</span>)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
-<div class="cell-output cell-output-stdout">
-<pre><code>Newick prefix (first 120 chars): (host_1:0.7770213943776229,((((((((host_16:2.0445577799335517,(host_29:6.984243651823814,host_10:0.18875577155223766):1....</code></pre>
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb3"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb3-1"><a href="#cb3-1" aria-hidden="true" tabindex="-1"></a><span class="kw">function</span> <span class="fu">lag1_acf</span>(x<span class="op">::</span><span class="dt">AbstractVector{&lt;:Real}</span>)</span>
+<span id="cb3-2"><a href="#cb3-2" aria-hidden="true" tabindex="-1"></a>    n <span class="op">=</span> <span class="fu">length</span>(x)</span>
+<span id="cb3-3"><a href="#cb3-3" aria-hidden="true" tabindex="-1"></a>    m <span class="op">=</span> <span class="fu">mean</span>(x)</span>
+<span id="cb3-4"><a href="#cb3-4" aria-hidden="true" tabindex="-1"></a>    v <span class="op">=</span> <span class="fu">var</span>(x)</span>
+<span id="cb3-5"><a href="#cb3-5" aria-hidden="true" tabindex="-1"></a>    v <span class="op">&lt;=</span> <span class="fl">0.0</span> <span class="op">&amp;&amp;</span> <span class="cf">return</span> <span class="fl">1.0</span></span>
+<span id="cb3-6"><a href="#cb3-6" aria-hidden="true" tabindex="-1"></a>    xc <span class="op">=</span> x <span class="op">.-</span> m</span>
+<span id="cb3-7"><a href="#cb3-7" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> <span class="fu">sum</span>(xc[i] <span class="op">*</span> xc[i <span class="op">+</span> <span class="fl">1</span>] <span class="cf">for</span> i <span class="kw">in</span> <span class="fl">1</span><span class="op">:</span>(n <span class="op">-</span> <span class="fl">1</span>)) <span class="op">/</span> ((n <span class="op">-</span> <span class="fl">1</span>) <span class="op">*</span> v)</span>
+<span id="cb3-8"><a href="#cb3-8" aria-hidden="true" tabindex="-1"></a><span class="cf">end</span></span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<div class="cell-output cell-output-display" data-execution_count="1">
+<pre><code>lag1_acf (generic function with 1 method)</code></pre>
 </div>
 </div>
-<div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb5"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb5-1"><a href="#cb5-1" aria-hidden="true" tabindex="-1"></a><span class="co"># When Phylodynamics.jl is installed (ext/SellkePhylodynamicsExt.jl):</span></span>
-<span id="cb5-2"><a href="#cb5-2" aria-hidden="true" tabindex="-1"></a><span class="im">using</span> <span class="bu">Phylodynamics</span></span>
-<span id="cb5-3"><a href="#cb5-3" aria-hidden="true" tabindex="-1"></a>ptree <span class="op">=</span> <span class="fu">to_phylotree</span>(tree; prefix <span class="op">=</span> <span class="st">&quot;host_&quot;</span>)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<hr>
 </section>
-<section id="right-censored-sellke_residuals-goodness-of-fit" class="level2">
-<h2 class="anchored" data-anchor-id="right-censored-sellke_residuals-goodness-of-fit">Right-Censored <code>sellke_residuals</code> Goodness-of-Fit</h2>
-<p>For any trajectory simulated without <code>saveat</code> coarsening, the implied Sellke infection thresholds <span class="math inline">Q_i = \Lambda(T_i)</span> of infected individuals and right-censored thresholds <span class="math inline">\Lambda(t_{\mathrm{end}})</span> of remaining susceptibles are i.i.d. <span class="math inline">\mathrm{Exp}(1)</span> right-censored at <span class="math inline">\Lambda(t_{\mathrm{end}})</span> under the true model.</p>
-<p><code>sellke_residuals(sol)</code> computes: - Exact right-censored counting-process <strong>martingale score</strong> <span class="math inline">M = N_{\mathrm{events}} - \sum_i Q_i</span> (exact theoretical mean <span class="math inline">0</span>!), and - <strong>Kaplan–Meier survival calibration</strong> <span class="math inline">\sup_q |\hat{S}_{\mathrm{KM}}(q) - e^{-q}|</span> avoiding the bias of naive uncensored KS tests:</p>
+<section id="regime-a-weak-noisy-data-vs.-regime-b-tight-high-precision-data" class="level2">
+<h2 class="anchored" data-anchor-id="regime-a-weak-noisy-data-vs.-regime-b-tight-high-precision-data">3. Regime A (Weak / Noisy Data) vs. Regime B (Tight / High-Precision Data)</h2>
+<p>Run all three samplers (<code>ncp_elliptical_slice</code>, <code>centered_da_mcmc</code>, <code>asis_sellke_mcmc</code>) with matched sample counts on both datasets and compare posterior agreement, acceptance rate, lag-1 autocorrelation, and ESS:</p>
 <div id="6" class="cell" data-execution_count="1">
-<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb6"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb6-1"><a href="#cb6-1" aria-hidden="true" tabindex="-1"></a>sir <span class="op">=</span> <span class="pp">@reaction_network</span> <span class="cf">begin</span></span>
-<span id="cb6-2"><a href="#cb6-2" aria-hidden="true" tabindex="-1"></a>    β <span class="op">/</span> N, S <span class="op">+</span> I <span class="op">--&gt;</span> <span class="fl">2</span>I</span>
-<span id="cb6-3"><a href="#cb6-3" aria-hidden="true" tabindex="-1"></a>    γ, I <span class="op">--&gt;</span> R</span>
-<span id="cb6-4"><a href="#cb6-4" aria-hidden="true" tabindex="-1"></a><span class="cf">end</span></span>
-<span id="cb6-5"><a href="#cb6-5" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb6-6"><a href="#cb6-6" aria-hidden="true" tabindex="-1"></a>prob_sir <span class="op">=</span> <span class="fu">SellkeProblem</span>(sir, [<span class="op">:</span>S <span class="op">=&gt;</span> <span class="fl">190</span>, <span class="op">:</span>I <span class="op">=&gt;</span> <span class="fl">10</span>, <span class="op">:</span>R <span class="op">=&gt;</span> <span class="fl">0</span>], (<span class="fl">0.0</span>, <span class="fl">20.0</span>),</span>
-<span id="cb6-7"><a href="#cb6-7" aria-hidden="true" tabindex="-1"></a>                         [<span class="op">:</span>β <span class="op">=&gt;</span> <span class="fl">0.45</span>, <span class="op">:</span>γ <span class="op">=&gt;</span> <span class="fl">0.20</span>, <span class="op">:</span>N <span class="op">=&gt;</span> <span class="fl">200.0</span>]; noise <span class="op">=</span> <span class="fu">SellkeNoise</span>(<span class="fl">702</span>, <span class="fl">1</span>))</span>
-<span id="cb6-8"><a href="#cb6-8" aria-hidden="true" tabindex="-1"></a>sol_sir <span class="op">=</span> <span class="fu">solve</span>(prob_sir, <span class="fu">SellkeIndividual</span>(); save_events <span class="op">=</span> <span class="cn">true</span>)</span>
-<span id="cb6-9"><a href="#cb6-9" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb6-10"><a href="#cb6-10" aria-hidden="true" tabindex="-1"></a>rr <span class="op">=</span> <span class="fu">sellke_residuals</span>(sol_sir)</span>
-<span id="cb6-11"><a href="#cb6-11" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Observed infections   : &quot;</span>, rr.n_events, <span class="st">&quot; | Right-censored susceptibles: &quot;</span>, rr.n_censored)</span>
-<span id="cb6-12"><a href="#cb6-12" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Martingale score      : &quot;</span>, <span class="fu">round</span>(rr.martingale_score; digits <span class="op">=</span> <span class="fl">3</span>), <span class="st">&quot; (z = </span><span class="sc">$</span>(<span class="fu">round</span>(rr.z_score; digits <span class="op">=</span> <span class="fl">2</span>))<span class="st">)&quot;</span>)</span>
-<span id="cb6-13"><a href="#cb6-13" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;KM max error vs Exp(1): &quot;</span>, <span class="fu">round</span>(rr.km_max_error; digits <span class="op">=</span> <span class="fl">3</span>))</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb5"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb5-1"><a href="#cb5-1" aria-hidden="true" tabindex="-1"></a>priors <span class="op">=</span> [<span class="op">:</span>β <span class="op">=&gt;</span> <span class="fu">Uniform</span>(<span class="fl">0.15</span>, <span class="fl">0.85</span>)]</span>
+<span id="cb5-2"><a href="#cb5-2" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb5-3"><a href="#cb5-3" aria-hidden="true" tabindex="-1"></a><span class="kw">function</span> <span class="fu">benchmark_regime</span>(label, obs_m, y_dat; n_samp <span class="op">=</span> <span class="fl">300</span>, burn <span class="op">=</span> <span class="fl">100</span>, seed <span class="op">=</span> <span class="fl">17</span>)</span>
+<span id="cb5-4"><a href="#cb5-4" aria-hidden="true" tabindex="-1"></a>    r_ncp  <span class="op">=</span> <span class="fu">ncp_elliptical_slice</span>(prob, priors, obs_m, y_dat; n_samples <span class="op">=</span> n_samp, burnin <span class="op">=</span> burn, seed <span class="op">=</span> seed)</span>
+<span id="cb5-5"><a href="#cb5-5" aria-hidden="true" tabindex="-1"></a>    r_cen  <span class="op">=</span> <span class="fu">centered_da_mcmc</span>(prob, priors, obs_m, y_dat;     n_samples <span class="op">=</span> n_samp, burnin <span class="op">=</span> burn, seed <span class="op">=</span> seed)</span>
+<span id="cb5-6"><a href="#cb5-6" aria-hidden="true" tabindex="-1"></a>    r_asis <span class="op">=</span> <span class="fu">asis_sellke_mcmc</span>(prob, priors, obs_m, y_dat;     n_samples <span class="op">=</span> n_samp, burnin <span class="op">=</span> burn, seed <span class="op">=</span> seed)</span>
+<span id="cb5-7"><a href="#cb5-7" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb5-8"><a href="#cb5-8" aria-hidden="true" tabindex="-1"></a>    <span class="fu">println</span>(<span class="st">&quot;=== </span><span class="sc">$</span>label<span class="st"> (true β = 0.42) ===&quot;</span>)</span>
+<span id="cb5-9"><a href="#cb5-9" aria-hidden="true" tabindex="-1"></a>    <span class="fu">println</span>(<span class="fu">rpad</span>(<span class="st">&quot;Sampler&quot;</span>, <span class="fl">18</span>), <span class="st">&quot; | Post Mean ± SD  | AccRate | Lag-1 ACF |  ESS  &quot;</span>)</span>
+<span id="cb5-10"><a href="#cb5-10" aria-hidden="true" tabindex="-1"></a>    <span class="fu">println</span>(<span class="st">&quot;-&quot;</span><span class="op">^</span><span class="fl">66</span>)</span>
+<span id="cb5-11"><a href="#cb5-11" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> (name, res) <span class="kw">in</span> [(<span class="st">&quot;NCP-ESS (global)&quot;</span>, r_ncp),</span>
+<span id="cb5-12"><a href="#cb5-12" aria-hidden="true" tabindex="-1"></a>                        (<span class="st">&quot;Centered DA-MCMC&quot;</span>, r_cen),</span>
+<span id="cb5-13"><a href="#cb5-13" aria-hidden="true" tabindex="-1"></a>                        (<span class="st">&quot;ASIS Interwoven &quot;</span>, r_asis)]</span>
+<span id="cb5-14"><a href="#cb5-14" aria-hidden="true" tabindex="-1"></a>        acf1 <span class="op">=</span> <span class="fu">lag1_acf</span>(<span class="pp">@view</span> res.samples[<span class="op">:</span>, <span class="fl">1</span>])</span>
+<span id="cb5-15"><a href="#cb5-15" aria-hidden="true" tabindex="-1"></a>        <span class="fu">println</span>(<span class="fu">rpad</span>(name, <span class="fl">18</span>), <span class="st">&quot; | &quot;</span>,</span>
+<span id="cb5-16"><a href="#cb5-16" aria-hidden="true" tabindex="-1"></a>                <span class="fu">lpad</span>(<span class="fu">string</span>(<span class="fu">round</span>(res.param_means[<span class="op">:</span>β]; digits <span class="op">=</span> <span class="fl">3</span>)), <span class="fl">6</span>), <span class="st">&quot; ± &quot;</span>,</span>
+<span id="cb5-17"><a href="#cb5-17" aria-hidden="true" tabindex="-1"></a>                <span class="fu">rpad</span>(<span class="fu">string</span>(<span class="fu">round</span>(res.param_sds[<span class="op">:</span>β]; digits <span class="op">=</span> <span class="fl">3</span>)), <span class="fl">6</span>), <span class="st">&quot; | &quot;</span>,</span>
+<span id="cb5-18"><a href="#cb5-18" aria-hidden="true" tabindex="-1"></a>                <span class="fu">lpad</span>(<span class="fu">string</span>(<span class="fu">round</span>(<span class="fl">100</span> <span class="op">*</span> res.accept_rate; digits <span class="op">=</span> <span class="fl">1</span>), <span class="st">&quot;%&quot;</span>), <span class="fl">7</span>), <span class="st">&quot; | &quot;</span>,</span>
+<span id="cb5-19"><a href="#cb5-19" aria-hidden="true" tabindex="-1"></a>                <span class="fu">lpad</span>(<span class="fu">string</span>(<span class="fu">round</span>(acf1; digits <span class="op">=</span> <span class="fl">3</span>)), <span class="fl">9</span>), <span class="st">&quot; | &quot;</span>,</span>
+<span id="cb5-20"><a href="#cb5-20" aria-hidden="true" tabindex="-1"></a>                <span class="fu">lpad</span>(<span class="fu">string</span>(<span class="fu">round</span>(res.ess_per_param[<span class="op">:</span>β]; digits <span class="op">=</span> <span class="fl">1</span>)), <span class="fl">5</span>))</span>
+<span id="cb5-21"><a href="#cb5-21" aria-hidden="true" tabindex="-1"></a>    <span class="cf">end</span></span>
+<span id="cb5-22"><a href="#cb5-22" aria-hidden="true" tabindex="-1"></a>    <span class="fu">println</span>()</span>
+<span id="cb5-23"><a href="#cb5-23" aria-hidden="true" tabindex="-1"></a><span class="kw">end</span></span>
+<span id="cb5-24"><a href="#cb5-24" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb5-25"><a href="#cb5-25" aria-hidden="true" tabindex="-1"></a><span class="fu">benchmark_regime</span>(<span class="st">&quot;Regime A: Weak / Noisy Surveillance&quot;</span>, obs_weak_model, y_weak; seed <span class="op">=</span> <span class="fl">281</span>)</span>
+<span id="cb5-26"><a href="#cb5-26" aria-hidden="true" tabindex="-1"></a><span class="fu">benchmark_regime</span>(<span class="st">&quot;Regime B: Tight / High-Precision Surveillance&quot;</span>, obs_tight_model, y_tight; seed <span class="op">=</span> <span class="fl">282</span>)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <div class="cell-output cell-output-stdout">
-<pre><code>Observed infections   : 124 | Right-censored susceptibles: 66
-Martingale score      : -19.392 (z = -1.74)
-KM max error vs Exp(1): 0.062</code></pre>
+<pre><code>=== Regime A: Weak / Noisy Surveillance (true β = 0.42) ===
+Sampler            | Post Mean ± SD  | AccRate | Lag-1 ACF |  ESS  
+------------------------------------------------------------------
+NCP-ESS (global)   |  0.601 ± 0.12   |   64.5% |     0.831 |  22.7
+Centered DA-MCMC   |  0.652 ± 0.116  |   31.5% |     0.915 |  16.1
+ASIS Interwoven    |  0.709 ± 0.105  |   38.9% |     0.698 |  50.6
+
+=== Regime B: Tight / High-Precision Surveillance (true β = 0.42) ===
+Sampler            | Post Mean ± SD  | AccRate | Lag-1 ACF |  ESS  
+------------------------------------------------------------------
+NCP-ESS (global)   |  0.565 ± 0.043  |   22.8% |      0.97 |   4.8
+Centered DA-MCMC   |  0.637 ± 0.082  |   34.0% |     0.873 |  16.3
+ASIS Interwoven    |  0.593 ± 0.06   |   31.8% |     0.692 |  53.5
+</code></pre>
 </div>
 </div>
+<p>Compare the diagnostics directly across both regimes: - All three samplers target the exact same posterior <span class="math inline">p(\beta \mid y_{\mathrm{obs}})</span> (and should be checked for agreement in posterior means and SDs, increasing <code>n_samples</code> when tight data lowers ESS). - Because all three share the same global Elliptical Slice Sampling step on <span class="math inline">\mathbf{z}</span>, overall mixing reflects both the parameter update (<span class="math inline">\theta \mid \mathbf{z}</span> vs. <span class="math inline">\theta \mid X</span>) and the trajectory update (<span class="math inline">\mathbf{z} \mid \theta, y_{\mathrm{obs}}</span>); interweaving (<code>asis_sellke_mcmc</code>) protects against poor parameter acceptance in either extreme.</p>
+<hr>
 </section>
-<section id="exact-ctmc-jump-path-log-likelihood" class="level2">
-<h2 class="anchored" data-anchor-id="exact-ctmc-jump-path-log-likelihood">Exact CTMC Jump-Path Log-Likelihood</h2>
-<p>For autonomous Markov trajectories (<code>save_events = true</code> or <code>net_jump = true</code>), <code>loglikelihood_jump_path</code> evaluates the exact continuous-time Markov chain path log-likelihood: <span class="math display">\ell(\theta) = \sum_{k=1}^{K} \log a_{r_k}(u_{k-1}) - \sum_{k=0}^{K} \left(\sum_r a_r(u_k)\right) (t_{k+1} - t_k).</span></p>
-<div id="8" class="cell" data-execution_count="1">
-<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb8"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb8-1"><a href="#cb8-1" aria-hidden="true" tabindex="-1"></a>ll_exact <span class="op">=</span> <span class="fu">loglikelihood_jump_path</span>(sol_sir)</span>
-<span id="cb8-2"><a href="#cb8-2" aria-hidden="true" tabindex="-1"></a>ll_net   <span class="op">=</span> <span class="fu">loglikelihood_jump_path</span>(sol_sir; net_jump <span class="op">=</span> <span class="cn">true</span>)</span>
-<span id="cb8-3"><a href="#cb8-3" aria-hidden="true" tabindex="-1"></a><span class="pp">@assert</span> <span class="fu">isapprox</span>(ll_exact, ll_net; rtol <span class="op">=</span> <span class="fl">1e-12</span>)</span>
-<span id="cb8-4"><a href="#cb8-4" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Exact CTMC jump-path log-likelihood: &quot;</span>, <span class="fu">round</span>(ll_exact; digits <span class="op">=</span> <span class="fl">4</span>))</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
-<div class="cell-output cell-output-stdout">
-<pre><code>Exact CTMC jump-path log-likelihood: 209.7431</code></pre>
-</div>
-</div>
+<section id="scope-caveats" class="level2">
+<h2 class="anchored" data-anchor-id="scope-caveats">Scope &amp; Caveats</h2>
+<ul>
+<li><strong>Comparison with Rippler (<code>arXiv:2602.10924</code>):</strong> Global non-centering (<code>ncp_elliptical_slice</code>) updates the entire latent trajectory simultaneously; local discrete-event non-centering algorithms like Rippler (Neill, Chapman &amp; Jewell 2026) mitigate global-tape stiffness by propagating localized ripples across discrete transition times.</li>
+<li><strong>Centered bijection scope:</strong> The exact inverse-Sellke threshold reconstruction in <code>centered_da_mcmc</code> and <code>asis_sellke_mcmc</code> applies to single-driven-class closed Markovian order-statistic models (<code>SellkeOrderStat</code>) when updating transmission/driven parameters; for general closed homogeneous non-Markovian models, use <code>ncp_elliptical_slice</code> or adaptively tempered <code>ncp_smc</code>.</li>
+</ul>
+</section>
+<section id="references" class="level2">
+<h2 class="anchored" data-anchor-id="references">References</h2>
+<ul>
+<li>Geyer, C. J. (1992). Practical Markov chain Monte Carlo. <em>Statistical Science</em>, 7(4), 473–483. <code>https://doi.org/10.1214/ss/1177011137</code></li>
+<li>Neal, P., &amp; Roberts, G. (2005). A case study in non-centering for data augmentation: stochastic epidemics. <em>Statistics and Computing</em>, 15, 315–327. <code>https://doi.org/10.1007/s11222-005-4074-7</code></li>
+<li>Papaspiliopoulos, O., Roberts, G. O., &amp; Sköld, M. (2007). A general framework for the parametrization of hierarchical models. <em>Statistical Science</em>, 22(1), 59–73. <code>https://doi.org/10.1214/088342307000000014</code></li>
+<li>Murray, I., Adams, R. P., &amp; MacKay, D. J. C. (2010). Elliptical slice sampling. <em>Proceedings of AISTATS 2010</em>, JMLR W&amp;CP 9, 541–548.</li>
+<li>Yu, Y., &amp; Meng, X.-L. (2011). To center or not to center: That is not the question—An Ancillarity–Sufficiency Interweaving Strategy (ASIS) for boosting MCMC efficiency. <em>Journal of Computational and Graphical Statistics</em>, 20(3), 531–570. <code>https://doi.org/10.1198/jcgs.2011.203main</code></li>
+<li>Xiang, F., &amp; Neal, P. (2014). Efficient MCMC for temporal epidemics via parameter reduction. <em>Computational Statistics &amp; Data Analysis</em>, 80, 240–250. <code>https://doi.org/10.1016/j.csda.2014.07.002</code></li>
+<li>Neill, A., Lester, R., Bakali, W., Roberts, A. P., Feasey, N. A., Chapman, L. A. C., &amp; Jewell, C. P. (2026). Non-centering for discrete-valued state transition models: an application to ESBL-producing <em>E. coli</em> transmission in Malawi. <em>Statistics and Computing</em>. <code>https://doi.org/10.1007/s11222-026-10956-z</code> (<code>arXiv:2504.11836</code>)</li>
+<li>Neill, A., Chapman, L. A. C., &amp; Jewell, C. P. (2026). Non-centred Bayesian inference for discrete-valued state-transition models: the Rippler algorithm. Preprint <code>https://arxiv.org/abs/2602.10924</code></li>
+</ul>
 </section>
 
 </main>

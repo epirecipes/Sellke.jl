@@ -7,7 +7,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=yes">
 
 
-<title>5. Waning Immunity, Demography &amp; Environmental Shedding</title>
+<title>4. Non-Exponential Passage Times &amp; @sellke_network</title>
 <style>
 
 code{white-space: pre-wrap;}
@@ -2287,9 +2287,11 @@ window.Quarto = {
     <h2 id="toc-title">Table of contents</h2>
    
   <ul>
-  <li><a href="#beyond-closed-epidemic-level-1-endemic-sirs-demography" id="toc-beyond-closed-epidemic-level-1-endemic-sirs-demography" class="nav-link active" data-scroll-target="#beyond-closed-epidemic-level-1-endemic-sirs-demography">Beyond Closed-Epidemic Level 1: Endemic SIRS &amp; Demography</a></li>
-  <li><a href="#nonlinear-incidence-demography" id="toc-nonlinear-incidence-demography" class="nav-link" data-scroll-target="#nonlinear-incidence-demography">Nonlinear Incidence &amp; Demography</a></li>
-  <li><a href="#proved-environmental-shed-species-level-1-extension" id="toc-proved-environmental-shed-species-level-1-extension" class="nav-link" data-scroll-target="#proved-environmental-shed-species-level-1-extension">Proved Environmental Shed-Species Level-1 Extension</a></li>
+  <li><a href="#extending-catalyst.jl-without-breaking-compatibility" id="toc-extending-catalyst.jl-without-breaking-compatibility" class="nav-link active" data-scroll-target="#extending-catalyst.jl-without-breaking-compatibility">Extending Catalyst.jl Without Breaking Compatibility</a></li>
+  <li><a href="#non-exponential-seir-with-sellke_network" id="toc-non-exponential-seir-with-sellke_network" class="nav-link" data-scroll-target="#non-exponential-seir-with-sellke_network">Non-Exponential SEIR with <code>@sellke_network</code></a></li>
+  <li><a href="#branch-branchingsojourn-vs.-competingrisks" id="toc-branch-branchingsojourn-vs.-competingrisks" class="nav-link" data-scroll-target="#branch-branchingsojourn-vs.-competingrisks"><code>@branch</code> (<code>BranchingSojourn</code>) vs. <code>CompetingRisks</code></a></li>
+  <li><a href="#zero-macro-misc-dwell-...-tier" id="toc-zero-macro-misc-dwell-...-tier" class="nav-link" data-scroll-target="#zero-macro-misc-dwell-...-tier">Zero-Macro <code>[misc = (dwell = ...)]</code> Tier</a></li>
+  <li><a href="#references" id="toc-references" class="nav-link" data-scroll-target="#references">References</a></li>
   </ul>
 </nav>
 </div>
@@ -2297,8 +2299,8 @@ window.Quarto = {
 
 <header id="title-block-header" class="quarto-title-block default">
 <div class="quarto-title">
-<h1 class="title">5. Waning Immunity, Demography &amp; Environmental Shedding</h1>
-<p class="subtitle lead">Level-2 endemic dynamics, event-count rebasing, and the proved shed-species Level-1 extension</p>
+<h1 class="title">4. Non-Exponential Passage Times &amp; <code>@sellke_network</code></h1>
+<p class="subtitle lead">Gamma, Weibull, LogNormal, and Dirac dwells, <code>@branch</code> vs. <code>CompetingRisks</code>, and <code>[misc]</code> metadata</p>
 </div>
 
 
@@ -2315,91 +2317,163 @@ window.Quarto = {
 </header>
 
 
-<section id="beyond-closed-epidemic-level-1-endemic-sirs-demography" class="level2">
-<h2 class="anchored" data-anchor-id="beyond-closed-epidemic-level-1-endemic-sirs-demography">Beyond Closed-Epidemic Level 1: Endemic SIRS &amp; Demography</h2>
-<p>Once recovered individuals can re-enter the susceptible pool (SIRS, <span class="math inline">R \to S</span>), or births/deaths replenish susceptibles (<span class="math inline">\varnothing \to S</span>, <span class="math inline">S \to \varnothing</span>), the epidemic is no longer monotone-closed and requires <strong>Level-2 trajectory simulation</strong> (<code>SellkeIndividual</code> or <code>SellkeOrderStat</code>).</p>
-<p>In long-running endemic simulations, cumulative hazard <span class="math inline">\Lambda(t)</span> grows without bound. <code>SellkeIndividual</code> prevents catastrophic floating-point cancellation by performing <strong>deterministic event-count rebasing</strong> (<code>rebase_interval</code>), shifting <span class="math inline">\Lambda \leftarrow 0</span> and subtracting <span class="math inline">\Lambda</span> from every waiting threshold every <span class="math inline">K</span> events.</p>
+<section id="extending-catalyst.jl-without-breaking-compatibility" class="level2">
+<h2 class="anchored" data-anchor-id="extending-catalyst.jl-without-breaking-compatibility">Extending Catalyst.jl Without Breaking Compatibility</h2>
+<p>Standard Markov compartmental models assume exponentially distributed residence times, which imply unrealistic memoryless infectious periods (mode at <span class="math inline">0</span>, coefficient of variation <span class="math inline">1</span>). The Sellke construction accommodates <strong>arbitrary positive dwell-time distributions</strong> without exploding the state space into Erlang sub-stages.</p>
+<p><code>Sellke.jl</code> provides two ways to specify non-exponential passage times, both producing a genuine <code>Catalyst.ReactionSystem</code>:</p>
+<ol type="1">
+<li><strong><code>@sellke_network</code>:</strong> A strict superset of <code>Catalyst.@reaction_network</code> supporting <code>~ Dist</code>, <code>@branch</code>, heterogeneity metadata, and <code>@infectivity</code> kernels.</li>
+<li><strong>Zero-macro <code>[misc = (dwell = ...)]</code>:</strong> Standard Catalyst reaction metadata supporting <code>:exponential</code>, <code>:gamma</code>, <code>:weibull</code>, <code>:lognormal</code>, and <code>:fixed</code>.</li>
+</ol>
+</section>
+<section id="non-exponential-seir-with-sellke_network" class="level2">
+<h2 class="anchored" data-anchor-id="non-exponential-seir-with-sellke_network">Non-Exponential SEIR with <code>@sellke_network</code></h2>
 <div id="2" class="cell" data-execution_count="1">
 <div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb1"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb1-1"><a href="#cb1-1" aria-hidden="true" tabindex="-1"></a><span class="im">using</span> <span class="bu">Catalyst</span></span>
 <span id="cb1-2"><a href="#cb1-2" aria-hidden="true" tabindex="-1"></a><span class="im">using</span> <span class="bu">Distributions</span></span>
-<span id="cb1-3"><a href="#cb1-3" aria-hidden="true" tabindex="-1"></a><span class="im">using</span> <span class="bu">Statistics</span></span>
-<span id="cb1-4"><a href="#cb1-4" aria-hidden="true" tabindex="-1"></a><span class="im">using</span> <span class="bu">Sellke</span></span>
-<span id="cb1-5"><a href="#cb1-5" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb1-6"><a href="#cb1-6" aria-hidden="true" tabindex="-1"></a>sirs <span class="op">=</span> <span class="pp">@sellke_network</span> <span class="cf">begin</span></span>
-<span id="cb1-7"><a href="#cb1-7" aria-hidden="true" tabindex="-1"></a>    <span class="pp">@parameters</span> β γ ω N</span>
-<span id="cb1-8"><a href="#cb1-8" aria-hidden="true" tabindex="-1"></a>    β <span class="op">/</span> N, S <span class="op">+</span> I <span class="op">--&gt;</span> <span class="fl">2</span>I</span>
-<span id="cb1-9"><a href="#cb1-9" aria-hidden="true" tabindex="-1"></a>    <span class="op">~</span> <span class="fu">Gamma</span>(<span class="fl">3.0</span>, <span class="fl">1</span> <span class="op">/</span> (<span class="fl">3</span> <span class="op">*</span> γ)), I <span class="op">--&gt;</span> R</span>
-<span id="cb1-10"><a href="#cb1-10" aria-hidden="true" tabindex="-1"></a>    <span class="op">~</span> <span class="fu">Gamma</span>(<span class="fl">2.0</span>, <span class="fl">1</span> <span class="op">/</span> (<span class="fl">2</span> <span class="op">*</span> ω)), R <span class="op">--&gt;</span> S</span>
-<span id="cb1-11"><a href="#cb1-11" aria-hidden="true" tabindex="-1"></a><span class="cf">end</span></span>
-<span id="cb1-12"><a href="#cb1-12" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb1-13"><a href="#cb1-13" aria-hidden="true" tabindex="-1"></a>u0 <span class="op">=</span> [<span class="op">:</span>S <span class="op">=&gt;</span> <span class="fl">480</span>, <span class="op">:</span>I <span class="op">=&gt;</span> <span class="fl">20</span>, <span class="op">:</span>R <span class="op">=&gt;</span> <span class="fl">0</span>]</span>
-<span id="cb1-14"><a href="#cb1-14" aria-hidden="true" tabindex="-1"></a>p  <span class="op">=</span> [<span class="op">:</span>β <span class="op">=&gt;</span> <span class="fl">0.5</span>, <span class="op">:</span>γ <span class="op">=&gt;</span> <span class="fl">0.2</span>, <span class="op">:</span>ω <span class="op">=&gt;</span> <span class="fl">0.04</span>, <span class="op">:</span>N <span class="op">=&gt;</span> <span class="fl">500.0</span>]</span>
-<span id="cb1-15"><a href="#cb1-15" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb1-16"><a href="#cb1-16" aria-hidden="true" tabindex="-1"></a>prob <span class="op">=</span> <span class="fu">SellkeProblem</span>(sirs, u0, (<span class="fl">0.0</span>, <span class="fl">200.0</span>), p; seed <span class="op">=</span> <span class="fl">501</span>)</span>
-<span id="cb1-17"><a href="#cb1-17" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Classification level: &quot;</span>, prob.report.level, <span class="st">&quot; | reasons: &quot;</span>, prob.report.reasons)</span>
-<span id="cb1-18"><a href="#cb1-18" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb1-19"><a href="#cb1-19" aria-hidden="true" tabindex="-1"></a>sol <span class="op">=</span> <span class="fu">solve</span>(prob, <span class="fu">SellkeIndividual</span>(rebase_interval <span class="op">=</span> <span class="fl">1_000</span>); saveat <span class="op">=</span> <span class="fl">0.0</span><span class="op">:</span><span class="fl">25.0</span><span class="op">:</span><span class="fl">200.0</span>)</span>
-<span id="cb1-20"><a href="#cb1-20" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Events fired: &quot;</span>, sol.n_events, <span class="st">&quot; | Rebase cycles: &quot;</span>, sol.rebase_count)</span>
-<span id="cb1-21"><a href="#cb1-21" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Prevalence I(t) every 25 days: &quot;</span>, sol[<span class="op">:</span>I])</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<span id="cb1-3"><a href="#cb1-3" aria-hidden="true" tabindex="-1"></a><span class="im">using</span> <span class="bu">SpecialFunctions</span></span>
+<span id="cb1-4"><a href="#cb1-4" aria-hidden="true" tabindex="-1"></a><span class="im">using</span> <span class="bu">Statistics</span></span>
+<span id="cb1-5"><a href="#cb1-5" aria-hidden="true" tabindex="-1"></a><span class="im">using</span> <span class="bu">Sellke</span></span>
+<span id="cb1-6"><a href="#cb1-6" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb1-7"><a href="#cb1-7" aria-hidden="true" tabindex="-1"></a>seir <span class="op">=</span> <span class="pp">@sellke_network</span> <span class="cf">begin</span></span>
+<span id="cb1-8"><a href="#cb1-8" aria-hidden="true" tabindex="-1"></a>    <span class="pp">@parameters</span> β σ k_E α_I λ_I N</span>
+<span id="cb1-9"><a href="#cb1-9" aria-hidden="true" tabindex="-1"></a>    β <span class="op">/</span> N, S <span class="op">+</span> I <span class="op">--&gt;</span> E <span class="op">+</span> I</span>
+<span id="cb1-10"><a href="#cb1-10" aria-hidden="true" tabindex="-1"></a>    <span class="op">~</span> <span class="fu">Gamma</span>(k_E, <span class="fl">1</span> <span class="op">/</span> (k_E <span class="op">*</span> σ)), E <span class="op">--&gt;</span> I</span>
+<span id="cb1-11"><a href="#cb1-11" aria-hidden="true" tabindex="-1"></a>    <span class="op">~</span> <span class="fu">Weibull</span>(α_I, λ_I), I <span class="op">--&gt;</span> R</span>
+<span id="cb1-12"><a href="#cb1-12" aria-hidden="true" tabindex="-1"></a><span class="cf">end</span></span>
+<span id="cb1-13"><a href="#cb1-13" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb1-14"><a href="#cb1-14" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Is a Catalyst.ReactionSystem? &quot;</span>, seir isa Catalyst.ReactionSystem)</span>
+<span id="cb1-15"><a href="#cb1-15" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Has Sellke metadata?          &quot;</span>, <span class="fu">has_sellke_metadata</span>(seir))</span>
+<span id="cb1-16"><a href="#cb1-16" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb1-17"><a href="#cb1-17" aria-hidden="true" tabindex="-1"></a>u0 <span class="op">=</span> [<span class="op">:</span>S <span class="op">=&gt;</span> <span class="fl">195</span>, <span class="op">:</span>E <span class="op">=&gt;</span> <span class="fl">0</span>, <span class="op">:</span>I <span class="op">=&gt;</span> <span class="fl">5</span>, <span class="op">:</span>R <span class="op">=&gt;</span> <span class="fl">0</span>]</span>
+<span id="cb1-18"><a href="#cb1-18" aria-hidden="true" tabindex="-1"></a>p  <span class="op">=</span> [<span class="op">:</span>β <span class="op">=&gt;</span> <span class="fl">0.45</span>, <span class="op">:</span>σ <span class="op">=&gt;</span> <span class="fl">0.25</span>, <span class="op">:</span>k_E <span class="op">=&gt;</span> <span class="fl">3.0</span>, <span class="op">:</span>α_I <span class="op">=&gt;</span> <span class="fl">2.5</span>, <span class="op">:</span>λ_I <span class="op">=&gt;</span> <span class="fl">5.0</span>, <span class="op">:</span>N <span class="op">=&gt;</span> <span class="fl">200.0</span>]</span>
+<span id="cb1-19"><a href="#cb1-19" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb1-20"><a href="#cb1-20" aria-hidden="true" tabindex="-1"></a>rep <span class="op">=</span> <span class="fu">classify</span>(seir, p)</span>
+<span id="cb1-21"><a href="#cb1-21" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(rep)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <div class="cell-output cell-output-stdout">
-<pre><code>Classification level: trajectory | reasons: [&quot;L1.3: re-entry reaction `rx_3` moves autonomous `R` back into driven `S`.&quot;]
-Events fired: 6053 | Rebase cycles: 6
-Prevalence I(t) every 25 days: [20, 45, 66, 32, 42, 41, 48, 35, 31]</code></pre>
+<pre><code>Is a Catalyst.ReactionSystem? true
+Has Sellke metadata?          true
+Sellke CompilationReport
+  level        : final_size
+  classic      : true
+  equivalence  : counts
+  proof_status : proved
+  driven (D)   : [:S]
+  autonomous(U): [:I, :E, :R]
+</code></pre>
 </div>
 </div>
-</section>
-<section id="nonlinear-incidence-demography" class="level2">
-<h2 class="anchored" data-anchor-id="nonlinear-incidence-demography">Nonlinear Incidence &amp; Demography</h2>
-<p>Models with <strong>saturating incidence</strong> <span class="math inline">\beta I / (1 + \alpha I)</span> or <strong>treatment-capacity recovery</strong> <span class="math inline">\gamma K / (K + I)</span> (where <code>classic = false</code> because <span class="math inline">I</span>’s exit rate depends on <span class="math inline">I</span> itself) are handled seamlessly by <code>SellkeIndividual</code>:</p>
+<p>Notice that <code>seir</code> is still <strong>Level 1 (<code>:final_size</code>)</strong>! Its lowered Catalyst rates form a <strong>moment-and-routing-matched Markovian surrogate</strong> (<span class="math inline">q = 1 / \mathbb{E}[D]</span>), so downstream Catalyst tools (ODEs, <code>ReproductiveNumbers.jl</code>) get the exact mean sojourn and exact <span class="math inline">R_0</span>:</p>
 <div id="4" class="cell" data-execution_count="1">
-<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb3"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb3-1"><a href="#cb3-1" aria-hidden="true" tabindex="-1"></a>rn_cap <span class="op">=</span> <span class="pp">@reaction_network</span> <span class="cf">begin</span></span>
-<span id="cb3-2"><a href="#cb3-2" aria-hidden="true" tabindex="-1"></a>    β <span class="op">/</span> N, S <span class="op">+</span> I <span class="op">--&gt;</span> <span class="fl">2</span>I</span>
-<span id="cb3-3"><a href="#cb3-3" aria-hidden="true" tabindex="-1"></a>    γ <span class="op">*</span> K <span class="op">/</span> (K <span class="op">+</span> I), I <span class="op">--&gt;</span> R</span>
-<span id="cb3-4"><a href="#cb3-4" aria-hidden="true" tabindex="-1"></a><span class="cf">end</span></span>
-<span id="cb3-5"><a href="#cb3-5" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb3-6"><a href="#cb3-6" aria-hidden="true" tabindex="-1"></a>prob_cap <span class="op">=</span> <span class="fu">SellkeProblem</span>(rn_cap, [<span class="op">:</span>S <span class="op">=&gt;</span> <span class="fl">180</span>, <span class="op">:</span>I <span class="op">=&gt;</span> <span class="fl">20</span>, <span class="op">:</span>R <span class="op">=&gt;</span> <span class="fl">0</span>], (<span class="fl">0.0</span>, <span class="fl">100.0</span>),</span>
-<span id="cb3-7"><a href="#cb3-7" aria-hidden="true" tabindex="-1"></a>                         [<span class="op">:</span>β <span class="op">=&gt;</span> <span class="fl">0.45</span>, <span class="op">:</span>γ <span class="op">=&gt;</span> <span class="fl">0.35</span>, <span class="op">:</span>K <span class="op">=&gt;</span> <span class="fl">25.0</span>, <span class="op">:</span>N <span class="op">=&gt;</span> <span class="fl">200.0</span>]; seed <span class="op">=</span> <span class="fl">502</span>)</span>
-<span id="cb3-8"><a href="#cb3-8" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Treatment-capacity model: level = </span><span class="sc">$</span>(prob_cap.report.level)<span class="st">, classic = </span><span class="sc">$</span>(prob_cap.report.classic)<span class="st">&quot;</span>)</span>
-<span id="cb3-9"><a href="#cb3-9" aria-hidden="true" tabindex="-1"></a>sol_cap <span class="op">=</span> <span class="fu">solve</span>(prob_cap, <span class="fu">SellkeIndividual</span>())</span>
-<span id="cb3-10"><a href="#cb3-10" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Final susceptible count under saturating treatment capacity: S = &quot;</span>, sol_cap[<span class="op">:</span>S][<span class="kw">end</span>])</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb3"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb3-1"><a href="#cb3-1" aria-hidden="true" tabindex="-1"></a>cp <span class="op">=</span> <span class="fu">compile_propensities</span>(rep.structural.adapted, p)</span>
+<span id="cb3-2"><a href="#cb3-2" aria-hidden="true" tabindex="-1"></a>rates <span class="op">=</span> <span class="fu">cp</span>([<span class="fl">100.0</span>, <span class="fl">1.0</span>, <span class="fl">1.0</span>, <span class="fl">0.0</span>], <span class="fl">0.0</span>)</span>
+<span id="cb3-3"><a href="#cb3-3" aria-hidden="true" tabindex="-1"></a>mean_weibull <span class="op">=</span> <span class="fl">5.0</span> <span class="op">*</span> SpecialFunctions.<span class="fu">gamma</span>(<span class="fl">1.0</span> <span class="op">+</span> <span class="fl">1.0</span> <span class="op">/</span> <span class="fl">2.5</span>)</span>
+<span id="cb3-4"><a href="#cb3-4" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;E -&gt; I surrogate rate : </span><span class="sc">$</span>(<span class="fu">round</span>(rates[<span class="fl">2</span>]; digits<span class="op">=</span><span class="fl">4</span>))<span class="st">  (exact 1/E[D_E] = 0.25)&quot;</span>)</span>
+<span id="cb3-5"><a href="#cb3-5" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;I -&gt; R surrogate rate : </span><span class="sc">$</span>(<span class="fu">round</span>(rates[<span class="fl">3</span>]; digits<span class="op">=</span><span class="fl">4</span>))<span class="st">  (exact 1/E[D_I] = </span><span class="sc">$</span>(<span class="fu">round</span>(<span class="fl">1</span><span class="op">/</span>mean_weibull; digits<span class="op">=</span><span class="fl">4</span>))<span class="st">)&quot;</span>)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <div class="cell-output cell-output-stdout">
-<pre><code>Treatment-capacity model: level = trajectory, classic = false
-Final susceptible count under saturating treatment capacity: S = 2</code></pre>
+<pre><code>E -&gt; I surrogate rate : 0.25  (exact 1/E[D_E] = 0.25)
+I -&gt; R surrogate rate : 0.2254  (exact 1/E[D_I] = 0.2254)</code></pre>
+</div>
+</div>
+<p>Let’s verify how infectious-period variability changes the outbreak distribution (holding mean infectious period and <span class="math inline">R_0 = 2.0</span> fixed across Exponential, Gamma(3), and fixed/Dirac dwells):</p>
+<div id="6" class="cell" data-execution_count="1">
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb5"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb5-1"><a href="#cb5-1" aria-hidden="true" tabindex="-1"></a>sir_exp <span class="op">=</span> <span class="pp">@reaction_network</span> <span class="cf">begin</span></span>
+<span id="cb5-2"><a href="#cb5-2" aria-hidden="true" tabindex="-1"></a>    β <span class="op">/</span> N, S <span class="op">+</span> I <span class="op">--&gt;</span> <span class="fl">2</span>I</span>
+<span id="cb5-3"><a href="#cb5-3" aria-hidden="true" tabindex="-1"></a>    γ, I <span class="op">--&gt;</span> R</span>
+<span id="cb5-4"><a href="#cb5-4" aria-hidden="true" tabindex="-1"></a><span class="cf">end</span></span>
+<span id="cb5-5"><a href="#cb5-5" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb5-6"><a href="#cb5-6" aria-hidden="true" tabindex="-1"></a>sir_gam <span class="op">=</span> <span class="pp">@sellke_network</span> <span class="cf">begin</span></span>
+<span id="cb5-7"><a href="#cb5-7" aria-hidden="true" tabindex="-1"></a>    <span class="pp">@parameters</span> β γ N</span>
+<span id="cb5-8"><a href="#cb5-8" aria-hidden="true" tabindex="-1"></a>    β <span class="op">/</span> N, S <span class="op">+</span> I <span class="op">--&gt;</span> <span class="fl">2</span>I</span>
+<span id="cb5-9"><a href="#cb5-9" aria-hidden="true" tabindex="-1"></a>    <span class="op">~</span> <span class="fu">Gamma</span>(<span class="fl">3.0</span>, <span class="fl">1</span> <span class="op">/</span> (<span class="fl">3</span> <span class="op">*</span> γ)), I <span class="op">--&gt;</span> R</span>
+<span id="cb5-10"><a href="#cb5-10" aria-hidden="true" tabindex="-1"></a><span class="cf">end</span></span>
+<span id="cb5-11"><a href="#cb5-11" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb5-12"><a href="#cb5-12" aria-hidden="true" tabindex="-1"></a>sir_fix <span class="op">=</span> <span class="pp">@sellke_network</span> <span class="cf">begin</span></span>
+<span id="cb5-13"><a href="#cb5-13" aria-hidden="true" tabindex="-1"></a>    <span class="pp">@parameters</span> β γ N</span>
+<span id="cb5-14"><a href="#cb5-14" aria-hidden="true" tabindex="-1"></a>    β <span class="op">/</span> N, S <span class="op">+</span> I <span class="op">--&gt;</span> <span class="fl">2</span>I</span>
+<span id="cb5-15"><a href="#cb5-15" aria-hidden="true" tabindex="-1"></a>    <span class="op">~</span> <span class="fu">Dirac</span>(<span class="fl">1</span> <span class="op">/</span> γ), I <span class="op">--&gt;</span> R</span>
+<span id="cb5-16"><a href="#cb5-16" aria-hidden="true" tabindex="-1"></a><span class="cf">end</span></span>
+<span id="cb5-17"><a href="#cb5-17" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb5-18"><a href="#cb5-18" aria-hidden="true" tabindex="-1"></a>u0_cmp <span class="op">=</span> [<span class="op">:</span>S <span class="op">=&gt;</span> <span class="fl">99</span>, <span class="op">:</span>I <span class="op">=&gt;</span> <span class="fl">1</span>, <span class="op">:</span>R <span class="op">=&gt;</span> <span class="fl">0</span>]</span>
+<span id="cb5-19"><a href="#cb5-19" aria-hidden="true" tabindex="-1"></a>p_cmp  <span class="op">=</span> [<span class="op">:</span>β <span class="op">=&gt;</span> <span class="fl">0.4</span>, <span class="op">:</span>γ <span class="op">=&gt;</span> <span class="fl">0.2</span>, <span class="op">:</span>N <span class="op">=&gt;</span> <span class="fl">100.0</span>]  <span class="co"># R0 = 2.0, E[T_I] = 5.0 for all three!</span></span>
+<span id="cb5-20"><a href="#cb5-20" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb5-21"><a href="#cb5-21" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> (label, rn) <span class="kw">in</span> [(<span class="st">&quot;Exponential (CV=1.00)&quot;</span>, sir_exp),</span>
+<span id="cb5-22"><a href="#cb5-22" aria-hidden="true" tabindex="-1"></a>                    (<span class="st">&quot;Gamma(3)    (CV=0.58)&quot;</span>, sir_gam),</span>
+<span id="cb5-23"><a href="#cb5-23" aria-hidden="true" tabindex="-1"></a>                    (<span class="st">&quot;Dirac       (CV=0.00)&quot;</span>, sir_fix)]</span>
+<span id="cb5-24"><a href="#cb5-24" aria-hidden="true" tabindex="-1"></a>    zs <span class="op">=</span> [<span class="fu">final_size</span>(rn, u0_cmp, p_cmp; noise <span class="op">=</span> <span class="fu">SellkeNoise</span>(<span class="fl">301</span>, r)).total_infected for r <span class="kw">in</span> <span class="fl">1</span><span class="op">:</span><span class="fl">2_000</span>]</span>
+<span id="cb5-25"><a href="#cb5-25" aria-hidden="true" tabindex="-1"></a>    p_major <span class="op">=</span> <span class="fu">count</span>(<span class="fu">&gt;</span>(<span class="fl">20</span>), zs) <span class="op">/</span> <span class="fu">length</span>(zs)</span>
+<span id="cb5-26"><a href="#cb5-26" aria-hidden="true" tabindex="-1"></a>    <span class="fu">println</span>(label, <span class="st">&quot; =&gt; P(major outbreak &gt; 20) = &quot;</span>, <span class="fu">round</span>(p_major; digits <span class="op">=</span> <span class="fl">3</span>),</span>
+<span id="cb5-27"><a href="#cb5-27" aria-hidden="true" tabindex="-1"></a>            <span class="st">&quot;, mean Z = &quot;</span>, <span class="fu">round</span>(<span class="fu">mean</span>(zs); digits <span class="op">=</span> <span class="fl">1</span>))</span>
+<span id="cb5-28"><a href="#cb5-28" aria-hidden="true" tabindex="-1"></a><span class="cf">end</span></span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<div class="cell-output cell-output-stdout">
+<pre><code>Exponential (CV=1.00) =&gt; P(major outbreak &gt; 20) = 0.47, mean Z = 36.5
+Gamma(3)    (CV=0.58) =&gt; P(major outbreak &gt; 20) = 0.634, mean Z = 49.3
+Dirac       (CV=0.00) =&gt; P(major outbreak &gt; 20) = 0.763, mean Z = 59.6</code></pre>
+</div>
+</div>
+<p>Less variable infectious periods dramatically reduce stochastic fade-out, raising <span class="math inline">P(\text{major outbreak})</span> even though <span class="math inline">R_0 = 2.0</span> is identical across all three models!</p>
+</section>
+<section id="branch-branchingsojourn-vs.-competingrisks" class="level2">
+<h2 class="anchored" data-anchor-id="branch-branchingsojourn-vs.-competingrisks"><code>@branch</code> (<code>BranchingSojourn</code>) vs. <code>CompetingRisks</code></h2>
+<p>When a compartment has <strong>multiple exits</strong> (e.g., hospitalization <span class="math inline">I \to H</span> vs. recovery <span class="math inline">I \to R</span>, plus background death <span class="math inline">I \to \varnothing</span>), non-exponential distributions force a modeling choice:</p>
+<ul>
+<li><strong><code>@branch</code> (<code>BranchingSojourn</code>):</strong> Choose destination <span class="math inline">k</span> first with probability <span class="math inline">p_k</span>, then draw the conditional dwell time <span class="math inline">D_k</span>. Its lowered Catalyst surrogate uses <span class="math inline">q_k = p_k / \sum_j p_j \mathbb{E}[D_j]</span>, preserving <strong>both</strong> exact routing probabilities and exact mean sojourn!</li>
+<li><strong><code>CompetingRisks</code>:</strong> Draw independent clocks <span class="math inline">D_1, D_2, \dots</span> and fire the earliest exit (<span class="math inline">\min_k D_k</span>).</li>
+<li><strong>Composite:</strong> A <code>@branch</code> block can compete simultaneously against an external exit such as background mortality <code>I --&gt; ∅</code>.</li>
+</ul>
+<div id="8" class="cell" data-execution_count="1">
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb7"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb7-1"><a href="#cb7-1" aria-hidden="true" tabindex="-1"></a>hosp_model <span class="op">=</span> <span class="pp">@sellke_network</span> <span class="cf">begin</span></span>
+<span id="cb7-2"><a href="#cb7-2" aria-hidden="true" tabindex="-1"></a>    <span class="pp">@parameters</span> β p_H μ_H σ_H k_R γ_R μ_D N</span>
+<span id="cb7-3"><a href="#cb7-3" aria-hidden="true" tabindex="-1"></a>    β <span class="op">/</span> N, S <span class="op">+</span> I <span class="op">--&gt;</span> <span class="fl">2</span>I</span>
+<span id="cb7-4"><a href="#cb7-4" aria-hidden="true" tabindex="-1"></a>    <span class="pp">@branch</span> I <span class="cf">begin</span></span>
+<span id="cb7-5"><a href="#cb7-5" aria-hidden="true" tabindex="-1"></a>        p_H,     <span class="op">~</span> <span class="fu">LogNormal</span>(μ_H, σ_H),          I <span class="op">--&gt;</span> H</span>
+<span id="cb7-6"><a href="#cb7-6" aria-hidden="true" tabindex="-1"></a>        <span class="fl">1</span> <span class="op">-</span> p_H, <span class="op">~</span> <span class="fu">Gamma</span>(k_R, <span class="fl">1</span> <span class="op">/</span> (k_R <span class="op">*</span> γ_R)),  I <span class="op">--&gt;</span> R</span>
+<span id="cb7-7"><a href="#cb7-7" aria-hidden="true" tabindex="-1"></a>    <span class="cf">end</span></span>
+<span id="cb7-8"><a href="#cb7-8" aria-hidden="true" tabindex="-1"></a>    <span class="op">~</span> <span class="fu">Exponential</span>(<span class="fl">1</span> <span class="op">/</span> μ_D), I <span class="op">--&gt;</span> ∅</span>
+<span id="cb7-9"><a href="#cb7-9" aria-hidden="true" tabindex="-1"></a><span class="cf">end</span></span>
+<span id="cb7-10"><a href="#cb7-10" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb7-11"><a href="#cb7-11" aria-hidden="true" tabindex="-1"></a>u0_h <span class="op">=</span> [<span class="op">:</span>S <span class="op">=&gt;</span> <span class="fl">190</span>, <span class="op">:</span>I <span class="op">=&gt;</span> <span class="fl">10</span>, <span class="op">:</span>H <span class="op">=&gt;</span> <span class="fl">0</span>, <span class="op">:</span>R <span class="op">=&gt;</span> <span class="fl">0</span>]</span>
+<span id="cb7-12"><a href="#cb7-12" aria-hidden="true" tabindex="-1"></a>p_h  <span class="op">=</span> [<span class="op">:</span>β <span class="op">=&gt;</span> <span class="fl">0.45</span>, <span class="op">:</span>p_H <span class="op">=&gt;</span> <span class="fl">0.25</span>, <span class="op">:</span>μ_H <span class="op">=&gt;</span> <span class="fl">1.4</span>, <span class="op">:</span>σ_H <span class="op">=&gt;</span> <span class="fl">0.35</span>,</span>
+<span id="cb7-13"><a href="#cb7-13" aria-hidden="true" tabindex="-1"></a>        <span class="op">:</span>k_R <span class="op">=&gt;</span> <span class="fl">4.0</span>, <span class="op">:</span>γ_R <span class="op">=&gt;</span> <span class="fl">0.2</span>, <span class="op">:</span>μ_D <span class="op">=&gt;</span> <span class="fl">0.02</span>, <span class="op">:</span>N <span class="op">=&gt;</span> <span class="fl">200.0</span>]</span>
+<span id="cb7-14"><a href="#cb7-14" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb7-15"><a href="#cb7-15" aria-hidden="true" tabindex="-1"></a>prob_h <span class="op">=</span> <span class="fu">SellkeProblem</span>(hosp_model, u0_h, (<span class="fl">0.0</span>, <span class="fl">120.0</span>), p_h; noise <span class="op">=</span> <span class="fu">SellkeNoise</span>(<span class="fl">302</span>, <span class="fl">1</span>))</span>
+<span id="cb7-16"><a href="#cb7-16" aria-hidden="true" tabindex="-1"></a>sol_h  <span class="op">=</span> <span class="fu">solve</span>(prob_h, <span class="fu">SellkeIndividual</span>())</span>
+<span id="cb7-17"><a href="#cb7-17" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Composite @branch + death final counts: &quot;</span>,</span>
+<span id="cb7-18"><a href="#cb7-18" aria-hidden="true" tabindex="-1"></a>        <span class="st">&quot;S=</span><span class="sc">$</span>(sol_h[<span class="op">:</span>S][<span class="kw">end</span>])<span class="st">, H=</span><span class="sc">$</span>(sol_h[<span class="op">:</span>H][<span class="kw">end</span>])<span class="st">, R=</span><span class="sc">$</span>(sol_h[<span class="op">:</span>R][<span class="kw">end</span>])<span class="st">, &quot;</span>,</span>
+<span id="cb7-19"><a href="#cb7-19" aria-hidden="true" tabindex="-1"></a>        <span class="st">&quot;deaths=</span><span class="sc">$</span>(<span class="fl">200</span> <span class="op">-</span> <span class="fu">sum</span>(sol_h.u[<span class="kw">end</span>]))<span class="st">&quot;</span>)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<div class="cell-output cell-output-stdout">
+<pre><code>Composite @branch + death final counts: S=34, H=36, R=123, deaths=7</code></pre>
 </div>
 </div>
 </section>
-<section id="proved-environmental-shed-species-level-1-extension" class="level2">
-<h2 class="anchored" data-anchor-id="proved-environmental-shed-species-level-1-extension">Proved Environmental Shed-Species Level-1 Extension</h2>
-<p>Consider an environmentally transmitted pathogen (<code>T19</code>): infected hosts shed pathogen particles <span class="math inline">W</span> into the environment at rate <span class="math inline">\rho</span>, particles decay at constant rate <span class="math inline">\delta</span>, and susceptibles are infected at rate <span class="math inline">\beta_W W / N</span>:</p>
-<p><span class="math display">I \xrightarrow{\rho} I + W, \qquad W \xrightarrow{\delta} \varnothing, \qquad S + W \xrightarrow{\beta_W / N} I + W, \qquad I \xrightarrow{\gamma} R.</span></p>
-<p>By default, <code>classify</code> conservatively assigns <code>:trajectory</code> because <span class="math inline">W</span> is created catalytically. Passing <code>allow_shed_species = true</code> invokes <code>Sellke.jl</code>’s <strong>exact symbolic shed-species proof</strong> (ADR-005 §4): each case with infectious duration <span class="math inline">\tau_j</span> and infectivity <span class="math inline">\iota_j</span> sheds <span class="math inline">K_j \sim \mathrm{Poisson}(\rho \iota_j \tau_j)</span> environmental particles whose total lifetime is <span class="math inline">L_j \sim \mathrm{Gamma}(K_j, 1/\delta)</span>, recovering <strong>exact finite-<span class="math inline">N</span> Level-1 <code>final_size</code></strong>!</p>
-<div id="6" class="cell" data-execution_count="1">
-<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb5"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb5-1"><a href="#cb5-1" aria-hidden="true" tabindex="-1"></a>rn_shed <span class="op">=</span> <span class="pp">@reaction_network</span> <span class="cf">begin</span></span>
-<span id="cb5-2"><a href="#cb5-2" aria-hidden="true" tabindex="-1"></a>    β_W <span class="op">/</span> N, S <span class="op">+</span> W <span class="op">--&gt;</span> I <span class="op">+</span> W</span>
-<span id="cb5-3"><a href="#cb5-3" aria-hidden="true" tabindex="-1"></a>    ρ, I <span class="op">--&gt;</span> I <span class="op">+</span> W</span>
-<span id="cb5-4"><a href="#cb5-4" aria-hidden="true" tabindex="-1"></a>    δ, W <span class="op">--&gt;</span> ∅</span>
-<span id="cb5-5"><a href="#cb5-5" aria-hidden="true" tabindex="-1"></a>    γ, I <span class="op">--&gt;</span> R</span>
-<span id="cb5-6"><a href="#cb5-6" aria-hidden="true" tabindex="-1"></a><span class="cf">end</span></span>
-<span id="cb5-7"><a href="#cb5-7" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb5-8"><a href="#cb5-8" aria-hidden="true" tabindex="-1"></a>p_shed  <span class="op">=</span> [<span class="op">:</span>β_W <span class="op">=&gt;</span> <span class="fl">0.35</span>, <span class="op">:</span>ρ <span class="op">=&gt;</span> <span class="fl">0.6</span>, <span class="op">:</span>δ <span class="op">=&gt;</span> <span class="fl">0.4</span>, <span class="op">:</span>γ <span class="op">=&gt;</span> <span class="fl">0.25</span>, <span class="op">:</span>N <span class="op">=&gt;</span> <span class="fl">40.0</span>]</span>
-<span id="cb5-9"><a href="#cb5-9" aria-hidden="true" tabindex="-1"></a>u0_shed <span class="op">=</span> [<span class="op">:</span>S <span class="op">=&gt;</span> <span class="fl">38</span>, <span class="op">:</span>I <span class="op">=&gt;</span> <span class="fl">2</span>, <span class="op">:</span>W <span class="op">=&gt;</span> <span class="fl">0</span>, <span class="op">:</span>R <span class="op">=&gt;</span> <span class="fl">0</span>]</span>
-<span id="cb5-10"><a href="#cb5-10" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb5-11"><a href="#cb5-11" aria-hidden="true" tabindex="-1"></a>rep_base <span class="op">=</span> <span class="fu">classify</span>(rn_shed, p_shed)</span>
-<span id="cb5-12"><a href="#cb5-12" aria-hidden="true" tabindex="-1"></a>rep_shed <span class="op">=</span> <span class="fu">classify</span>(rn_shed, p_shed; allow_shed_species <span class="op">=</span> <span class="cn">true</span>)</span>
-<span id="cb5-13"><a href="#cb5-13" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Default classification          : &quot;</span>, rep_base.level)</span>
-<span id="cb5-14"><a href="#cb5-14" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;With allow_shed_species = true  : &quot;</span>, rep_shed.level)</span>
-<span id="cb5-15"><a href="#cb5-15" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb5-16"><a href="#cb5-16" aria-hidden="true" tabindex="-1"></a><span class="co"># Verify Level-1 compound-Poisson final size agrees with full SellkeRTC trajectories</span></span>
-<span id="cb5-17"><a href="#cb5-17" aria-hidden="true" tabindex="-1"></a>M <span class="op">=</span> <span class="fl">1_500</span></span>
-<span id="cb5-18"><a href="#cb5-18" aria-hidden="true" tabindex="-1"></a>z_l1  <span class="op">=</span> <span class="fu">mean</span>(<span class="fu">final_size</span>(rep_shed, [<span class="fl">38</span>, <span class="fl">2</span>, <span class="fl">0</span>, <span class="fl">0</span>]; noise <span class="op">=</span> <span class="fu">SellkeNoise</span>(<span class="fl">503</span>, r)).total_infected <span class="cf">for</span> r <span class="kw">in</span> <span class="fl">1</span><span class="op">:</span>M)</span>
-<span id="cb5-19"><a href="#cb5-19" aria-hidden="true" tabindex="-1"></a>z_rtc <span class="op">=</span> <span class="fu">mean</span>(<span class="fl">38</span> <span class="op">-</span> <span class="fu">simulate_rtc</span>(rep_base, [<span class="fl">38</span>, <span class="fl">2</span>, <span class="fl">0</span>, <span class="fl">0</span>], (<span class="fl">0.0</span>, <span class="fl">300.0</span>); seed <span class="op">=</span> <span class="fl">504</span>, replicate <span class="op">=</span> r, saveat <span class="op">=</span> [<span class="fl">300.0</span>]).u[<span class="kw">end</span>][<span class="fl">1</span>] <span class="cf">for</span> r <span class="kw">in</span> <span class="fl">1</span><span class="op">:</span>M)</span>
-<span id="cb5-20"><a href="#cb5-20" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Mean final size: Level-1 exact shed = </span><span class="sc">$</span>(<span class="fu">round</span>(z_l1; digits<span class="op">=</span><span class="fl">2</span>))<span class="st">  vs.  full SellkeRTC = </span><span class="sc">$</span>(<span class="fu">round</span>(z_rtc; digits<span class="op">=</span><span class="fl">2</span>))<span class="st">&quot;</span>)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<section id="zero-macro-misc-dwell-...-tier" class="level2">
+<h2 class="anchored" data-anchor-id="zero-macro-misc-dwell-...-tier">Zero-Macro <code>[misc = (dwell = ...)]</code> Tier</h2>
+<p>If you prefer writing plain <code>Catalyst.@reaction_network</code> blocks, attach <code>(dwell = ...)</code> metadata directly to autonomous exit reactions (the reaction rate <span class="math inline">r</span> sets the mean <span class="math inline">1/r</span>):</p>
+<div id="10" class="cell" data-execution_count="1">
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb9"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb9-1"><a href="#cb9-1" aria-hidden="true" tabindex="-1"></a>rn_misc <span class="op">=</span> <span class="pp">@reaction_network</span> <span class="cf">begin</span></span>
+<span id="cb9-2"><a href="#cb9-2" aria-hidden="true" tabindex="-1"></a>    β <span class="op">/</span> N, S <span class="op">+</span> I <span class="op">--&gt;</span> E <span class="op">+</span> I</span>
+<span id="cb9-3"><a href="#cb9-3" aria-hidden="true" tabindex="-1"></a>    σ, E <span class="op">--&gt;</span> I, [misc <span class="op">=</span> (dwell <span class="op">=</span> <span class="op">:</span>gamma, shape <span class="op">=</span> <span class="fl">3.0</span>)]</span>
+<span id="cb9-4"><a href="#cb9-4" aria-hidden="true" tabindex="-1"></a>    γ, I <span class="op">--&gt;</span> R, [misc <span class="op">=</span> (dwell <span class="op">=</span> <span class="op">:</span>lognormal, cv <span class="op">=</span> <span class="fl">0.4</span>)]</span>
+<span id="cb9-5"><a href="#cb9-5" aria-hidden="true" tabindex="-1"></a><span class="cf">end</span></span>
+<span id="cb9-6"><a href="#cb9-6" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb9-7"><a href="#cb9-7" aria-hidden="true" tabindex="-1"></a>prob_m <span class="op">=</span> <span class="fu">SellkeProblem</span>(rn_misc, [<span class="op">:</span>S <span class="op">=&gt;</span> <span class="fl">195</span>, <span class="op">:</span>E <span class="op">=&gt;</span> <span class="fl">0</span>, <span class="op">:</span>I <span class="op">=&gt;</span> <span class="fl">5</span>, <span class="op">:</span>R <span class="op">=&gt;</span> <span class="fl">0</span>], (<span class="fl">0.0</span>, <span class="fl">120.0</span>),</span>
+<span id="cb9-8"><a href="#cb9-8" aria-hidden="true" tabindex="-1"></a>                       [<span class="op">:</span>β <span class="op">=&gt;</span> <span class="fl">0.45</span>, <span class="op">:</span>σ <span class="op">=&gt;</span> <span class="fl">0.3</span>, <span class="op">:</span>γ <span class="op">=&gt;</span> <span class="fl">0.2</span>, <span class="op">:</span>N <span class="op">=&gt;</span> <span class="fl">200.0</span>]; seed <span class="op">=</span> <span class="fl">303</span>)</span>
+<span id="cb9-9"><a href="#cb9-9" aria-hidden="true" tabindex="-1"></a>sol_m <span class="op">=</span> <span class="fu">solve</span>(prob_m, <span class="fu">SellkeAuto</span>())</span>
+<span id="cb9-10"><a href="#cb9-10" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Zero-macro [misc] SEIR final R = &quot;</span>, sol_m[<span class="op">:</span>R][<span class="kw">end</span>], <span class="st">&quot; in &quot;</span>, sol_m.n_events, <span class="st">&quot; events&quot;</span>)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <div class="cell-output cell-output-stdout">
-<pre><code>Default classification          : trajectory
-With allow_shed_species = true  : final_size
-Mean final size: Level-1 exact shed = 11.96  vs.  full SellkeRTC = 12.54</code></pre>
+<pre><code>Zero-macro [misc] SEIR final R = 167 in 491 events</code></pre>
 </div>
 </div>
+</section>
+<section id="references" class="level2">
+<h2 class="anchored" data-anchor-id="references">References</h2>
+<ul>
+<li>Sellke, T. (1983). On the asymptotic distribution of the size of a stochastic epidemic. <em>Journal of Applied Probability</em>, 20(2), 390–394. <code>https://doi.org/10.2307/3213811</code></li>
+<li>Ball, F. (1986). A unified approach to the distribution of total size and total area under the trajectory of infectives in epidemic models. <em>Advances in Applied Probability</em>, 18(2), 289–310. <code>https://doi.org/10.2307/1427301</code></li>
+<li>Lloyd, A. L. (2001). Realistic distributions of infectious periods in epidemic models: changing patterns of persistence and dynamics. <em>Theoretical Population Biology</em>, 60(1), 59–71. <code>https://doi.org/10.1006/tpbi.2001.1525</code></li>
+<li>Wearing, H. J., Rohani, P., &amp; Keeling, M. J. (2005). Appropriate models for the management of infectious diseases. <em>PLoS Medicine</em>, 2(7), e174. <code>https://doi.org/10.1371/journal.pmed.0020174</code></li>
+<li>Loman, T. E., Ma, Y., Ilin, V., Gowda, S., Korsbo, N., Yewale, N., Rackauckas, C., &amp; Isaacson, S. A. (2023). Catalyst: Fast and flexible modeling of reaction networks. <em>PLoS Computational Biology</em>, 19(10), e1011530. <code>https://doi.org/10.1371/journal.pcbi.1011530</code></li>
+</ul>
 </section>
 
 </main>

@@ -2293,6 +2293,7 @@ window.Quarto = {
   <li><a href="#full-trajectory-simulation-sellkeproblem-solve" id="toc-full-trajectory-simulation-sellkeproblem-solve" class="nav-link" data-scroll-target="#full-trajectory-simulation-sellkeproblem-solve">Full Trajectory Simulation (<code>SellkeProblem</code> &amp; <code>solve</code>)</a></li>
   <li><a href="#indexing-interpolation-saveat-and-remake" id="toc-indexing-interpolation-saveat-and-remake" class="nav-link" data-scroll-target="#indexing-interpolation-saveat-and-remake">Indexing, Interpolation, <code>saveat</code>, and <code>remake</code></a></li>
   <li><a href="#inspecting-peak-prevalence-plotting-with-recipesbase" id="toc-inspecting-peak-prevalence-plotting-with-recipesbase" class="nav-link" data-scroll-target="#inspecting-peak-prevalence-plotting-with-recipesbase">Inspecting Peak Prevalence &amp; Plotting with <code>RecipesBase</code></a></li>
+  <li><a href="#references" id="toc-references" class="nav-link" data-scroll-target="#references">References</a></li>
   </ul>
 </nav>
 </div>
@@ -2448,6 +2449,15 @@ Attack rate           = 74.4%</code></pre>
 <div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb15"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb15-1"><a href="#cb15-1" aria-hidden="true" tabindex="-1"></a><span class="co"># With Plots.jl installed:</span></span>
 <span id="cb15-2"><a href="#cb15-2" aria-hidden="true" tabindex="-1"></a><span class="im">using</span> <span class="bu">Plots</span></span>
 <span id="cb15-3"><a href="#cb15-3" aria-hidden="true" tabindex="-1"></a><span class="fu">plot</span>(sol; species <span class="op">=</span> [<span class="op">:</span>S, <span class="op">:</span>I, <span class="op">:</span>R], title <span class="op">=</span> <span class="st">&quot;Stochastic SIR (Sellke Construction)&quot;</span>)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+</section>
+<section id="references" class="level2">
+<h2 class="anchored" data-anchor-id="references">References</h2>
+<ul>
+<li>Sellke, T. (1983). On the asymptotic distribution of the size of a stochastic epidemic. <em>Journal of Applied Probability</em>, 20(2), 390–394. <code>https://doi.org/10.2307/3213811</code></li>
+<li>Kermack, W. O., &amp; McKendrick, A. G. (1927). A contribution to the mathematical theory of epidemics. <em>Proceedings of the Royal Society of London A</em>, 115(772), 700–721. <code>https://doi.org/10.1098/rspa.1927.0118</code></li>
+<li>Ball, F. (1986). A unified approach to the distribution of total size and total area under the trajectory of infectives in epidemic models. <em>Advances in Applied Probability</em>, 18(2), 289–310. <code>https://doi.org/10.2307/1427301</code></li>
+<li>Andersson, H., &amp; Britton, T. (2000). <em>Stochastic Epidemic Models and Their Statistical Analysis</em>. Lecture Notes in Statistics, Vol. 151, Springer. <code>https://doi.org/10.1007/978-1-4612-1158-7</code></li>
+</ul>
 </section>
 
 </main>

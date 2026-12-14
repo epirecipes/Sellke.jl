@@ -7,7 +7,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=yes">
 
 
-<title>10. Experimental Research Modules</title>
+<title>14. Exact Individual Cavity Marginalization &amp; Network Message Passing</title>
 <style>
 
 code{white-space: pre-wrap;}
@@ -2287,9 +2287,13 @@ window.Quarto = {
     <h2 id="toc-title">Table of contents</h2>
    
   <ul>
-  <li><a href="#namespace-isolation" id="toc-namespace-isolation" class="nav-link active" data-scroll-target="#namespace-isolation">Namespace Isolation</a></li>
-  <li><a href="#rank-r-separable-geometric-clocks-lowrankmixing" id="toc-rank-r-separable-geometric-clocks-lowrankmixing" class="nav-link" data-scroll-target="#rank-r-separable-geometric-clocks-lowrankmixing">Rank-<span class="math inline">R</span> Separable Geometric Clocks (<code>LowRankMixing</code>)</a></li>
-  <li><a href="#mean-field-dynamic-survival-analysis-dsaspec" id="toc-mean-field-dynamic-survival-analysis-dsaspec" class="nav-link" data-scroll-target="#mean-field-dynamic-survival-analysis-dsaspec">Mean-Field Dynamic Survival Analysis (<code>DSASpec</code>)</a></li>
+  <li><a href="#overview" id="toc-overview" class="nav-link active" data-scroll-target="#overview">Overview</a></li>
+  <li><a href="#exact-pathwise-cavity-identity-tree-message-passing" id="toc-exact-pathwise-cavity-identity-tree-message-passing" class="nav-link" data-scroll-target="#exact-pathwise-cavity-identity-tree-message-passing">1. Exact Pathwise Cavity Identity &amp; Tree Message Passing</a></li>
+  <li><a href="#trees-vs.-loops-exact-cavity-remains-exact-while-message-passing-bounds-above" id="toc-trees-vs.-loops-exact-cavity-remains-exact-while-message-passing-bounds-above" class="nav-link" data-scroll-target="#trees-vs.-loops-exact-cavity-remains-exact-while-message-passing-bounds-above">2. Trees vs. Loops: Exact Cavity Remains Exact While Message Passing Bounds Above</a></li>
+  <li><a href="#unbiased-randomized-index-cavity-gradients-vs.-exact-oracle" id="toc-unbiased-randomized-index-cavity-gradients-vs.-exact-oracle" class="nav-link" data-scroll-target="#unbiased-randomized-index-cavity-gradients-vs.-exact-oracle">3. Unbiased Randomized-Index Cavity Gradients vs. Exact Oracle</a></li>
+  <li><a href="#crucial-caveat-clamping-susceptible-neq-removing-the-node" id="toc-crucial-caveat-clamping-susceptible-neq-removing-the-node" class="nav-link" data-scroll-target="#crucial-caveat-clamping-susceptible-neq-removing-the-node">4. Crucial Caveat: Clamping Susceptible <span class="math inline">\neq</span> Removing the Node</a></li>
+  <li><a href="#scope-caveats" id="toc-scope-caveats" class="nav-link" data-scroll-target="#scope-caveats">Scope &amp; Caveats</a></li>
+  <li><a href="#references" id="toc-references" class="nav-link" data-scroll-target="#references">References</a></li>
   </ul>
 </nav>
 </div>
@@ -2297,8 +2301,8 @@ window.Quarto = {
 
 <header id="title-block-header" class="quarto-title-block default">
 <div class="quarto-title">
-<h1 class="title">10. Experimental Research Modules</h1>
-<p class="subtitle lead">Low-rank separable geometric clocks and Dynamic Survival Analysis (DSA) under Sellke.Experimental</p>
+<h1 class="title">14. Exact Individual Cavity Marginalization &amp; Network Message Passing</h1>
+<p class="subtitle lead">Pathwise SIR cavity identity, Rao–Blackwellized randomized-index cavity gradients, Karrer–Newman / Wilkinson–Sharkey dynamic message passing on trees vs. loops, and clamping vs. node-removal caveats</p>
 </div>
 
 
@@ -2315,97 +2319,176 @@ window.Quarto = {
 </header>
 
 
-<section id="namespace-isolation" class="level2">
-<h2 class="anchored" data-anchor-id="namespace-isolation">Namespace Isolation</h2>
-<p>Research-grade extensions are intentionally isolated inside <code>Sellke.Experimental</code> so the core <code>Sellke</code> API remains lean and stable. Two modules are currently available:</p>
-<ol type="1">
-<li><strong><code>LowRankMixing</code> / <code>lowrank_final_size</code>:</strong> Rank-<span class="math inline">R</span> separable geometric Sellke clocks where individual <span class="math inline">i</span>’s hazard is an inner product <span class="math inline">A_i(t) = \sum_{r=1}^R w_{ir} H_r(t)</span> in <span class="math inline">\mathbb{R}^R</span>.</li>
-<li><strong><code>DSASpec</code> / <code>dsa_survival_curve</code> / <code>dsa_loglikelihood</code>:</strong> KhudaBukhsh et al. (2020–2023) mean-field Dynamic Survival Analysis (DSA) linking the large-<span class="math inline">N</span> Sellke susceptible survival curve directly to an individual-level infection-time likelihood.</li>
-</ol>
+<section id="overview" class="level2">
+<h2 class="anchored" data-anchor-id="overview">Overview</h2>
+<p>In a network SIR epidemic where infected node <span class="math inline">j</span> exerts transmission hazard <span class="math inline">W_{ij}</span> on susceptible node <span class="math inline">i</span> and recovers at rate <span class="math inline">\gamma_j</span>, the trajectory of all <em>other</em> nodes before node <span class="math inline">i</span>’s infection does not depend on node <span class="math inline">i</span> at all. Clamping node <span class="math inline">i</span> to remain susceptible forever defines the <strong>cavity trajectory</strong> <span class="math inline">X^{(-i)}</span> and yields an <strong>exact pathwise identity</strong> (Karrer &amp; Newman 2010; Wilkinson &amp; Sharkey 2014):</p>
+<p><span class="math display">\{T_i \le T\} = \big\{Q_i \le H_i^{(-i)}(T)\big\}, \qquad \mathbb{P}(T_i \le T) = \mathbb{E}\!\Big[1 - e^{-H_i^{(-i)}(T)}\Big].</span></p>
+<p>Integrating out <span class="math inline">Q_i \sim \mathrm{Exp}(1)</span> analytically converts a discontinuous binary indicator <span class="math inline">\mathbf{1}\{T_i \le T\}</span> into a smooth, lower-variance conditional survival probability—and differentiating yields the <strong>unbiased randomized-index cavity gradient estimator</strong>:</p>
+<p><span class="math display">\frac{\partial}{\partial \theta}\mathbb{P}(T_i \le T) = \mathbb{E}\!\left[e^{-H_i^{(-i)}(T)} \frac{\partial H_i^{(-i)}(T)}{\partial \theta}\Big|_{\text{fixed path}} + \Big(1 - e^{-H_i^{(-i)}(T)} - b_i\Big) S^{(-i)}(\theta)\right].</span></p>
+<p>This vignette demonstrates: 1. <strong>100% pathwise verification</strong> of <span class="math inline">\{T_i \le T\} = \{Q_i \le H_i^{(-i)}(T)\}</span> and Rao–Blackwell SE reduction (<code>network_sir_cavity_exact</code>). 2. <strong>Exact tree vs. loopy-graph comparison</strong> between <code>network_sir_message_passing</code> (Karrer &amp; Newman 2010; Wilkinson &amp; Sharkey 2014), exact cavity marginalization, and the exact labelled CTMC oracle (<code>build_network_sir_ctmc_oracle</code>). 3. <strong>Unbiased randomized-index cavity gradients (<code>randomized_cavity_gradient</code>)</strong> for both transmission (<span class="math inline">\beta_{\text{scale}}</span>) and recovery (<span class="math inline">\gamma_{\text{scale}}</span>), benchmarked against the exact block-exponential CTMC gradient oracle. 4. <strong>Why clamping a node susceptible <span class="math inline">\neq</span> removing the node</strong> when transmission denominators depend on population size.</p>
+<hr>
 </section>
-<section id="rank-r-separable-geometric-clocks-lowrankmixing" class="level2">
-<h2 class="anchored" data-anchor-id="rank-r-separable-geometric-clocks-lowrankmixing">Rank-<span class="math inline">R</span> Separable Geometric Clocks (<code>LowRankMixing</code>)</h2>
-<p>Consider a population of <span class="math inline">N = 60</span> individuals with latent <span class="math inline">R = 2</span> contact factors (e.g., geographic East/West or activity axes) encoded in non-negative susceptibility loadings <span class="math inline">W_{\mathrm{sus}} \in \mathbb{R}_{\ge 0}^{N \times R}</span> and infectivity loadings <span class="math inline">W_{\mathrm{inf}} \in \mathbb{R}_{\ge 0}^{N \times R}</span>. Susceptible <span class="math inline">i</span> becomes infected as soon as the hyperplane condition <span class="math inline">w_i^\top H \ge Q_i</span> is crossed:</p>
+<section id="exact-pathwise-cavity-identity-tree-message-passing" class="level2">
+<h2 class="anchored" data-anchor-id="exact-pathwise-cavity-identity-tree-message-passing">1. Exact Pathwise Cavity Identity &amp; Tree Message Passing</h2>
+<p>Construct a 5-node tree (<span class="math inline">1\text{–}2</span>, <span class="math inline">1\text{–}3</span>, <span class="math inline">2\text{–}4</span>, <span class="math inline">2\text{–}5</span>) seeded at node 1 and compare: (i) exact labelled CTMC oracle, (ii) dynamic cavity message passing (<code>network_sir_message_passing</code>), (iii) plain indicator Monte Carlo, and (iv) Rao–Blackwellized all-agent cavity marginalization (<code>network_sir_cavity_exact</code>):</p>
 <div id="2" class="cell" data-execution_count="1">
-<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb1"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb1-1"><a href="#cb1-1" aria-hidden="true" tabindex="-1"></a><span class="im">using</span> <span class="bu">Catalyst</span></span>
-<span id="cb1-2"><a href="#cb1-2" aria-hidden="true" tabindex="-1"></a><span class="im">using</span> <span class="bu">Distributions</span></span>
-<span id="cb1-3"><a href="#cb1-3" aria-hidden="true" tabindex="-1"></a><span class="im">using</span> <span class="bu">Statistics</span></span>
-<span id="cb1-4"><a href="#cb1-4" aria-hidden="true" tabindex="-1"></a><span class="im">using</span> <span class="bu">Sellke</span></span>
-<span id="cb1-5"><a href="#cb1-5" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb1-6"><a href="#cb1-6" aria-hidden="true" tabindex="-1"></a><span class="kw">const</span> Exp <span class="op">=</span> Sellke.Experimental</span>
-<span id="cb1-7"><a href="#cb1-7" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb1-8"><a href="#cb1-8" aria-hidden="true" tabindex="-1"></a>N <span class="op">=</span> <span class="fl">60</span></span>
-<span id="cb1-9"><a href="#cb1-9" aria-hidden="true" tabindex="-1"></a>W_sus <span class="op">=</span> <span class="fu">zeros</span>(<span class="dt">Float64</span>, N, <span class="fl">2</span>)</span>
-<span id="cb1-10"><a href="#cb1-10" aria-hidden="true" tabindex="-1"></a>W_inf <span class="op">=</span> <span class="fu">zeros</span>(<span class="dt">Float64</span>, N, <span class="fl">2</span>)</span>
-<span id="cb1-11"><a href="#cb1-11" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> i <span class="kw">in</span> <span class="fl">1</span><span class="op">:</span>N</span>
-<span id="cb1-12"><a href="#cb1-12" aria-hidden="true" tabindex="-1"></a>    <span class="co"># Smooth gradient from factor 1 to factor 2 across individuals 1..N</span></span>
-<span id="cb1-13"><a href="#cb1-13" aria-hidden="true" tabindex="-1"></a>    α <span class="op">=</span> (i <span class="op">-</span> <span class="fl">1</span>) <span class="op">/</span> (N <span class="op">-</span> <span class="fl">1</span>)</span>
-<span id="cb1-14"><a href="#cb1-14" aria-hidden="true" tabindex="-1"></a>    W_sus[i, <span class="fl">1</span>] <span class="op">=</span> <span class="fl">1.0</span> <span class="op">-</span> α</span>
-<span id="cb1-15"><a href="#cb1-15" aria-hidden="true" tabindex="-1"></a>    W_sus[i, <span class="fl">2</span>] <span class="op">=</span> α</span>
-<span id="cb1-16"><a href="#cb1-16" aria-hidden="true" tabindex="-1"></a>    W_inf[i, <span class="fl">1</span>] <span class="op">=</span> (<span class="fl">0.8</span> <span class="op">/</span> N) <span class="op">*</span> (<span class="fl">1.0</span> <span class="op">-</span> α)</span>
-<span id="cb1-17"><a href="#cb1-17" aria-hidden="true" tabindex="-1"></a>    W_inf[i, <span class="fl">2</span>] <span class="op">=</span> (<span class="fl">0.8</span> <span class="op">/</span> N) <span class="op">*</span> α</span>
-<span id="cb1-18"><a href="#cb1-18" aria-hidden="true" tabindex="-1"></a><span class="cf">end</span></span>
-<span id="cb1-19"><a href="#cb1-19" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb1-20"><a href="#cb1-20" aria-hidden="true" tabindex="-1"></a>lr <span class="op">=</span> Exp.<span class="fu">LowRankMixing</span>(W_sus, W_inf)</span>
-<span id="cb1-21"><a href="#cb1-21" aria-hidden="true" tabindex="-1"></a>dwell <span class="op">=</span> <span class="fu">Gamma</span>(<span class="fl">3.0</span>, <span class="fl">1.0</span> <span class="op">/</span> (<span class="fl">3.0</span> <span class="op">*</span> <span class="fl">0.2</span>))  <span class="co"># mean infectious period 5.0</span></span>
-<span id="cb1-22"><a href="#cb1-22" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb1-23"><a href="#cb1-23" aria-hidden="true" tabindex="-1"></a>zs <span class="op">=</span> [Exp.<span class="fu">lowrank_final_size</span>(lr, [<span class="fl">1</span>, N], dwell; noise <span class="op">=</span> <span class="fu">SellkeNoise</span>(<span class="fl">1001</span>, r)).final_size for r <span class="kw">in</span> <span class="fl">1</span><span class="op">:</span><span class="fl">500</span>]</span>
-<span id="cb1-24"><a href="#cb1-24" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Rank-2 LowRankMixing (N=</span><span class="sc">$</span>N<span class="st">, Gamma(3) dwell): mean final size = &quot;</span>, <span class="fu">round</span>(<span class="fu">mean</span>(zs); digits <span class="op">=</span> <span class="fl">1</span>))</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb1"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb1-1"><a href="#cb1-1" aria-hidden="true" tabindex="-1"></a><span class="im">using</span> <span class="bu">Sellke</span>, <span class="bu">LinearAlgebra</span>, <span class="bu">Statistics</span></span>
+<span id="cb1-2"><a href="#cb1-2" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb1-3"><a href="#cb1-3" aria-hidden="true" tabindex="-1"></a>W_tree <span class="op">=</span> <span class="fu">zeros</span>(<span class="dt">Float64</span>, <span class="fl">5</span>, <span class="fl">5</span>)</span>
+<span id="cb1-4"><a href="#cb1-4" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> (u, v, w) <span class="kw">in</span> [(<span class="fl">1</span>, <span class="fl">2</span>, <span class="fl">0.45</span>), (<span class="fl">1</span>, <span class="fl">3</span>, <span class="fl">0.35</span>), (<span class="fl">2</span>, <span class="fl">4</span>, <span class="fl">0.40</span>), (<span class="fl">2</span>, <span class="fl">5</span>, <span class="fl">0.30</span>)]</span>
+<span id="cb1-5"><a href="#cb1-5" aria-hidden="true" tabindex="-1"></a>    W_tree[u, v] <span class="op">=</span> w</span>
+<span id="cb1-6"><a href="#cb1-6" aria-hidden="true" tabindex="-1"></a>    W_tree[v, u] <span class="op">=</span> w</span>
+<span id="cb1-7"><a href="#cb1-7" aria-hidden="true" tabindex="-1"></a><span class="cf">end</span></span>
+<span id="cb1-8"><a href="#cb1-8" aria-hidden="true" tabindex="-1"></a>γ_tree <span class="op">=</span> <span class="fu">fill</span>(<span class="fl">0.30</span>, <span class="fl">5</span>)</span>
+<span id="cb1-9"><a href="#cb1-9" aria-hidden="true" tabindex="-1"></a>T_end <span class="op">=</span> <span class="fl">4.0</span></span>
+<span id="cb1-10"><a href="#cb1-10" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb1-11"><a href="#cb1-11" aria-hidden="true" tabindex="-1"></a><span class="co"># Exact labelled CTMC oracle (3^5 reachable configurations)</span></span>
+<span id="cb1-12"><a href="#cb1-12" aria-hidden="true" tabindex="-1"></a>orc_tree <span class="op">=</span> <span class="fu">build_network_sir_ctmc_oracle</span>(W_tree, γ_tree, [<span class="fl">1</span>])</span>
+<span id="cb1-13"><a href="#cb1-13" aria-hidden="true" tabindex="-1"></a>f_sec <span class="op">=</span> st <span class="op">-&gt;</span> <span class="fu">Float64</span>(<span class="fu">count</span>(i <span class="op">-&gt;</span> st[i] <span class="op">!=</span> <span class="fl">0</span>, <span class="fl">2</span><span class="op">:</span><span class="fl">5</span>))</span>
+<span id="cb1-14"><a href="#cb1-14" aria-hidden="true" tabindex="-1"></a>ex_tree <span class="op">=</span> <span class="fu">ctmc_sensitivity</span>(orc_tree, T_end, <span class="op">:</span>β_scale; f <span class="op">=</span> f_sec)</span>
+<span id="cb1-15"><a href="#cb1-15" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb1-16"><a href="#cb1-16" aria-hidden="true" tabindex="-1"></a><span class="co"># Dynamic cavity message passing (Karrer &amp; Newman 2010; Wilkinson &amp; Sharkey 2014)</span></span>
+<span id="cb1-17"><a href="#cb1-17" aria-hidden="true" tabindex="-1"></a>mp_tree <span class="op">=</span> <span class="fu">network_sir_message_passing</span>(W_tree, γ_tree, [<span class="fl">1</span>], (<span class="fl">0.0</span>, T_end); dt <span class="op">=</span> <span class="fl">0.01</span>)</span>
+<span id="cb1-18"><a href="#cb1-18" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb1-19"><a href="#cb1-19" aria-hidden="true" tabindex="-1"></a><span class="co"># Exact cavity marginalization + pathwise identity check</span></span>
+<span id="cb1-20"><a href="#cb1-20" aria-hidden="true" tabindex="-1"></a>cav_tree <span class="op">=</span> <span class="fu">network_sir_cavity_exact</span>(W_tree, γ_tree, [<span class="fl">1</span>], T_end; n_replicates <span class="op">=</span> <span class="fl">1000</span>, seed <span class="op">=</span> <span class="fl">2501</span>)</span>
+<span id="cb1-21"><a href="#cb1-21" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb1-22"><a href="#cb1-22" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;5-Node Tree SIR (T = </span><span class="sc">$</span>T_end<span class="st">, seed = node 1):&quot;</span>)</span>
+<span id="cb1-23"><a href="#cb1-23" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;  Exact CTMC oracle E[C(T)]        : &quot;</span>, <span class="fu">round</span>(ex_tree.expectation; digits <span class="op">=</span> <span class="fl">5</span>))</span>
+<span id="cb1-24"><a href="#cb1-24" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;  Message passing E[C(T)] (exact!) : &quot;</span>, <span class="fu">round</span>(mp_tree.expected_infected[<span class="kw">end</span>]; digits <span class="op">=</span> <span class="fl">5</span>),</span>
+<span id="cb1-25"><a href="#cb1-25" aria-hidden="true" tabindex="-1"></a>        <span class="st">&quot;  (|err| = &quot;</span>, <span class="fu">round</span>(<span class="fu">abs</span>(mp_tree.expected_infected[<span class="kw">end</span>] <span class="op">-</span> ex_tree.expectation); sigdigits <span class="op">=</span> <span class="fl">2</span>), <span class="st">&quot;)&quot;</span>)</span>
+<span id="cb1-26"><a href="#cb1-26" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;  Plain indicator MC               : &quot;</span>, <span class="fu">round</span>(cav_tree.expected_infected_indicator; digits <span class="op">=</span> <span class="fl">4</span>),</span>
+<span id="cb1-27"><a href="#cb1-27" aria-hidden="true" tabindex="-1"></a>        <span class="st">&quot; ± &quot;</span>, <span class="fu">round</span>(cav_tree.se_indicator; digits <span class="op">=</span> <span class="fl">4</span>))</span>
+<span id="cb1-28"><a href="#cb1-28" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;  Cavity Rao–Blackwell MC          : &quot;</span>, <span class="fu">round</span>(cav_tree.expected_infected_cavity; digits <span class="op">=</span> <span class="fl">4</span>),</span>
+<span id="cb1-29"><a href="#cb1-29" aria-hidden="true" tabindex="-1"></a>        <span class="st">&quot; ± &quot;</span>, <span class="fu">round</span>(cav_tree.se_cavity; digits <span class="op">=</span> <span class="fl">4</span>),</span>
+<span id="cb1-30"><a href="#cb1-30" aria-hidden="true" tabindex="-1"></a>        <span class="st">&quot;  (VRF = &quot;</span>, <span class="fu">round</span>((cav_tree.se_indicator <span class="op">/</span> cav_tree.se_cavity)<span class="op">^</span><span class="fl">2</span>; digits <span class="op">=</span> <span class="fl">2</span>), <span class="st">&quot;x)&quot;</span>)</span>
+<span id="cb1-31"><a href="#cb1-31" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;  Pathwise identity 1{T_i&lt;=T} == 1{Q_i&lt;=H_i^(-i)}: &quot;</span>,</span>
+<span id="cb1-32"><a href="#cb1-32" aria-hidden="true" tabindex="-1"></a>        cav_tree.pathwise_identity_matches, <span class="st">&quot; / &quot;</span>, cav_tree.pathwise_identity_total)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <div class="cell-output cell-output-stdout">
-<pre><code>Rank-2 LowRankMixing (N=60, Gamma(3) dwell): mean final size = 38.4</code></pre>
+<pre><code>5-Node Tree SIR (T = 4.0, seed = node 1):
+  Exact CTMC oracle E[C(T)]        : 1.56136
+  Message passing E[C(T)] (exact!) : 1.56136  (|err| = 1.3e-12)
+  Plain indicator MC               : 1.538 ± 0.0398
+  Cavity Rao–Blackwell MC          : 1.542 ± 0.0272  (VRF = 2.14x)
+  Pathwise identity 1{T_i&lt;=T} == 1{Q_i&lt;=H_i^(-i)}: 4000 / 4000</code></pre>
 </div>
 </div>
+<hr>
 </section>
-<section id="mean-field-dynamic-survival-analysis-dsaspec" class="level2">
-<h2 class="anchored" data-anchor-id="mean-field-dynamic-survival-analysis-dsaspec">Mean-Field Dynamic Survival Analysis (<code>DSASpec</code>)</h2>
-<p>In the large-population limit, the Sellke survival probability <span class="math inline">S(t) = P(Q_i &gt; \Lambda(t))</span> solves the deterministic ODE <span class="math display">\frac{dS}{dt} = -\beta S I, \qquad \frac{dI}{dt} = \beta S I - \gamma I, \qquad S(0) = 1,\; I(0) = \rho = \frac{I_0}{S_0}.</span></p>
-<p>Given a sample of observed infection times <span class="math inline">0 &lt; t_1 \le \dots \le t_k \le T_{\mathrm{obs}}</span> from a large stochastic SIR epidemic, <code>dsa_loglikelihood</code> evaluates the conditional individual-level density likelihood <span class="math display">\ell_{\mathrm{DSA}}(\beta, \gamma, \rho) = \sum_{i=1}^k \log\!\left(\frac{-\dot{S}(t_i)}{1 - S(T_{\mathrm{obs}})}\right):</span></p>
+<section id="trees-vs.-loops-exact-cavity-remains-exact-while-message-passing-bounds-above" class="level2">
+<h2 class="anchored" data-anchor-id="trees-vs.-loops-exact-cavity-remains-exact-while-message-passing-bounds-above">2. Trees vs. Loops: Exact Cavity Remains Exact While Message Passing Bounds Above</h2>
+<p>On a graph with short loops (e.g., a 3-node triangle or 4-node cycle), messages arriving along different paths are positively correlated, so message passing forms an <strong>upper bound</strong> on infection probabilities (equality holds on trees and at <span class="math inline">t = 0</span>, strict overestimation on loopy graphs for <span class="math inline">t &gt; 0</span>; Wilkinson &amp; Sharkey 2014), whereas exact cavity marginalization remains <strong>100% unbiased</strong>:</p>
 <div id="4" class="cell" data-execution_count="1">
-<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb3"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb3-1"><a href="#cb3-1" aria-hidden="true" tabindex="-1"></a>sir <span class="op">=</span> <span class="pp">@reaction_network</span> <span class="cf">begin</span></span>
-<span id="cb3-2"><a href="#cb3-2" aria-hidden="true" tabindex="-1"></a>    β <span class="op">/</span> N, S <span class="op">+</span> I <span class="op">--&gt;</span> <span class="fl">2</span>I</span>
-<span id="cb3-3"><a href="#cb3-3" aria-hidden="true" tabindex="-1"></a>    γ, I <span class="op">--&gt;</span> R</span>
-<span id="cb3-4"><a href="#cb3-4" aria-hidden="true" tabindex="-1"></a><span class="cf">end</span></span>
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb3"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb3-1"><a href="#cb3-1" aria-hidden="true" tabindex="-1"></a>W_tri <span class="op">=</span> [<span class="fl">0.0</span> <span class="fl">0.6</span> <span class="fl">0.6</span>;</span>
+<span id="cb3-2"><a href="#cb3-2" aria-hidden="true" tabindex="-1"></a>         <span class="fl">0.6</span> <span class="fl">0.0</span> <span class="fl">0.6</span>;</span>
+<span id="cb3-3"><a href="#cb3-3" aria-hidden="true" tabindex="-1"></a>         <span class="fl">0.6</span> <span class="fl">0.6</span> <span class="fl">0.0</span>]</span>
+<span id="cb3-4"><a href="#cb3-4" aria-hidden="true" tabindex="-1"></a>γ_tri <span class="op">=</span> <span class="fu">fill</span>(<span class="fl">0.35</span>, <span class="fl">3</span>)</span>
 <span id="cb3-5"><a href="#cb3-5" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb3-6"><a href="#cb3-6" aria-hidden="true" tabindex="-1"></a><span class="co"># Simulate a large-N SIR epidemic with known ground-truth parameters</span></span>
-<span id="cb3-7"><a href="#cb3-7" aria-hidden="true" tabindex="-1"></a>β_true, γ_true, ρ_true <span class="op">=</span> <span class="fl">0.60</span>, <span class="fl">0.20</span>, <span class="fl">0.02</span></span>
-<span id="cb3-8"><a href="#cb3-8" aria-hidden="true" tabindex="-1"></a>N_big <span class="op">=</span> <span class="fl">2_000</span></span>
-<span id="cb3-9"><a href="#cb3-9" aria-hidden="true" tabindex="-1"></a>I0 <span class="op">=</span> <span class="fu">round</span>(<span class="dt">Int</span>, ρ_true <span class="op">*</span> N_big)</span>
-<span id="cb3-10"><a href="#cb3-10" aria-hidden="true" tabindex="-1"></a>S0 <span class="op">=</span> N_big <span class="op">-</span> I0</span>
-<span id="cb3-11"><a href="#cb3-11" aria-hidden="true" tabindex="-1"></a>β_sir <span class="op">=</span> β_true <span class="op">*</span> N_big <span class="op">/</span> S0  <span class="co"># match DSA scaling S(0)=1, I(0)=ρ</span></span>
-<span id="cb3-12"><a href="#cb3-12" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb3-13"><a href="#cb3-13" aria-hidden="true" tabindex="-1"></a>prob <span class="op">=</span> <span class="fu">SellkeProblem</span>(sir, [<span class="op">:</span>S <span class="op">=&gt;</span> S0, <span class="op">:</span>I <span class="op">=&gt;</span> I0, <span class="op">:</span>R <span class="op">=&gt;</span> <span class="fl">0</span>], (<span class="fl">0.0</span>, <span class="fl">20.0</span>),</span>
-<span id="cb3-14"><a href="#cb3-14" aria-hidden="true" tabindex="-1"></a>                     [<span class="op">:</span>β <span class="op">=&gt;</span> β_sir, <span class="op">:</span>γ <span class="op">=&gt;</span> γ_true, <span class="op">:</span>N <span class="op">=&gt;</span> <span class="fu">Float64</span>(N_big)];</span>
-<span id="cb3-15"><a href="#cb3-15" aria-hidden="true" tabindex="-1"></a>                     equivalence <span class="op">=</span> <span class="op">:</span>counts, noise <span class="op">=</span> <span class="fu">SellkeNoise</span>(<span class="fl">1002</span>, <span class="fl">1</span>))</span>
-<span id="cb3-16"><a href="#cb3-16" aria-hidden="true" tabindex="-1"></a>sol <span class="op">=</span> <span class="fu">solve</span>(prob, <span class="fu">SellkeOrderStat</span>(); save_events <span class="op">=</span> <span class="cn">true</span>)</span>
-<span id="cb3-17"><a href="#cb3-17" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb3-18"><a href="#cb3-18" aria-hidden="true" tabindex="-1"></a>inf_times <span class="op">=</span> [sol.events.times[k] for k <span class="kw">in</span> <span class="fu">eachindex</span>(sol.events.times)</span>
-<span id="cb3-19"><a href="#cb3-19" aria-hidden="true" tabindex="-1"></a>             if sol.events.reaction_ids[k] <span class="op">==</span> <span class="fl">1</span> <span class="op">&amp;&amp;</span> <span class="fl">0.0</span> <span class="op">&lt;</span> sol.events.times[k] <span class="op">&lt;=</span> <span class="fl">20.0</span>]</span>
-<span id="cb3-20"><a href="#cb3-20" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb3-21"><a href="#cb3-21" aria-hidden="true" tabindex="-1"></a><span class="co"># Profile the DSA log-likelihood across candidate β values</span></span>
-<span id="cb3-22"><a href="#cb3-22" aria-hidden="true" tabindex="-1"></a>β_grid <span class="op">=</span> <span class="fl">0.40</span><span class="op">:</span><span class="fl">0.05</span><span class="op">:</span><span class="fl">0.80</span></span>
-<span id="cb3-23"><a href="#cb3-23" aria-hidden="true" tabindex="-1"></a>lls <span class="op">=</span> [Exp.<span class="fu">dsa_loglikelihood</span>(Exp.<span class="fu">DSASpec</span>(b, γ_true, ρ_true), inf_times, <span class="fl">20.0</span>) for b <span class="kw">in</span> β_grid]</span>
-<span id="cb3-24"><a href="#cb3-24" aria-hidden="true" tabindex="-1"></a>best_idx <span class="op">=</span> <span class="fu">argmax</span>(lls)</span>
-<span id="cb3-25"><a href="#cb3-25" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb3-26"><a href="#cb3-26" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Observed infection times: &quot;</span>, <span class="fu">length</span>(inf_times))</span>
-<span id="cb3-27"><a href="#cb3-27" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> (b, ll) <span class="kw">in</span> <span class="fu">zip</span>(β_grid, lls)</span>
-<span id="cb3-28"><a href="#cb3-28" aria-hidden="true" tabindex="-1"></a>    marker <span class="op">=</span> b <span class="op">==</span> β_grid[best_idx] ? <span class="st">&quot;  &lt;-- MLE&quot;</span> <span class="op">:</span> <span class="st">&quot;&quot;</span></span>
-<span id="cb3-29"><a href="#cb3-29" aria-hidden="true" tabindex="-1"></a>    <span class="fu">println</span>(<span class="st">&quot;  β = </span><span class="sc">$</span>(<span class="fu">rpad</span>(b, <span class="fl">4</span>))<span class="st"> =&gt; ℓ_DSA = </span><span class="sc">$</span>(<span class="fu">round</span>(ll; digits <span class="op">=</span> <span class="fl">2</span>))<span class="sc">$</span>marker<span class="st">&quot;</span>)</span>
-<span id="cb3-30"><a href="#cb3-30" aria-hidden="true" tabindex="-1"></a><span class="cf">end</span></span>
-<span id="cb3-31"><a href="#cb3-31" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;True β = </span><span class="sc">$</span><span class="st">β</span>_true<span class="st"> | DSA grid MLE = </span><span class="sc">$</span>(β_grid[best_idx])<span class="st">&quot;</span>)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<span id="cb3-6"><a href="#cb3-6" aria-hidden="true" tabindex="-1"></a>orc_tri <span class="op">=</span> <span class="fu">build_network_sir_ctmc_oracle</span>(W_tri, γ_tri, [<span class="fl">1</span>])</span>
+<span id="cb3-7"><a href="#cb3-7" aria-hidden="true" tabindex="-1"></a>ex_tri <span class="op">=</span> <span class="fu">ctmc_sensitivity</span>(orc_tri, <span class="fl">4.0</span>, <span class="op">:</span>β_scale; f <span class="op">=</span> st <span class="op">-&gt;</span> <span class="fu">Float64</span>(<span class="fu">count</span>(i <span class="op">-&gt;</span> st[i] <span class="op">!=</span> <span class="fl">0</span>, <span class="fl">2</span><span class="op">:</span><span class="fl">3</span>)))</span>
+<span id="cb3-8"><a href="#cb3-8" aria-hidden="true" tabindex="-1"></a>mp_tri <span class="op">=</span> <span class="fu">network_sir_message_passing</span>(W_tri, γ_tri, [<span class="fl">1</span>], (<span class="fl">0.0</span>, <span class="fl">4.0</span>); dt <span class="op">=</span> <span class="fl">0.01</span>)</span>
+<span id="cb3-9"><a href="#cb3-9" aria-hidden="true" tabindex="-1"></a>cav_tri <span class="op">=</span> <span class="fu">network_sir_cavity_exact</span>(W_tri, γ_tri, [<span class="fl">1</span>], <span class="fl">4.0</span>; n_replicates <span class="op">=</span> <span class="fl">1500</span>, seed <span class="op">=</span> <span class="fl">2502</span>)</span>
+<span id="cb3-10"><a href="#cb3-10" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb3-11"><a href="#cb3-11" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Loopy 3-Node Triangle SIR (T = 4.0):&quot;</span>)</span>
+<span id="cb3-12"><a href="#cb3-12" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;  Exact CTMC oracle E[C(4)]   : &quot;</span>, <span class="fu">round</span>(ex_tri.expectation; digits <span class="op">=</span> <span class="fl">4</span>))</span>
+<span id="cb3-13"><a href="#cb3-13" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;  Exact Cavity RB E[C(4)]     : &quot;</span>, <span class="fu">round</span>(cav_tri.expected_infected_cavity; digits <span class="op">=</span> <span class="fl">4</span>),</span>
+<span id="cb3-14"><a href="#cb3-14" aria-hidden="true" tabindex="-1"></a>        <span class="st">&quot; ± &quot;</span>, <span class="fu">round</span>(cav_tri.se_cavity; digits <span class="op">=</span> <span class="fl">4</span>), <span class="st">&quot;  (unbiased!)&quot;</span>)</span>
+<span id="cb3-15"><a href="#cb3-15" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;  Message Passing E[C(4)]     : &quot;</span>, <span class="fu">round</span>(mp_tri.expected_infected[<span class="kw">end</span>]; digits <span class="op">=</span> <span class="fl">4</span>),</span>
+<span id="cb3-16"><a href="#cb3-16" aria-hidden="true" tabindex="-1"></a>        <span class="st">&quot;  (loop bias = +&quot;</span>, <span class="fu">round</span>(mp_tri.expected_infected[<span class="kw">end</span>] <span class="op">-</span> ex_tri.expectation; digits <span class="op">=</span> <span class="fl">4</span>), <span class="st">&quot;, upper bound!)&quot;</span>)</span>
+<span id="cb3-17"><a href="#cb3-17" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;  Pathwise identity verified  : &quot;</span>, cav_tri.pathwise_identity_matches, <span class="st">&quot; / &quot;</span>, cav_tri.pathwise_identity_total)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <div class="cell-output cell-output-stdout">
-<pre><code>Observed infection times: 1784
-  β = 0.4  =&gt; ℓ_DSA = -5422.4
-  β = 0.45 =&gt; ℓ_DSA = -5273.72
-  β = 0.5  =&gt; ℓ_DSA = -5123.37
-  β = 0.55 =&gt; ℓ_DSA = -5019.27
-  β = 0.6  =&gt; ℓ_DSA = -4982.33  &lt;-- MLE
-  β = 0.65 =&gt; ℓ_DSA = -5014.99
-  β = 0.7  =&gt; ℓ_DSA = -5110.76
-  β = 0.75 =&gt; ℓ_DSA = -5259.98
-  β = 0.8  =&gt; ℓ_DSA = -5452.75
-True β = 0.6 | DSA grid MLE = 0.6</code></pre>
+<pre><code>Loopy 3-Node Triangle SIR (T = 4.0):
+  Exact CTMC oracle E[C(4)]   : 1.4193
+  Exact Cavity RB E[C(4)]     : 1.4088 ± 0.0152  (unbiased!)
+  Message Passing E[C(4)]     : 1.5073  (loop bias = +0.088, upper bound!)
+  Pathwise identity verified  : 3000 / 3000</code></pre>
 </div>
 </div>
+<hr>
+</section>
+<section id="unbiased-randomized-index-cavity-gradients-vs.-exact-oracle" class="level2">
+<h2 class="anchored" data-anchor-id="unbiased-randomized-index-cavity-gradients-vs.-exact-oracle">3. Unbiased Randomized-Index Cavity Gradients vs. Exact Oracle</h2>
+<p>Compare <strong>all-agent cavity</strong> (<code>k_cavity = 4</code>) and <strong><span class="math inline">O(1)</span>-cost randomized-index cavity</strong> (<code>k_cavity = 1</code>) gradient estimators against the exact block-exponential CTMC sensitivities for both transmission scaling (<code>:β_scale</code>) and recovery scaling (<code>:γ_scale</code>):</p>
+<div id="6" class="cell" data-execution_count="1">
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb5"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb5-1"><a href="#cb5-1" aria-hidden="true" tabindex="-1"></a>ex_β <span class="op">=</span> <span class="fu">ctmc_sensitivity</span>(orc_tree, T_end, <span class="op">:</span>β_scale; f <span class="op">=</span> f_sec)</span>
+<span id="cb5-2"><a href="#cb5-2" aria-hidden="true" tabindex="-1"></a>ex_γ <span class="op">=</span> <span class="fu">ctmc_sensitivity</span>(orc_tree, T_end, <span class="op">:</span>γ_scale; f <span class="op">=</span> f_sec)</span>
+<span id="cb5-3"><a href="#cb5-3" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb5-4"><a href="#cb5-4" aria-hidden="true" tabindex="-1"></a>cg_β_all <span class="op">=</span> <span class="fu">randomized_cavity_gradient</span>(W_tree, γ_tree, [<span class="fl">1</span>], T_end;</span>
+<span id="cb5-5"><a href="#cb5-5" aria-hidden="true" tabindex="-1"></a>                                      param <span class="op">=</span> <span class="op">:</span>β_scale, n_replicates <span class="op">=</span> <span class="fl">2000</span>, k_cavity <span class="op">=</span> <span class="fl">4</span>, seed <span class="op">=</span> <span class="fl">2503</span>)</span>
+<span id="cb5-6"><a href="#cb5-6" aria-hidden="true" tabindex="-1"></a>cg_β_rnd <span class="op">=</span> <span class="fu">randomized_cavity_gradient</span>(W_tree, γ_tree, [<span class="fl">1</span>], T_end;</span>
+<span id="cb5-7"><a href="#cb5-7" aria-hidden="true" tabindex="-1"></a>                                      param <span class="op">=</span> <span class="op">:</span>β_scale, n_replicates <span class="op">=</span> <span class="fl">4000</span>, k_cavity <span class="op">=</span> <span class="fl">1</span>, seed <span class="op">=</span> <span class="fl">2504</span>)</span>
+<span id="cb5-8"><a href="#cb5-8" aria-hidden="true" tabindex="-1"></a>cg_γ_all <span class="op">=</span> <span class="fu">randomized_cavity_gradient</span>(W_tree, γ_tree, [<span class="fl">1</span>], T_end;</span>
+<span id="cb5-9"><a href="#cb5-9" aria-hidden="true" tabindex="-1"></a>                                      param <span class="op">=</span> <span class="op">:</span>γ_scale, n_replicates <span class="op">=</span> <span class="fl">2000</span>, k_cavity <span class="op">=</span> <span class="fl">4</span>, seed <span class="op">=</span> <span class="fl">2505</span>)</span>
+<span id="cb5-10"><a href="#cb5-10" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb5-11"><a href="#cb5-11" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Transmission gradient ∂E[C(4)]/∂β_scale (exact = &quot;</span>, <span class="fu">round</span>(ex_β.gradient; digits <span class="op">=</span> <span class="fl">4</span>), <span class="st">&quot;):&quot;</span>)</span>
+<span id="cb5-12"><a href="#cb5-12" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;  All-agent cavity (k=4, M=2000) : &quot;</span>, <span class="fu">round</span>(cg_β_all.gradient; digits <span class="op">=</span> <span class="fl">4</span>), <span class="st">&quot; ± &quot;</span>, <span class="fu">round</span>(cg_β_all.se; digits <span class="op">=</span> <span class="fl">4</span>))</span>
+<span id="cb5-13"><a href="#cb5-13" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;  Randomized cavity (k=1, M=4000): &quot;</span>, <span class="fu">round</span>(cg_β_rnd.gradient; digits <span class="op">=</span> <span class="fl">4</span>), <span class="st">&quot; ± &quot;</span>, <span class="fu">round</span>(cg_β_rnd.se; digits <span class="op">=</span> <span class="fl">4</span>))</span>
+<span id="cb5-14"><a href="#cb5-14" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;</span><span class="sc">\n</span><span class="st">Recovery gradient ∂E[C(4)]/∂γ_scale (exact = &quot;</span>, <span class="fu">round</span>(ex_γ.gradient; digits <span class="op">=</span> <span class="fl">4</span>), <span class="st">&quot;):&quot;</span>)</span>
+<span id="cb5-15"><a href="#cb5-15" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;  All-agent cavity (k=4, M=2000) : &quot;</span>, <span class="fu">round</span>(cg_γ_all.gradient; digits <span class="op">=</span> <span class="fl">4</span>), <span class="st">&quot; ± &quot;</span>, <span class="fu">round</span>(cg_γ_all.se; digits <span class="op">=</span> <span class="fl">4</span>))</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<div class="cell-output cell-output-stdout">
+<pre><code>Transmission gradient ∂E[C(4)]/∂β_scale (exact = 1.1653):
+  All-agent cavity (k=4, M=2000) : 1.1823 ± 0.0185
+  Randomized cavity (k=1, M=4000): 1.1668 ± 0.0188
+
+Recovery gradient ∂E[C(4)]/∂γ_scale (exact = -0.6657):
+  All-agent cavity (k=4, M=2000) : -0.6854 ± 0.0196</code></pre>
+</div>
+</div>
+<hr>
+</section>
+<section id="crucial-caveat-clamping-susceptible-neq-removing-the-node" class="level2">
+<h2 class="anchored" data-anchor-id="crucial-caveat-clamping-susceptible-neq-removing-the-node">4. Crucial Caveat: Clamping Susceptible <span class="math inline">\neq</span> Removing the Node</h2>
+<p>The cavity construction holds node <span class="math inline">i</span> <strong>clamped susceptible</strong> while leaving every <em>other</em> edge rate <span class="math inline">W_{jk}</span> unchanged. If a frequency-dependent denominator <span class="math inline">N</span> were naively changed from <span class="math inline">N</span> to <span class="math inline">N - 1</span> by <em>deleting</em> node <span class="math inline">i</span> from the population, every remaining pairwise hazard would inflate by <span class="math inline">N / (N - 1)</span>, breaking the exact cavity identity! Verify this discrepancy directly on a 4-node complete graph:</p>
+<div id="8" class="cell" data-execution_count="1">
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb7"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb7-1"><a href="#cb7-1" aria-hidden="true" tabindex="-1"></a>N_cg <span class="op">=</span> <span class="fl">4</span></span>
+<span id="cb7-2"><a href="#cb7-2" aria-hidden="true" tabindex="-1"></a>β_cg <span class="op">=</span> <span class="fl">1.2</span></span>
+<span id="cb7-3"><a href="#cb7-3" aria-hidden="true" tabindex="-1"></a>W_full      <span class="op">=</span> [i <span class="op">==</span> j ? <span class="fl">0.0</span> <span class="op">:</span> β_cg <span class="op">/</span> N_cg for i <span class="kw">in</span> <span class="fl">1</span><span class="op">:</span>N_cg, j <span class="kw">in</span> <span class="fl">1</span><span class="op">:</span>N_cg]</span>
+<span id="cb7-4"><a href="#cb7-4" aria-hidden="true" tabindex="-1"></a><span class="co"># Node 4 clamped susceptible: 3 active nodes retaining the original β/N pairwise rates</span></span>
+<span id="cb7-5"><a href="#cb7-5" aria-hidden="true" tabindex="-1"></a>W_clamped_3 <span class="op">=</span> [i <span class="op">==</span> j ? <span class="fl">0.0</span> <span class="op">:</span> β_cg <span class="op">/</span> N_cg for i <span class="kw">in</span> <span class="fl">1</span><span class="op">:</span>(N_cg <span class="op">-</span> <span class="fl">1</span>), j <span class="kw">in</span> <span class="fl">1</span><span class="op">:</span>(N_cg <span class="op">-</span> <span class="fl">1</span>)]</span>
+<span id="cb7-6"><a href="#cb7-6" aria-hidden="true" tabindex="-1"></a><span class="co"># Node 4 deleted from denominator: 3 active nodes with inflated β/(N-1) pairwise rates</span></span>
+<span id="cb7-7"><a href="#cb7-7" aria-hidden="true" tabindex="-1"></a>W_deleted_3 <span class="op">=</span> [i <span class="op">==</span> j ? <span class="fl">0.0</span> <span class="op">:</span> β_cg <span class="op">/</span> (N_cg <span class="op">-</span> <span class="fl">1</span>) for i <span class="kw">in</span> <span class="fl">1</span><span class="op">:</span>(N_cg <span class="op">-</span> <span class="fl">1</span>), j <span class="kw">in</span> <span class="fl">1</span><span class="op">:</span>(N_cg <span class="op">-</span> <span class="fl">1</span>)]</span>
+<span id="cb7-8"><a href="#cb7-8" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb7-9"><a href="#cb7-9" aria-hidden="true" tabindex="-1"></a>orc_true    <span class="op">=</span> <span class="fu">build_network_sir_ctmc_oracle</span>(W_full, <span class="fu">fill</span>(<span class="fl">0.4</span>, N_cg), [<span class="fl">1</span>])</span>
+<span id="cb7-10"><a href="#cb7-10" aria-hidden="true" tabindex="-1"></a>p_node4_exact <span class="op">=</span> <span class="fu">sum</span>(<span class="fu">ctmc_transient</span>(orc_true, <span class="fl">4.0</span>)[k] <span class="cf">for</span> (k, st) <span class="kw">in</span> <span class="fu">enumerate</span>(orc_true.states) <span class="cf">if</span> st[<span class="fl">4</span>] <span class="op">!=</span> <span class="fl">0</span>)</span>
+<span id="cb7-11"><a href="#cb7-11" aria-hidden="true" tabindex="-1"></a>cav_clamped <span class="op">=</span> <span class="fu">network_sir_cavity_exact</span>(W_full, <span class="fu">fill</span>(<span class="fl">0.4</span>, N_cg), [<span class="fl">1</span>], <span class="fl">4.0</span>; n_replicates <span class="op">=</span> <span class="fl">2000</span>, seed <span class="op">=</span> <span class="fl">2506</span>)</span>
+<span id="cb7-12"><a href="#cb7-12" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb7-13"><a href="#cb7-13" aria-hidden="true" tabindex="-1"></a>orc_clamp3 <span class="op">=</span> <span class="fu">build_network_sir_ctmc_oracle</span>(W_clamped_3, <span class="fu">fill</span>(<span class="fl">0.4</span>, N_cg <span class="op">-</span> <span class="fl">1</span>), [<span class="fl">1</span>])</span>
+<span id="cb7-14"><a href="#cb7-14" aria-hidden="true" tabindex="-1"></a>orc_del3   <span class="op">=</span> <span class="fu">build_network_sir_ctmc_oracle</span>(W_deleted_3, <span class="fu">fill</span>(<span class="fl">0.4</span>, N_cg <span class="op">-</span> <span class="fl">1</span>), [<span class="fl">1</span>])</span>
+<span id="cb7-15"><a href="#cb7-15" aria-hidden="true" tabindex="-1"></a>p_node3_clamped <span class="op">=</span> <span class="fu">sum</span>(<span class="fu">ctmc_transient</span>(orc_clamp3, <span class="fl">4.0</span>)[k] <span class="cf">for</span> (k, st) <span class="kw">in</span> <span class="fu">enumerate</span>(orc_clamp3.states) <span class="cf">if</span> st[<span class="fl">3</span>] <span class="op">!=</span> <span class="fl">0</span>)</span>
+<span id="cb7-16"><a href="#cb7-16" aria-hidden="true" tabindex="-1"></a>p_node3_deleted <span class="op">=</span> <span class="fu">sum</span>(<span class="fu">ctmc_transient</span>(orc_del3, <span class="fl">4.0</span>)[k]   <span class="cf">for</span> (k, st) <span class="kw">in</span> <span class="fu">enumerate</span>(orc_del3.states)   <span class="cf">if</span> st[<span class="fl">3</span>] <span class="op">!=</span> <span class="fl">0</span>)</span>
+<span id="cb7-17"><a href="#cb7-17" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb7-18"><a href="#cb7-18" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Complete graph (N = 4, frequency-dependent β/N):&quot;</span>)</span>
+<span id="cb7-19"><a href="#cb7-19" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;  Exact P(node 4 infected by t=4)               : &quot;</span>, <span class="fu">round</span>(p_node4_exact; digits <span class="op">=</span> <span class="fl">4</span>))</span>
+<span id="cb7-20"><a href="#cb7-20" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;  Cavity (clamped susceptible, 1/N kept)        : &quot;</span>, <span class="fu">round</span>(cav_clamped.node_probs_cavity[<span class="fl">4</span>]; digits <span class="op">=</span> <span class="fl">4</span>),</span>
+<span id="cb7-21"><a href="#cb7-21" aria-hidden="true" tabindex="-1"></a>        <span class="st">&quot; ± &quot;</span>, <span class="fu">round</span>(cav_clamped.node_se_cavity[<span class="fl">4</span>]; digits <span class="op">=</span> <span class="fl">4</span>), <span class="st">&quot;  (exact!)&quot;</span>)</span>
+<span id="cb7-22"><a href="#cb7-22" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;  Node 3 prob in 3-node cavity (clamped 1/N)    : &quot;</span>, <span class="fu">round</span>(p_node3_clamped; digits <span class="op">=</span> <span class="fl">4</span>))</span>
+<span id="cb7-23"><a href="#cb7-23" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;  Node 3 prob if node 4 deleted (rescaled 1/N-1): &quot;</span>, <span class="fu">round</span>(p_node3_deleted; digits <span class="op">=</span> <span class="fl">4</span>),</span>
+<span id="cb7-24"><a href="#cb7-24" aria-hidden="true" tabindex="-1"></a>        <span class="st">&quot;  (inflated by +&quot;</span>, <span class="fu">round</span>(p_node3_deleted <span class="op">-</span> p_node3_clamped; digits <span class="op">=</span> <span class="fl">4</span>), <span class="st">&quot;!)&quot;</span>)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<div class="cell-output cell-output-stdout">
+<pre><code>Complete graph (N = 4, frequency-dependent β/N):
+  Exact P(node 4 infected by t=4)               : 0.5393
+  Cavity (clamped susceptible, 1/N kept)        : 0.5385 ± 0.0067  (exact!)
+  Node 3 prob in 3-node cavity (clamped 1/N)    : 0.47
+  Node 3 prob if node 4 deleted (rescaled 1/N-1): 0.5606  (inflated by +0.0906!)</code></pre>
+</div>
+</div>
+<hr>
+</section>
+<section id="scope-caveats" class="level2">
+<h2 class="anchored" data-anchor-id="scope-caveats">Scope &amp; Caveats</h2>
+<ul>
+<li><strong>Model conditions for exact cavity identity:</strong> Exactness of <span class="math inline">\{T_i \le T\} = \{Q_i \le H_i^{(-i)}(T)\}</span> requires that node <span class="math inline">i</span> exerts no effect on other agents’ hazards while it remains susceptible (satisfied by standard SIR/SEIR on fixed contact graphs, violated if susceptible presence modifies contact denominators, host behavior, or shared resources).</li>
+<li><strong>Cost scaling:</strong> All-agent cavity costs <span class="math inline">O(N)</span> simulations per replicate; for large networks, <code>randomized_cavity_gradient</code> with small <code>k_cavity</code> keeps per-replicate cost <span class="math inline">O(k_{\text{cavity}})</span> while remaining strictly unbiased.</li>
+</ul>
+</section>
+<section id="references" class="level2">
+<h2 class="anchored" data-anchor-id="references">References</h2>
+<ul>
+<li>Karrer, B., &amp; Newman, M. E. J. (2010). Message passing approach for general epidemic models. <em>Physical Review E</em>, 82, 016101. <code>https://doi.org/10.1103/PhysRevE.82.016101</code></li>
+<li>Wilkinson, R. R., &amp; Sharkey, K. J. (2014). Message passing and moment closure for susceptible-infected-recovered epidemics on finite networks. <em>Physical Review E</em>, 89, 022808. <code>https://doi.org/10.1103/PhysRevE.89.022808</code></li>
+<li>Wilkinson, R. R., Ball, F. G., &amp; Sharkey, K. J. (2017). The relationships between message passing, pairwise, Kermack–McKendrick and stochastic SIR epidemic models. <em>Journal of Mathematical Biology</em>, 75, 1563–1590. <code>https://doi.org/10.1007/s00285-017-1123-8</code></li>
+<li>Sellke, T. (1983). On the asymptotic distribution of the size of a stochastic epidemic. <em>Journal of Applied Probability</em>, 20(2), 390–394. <code>https://doi.org/10.2307/3213811</code></li>
+</ul>
 </section>
 
 </main>

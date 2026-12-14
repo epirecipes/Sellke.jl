@@ -7,7 +7,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=yes">
 
 
-<title>8. Continuous Hazards, Interventions, Renewal &amp; PDMPs</title>
+<title>10. Continuous Hazards, Interventions, Renewal &amp; PDMPs</title>
 <style>
 
 code{white-space: pre-wrap;}
@@ -2288,10 +2288,11 @@ window.Quarto = {
    
   <ul>
   <li><a href="#continuous-time-hazard-inversion-sellkehybrid-sellkerenewal" id="toc-continuous-time-hazard-inversion-sellkehybrid-sellkerenewal" class="nav-link active" data-scroll-target="#continuous-time-hazard-inversion-sellkehybrid-sellkerenewal">Continuous-Time Hazard Inversion (<code>SellkeHybrid</code> / <code>SellkeRenewal</code>)</a></li>
-  <li><a href="#seasonal-forcing-t11-comparing-inverters-pathwise" id="toc-seasonal-forcing-t11-comparing-inverters-pathwise" class="nav-link" data-scroll-target="#seasonal-forcing-t11-comparing-inverters-pathwise">Seasonal Forcing (<code>T11</code>): Comparing Inverters Pathwise</a></li>
+  <li><a href="#seasonal-forcing-comparing-inverters-pathwise" id="toc-seasonal-forcing-comparing-inverters-pathwise" class="nav-link" data-scroll-target="#seasonal-forcing-comparing-inverters-pathwise">Seasonal Forcing: Comparing Inverters Pathwise</a></li>
   <li><a href="#scheduled-interventions-scheduledintervention" id="toc-scheduled-interventions-scheduledintervention" class="nav-link" data-scroll-target="#scheduled-interventions-scheduledintervention">Scheduled Interventions (<code>ScheduledIntervention</code>)</a></li>
   <li><a href="#coupled-continuousdiscrete-pdmps-continuousflow" id="toc-coupled-continuousdiscrete-pdmps-continuousflow" class="nav-link" data-scroll-target="#coupled-continuousdiscrete-pdmps-continuousflow">Coupled Continuous–Discrete PDMPs (<code>ContinuousFlow</code>)</a></li>
   <li><a href="#kermackmckendrick-age-of-infection-renewal-infectivity" id="toc-kermackmckendrick-age-of-infection-renewal-infectivity" class="nav-link" data-scroll-target="#kermackmckendrick-age-of-infection-renewal-infectivity">Kermack–McKendrick Age-of-Infection Renewal (<code>@infectivity</code>)</a></li>
+  <li><a href="#references" id="toc-references" class="nav-link" data-scroll-target="#references">References</a></li>
   </ul>
 </nav>
 </div>
@@ -2299,7 +2300,7 @@ window.Quarto = {
 
 <header id="title-block-header" class="quarto-title-block default">
 <div class="quarto-title">
-<h1 class="title">8. Continuous Hazards, Interventions, Renewal &amp; PDMPs</h1>
+<h1 class="title">10. Continuous Hazards, Interventions, Renewal &amp; PDMPs</h1>
 <p class="subtitle lead">Seasonal forcing, ScheduledIntervention, <span class="citation" data-cites="infectivity">@infectivity</span> kernels, ContinuousFlow, and five hazard inverters</p>
 </div>
 
@@ -2356,8 +2357,8 @@ window.Quarto = {
 </tbody>
 </table>
 </section>
-<section id="seasonal-forcing-t11-comparing-inverters-pathwise" class="level2">
-<h2 class="anchored" data-anchor-id="seasonal-forcing-t11-comparing-inverters-pathwise">Seasonal Forcing (<code>T11</code>): Comparing Inverters Pathwise</h2>
+<section id="seasonal-forcing-comparing-inverters-pathwise" class="level2">
+<h2 class="anchored" data-anchor-id="seasonal-forcing-comparing-inverters-pathwise">Seasonal Forcing: Comparing Inverters Pathwise</h2>
 <p>Loading <code>QuadGK</code> activates <code>SellkeQuadGKExt</code> automatically. Under the same <code>SellkeNoise</code>, <code>CalendarTimeInversion</code>, <code>AnalyticInversion</code>, and <code>QuadratureInversion</code> produce the <strong>same discrete trajectory</strong> and matching event times:</p>
 <div id="2" class="cell" data-execution_count="1">
 <div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb1"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb1-1"><a href="#cb1-1" aria-hidden="true" tabindex="-1"></a><span class="im">using</span> <span class="bu">Catalyst</span></span>
@@ -2471,6 +2472,15 @@ PDMP continuous xc(t_end): 1.246</code></pre>
 <pre><code>Kermack–McKendrick renewal engine: SellkeHybrid{CalendarTimeInversion{Nothing}, Nothing} | Final infected: 82/95</code></pre>
 </div>
 </div>
+</section>
+<section id="references" class="level2">
+<h2 class="anchored" data-anchor-id="references">References</h2>
+<ul>
+<li>Davis, M. H. A. (1984). Piecewise-deterministic Markov processes: A general class of non-diffusion stochastic models. <em>Journal of the Royal Statistical Society: Series B</em>, 46(3), 353–376. <code>https://doi.org/10.1111/j.2517-6161.1984.tb01308.x</code></li>
+<li>Lewis, P. A. W., &amp; Shedler, G. S. (1979). Simulation of nonhomogeneous Poisson processes by thinning. <em>Naval Research Logistics Quarterly</em>, 26(3), 403–413. <code>https://doi.org/10.1002/nav.3800260304</code></li>
+<li>Kermack, W. O., &amp; McKendrick, A. G. (1927). A contribution to the mathematical theory of epidemics. <em>Proceedings of the Royal Society of London A</em>, 115(772), 700–721. <code>https://doi.org/10.1098/rspa.1927.0118</code></li>
+<li>Veltz, R. (2015). A new twist for the simulation of hybrid systems using the true jump method. <code>https://arxiv.org/abs/1504.06873</code></li>
+</ul>
 </section>
 
 </main>

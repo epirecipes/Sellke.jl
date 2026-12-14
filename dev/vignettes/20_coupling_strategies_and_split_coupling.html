@@ -7,7 +7,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=yes">
 
 
-<title>12. Problem Converters &amp; Ecosystem Interoperability</title>
+<title>20. Coupling Strategies: Order-Statistic, Individual &amp; Anderson Split Coupling</title>
 <style>
 
 code{white-space: pre-wrap;}
@@ -2288,18 +2288,11 @@ window.Quarto = {
    
   <ul>
   <li><a href="#overview" id="toc-overview" class="nav-link active" data-scroll-target="#overview">Overview</a></li>
-  <li><a href="#inspecting-eligibility-with-convertible_types" id="toc-inspecting-eligibility-with-convertible_types" class="nav-link" data-scroll-target="#inspecting-eligibility-with-convertible_types">1. Inspecting Eligibility with <code>convertible_types</code></a></li>
-  <li><a href="#exact-markov-conversion-via-jumpprocesses.jl" id="toc-exact-markov-conversion-via-jumpprocesses.jl" class="nav-link" data-scroll-target="#exact-markov-conversion-via-jumpprocesses.jl">2. Exact Markov Conversion via <code>JumpProcesses.jl</code></a>
-  <ul class="collapse">
-  <li><a href="#when-to-convert-vs.-stay-in-sellke" id="toc-when-to-convert-vs.-stay-in-sellke" class="nav-link" data-scroll-target="#when-to-convert-vs.-stay-in-sellke">When to Convert vs. Stay in Sellke</a></li>
-  </ul></li>
-  <li><a href="#exact-erlang-linear-chain-expansion-expand_erlang-true" id="toc-exact-erlang-linear-chain-expansion-expand_erlang-true" class="nav-link" data-scroll-target="#exact-erlang-linear-chain-expansion-expand_erlang-true">3. Exact Erlang Linear-Chain Expansion (<code>expand_erlang = true</code>)</a>
-  <ul class="collapse">
-  <li><a href="#contract-guardrail-coupled-labelled" id="toc-contract-guardrail-coupled-labelled" class="nav-link" data-scroll-target="#contract-guardrail-coupled-labelled">Contract Guardrail (<code>:coupled</code> / <code>:labelled</code>)</a></li>
-  </ul></li>
-  <li><a href="#mean-field-odeproblem-chemical-langevin-sdeproblem" id="toc-mean-field-odeproblem-chemical-langevin-sdeproblem" class="nav-link" data-scroll-target="#mean-field-odeproblem-chemical-langevin-sdeproblem">4. Mean-Field <code>ODEProblem</code> &amp; Chemical Langevin <code>SDEProblem</code></a></li>
-  <li><a href="#o1-in-n-vectorized-chain-binomial-discreteproblem-sellkechainbinomial" id="toc-o1-in-n-vectorized-chain-binomial-discreteproblem-sellkechainbinomial" class="nav-link" data-scroll-target="#o1-in-n-vectorized-chain-binomial-discreteproblem-sellkechainbinomial">5. <span class="math inline">O(1)</span>-in-<span class="math inline">N</span> Vectorized Chain-Binomial <code>DiscreteProblem</code> &amp; <code>SellkeChainBinomial</code></a></li>
-  <li><a href="#coupled-continuousflow-pdmpproblem-interoperability" id="toc-coupled-continuousflow-pdmpproblem-interoperability" class="nav-link" data-scroll-target="#coupled-continuousflow-pdmpproblem-interoperability">6. Coupled <code>ContinuousFlow</code> &amp; <code>PDMPProblem</code> Interoperability</a></li>
+  <li><a href="#monotone-transmission-reduction-comparing-all-four-couplings" id="toc-monotone-transmission-reduction-comparing-all-four-couplings" class="nav-link" data-scroll-target="#monotone-transmission-reduction-comparing-all-four-couplings">1. Monotone Transmission Reduction: Comparing All Four Couplings</a></li>
+  <li><a href="#instantaneous-pulse-vaccination-statepulse-on-lane_pulse" id="toc-instantaneous-pulse-vaccination-statepulse-on-lane_pulse" class="nav-link" data-scroll-target="#instantaneous-pulse-vaccination-statepulse-on-lane_pulse">2. Instantaneous Pulse Vaccination (<code>StatePulse</code> on <code>LANE_PULSE</code>)</a></li>
+  <li><a href="#non-monotone-feedback-warning-when-common-randomness-loses-power" id="toc-non-monotone-feedback-warning-when-common-randomness-loses-power" class="nav-link" data-scroll-target="#non-monotone-feedback-warning-when-common-randomness-loses-power">3. Non-Monotone Feedback Warning: When Common Randomness Loses Power</a></li>
+  <li><a href="#scope-caveats" id="toc-scope-caveats" class="nav-link" data-scroll-target="#scope-caveats">Scope &amp; Caveats</a></li>
+  <li><a href="#references" id="toc-references" class="nav-link" data-scroll-target="#references">References</a></li>
   </ul>
 </nav>
 </div>
@@ -2307,8 +2300,8 @@ window.Quarto = {
 
 <header id="title-block-header" class="quarto-title-block default">
 <div class="quarto-title">
-<h1 class="title">12. Problem Converters &amp; Ecosystem Interoperability</h1>
-<p class="subtitle lead">Inspecting convertible targets with <code>convertible_types</code>, exact Erlang expansion, <code>JumpProcesses.jl</code>, <code>ODEProblem</code>/<code>SDEProblem</code>, and O(1)-in-N chain-binomial <code>DiscreteProblem</code></p>
+<h1 class="title">20. Coupling Strategies: Order-Statistic, Individual &amp; Anderson Split Coupling</h1>
+<p class="subtitle lead">Comparing independent runs, Fréchet–Hoeffding order-statistic coupling, entity-keyed individual coupling, and Anderson (2012) split-coupled Poisson clocks across monotone, pulse, and non-monotone seasonal interventions</p>
 </div>
 
 
@@ -2327,495 +2320,175 @@ window.Quarto = {
 
 <section id="overview" class="level2">
 <h2 class="anchored" data-anchor-id="overview">Overview</h2>
-<p>The Sellke construction shines when you need <strong>non-exponential passage times</strong> (<code>Weibull</code>, <code>LogNormal</code>, <code>Dirac</code>), <strong>exact Philox4x64 pathwise coupling</strong>, <strong>time-free <span class="math inline">O(Z)</span> final sizes</strong>, <strong>individual heterogeneity</strong>, <strong>age-of-infection <code>@infectivity</code> kernels</strong>, <strong>sparse contact networks / households</strong>, or <strong>transmission trees</strong>.</p>
-<p>However, in several important regimes an alternative SciML representation can be faster:</p>
-<table class="caption-top table">
-<colgroup>
-<col style="width: 33%">
-<col style="width: 33%">
-<col style="width: 33%">
-</colgroup>
-<thead>
-<tr class="header">
-<th style="text-align: left;">Regime</th>
-<th style="text-align: left;">Faster Target</th>
-<th style="text-align: left;">Exactness</th>
-</tr>
-</thead>
-<tbody>
-<tr class="odd">
-<td style="text-align: left;">Well-mixed Markov CTMC full trajectories</td>
-<td style="text-align: left;"><code>JumpProcesses.JumpProblem</code> (<code>SortingDirect</code>, <code>Direct</code>, <code>RSSA</code>)</td>
-<td style="text-align: left;"><strong>Exact</strong> (<code>:counts</code> law)</td>
-</tr>
-<tr class="even">
-<td style="text-align: left;">Integer-shape <code>Gamma(k, θ)</code> / <code>Erlang(k, θ)</code> dwells (<span class="math inline">k \lesssim 8</span>)</td>
-<td style="text-align: left;"><code>JumpProblem</code> (<code>expand_erlang = true</code>)</td>
-<td style="text-align: left;"><strong>Exact</strong> linear-chain expansion</td>
-</tr>
-<tr class="odd">
-<td style="text-align: left;">Large-<span class="math inline">N</span> discrete-time well-mixed Markov / Reed–Frost (<span class="math inline">N \sim 10^5\text{--}10^8</span>)</td>
-<td style="text-align: left;"><code>SciMLBase.DiscreteProblem</code> + <code>SellkeChainBinomial()</code></td>
-<td style="text-align: left;"><strong>Exact</strong> match to <code>SellkeDiscrete</code> (<span class="math inline">O(1)</span> in <span class="math inline">N</span>)</td>
-</tr>
-<tr class="even">
-<td style="text-align: left;">Very large <span class="math inline">N</span> deterministic / diffusion limit</td>
-<td style="text-align: left;"><code>ODEProblem</code> / <code>SDEProblem</code></td>
-<td style="text-align: left;"><strong>Approximate</strong> (mean-field / Langevin)</td>
-</tr>
-<tr class="odd">
-<td style="text-align: left;">Coupled continuous ODE + Markov jumps</td>
-<td style="text-align: left;"><code>JumpProblem(prob; continuous_flow)</code> or <code>to_pdmp_problem</code></td>
-<td style="text-align: left;"><strong>Exact</strong> (<code>:counts</code> PDMP law)</td>
-</tr>
-</tbody>
-</table>
-<p><code>Sellke.jl</code> provides <strong><code>convertible_types(prob)</code></strong> to inspect which conversions are mathematically valid for any <code>SellkeProblem</code>, along with strict guardrails so Sellke-only features are never silently dropped.</p>
+<p>When estimating an intervention contrast <span class="math inline">\Delta = \mathbb{E}[Y(\text{alt}) - Y(\text{base})]</span>, <strong>any</strong> valid coupling preserves the marginal distribution of each scenario, yet different couplings can yield dramatically different Monte Carlo variances:</p>
+<p><span class="math display">\mathrm{Var}(\widehat{\Delta}) = \frac{1}{M}\Big(\mathrm{Var}(Y_{\text{base}}) + \mathrm{Var}(Y_{\text{alt}}) - 2\,\mathrm{Cov}(Y_{\text{base}}, Y_{\text{alt}})\Big), \qquad \mathrm{VRF} = \frac{\mathrm{Var}(Y_{\text{base}}) + \mathrm{Var}(Y_{\text{alt}})}{\mathrm{Var}(Y_{\text{alt}} - Y_{\text{base}})}.</span></p>
+<p>This vignette benchmarks <strong>four coupling schemes</strong> directly in <code>Sellke.jl</code> (<code>compare_couplings</code>, <code>simulate_split_coupled</code>):</p>
+<ol type="1">
+<li><strong>Independent (<code>:independent</code>):</strong> reference baseline (<span class="math inline">\mathrm{Corr} \approx 0</span>, <span class="math inline">\mathrm{VRF} \approx 1</span>).</li>
+<li><strong>Order-Statistic Sellke (<code>:order_stat</code>):</strong> shares Rényi order-statistic spacings (<code>SellkeOrderStat</code>), yielding Fréchet–Hoeffding monotone coupling for well-mixed single-strain models.</li>
+<li><strong>Entity-Keyed Individual Sellke (<code>:individual</code>):</strong> shares personal thresholds and dwells keyed by <code>(entity_id, visit_idx)</code> (<code>SellkeIndividual</code> / <code>SellkeHybrid</code>), essential for heterogeneous, network, and <code>StatePulse</code> models.</li>
+<li><strong>Anderson (2012) Split-Coupled CTMC (<code>:split</code>):</strong> drives shared reaction channels at common rate <span class="math inline">\min(a_j(x), b_j(y))</span> and unmatched residuals at <span class="math inline">(a_j - b_j)_+</span>, <span class="math inline">(b_j - a_j)_+</span> (<code>simulate_split_coupled</code>).</li>
+</ol>
+<p>Crucially, we also examine a <strong>non-monotone seasonal-rebound scenario</strong> where shifting wave timing erodes common-random-number correlation (potentially down to <span class="math inline">\mathrm{VRF} \approx 1</span> or <span class="math inline">&lt; 1</span>), illustrating why empirical VRF reporting is mandatory rather than assuming common randomness always helps!</p>
+<hr>
 </section>
-<section id="inspecting-eligibility-with-convertible_types" class="level2">
-<h2 class="anchored" data-anchor-id="inspecting-eligibility-with-convertible_types">1. Inspecting Eligibility with <code>convertible_types</code></h2>
-<p><code>convertible_types(prob)</code> returns a <code>ConversionReport</code> summarizing every target (<code>JumpProblem</code>, <code>DiscreteProblem</code>, <code>PDMPProblem</code>, <code>ODEProblem</code>, <code>SDEProblem</code>), its exactness status (<code>:exact</code>, <code>:exact_erlang</code>, <code>:approximate</code>, <code>:unsupported</code>), package availability, required options, and any blocking reasons or caveats.</p>
+<section id="monotone-transmission-reduction-comparing-all-four-couplings" class="level2">
+<h2 class="anchored" data-anchor-id="monotone-transmission-reduction-comparing-all-four-couplings">1. Monotone Transmission Reduction: Comparing All Four Couplings</h2>
+<p>Compare a baseline SIR epidemic (<span class="math inline">\beta = 0.45</span>) against a <span class="math inline">20\%</span> transmission reduction (<span class="math inline">\beta = 0.36</span>) across all four coupling strategies (<span class="math inline">N = 100</span>, <span class="math inline">M = 400</span> replicates):</p>
 <div id="2" class="cell" data-execution_count="1">
-<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb1"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb1-1"><a href="#cb1-1" aria-hidden="true" tabindex="-1"></a><span class="im">using</span> <span class="bu">Sellke</span>, <span class="bu">Catalyst</span>, <span class="bu">Distributions</span>, <span class="bu">JumpProcesses</span>, <span class="bu">Random</span>, <span class="bu">SciMLBase</span>, <span class="bu">Statistics</span></span>
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb1"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb1-1"><a href="#cb1-1" aria-hidden="true" tabindex="-1"></a><span class="im">using</span> <span class="bu">Sellke</span>, <span class="bu">Catalyst</span>, <span class="bu">Distributions</span>, <span class="bu">SciMLBase</span>, <span class="bu">Statistics</span></span>
 <span id="cb1-2"><a href="#cb1-2" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb1-3"><a href="#cb1-3" aria-hidden="true" tabindex="-1"></a><span class="co"># 1a. Pure Markov SIR</span></span>
-<span id="cb1-4"><a href="#cb1-4" aria-hidden="true" tabindex="-1"></a>sir <span class="op">=</span> <span class="pp">@reaction_network</span> <span class="cf">begin</span></span>
-<span id="cb1-5"><a href="#cb1-5" aria-hidden="true" tabindex="-1"></a>    β <span class="op">/</span> N, S <span class="op">+</span> I <span class="op">--&gt;</span> <span class="fl">2</span>I</span>
-<span id="cb1-6"><a href="#cb1-6" aria-hidden="true" tabindex="-1"></a>    γ, I <span class="op">--&gt;</span> R</span>
-<span id="cb1-7"><a href="#cb1-7" aria-hidden="true" tabindex="-1"></a><span class="cf">end</span></span>
-<span id="cb1-8"><a href="#cb1-8" aria-hidden="true" tabindex="-1"></a>u0_sir <span class="op">=</span> [<span class="op">:</span>S <span class="op">=&gt;</span> <span class="fl">195</span>, <span class="op">:</span>I <span class="op">=&gt;</span> <span class="fl">5</span>, <span class="op">:</span>R <span class="op">=&gt;</span> <span class="fl">0</span>]</span>
-<span id="cb1-9"><a href="#cb1-9" aria-hidden="true" tabindex="-1"></a>p_sir  <span class="op">=</span> [<span class="op">:</span>β <span class="op">=&gt;</span> <span class="fl">0.4</span>, <span class="op">:</span>γ <span class="op">=&gt;</span> <span class="fl">0.2</span>, <span class="op">:</span>N <span class="op">=&gt;</span> <span class="fl">200.0</span>]</span>
-<span id="cb1-10"><a href="#cb1-10" aria-hidden="true" tabindex="-1"></a>prob_markov <span class="op">=</span> <span class="fu">SellkeProblem</span>(sir, u0_sir, (<span class="fl">0.0</span>, <span class="fl">80.0</span>), p_sir)</span>
+<span id="cb1-3"><a href="#cb1-3" aria-hidden="true" tabindex="-1"></a>sir <span class="op">=</span> <span class="pp">@reaction_network</span> <span class="cf">begin</span></span>
+<span id="cb1-4"><a href="#cb1-4" aria-hidden="true" tabindex="-1"></a>    β <span class="op">/</span> N, S <span class="op">+</span> I <span class="op">--&gt;</span> <span class="fl">2</span>I</span>
+<span id="cb1-5"><a href="#cb1-5" aria-hidden="true" tabindex="-1"></a>    γ, I <span class="op">--&gt;</span> R</span>
+<span id="cb1-6"><a href="#cb1-6" aria-hidden="true" tabindex="-1"></a><span class="cf">end</span></span>
+<span id="cb1-7"><a href="#cb1-7" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb1-8"><a href="#cb1-8" aria-hidden="true" tabindex="-1"></a>p_base <span class="op">=</span> <span class="fu">SellkeProblem</span>(sir, [<span class="op">:</span>S <span class="op">=&gt;</span> <span class="fl">95</span>, <span class="op">:</span>I <span class="op">=&gt;</span> <span class="fl">5</span>, <span class="op">:</span>R <span class="op">=&gt;</span> <span class="fl">0</span>], (<span class="fl">0.0</span>, <span class="fl">50.0</span>),</span>
+<span id="cb1-9"><a href="#cb1-9" aria-hidden="true" tabindex="-1"></a>                       [<span class="op">:</span>β <span class="op">=&gt;</span> <span class="fl">0.45</span>, <span class="op">:</span>γ <span class="op">=&gt;</span> <span class="fl">0.20</span>, <span class="op">:</span>N <span class="op">=&gt;</span> <span class="fl">100.0</span>])</span>
+<span id="cb1-10"><a href="#cb1-10" aria-hidden="true" tabindex="-1"></a>p_alt  <span class="op">=</span> <span class="fu">remake</span>(p_base; p <span class="op">=</span> [<span class="op">:</span>β <span class="op">=&gt;</span> <span class="fl">0.36</span>, <span class="op">:</span>γ <span class="op">=&gt;</span> <span class="fl">0.20</span>, <span class="op">:</span>N <span class="op">=&gt;</span> <span class="fl">100.0</span>])</span>
 <span id="cb1-11"><a href="#cb1-11" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb1-12"><a href="#cb1-12" aria-hidden="true" tabindex="-1"></a>rep_markov <span class="op">=</span> <span class="fu">convertible_types</span>(prob_markov)</span>
-<span id="cb1-13"><a href="#cb1-13" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(rep_markov)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<span id="cb1-12"><a href="#cb1-12" aria-hidden="true" tabindex="-1"></a>rows_mon <span class="op">=</span> <span class="fu">compare_couplings</span>(p_base, p_alt, u <span class="op">-&gt;</span> <span class="fu">Float64</span>(<span class="fl">95</span> <span class="op">-</span> u[<span class="fl">1</span>]);</span>
+<span id="cb1-13"><a href="#cb1-13" aria-hidden="true" tabindex="-1"></a>                             n_replicates <span class="op">=</span> <span class="fl">400</span>, seed <span class="op">=</span> <span class="fl">2701</span>)</span>
+<span id="cb1-14"><a href="#cb1-14" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb1-15"><a href="#cb1-15" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Monotone transmission reduction (β: 0.45 -&gt; 0.36, N = 100, M = 400):&quot;</span>)</span>
+<span id="cb1-16"><a href="#cb1-16" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="fu">rpad</span>(<span class="st">&quot;Coupling&quot;</span>, <span class="fl">14</span>), <span class="st">&quot; |  Δ Cases  |   SE   |  Corr  |   VRF&quot;</span>)</span>
+<span id="cb1-17"><a href="#cb1-17" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;-&quot;</span><span class="op">^</span><span class="fl">54</span>)</span>
+<span id="cb1-18"><a href="#cb1-18" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> r <span class="kw">in</span> rows_mon</span>
+<span id="cb1-19"><a href="#cb1-19" aria-hidden="true" tabindex="-1"></a>    <span class="fu">println</span>(<span class="fu">rpad</span>(<span class="fu">string</span>(r.coupling), <span class="fl">14</span>), <span class="st">&quot; | &quot;</span>,</span>
+<span id="cb1-20"><a href="#cb1-20" aria-hidden="true" tabindex="-1"></a>            <span class="fu">lpad</span>(<span class="fu">string</span>(<span class="fu">round</span>(r.diff_mean; digits <span class="op">=</span> <span class="fl">2</span>)), <span class="fl">9</span>), <span class="st">&quot; | &quot;</span>,</span>
+<span id="cb1-21"><a href="#cb1-21" aria-hidden="true" tabindex="-1"></a>            <span class="fu">lpad</span>(<span class="fu">string</span>(<span class="fu">round</span>(r.diff_se; digits <span class="op">=</span> <span class="fl">2</span>)), <span class="fl">6</span>), <span class="st">&quot; | &quot;</span>,</span>
+<span id="cb1-22"><a href="#cb1-22" aria-hidden="true" tabindex="-1"></a>            <span class="fu">lpad</span>(<span class="fu">string</span>(<span class="fu">round</span>(r.corr; digits <span class="op">=</span> <span class="fl">3</span>)), <span class="fl">6</span>), <span class="st">&quot; | &quot;</span>,</span>
+<span id="cb1-23"><a href="#cb1-23" aria-hidden="true" tabindex="-1"></a>            <span class="fu">lpad</span>(<span class="fu">string</span>(<span class="fu">round</span>(r.vrf; digits <span class="op">=</span> <span class="fl">2</span>)), <span class="fl">6</span>), <span class="st">&quot;x&quot;</span>)</span>
+<span id="cb1-24"><a href="#cb1-24" aria-hidden="true" tabindex="-1"></a><span class="cf">end</span></span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <div class="cell-output cell-output-stdout">
-<pre><code>Sellke ConversionReport
-  model       : 3 species, 2 reactions (Sellke level: :final_size, equivalence: :counts)
-  traits      : Markovian
-  targets:
-    JumpProblem       exact           [ready]                                   
-        Exact CTMC SSA (`Direct`, `SortingDirect`, `RSSA`, `NRM`); typically 2x-4x faster than Sellke for well-mixed Markov full trajectories.
-    DiscreteProblem   exact           [ready]                                   
-        Exact O(1)-in-N chain-binomial matching `SellkeDiscrete(; dt, hazard_mode)` (and discrete-time approx of continuous CTMC); solve with `SellkeChainBinomial()` or `FunctionMap()`.
-    PDMPProblem       exact           [load PiecewiseDeterministicMarkovProcesses]
-        Exact PDMP via `to_pdmp_problem(prob; continuous_flow=..., phantom_rate=...)` (pass `phantom_rate &gt; 0` if extinction I = 0 is reachable).
-    ODEProblem        approximate     [ready]                                   
-        Deterministic mean-field (Kurtz fluid-limit) ODEProblem (O(1) in N).
-        ! Deterministic large-N approximation (drops demographic stochasticity and extinction probability).
-    SDEProblem        approximate     [ready]                                   
-        Chemical Langevin SDEProblem (continuous-state diffusion approximation; O(1) in N).
-        ! Continuous-state diffusion approximation (may hit zero boundary at small counts; drops discrete extinction exactness).
-</code></pre>
+<pre><code>Monotone transmission reduction (β: 0.45 -&gt; 0.36, N = 100, M = 400):
+Coupling       |  Δ Cases  |   SE   |  Corr  |   VRF
+------------------------------------------------------
+independent    |    -13.47 |   1.32 | -0.015 |   0.99x
+order_stat     |    -16.02 |    0.8 |  0.682 |   2.88x
+individual     |    -16.08 |    0.7 |  0.728 |   3.32x
+split          |    -15.73 |   0.73 |  0.691 |   2.85x</code></pre>
 </div>
 </div>
-<p>Now compare how <code>convertible_types</code> classifies an integer-shape <code>Gamma(3)</code> model (exact Erlang-expandable), a <code>Weibull</code> model (not exact-Erlang, but explicitly approximable), and a model with an <code>@infectivity</code> renewal kernel (Sellke-only):</p>
+<p>Inspect a single <strong>Anderson (2012) split-coupled pair</strong> via <code>simulate_split_coupled</code> to see exact shared vs. unmatched event counts and the first divergence time:</p>
 <div id="4" class="cell" data-execution_count="1">
-<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb3"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb3-1"><a href="#cb3-1" aria-hidden="true" tabindex="-1"></a><span class="co"># 1b. Integer-shape Gamma(3) SIR -&gt; :exact_erlang</span></span>
-<span id="cb3-2"><a href="#cb3-2" aria-hidden="true" tabindex="-1"></a>gamma3_sir <span class="op">=</span> <span class="pp">@sellke_network</span> <span class="cf">begin</span></span>
-<span id="cb3-3"><a href="#cb3-3" aria-hidden="true" tabindex="-1"></a>    <span class="pp">@parameters</span> β γ N</span>
-<span id="cb3-4"><a href="#cb3-4" aria-hidden="true" tabindex="-1"></a>    β <span class="op">/</span> N, S <span class="op">+</span> I <span class="op">--&gt;</span> <span class="fl">2</span>I</span>
-<span id="cb3-5"><a href="#cb3-5" aria-hidden="true" tabindex="-1"></a>    <span class="op">~</span> <span class="fu">Gamma</span>(<span class="fl">3</span>, <span class="fl">1</span> <span class="op">/</span> (<span class="fl">3</span> <span class="op">*</span> γ)), I <span class="op">--&gt;</span> R</span>
-<span id="cb3-6"><a href="#cb3-6" aria-hidden="true" tabindex="-1"></a><span class="cf">end</span></span>
-<span id="cb3-7"><a href="#cb3-7" aria-hidden="true" tabindex="-1"></a>prob_g3 <span class="op">=</span> <span class="fu">SellkeProblem</span>(gamma3_sir, u0_sir, (<span class="fl">0.0</span>, <span class="fl">80.0</span>), p_sir)</span>
-<span id="cb3-8"><a href="#cb3-8" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;--- Gamma(3) SIR ---&quot;</span>)</span>
-<span id="cb3-9"><a href="#cb3-9" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="fu">convertible_types</span>(prob_g3))</span>
-<span id="cb3-10"><a href="#cb3-10" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb3-11"><a href="#cb3-11" aria-hidden="true" tabindex="-1"></a><span class="co"># 1c. Weibull(2.5, 5.0) SIR -&gt; exact targets unsupported; fluid targets approximable</span></span>
-<span id="cb3-12"><a href="#cb3-12" aria-hidden="true" tabindex="-1"></a>weibull_sir <span class="op">=</span> <span class="pp">@sellke_network</span> <span class="cf">begin</span></span>
-<span id="cb3-13"><a href="#cb3-13" aria-hidden="true" tabindex="-1"></a>    <span class="pp">@parameters</span> β N</span>
-<span id="cb3-14"><a href="#cb3-14" aria-hidden="true" tabindex="-1"></a>    β <span class="op">/</span> N, S <span class="op">+</span> I <span class="op">--&gt;</span> <span class="fl">2</span>I</span>
-<span id="cb3-15"><a href="#cb3-15" aria-hidden="true" tabindex="-1"></a>    <span class="op">~</span> <span class="fu">Weibull</span>(<span class="fl">2.5</span>, <span class="fl">5.0</span>), I <span class="op">--&gt;</span> R</span>
-<span id="cb3-16"><a href="#cb3-16" aria-hidden="true" tabindex="-1"></a><span class="cf">end</span></span>
-<span id="cb3-17"><a href="#cb3-17" aria-hidden="true" tabindex="-1"></a>prob_wb <span class="op">=</span> <span class="fu">SellkeProblem</span>(weibull_sir, u0_sir, (<span class="fl">0.0</span>, <span class="fl">80.0</span>), [<span class="op">:</span>β <span class="op">=&gt;</span> <span class="fl">0.4</span>, <span class="op">:</span>N <span class="op">=&gt;</span> <span class="fl">200.0</span>])</span>
-<span id="cb3-18"><a href="#cb3-18" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;--- Weibull SIR ---&quot;</span>)</span>
-<span id="cb3-19"><a href="#cb3-19" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="fu">convertible_types</span>(prob_wb))</span>
-<span id="cb3-20"><a href="#cb3-20" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb3-21"><a href="#cb3-21" aria-hidden="true" tabindex="-1"></a><span class="co"># 1d. @infectivity renewal kernel -&gt; requires SellkeHybrid / SellkeRenewal / SellkeDiscrete</span></span>
-<span id="cb3-22"><a href="#cb3-22" aria-hidden="true" tabindex="-1"></a>renewal_sir <span class="op">=</span> <span class="pp">@sellke_network</span> <span class="cf">begin</span></span>
-<span id="cb3-23"><a href="#cb3-23" aria-hidden="true" tabindex="-1"></a>    <span class="pp">@parameters</span> β N</span>
-<span id="cb3-24"><a href="#cb3-24" aria-hidden="true" tabindex="-1"></a>    <span class="pp">@infectivity</span> <span class="fu">I</span>(τ) <span class="op">=</span> τ <span class="op">*</span> <span class="fu">exp</span>(<span class="op">-</span><span class="fl">0.5</span> <span class="op">*</span> τ)</span>
-<span id="cb3-25"><a href="#cb3-25" aria-hidden="true" tabindex="-1"></a>    β <span class="op">/</span> N, S <span class="op">+</span> I <span class="op">--&gt;</span> <span class="fl">2</span>I</span>
-<span id="cb3-26"><a href="#cb3-26" aria-hidden="true" tabindex="-1"></a>    <span class="op">~</span> <span class="fu">Gamma</span>(<span class="fl">3</span>, <span class="fl">2.0</span>), I <span class="op">--&gt;</span> R</span>
-<span id="cb3-27"><a href="#cb3-27" aria-hidden="true" tabindex="-1"></a><span class="cf">end</span></span>
-<span id="cb3-28"><a href="#cb3-28" aria-hidden="true" tabindex="-1"></a>prob_ren <span class="op">=</span> <span class="fu">SellkeProblem</span>(renewal_sir, u0_sir, (<span class="fl">0.0</span>, <span class="fl">80.0</span>), [<span class="op">:</span>β <span class="op">=&gt;</span> <span class="fl">0.4</span>, <span class="op">:</span>N <span class="op">=&gt;</span> <span class="fl">200.0</span>])</span>
-<span id="cb3-29"><a href="#cb3-29" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;--- @infectivity Renewal SIR ---&quot;</span>)</span>
-<span id="cb3-30"><a href="#cb3-30" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="fu">convertible_types</span>(prob_ren))</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb3"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb3-1"><a href="#cb3-1" aria-hidden="true" tabindex="-1"></a>sc <span class="op">=</span> <span class="fu">simulate_split_coupled</span>(p_base, p_alt; seed <span class="op">=</span> <span class="fl">2701</span>, replicate <span class="op">=</span> <span class="fl">1</span>, save_path <span class="op">=</span> <span class="cn">true</span>)</span>
+<span id="cb3-2"><a href="#cb3-2" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Single split-coupled pair (replicate 1):&quot;</span>)</span>
+<span id="cb3-3"><a href="#cb3-3" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;  Final infected (base vs alt) : &quot;</span>, <span class="fl">95</span> <span class="op">-</span> sc.u_base[<span class="fl">1</span>], <span class="st">&quot; vs &quot;</span>, <span class="fl">95</span> <span class="op">-</span> sc.u_alt[<span class="fl">1</span>])</span>
+<span id="cb3-4"><a href="#cb3-4" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;  Shared events                : &quot;</span>, sc.n_shared_events)</span>
+<span id="cb3-5"><a href="#cb3-5" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;  Base-only / Alt-only events  : &quot;</span>, sc.n_base_only_events, <span class="st">&quot; / &quot;</span>, sc.n_alt_only_events)</span>
+<span id="cb3-6"><a href="#cb3-6" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;  First divergence time        : &quot;</span>, <span class="fu">round</span>(sc.first_divergence_time; digits <span class="op">=</span> <span class="fl">3</span>))</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <div class="cell-output cell-output-stdout">
-<pre><code>--- Gamma(3) SIR ---
-Sellke ConversionReport
-  model       : 3 species, 2 reactions (Sellke level: :final_size, equivalence: :counts)
-  traits      : non-exp (exact Erlang)
-  targets:
-    JumpProblem       exact (Erlang)  [ready]                                    (via expand_erlang = true)
-        Exact Erlang linear-chain CTMC expansion via JumpProcesses.jl (fastest for small integer shape k &lt;= 8).
-    DiscreteProblem   exact (Erlang)  [ready]                                    (via expand_erlang = true)
-        Exact Erlang-expanded O(1)-in-N chain-binomial matching `SellkeDiscrete`; solve with `SellkeChainBinomial()` or `FunctionMap()`.
-    PDMPProblem       exact (Erlang)  [load PiecewiseDeterministicMarkovProcesses] (via expand_erlang = true)
-        Exact Erlang-expanded PDMP via `to_pdmp_problem(prob; expand_erlang = true, ...)`
-    ODEProblem        approximate     [ready]                                    (via expand_erlang = true)
-        Exact Erlang-chain mean-field ODE limit (expands integer Gamma/Erlang dwells; O(1) in N).
-        ! Deterministic large-N approximation (drops demographic stochasticity and extinction probability).
-    SDEProblem        approximate     [ready]                                    (via expand_erlang = true)
-        Erlang-expanded chemical Langevin SDEProblem (O(1) in N).
-        ! Continuous-state diffusion approximation (may hit zero boundary at small counts; drops discrete extinction exactness).
-
---- Weibull SIR ---
-Sellke ConversionReport
-  model       : 3 species, 2 reactions (Sellke level: :final_size, equivalence: :counts)
-  traits      : non-exp
-  targets:
-    JumpProblem       unsupported     [ready]                                   
-        Exact SSA / VariableRateJump simulation via JumpProcesses.jl.
-        x Compartment `I` has non-Erlang dwell `Weibull(2.5, 5.0)`.
-        x For an approximate conversion, pass `approximate = :markov_surrogate` or `approximate = :erlang`.
-    DiscreteProblem   unsupported     [ready]                                   
-        O(1)-in-N vectorized chain-binomial / multinomial discrete-time simulator.
-        x Compartment `I` has non-Erlang dwell `Weibull(2.5, 5.0)`.
-        x For an approximate conversion, pass `approximate = :markov_surrogate` or `approximate = :erlang`.
-    PDMPProblem       unsupported     [load PiecewiseDeterministicMarkovProcesses]
-        Piecewise-deterministic Markov process (CHV / Rejection) via PiecewiseDeterministicMarkovProcesses.jl.
-        x Compartment `I` has non-Erlang dwell `Weibull(2.5, 5.0)`.
-        x For an approximate conversion, pass `approximate = :markov_surrogate` or `approximate = :erlang`.
-    ODEProblem        approximate     [ready]                                    (via approximate = :markov_surrogate (or :erlang))
-        Mean-field ODE limit using moment-and-routing-matched Markovian or Erlang surrogate.
-        ! Deterministic large-N approximation (drops demographic stochasticity and extinction probability).
-    SDEProblem        approximate     [ready]                                    (via approximate = :markov_surrogate (or :erlang))
-        Chemical Langevin SDEProblem using moment-and-routing-matched Markovian or Erlang surrogate.
-        ! Continuous-state diffusion approximation (may hit zero boundary at small counts; drops discrete extinction exactness).
-
---- @infectivity Renewal SIR ---
-Sellke ConversionReport
-  model       : 3 species, 2 reactions (Sellke level: :trajectory, equivalence: :counts)
-  traits      : non-exp (exact Erlang), @infectivity
-  targets:
-    JumpProblem       unsupported     [ready]                                   
-        Exact SSA / VariableRateJump simulation via JumpProcesses.jl.
-        x Age-of-infection `@infectivity` kernel requires `SellkeHybrid` / `SellkeRenewal` / `SellkeDiscrete`.
-    DiscreteProblem   unsupported     [ready]                                   
-        O(1)-in-N vectorized chain-binomial / multinomial discrete-time simulator.
-        x Age-of-infection `@infectivity` kernel requires `SellkeDiscrete` / `SellkeRenewal`.
-    PDMPProblem       unsupported     [load PiecewiseDeterministicMarkovProcesses]
-        Piecewise-deterministic Markov process (CHV / Rejection) via PiecewiseDeterministicMarkovProcesses.jl.
-        x Age-of-infection `@infectivity` kernel cannot be represented in `PDMPProblem`.
-    ODEProblem        unsupported     [ready]                                   
-        Deterministic mean-field (Kurtz fluid-limit) ODEProblem.
-        x Age-of-infection `@infectivity` kernel cannot be lowered to a finite-dimensional ODE.
-    SDEProblem        unsupported     [ready]                                   
-        Chemical Langevin diffusion SDEProblem.
-        x Age-of-infection `@infectivity` kernel cannot be lowered to a finite-dimensional SDE.
-</code></pre>
+<pre><code>Single split-coupled pair (replicate 1):
+  Final infected (base vs alt) : 83 vs 77
+  Shared events                : 148
+  Base-only / Alt-only events  : 23 / 11
+  First divergence time        : 6.458</code></pre>
 </div>
 </div>
-<p>You can also query eligibility programmatically with <code>can_convert</code>, <code>exact_targets</code>, <code>approximate_targets</code>, and <code>in</code> / indexing by type or symbol:</p>
+<hr>
+</section>
+<section id="instantaneous-pulse-vaccination-statepulse-on-lane_pulse" class="level2">
+<h2 class="anchored" data-anchor-id="instantaneous-pulse-vaccination-statepulse-on-lane_pulse">2. Instantaneous Pulse Vaccination (<code>StatePulse</code> on <code>LANE_PULSE</code>)</h2>
+<p>When an intervention instantaneously transfers 25 susceptibles to a dedicated vaccinated compartment <code>V</code> on day 6 (<code>transfer_pop(:S =&gt; :V, 25; at = 6.0)</code>), naive sequential RNG streams desynchronize completely. Because <code>Sellke.jl</code> isolates random pulse selection onto dedicated <code>LANE_PULSE</code>, entity-keyed coupling preserves strong positive correlation across all remaining hosts while keeping natural recoveries <code>R</code> cleanly separated from vaccinated individuals <code>V</code>:</p>
 <div id="6" class="cell" data-execution_count="1">
-<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb5"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb5-1"><a href="#cb5-1" aria-hidden="true" tabindex="-1"></a>rep_g3 <span class="op">=</span> <span class="fu">convertible_types</span>(prob_g3)</span>
-<span id="cb5-2"><a href="#cb5-2" aria-hidden="true" tabindex="-1"></a><span class="pp">@assert</span> <span class="fu">can_convert</span>(prob_g3, JumpProblem; allow_approximate <span class="op">=</span> <span class="cn">false</span>)</span>
-<span id="cb5-3"><a href="#cb5-3" aria-hidden="true" tabindex="-1"></a><span class="pp">@assert</span> !<span class="fu">can_convert</span>(prob_g3, ODEProblem; allow_approximate <span class="op">=</span> <span class="cn">false</span>)</span>
-<span id="cb5-4"><a href="#cb5-4" aria-hidden="true" tabindex="-1"></a><span class="pp">@assert</span> <span class="fu">can_convert</span>(prob_g3, ODEProblem; allow_approximate <span class="op">=</span> <span class="cn">true</span>)</span>
-<span id="cb5-5"><a href="#cb5-5" aria-hidden="true" tabindex="-1"></a><span class="pp">@assert</span> !<span class="fu">can_convert</span>(prob_wb, JumpProblem; allow_approximate <span class="op">=</span> <span class="cn">false</span>)</span>
-<span id="cb5-6"><a href="#cb5-6" aria-hidden="true" tabindex="-1"></a><span class="pp">@assert</span> rep_g3[JumpProblem].status <span class="op">===</span> <span class="op">:</span>exact_erlang</span>
-<span id="cb5-7"><a href="#cb5-7" aria-hidden="true" tabindex="-1"></a><span class="pp">@assert</span> rep_g3[JumpProblem].requires_option <span class="op">==</span> <span class="st">&quot;expand_erlang = true&quot;</span></span>
-<span id="cb5-8"><a href="#cb5-8" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb5-9"><a href="#cb5-9" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Exact targets for Gamma(3) SIR       : &quot;</span>, [c.target for c <span class="kw">in</span> <span class="fu">exact_targets</span>(rep_g3)])</span>
-<span id="cb5-10"><a href="#cb5-10" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Approximate targets for Gamma(3) SIR : &quot;</span>, [c.target for c <span class="kw">in</span> <span class="fu">approximate_targets</span>(rep_g3)])</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb5"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb5-1"><a href="#cb5-1" aria-hidden="true" tabindex="-1"></a>sir_vax <span class="op">=</span> <span class="pp">@reaction_network</span> <span class="cf">begin</span></span>
+<span id="cb5-2"><a href="#cb5-2" aria-hidden="true" tabindex="-1"></a>    β <span class="op">/</span> N, S <span class="op">+</span> I <span class="op">--&gt;</span> <span class="fl">2</span>I</span>
+<span id="cb5-3"><a href="#cb5-3" aria-hidden="true" tabindex="-1"></a>    γ, I <span class="op">--&gt;</span> R</span>
+<span id="cb5-4"><a href="#cb5-4" aria-hidden="true" tabindex="-1"></a>    <span class="fl">0.0</span>, V <span class="op">--&gt;</span> V</span>
+<span id="cb5-5"><a href="#cb5-5" aria-hidden="true" tabindex="-1"></a><span class="cf">end</span></span>
+<span id="cb5-6"><a href="#cb5-6" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb5-7"><a href="#cb5-7" aria-hidden="true" tabindex="-1"></a>p_base_v <span class="op">=</span> <span class="fu">SellkeProblem</span>(sir_vax, [<span class="op">:</span>S <span class="op">=&gt;</span> <span class="fl">95</span>, <span class="op">:</span>I <span class="op">=&gt;</span> <span class="fl">5</span>, <span class="op">:</span>R <span class="op">=&gt;</span> <span class="fl">0</span>, <span class="op">:</span>V <span class="op">=&gt;</span> <span class="fl">0</span>], (<span class="fl">0.0</span>, <span class="fl">50.0</span>),</span>
+<span id="cb5-8"><a href="#cb5-8" aria-hidden="true" tabindex="-1"></a>                         [<span class="op">:</span>β <span class="op">=&gt;</span> <span class="fl">0.45</span>, <span class="op">:</span>γ <span class="op">=&gt;</span> <span class="fl">0.20</span>, <span class="op">:</span>N <span class="op">=&gt;</span> <span class="fl">100.0</span>])</span>
+<span id="cb5-9"><a href="#cb5-9" aria-hidden="true" tabindex="-1"></a>iv_vax <span class="op">=</span> <span class="pp">@interventions</span> <span class="cf">begin</span></span>
+<span id="cb5-10"><a href="#cb5-10" aria-hidden="true" tabindex="-1"></a>    <span class="fu">transfer_pop</span>(<span class="op">:</span>S <span class="op">=&gt;</span> <span class="op">:</span>V, <span class="fl">25</span>; at <span class="op">=</span> <span class="fl">6.0</span>)</span>
+<span id="cb5-11"><a href="#cb5-11" aria-hidden="true" tabindex="-1"></a><span class="cf">end</span></span>
+<span id="cb5-12"><a href="#cb5-12" aria-hidden="true" tabindex="-1"></a>p_vax <span class="op">=</span> <span class="fu">remake</span>(p_base_v; interventions <span class="op">=</span> iv_vax)</span>
+<span id="cb5-13"><a href="#cb5-13" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb5-14"><a href="#cb5-14" aria-hidden="true" tabindex="-1"></a><span class="co"># Count total natural secondary infections via I(T) + R(T) - I0 (excluding vaccinated V!)</span></span>
+<span id="cb5-15"><a href="#cb5-15" aria-hidden="true" tabindex="-1"></a>rows_vax <span class="op">=</span> <span class="fu">compare_couplings</span>(p_base_v, p_vax, u <span class="op">-&gt;</span> <span class="fu">Float64</span>(u[<span class="fl">2</span>] <span class="op">+</span> u[<span class="fl">3</span>] <span class="op">-</span> <span class="fl">5</span>);</span>
+<span id="cb5-16"><a href="#cb5-16" aria-hidden="true" tabindex="-1"></a>                             couplings <span class="op">=</span> [<span class="op">:</span>independent, <span class="op">:</span>individual],</span>
+<span id="cb5-17"><a href="#cb5-17" aria-hidden="true" tabindex="-1"></a>                             n_replicates <span class="op">=</span> <span class="fl">250</span>, seed <span class="op">=</span> <span class="fl">2702</span>)</span>
+<span id="cb5-18"><a href="#cb5-18" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Day-6 pulse vaccination (25 susceptibles transferred S -&gt; V):&quot;</span>)</span>
+<span id="cb5-19"><a href="#cb5-19" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> r <span class="kw">in</span> rows_vax</span>
+<span id="cb5-20"><a href="#cb5-20" aria-hidden="true" tabindex="-1"></a>    <span class="fu">println</span>(<span class="st">&quot;  &quot;</span>, <span class="fu">rpad</span>(<span class="fu">string</span>(r.coupling), <span class="fl">12</span>), <span class="st">&quot; : Δ Natural Infections = &quot;</span>, <span class="fu">round</span>(r.diff_mean; digits <span class="op">=</span> <span class="fl">2</span>),</span>
+<span id="cb5-21"><a href="#cb5-21" aria-hidden="true" tabindex="-1"></a>            <span class="st">&quot; ± &quot;</span>, <span class="fu">round</span>(r.diff_se; digits <span class="op">=</span> <span class="fl">2</span>),</span>
+<span id="cb5-22"><a href="#cb5-22" aria-hidden="true" tabindex="-1"></a>            <span class="st">&quot;  (Corr = &quot;</span>, <span class="fu">round</span>(r.corr; digits <span class="op">=</span> <span class="fl">3</span>), <span class="st">&quot;, VRF = &quot;</span>, <span class="fu">round</span>(r.vrf; digits <span class="op">=</span> <span class="fl">2</span>), <span class="st">&quot;x)&quot;</span>)</span>
+<span id="cb5-23"><a href="#cb5-23" aria-hidden="true" tabindex="-1"></a><span class="cf">end</span></span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <div class="cell-output cell-output-stdout">
-<pre><code>Exact targets for Gamma(3) SIR       : [:JumpProblem, :DiscreteProblem, :PDMPProblem]
-Approximate targets for Gamma(3) SIR : [:ODEProblem, :SDEProblem]</code></pre>
+<pre><code>Day-6 pulse vaccination (25 susceptibles transferred S -&gt; V):
+  independent  : Δ Natural Infections = -28.78 ± 1.34  (Corr = 0.072, VRF = 1.08x)
+  individual   : Δ Natural Infections = -28.36 ± 0.61  (Corr = 0.768, VRF = 4.19x)</code></pre>
 </div>
 </div>
+<hr>
 </section>
-<section id="exact-markov-conversion-via-jumpprocesses.jl" class="level2">
-<h2 class="anchored" data-anchor-id="exact-markov-conversion-via-jumpprocesses.jl">2. Exact Markov Conversion via <code>JumpProcesses.jl</code></h2>
-<p>When <code>JumpProcesses</code> is loaded, <code>SellkeJumpProcessesExt</code> provides <code>JumpProblem(prob, aggregator)</code>, <code>to_jump_problem(prob, aggregator)</code>, and direct <code>solve(prob, SortingDirect())</code> dispatch:</p>
+<section id="non-monotone-feedback-warning-when-common-randomness-loses-power" class="level2">
+<h2 class="anchored" data-anchor-id="non-monotone-feedback-warning-when-common-randomness-loses-power">3. Non-Monotone Feedback Warning: When Common Randomness Loses Power</h2>
+<p>In a time-varying seasonal epidemic (<span class="math inline">\beta(t) = \beta_0(1 + 0.65 \cos(2\pi t / 40))</span>), a temporary early lockdown shifts an outbreak out of the initial wave into a delayed rebound. For outcomes like <strong>prevalence at a fixed late date <span class="math inline">I(38)</span></strong>, baseline epidemics that burned fast are already subsiding while delayed lockdown waves are rebounding—eroding or even inverting the correlation between paired runs compared to cumulative final size <span class="math inline">Z(45)</span>:</p>
 <div id="8" class="cell" data-execution_count="1">
-<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb7"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb7-1"><a href="#cb7-1" aria-hidden="true" tabindex="-1"></a><span class="co"># Convert once and solve many replicates with SSAStepper()</span></span>
-<span id="cb7-2"><a href="#cb7-2" aria-hidden="true" tabindex="-1"></a>jprob <span class="op">=</span> <span class="fu">JumpProblem</span>(prob_markov, <span class="fu">SortingDirect</span>())</span>
-<span id="cb7-3"><a href="#cb7-3" aria-hidden="true" tabindex="-1"></a><span class="pp">@assert</span> <span class="fu">to_jump_problem</span>(prob_markov, <span class="fu">SortingDirect</span>()) isa JumpProblem</span>
-<span id="cb7-4"><a href="#cb7-4" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb7-5"><a href="#cb7-5" aria-hidden="true" tabindex="-1"></a><span class="co"># Direct ergonomic dispatch on SellkeProblem:</span></span>
-<span id="cb7-6"><a href="#cb7-6" aria-hidden="true" tabindex="-1"></a>sol_direct <span class="op">=</span> <span class="fu">solve</span>(prob_markov, <span class="fu">SortingDirect</span>(); rng <span class="op">=</span> <span class="fu">Xoshiro</span>(<span class="fl">12</span>))</span>
-<span id="cb7-7"><a href="#cb7-7" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Single JumpProblem solve: retcode = &quot;</span>, sol_direct.retcode,</span>
-<span id="cb7-8"><a href="#cb7-8" aria-hidden="true" tabindex="-1"></a>        <span class="st">&quot;, final state = &quot;</span>, sol_direct.u[<span class="kw">end</span>])</span>
-<span id="cb7-9"><a href="#cb7-9" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb7-10"><a href="#cb7-10" aria-hidden="true" tabindex="-1"></a><span class="co"># Statistical parity check against SellkeFinalSize (M = 1,000 replicates)</span></span>
-<span id="cb7-11"><a href="#cb7-11" aria-hidden="true" tabindex="-1"></a>M <span class="op">=</span> <span class="fl">1_000</span></span>
-<span id="cb7-12"><a href="#cb7-12" aria-hidden="true" tabindex="-1"></a>rng <span class="op">=</span> <span class="fu">Xoshiro</span>(<span class="fl">1201</span>)</span>
-<span id="cb7-13"><a href="#cb7-13" aria-hidden="true" tabindex="-1"></a>z_jp <span class="op">=</span> [<span class="fl">195</span> <span class="op">-</span> <span class="fu">solve</span>(jprob, <span class="fu">SSAStepper</span>(); rng <span class="op">=</span> rng).u[<span class="kw">end</span>][<span class="fl">1</span>] for _ <span class="kw">in</span> <span class="fl">1</span><span class="op">:</span>M]</span>
-<span id="cb7-14"><a href="#cb7-14" aria-hidden="true" tabindex="-1"></a>z_sk <span class="op">=</span> [<span class="fu">final_size</span>(prob_markov; seed <span class="op">=</span> <span class="fl">1201</span>, replicate <span class="op">=</span> r).total_infected for r <span class="kw">in</span> <span class="fl">1</span><span class="op">:</span>M]</span>
-<span id="cb7-15"><a href="#cb7-15" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb7-16"><a href="#cb7-16" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Markov SIR mean newly infected (M=</span><span class="sc">$</span>M<span class="st">): JumpProblem = &quot;</span>, <span class="fu">round</span>(<span class="fu">mean</span>(z_jp); digits <span class="op">=</span> <span class="fl">2</span>),</span>
-<span id="cb7-17"><a href="#cb7-17" aria-hidden="true" tabindex="-1"></a>        <span class="st">&quot;, SellkeFinalSize = &quot;</span>, <span class="fu">round</span>(<span class="fu">mean</span>(z_sk); digits <span class="op">=</span> <span class="fl">2</span>))</span>
-<span id="cb7-18"><a href="#cb7-18" aria-hidden="true" tabindex="-1"></a><span class="pp">@assert</span> <span class="fu">abs</span>(<span class="fu">mean</span>(z_jp) <span class="op">-</span> <span class="fu">mean</span>(z_sk)) <span class="op">&lt;</span> <span class="fl">5.0</span></span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb7"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb7-1"><a href="#cb7-1" aria-hidden="true" tabindex="-1"></a>sir_seas <span class="op">=</span> <span class="pp">@reaction_network</span> <span class="cf">begin</span></span>
+<span id="cb7-2"><a href="#cb7-2" aria-hidden="true" tabindex="-1"></a>    (β<span class="fl">0</span> <span class="op">*</span> (<span class="fl">1</span> <span class="op">+</span> amp <span class="op">*</span> <span class="fu">cos</span>(<span class="fl">2</span> <span class="op">*</span> <span class="cn">pi</span> <span class="op">*</span> t <span class="op">/</span> <span class="fl">40.0</span>))) <span class="op">/</span> N, S <span class="op">+</span> I <span class="op">--&gt;</span> <span class="fl">2</span>I</span>
+<span id="cb7-3"><a href="#cb7-3" aria-hidden="true" tabindex="-1"></a>    γ, I <span class="op">--&gt;</span> R</span>
+<span id="cb7-4"><a href="#cb7-4" aria-hidden="true" tabindex="-1"></a><span class="cf">end</span></span>
+<span id="cb7-5"><a href="#cb7-5" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb7-6"><a href="#cb7-6" aria-hidden="true" tabindex="-1"></a>p_seas_base <span class="op">=</span> <span class="fu">SellkeProblem</span>(sir_seas, [<span class="op">:</span>S <span class="op">=&gt;</span> <span class="fl">180</span>, <span class="op">:</span>I <span class="op">=&gt;</span> <span class="fl">10</span>, <span class="op">:</span>R <span class="op">=&gt;</span> <span class="fl">0</span>], (<span class="fl">0.0</span>, <span class="fl">45.0</span>),</span>
+<span id="cb7-7"><a href="#cb7-7" aria-hidden="true" tabindex="-1"></a>                            [<span class="op">:</span>β<span class="fl">0</span> <span class="op">=&gt;</span> <span class="fl">0.42</span>, <span class="op">:</span>amp <span class="op">=&gt;</span> <span class="fl">0.65</span>, <span class="op">:</span>γ <span class="op">=&gt;</span> <span class="fl">0.18</span>, <span class="op">:</span>N <span class="op">=&gt;</span> <span class="fl">190.0</span>])</span>
+<span id="cb7-8"><a href="#cb7-8" aria-hidden="true" tabindex="-1"></a>iv_temp_lock <span class="op">=</span> <span class="pp">@interventions</span> <span class="cf">begin</span></span>
+<span id="cb7-9"><a href="#cb7-9" aria-hidden="true" tabindex="-1"></a>    <span class="fu">scale_param</span>(<span class="op">:</span>β<span class="fl">0</span>, <span class="fl">0.35</span>; during <span class="op">=</span> <span class="fu">TimeSpan</span>(<span class="fl">2.0</span>, <span class="fl">22.0</span>))</span>
+<span id="cb7-10"><a href="#cb7-10" aria-hidden="true" tabindex="-1"></a><span class="cf">end</span></span>
+<span id="cb7-11"><a href="#cb7-11" aria-hidden="true" tabindex="-1"></a>p_seas_lock <span class="op">=</span> <span class="fu">remake</span>(p_seas_base; interventions <span class="op">=</span> iv_temp_lock)</span>
+<span id="cb7-12"><a href="#cb7-12" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb7-13"><a href="#cb7-13" aria-hidden="true" tabindex="-1"></a><span class="co"># Compare both final size (positive corr) and late-wave prevalence I(38) (potential negative corr!)</span></span>
+<span id="cb7-14"><a href="#cb7-14" aria-hidden="true" tabindex="-1"></a>M_s <span class="op">=</span> <span class="fl">160</span></span>
+<span id="cb7-15"><a href="#cb7-15" aria-hidden="true" tabindex="-1"></a>I_base_c <span class="op">=</span> <span class="dt">Float64</span>[]; I_lock_c <span class="op">=</span> <span class="dt">Float64</span>[]</span>
+<span id="cb7-16"><a href="#cb7-16" aria-hidden="true" tabindex="-1"></a>I_lock_ind <span class="op">=</span> <span class="dt">Float64</span>[]</span>
+<span id="cb7-17"><a href="#cb7-17" aria-hidden="true" tabindex="-1"></a>Z_base_c <span class="op">=</span> <span class="dt">Float64</span>[]; Z_lock_c <span class="op">=</span> <span class="dt">Float64</span>[]</span>
+<span id="cb7-18"><a href="#cb7-18" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> r <span class="kw">in</span> <span class="fl">1</span><span class="op">:</span>M_s</span>
+<span id="cb7-19"><a href="#cb7-19" aria-hidden="true" tabindex="-1"></a>    sb   <span class="op">=</span> <span class="fu">solve</span>(<span class="fu">remake</span>(p_seas_base; noise <span class="op">=</span> <span class="fu">SellkeNoise</span>(<span class="fl">2703</span>, r)), <span class="fu">SellkeHybrid</span>())</span>
+<span id="cb7-20"><a href="#cb7-20" aria-hidden="true" tabindex="-1"></a>    sl_c <span class="op">=</span> <span class="fu">solve</span>(<span class="fu">remake</span>(p_seas_lock; noise <span class="op">=</span> <span class="fu">SellkeNoise</span>(<span class="fl">2703</span>, r)), <span class="fu">SellkeHybrid</span>())</span>
+<span id="cb7-21"><a href="#cb7-21" aria-hidden="true" tabindex="-1"></a>    sl_i <span class="op">=</span> <span class="fu">solve</span>(<span class="fu">remake</span>(p_seas_lock; noise <span class="op">=</span> <span class="fu">SellkeNoise</span>(<span class="fl">9999</span>, r)), <span class="fu">SellkeHybrid</span>())</span>
+<span id="cb7-22"><a href="#cb7-22" aria-hidden="true" tabindex="-1"></a>    <span class="fu">push!</span>(I_base_c, <span class="fu">sb</span>(<span class="fl">38.0</span>)[<span class="fl">2</span>]); <span class="fu">push!</span>(I_lock_c, <span class="fu">sl_c</span>(<span class="fl">38.0</span>)[<span class="fl">2</span>]); <span class="fu">push!</span>(I_lock_ind, <span class="fu">sl_i</span>(<span class="fl">38.0</span>)[<span class="fl">2</span>])</span>
+<span id="cb7-23"><a href="#cb7-23" aria-hidden="true" tabindex="-1"></a>    <span class="fu">push!</span>(Z_base_c, <span class="fl">180.0</span> <span class="op">-</span> sb[<span class="op">:</span>S][<span class="kw">end</span>]); <span class="fu">push!</span>(Z_lock_c, <span class="fl">180.0</span> <span class="op">-</span> sl_c[<span class="op">:</span>S][<span class="kw">end</span>])</span>
+<span id="cb7-24"><a href="#cb7-24" aria-hidden="true" tabindex="-1"></a><span class="cf">end</span></span>
+<span id="cb7-25"><a href="#cb7-25" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb7-26"><a href="#cb7-26" aria-hidden="true" tabindex="-1"></a>corr_Z <span class="op">=</span> <span class="fu">cor</span>(Z_base_c, Z_lock_c)</span>
+<span id="cb7-27"><a href="#cb7-27" aria-hidden="true" tabindex="-1"></a>vrf_Z  <span class="op">=</span> (<span class="fu">var</span>(Z_base_c) <span class="op">+</span> <span class="fu">var</span>(Z_lock_c)) <span class="op">/</span> <span class="fu">var</span>(Z_lock_c <span class="op">.-</span> Z_base_c)</span>
+<span id="cb7-28"><a href="#cb7-28" aria-hidden="true" tabindex="-1"></a>corr_I <span class="op">=</span> <span class="fu">cor</span>(I_base_c, I_lock_c)</span>
+<span id="cb7-29"><a href="#cb7-29" aria-hidden="true" tabindex="-1"></a>vrf_I  <span class="op">=</span> (<span class="fu">var</span>(I_base_c) <span class="op">+</span> <span class="fu">var</span>(I_lock_c)) <span class="op">/</span> <span class="fu">var</span>(I_lock_c <span class="op">.-</span> I_base_c)</span>
+<span id="cb7-30"><a href="#cb7-30" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb7-31"><a href="#cb7-31" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Seasonal epidemic w/ temporary days 2–22 lockdown (M = </span><span class="sc">$</span>M_s<span class="st">):&quot;</span>)</span>
+<span id="cb7-32"><a href="#cb7-32" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;  Cumulative cases Z(45) : Corr = &quot;</span>, <span class="fu">round</span>(corr_Z; digits <span class="op">=</span> <span class="fl">3</span>), <span class="st">&quot;, VRF = &quot;</span>, <span class="fu">round</span>(vrf_Z; digits <span class="op">=</span> <span class="fl">2</span>), <span class="st">&quot;x&quot;</span>)</span>
+<span id="cb7-33"><a href="#cb7-33" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;  Rebound prevalence I(38): Corr = &quot;</span>, <span class="fu">round</span>(corr_I; digits <span class="op">=</span> <span class="fl">3</span>), <span class="st">&quot;, VRF = &quot;</span>, <span class="fu">round</span>(vrf_I; digits <span class="op">=</span> <span class="fl">2</span>), <span class="st">&quot;x&quot;</span>,</span>
+<span id="cb7-34"><a href="#cb7-34" aria-hidden="true" tabindex="-1"></a>        vrf_I <span class="op">&lt;</span> <span class="fl">1.0</span> ? <span class="st">&quot;  &lt;- CRN increased variance!&quot;</span> <span class="op">:</span> <span class="st">&quot;&quot;</span>)</span>
+<span id="cb7-35"><a href="#cb7-35" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;  E[I_lock(38) - I_base(38)]: coupled = &quot;</span>, <span class="fu">round</span>(<span class="fu">mean</span>(I_lock_c <span class="op">.-</span> I_base_c); digits <span class="op">=</span> <span class="fl">2</span>),</span>
+<span id="cb7-36"><a href="#cb7-36" aria-hidden="true" tabindex="-1"></a>        <span class="st">&quot; ± &quot;</span>, <span class="fu">round</span>(<span class="fu">std</span>(I_lock_c <span class="op">.-</span> I_base_c) <span class="op">/</span> <span class="fu">sqrt</span>(M_s); digits <span class="op">=</span> <span class="fl">2</span>),</span>
+<span id="cb7-37"><a href="#cb7-37" aria-hidden="true" tabindex="-1"></a>        <span class="st">&quot; vs indep = &quot;</span>, <span class="fu">round</span>(<span class="fu">mean</span>(I_lock_ind <span class="op">.-</span> I_base_c); digits <span class="op">=</span> <span class="fl">2</span>),</span>
+<span id="cb7-38"><a href="#cb7-38" aria-hidden="true" tabindex="-1"></a>        <span class="st">&quot; ± &quot;</span>, <span class="fu">round</span>(<span class="fu">std</span>(I_lock_ind <span class="op">.-</span> I_base_c) <span class="op">/</span> <span class="fu">sqrt</span>(M_s); digits <span class="op">=</span> <span class="fl">2</span>))</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <div class="cell-output cell-output-stdout">
-<pre><code>Single JumpProblem solve: retcode = Success, final state = [76, 0, 124]
-Markov SIR mean newly infected (M=1000): JumpProblem = 147.68, SellkeFinalSize = 148.67</code></pre>
+<pre><code>Seasonal epidemic w/ temporary days 2–22 lockdown (M = 160):
+  Cumulative cases Z(45) : Corr = 0.511, VRF = 1.29x
+  Rebound prevalence I(38): Corr = 0.094, VRF = 1.03x
+  E[I_lock(38) - I_base(38)]: coupled = 9.58 ± 0.96 vs indep = 7.6 ± 0.84</code></pre>
 </div>
 </div>
-<section id="when-to-convert-vs.-stay-in-sellke" class="level3">
-<h3 class="anchored" data-anchor-id="when-to-convert-vs.-stay-in-sellke">When to Convert vs. Stay in Sellke</h3>
-<p>At <span class="math inline">N = 2,000</span>, <code>JumpProblem</code> is faster for full Markov CTMC trajectories, whereas time-free <code>final_size(prob)</code> is faster when you only need final outbreak size:</p>
-<div id="10" class="cell" data-execution_count="1">
-<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb9"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb9-1"><a href="#cb9-1" aria-hidden="true" tabindex="-1"></a>N_bench <span class="op">=</span> <span class="fl">2_000</span></span>
-<span id="cb9-2"><a href="#cb9-2" aria-hidden="true" tabindex="-1"></a>prob_big <span class="op">=</span> <span class="fu">SellkeProblem</span>(sir, [<span class="op">:</span>S <span class="op">=&gt;</span> N_bench <span class="op">-</span> <span class="fl">10</span>, <span class="op">:</span>I <span class="op">=&gt;</span> <span class="fl">10</span>, <span class="op">:</span>R <span class="op">=&gt;</span> <span class="fl">0</span>], (<span class="fl">0.0</span>, <span class="fl">80.0</span>),</span>
-<span id="cb9-3"><a href="#cb9-3" aria-hidden="true" tabindex="-1"></a>                         [<span class="op">:</span>β <span class="op">=&gt;</span> <span class="fl">0.4</span>, <span class="op">:</span>γ <span class="op">=&gt;</span> <span class="fl">0.2</span>, <span class="op">:</span>N <span class="op">=&gt;</span> <span class="fu">Float64</span>(N_bench)])</span>
-<span id="cb9-4"><a href="#cb9-4" aria-hidden="true" tabindex="-1"></a>jprob_big <span class="op">=</span> <span class="fu">JumpProblem</span>(prob_big, <span class="fu">SortingDirect</span>(); save_positions <span class="op">=</span> (<span class="cn">false</span>, <span class="cn">false</span>))</span>
-<span id="cb9-5"><a href="#cb9-5" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb9-6"><a href="#cb9-6" aria-hidden="true" tabindex="-1"></a><span class="co"># Warm up</span></span>
-<span id="cb9-7"><a href="#cb9-7" aria-hidden="true" tabindex="-1"></a><span class="fu">solve</span>(jprob_big, <span class="fu">SSAStepper</span>(); rng <span class="op">=</span> <span class="fu">Xoshiro</span>(<span class="fl">1</span>))</span>
-<span id="cb9-8"><a href="#cb9-8" aria-hidden="true" tabindex="-1"></a><span class="fu">solve</span>(prob_big, <span class="fu">SellkeOrderStat</span>(); saveat <span class="op">=</span> [<span class="fl">80.0</span>], seed <span class="op">=</span> <span class="fl">1</span>, replicate <span class="op">=</span> <span class="fl">1</span>)</span>
-<span id="cb9-9"><a href="#cb9-9" aria-hidden="true" tabindex="-1"></a><span class="fu">final_size</span>(prob_big; seed <span class="op">=</span> <span class="fl">1</span>, replicate <span class="op">=</span> <span class="fl">1</span>)</span>
-<span id="cb9-10"><a href="#cb9-10" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb9-11"><a href="#cb9-11" aria-hidden="true" tabindex="-1"></a>n_reps <span class="op">=</span> <span class="fl">30</span></span>
-<span id="cb9-12"><a href="#cb9-12" aria-hidden="true" tabindex="-1"></a>t_jp <span class="op">=</span> <span class="pp">@elapsed</span> <span class="cf">begin</span></span>
-<span id="cb9-13"><a href="#cb9-13" aria-hidden="true" tabindex="-1"></a>    r <span class="op">=</span> <span class="fu">Xoshiro</span>(<span class="fl">7</span>)</span>
-<span id="cb9-14"><a href="#cb9-14" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> _ <span class="kw">in</span> <span class="fl">1</span><span class="op">:</span>n_reps; <span class="fu">solve</span>(jprob_big, <span class="fu">SSAStepper</span>(); rng <span class="op">=</span> r); <span class="cf">end</span></span>
-<span id="cb9-15"><a href="#cb9-15" aria-hidden="true" tabindex="-1"></a><span class="cf">end</span></span>
-<span id="cb9-16"><a href="#cb9-16" aria-hidden="true" tabindex="-1"></a>t_os <span class="op">=</span> <span class="pp">@elapsed</span> <span class="cf">for</span> i <span class="kw">in</span> <span class="fl">1</span><span class="op">:</span>n_reps</span>
-<span id="cb9-17"><a href="#cb9-17" aria-hidden="true" tabindex="-1"></a>    <span class="fu">solve</span>(prob_big, <span class="fu">SellkeOrderStat</span>(); saveat <span class="op">=</span> [<span class="fl">80.0</span>], seed <span class="op">=</span> <span class="fl">7</span>, replicate <span class="op">=</span> i)</span>
-<span id="cb9-18"><a href="#cb9-18" aria-hidden="true" tabindex="-1"></a><span class="cf">end</span></span>
-<span id="cb9-19"><a href="#cb9-19" aria-hidden="true" tabindex="-1"></a>t_fs <span class="op">=</span> <span class="pp">@elapsed</span> <span class="cf">for</span> i <span class="kw">in</span> <span class="fl">1</span><span class="op">:</span>n_reps</span>
-<span id="cb9-20"><a href="#cb9-20" aria-hidden="true" tabindex="-1"></a>    <span class="fu">final_size</span>(prob_big; seed <span class="op">=</span> <span class="fl">7</span>, replicate <span class="op">=</span> i)</span>
-<span id="cb9-21"><a href="#cb9-21" aria-hidden="true" tabindex="-1"></a><span class="cf">end</span></span>
-<span id="cb9-22"><a href="#cb9-22" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb9-23"><a href="#cb9-23" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;N = </span><span class="sc">$</span>N_bench<span class="st"> (</span><span class="sc">$</span>n_reps<span class="st"> reps):&quot;</span>)</span>
-<span id="cb9-24"><a href="#cb9-24" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;  JumpProblem (SortingDirect) : &quot;</span>, <span class="fu">round</span>(<span class="fl">1000</span> <span class="op">*</span> t_jp <span class="op">/</span> n_reps; digits <span class="op">=</span> <span class="fl">3</span>), <span class="st">&quot; ms/rep&quot;</span>)</span>
-<span id="cb9-25"><a href="#cb9-25" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;  SellkeOrderStat (full path) : &quot;</span>, <span class="fu">round</span>(<span class="fl">1000</span> <span class="op">*</span> t_os <span class="op">/</span> n_reps; digits <span class="op">=</span> <span class="fl">3</span>), <span class="st">&quot; ms/rep&quot;</span>)</span>
-<span id="cb9-26"><a href="#cb9-26" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;  SellkeFinalSize (time-free) : &quot;</span>, <span class="fu">round</span>(<span class="fl">1000</span> <span class="op">*</span> t_fs <span class="op">/</span> n_reps; digits <span class="op">=</span> <span class="fl">3</span>), <span class="st">&quot; ms/rep&quot;</span>)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
-<div class="cell-output cell-output-stdout">
-<pre><code>N = 2000 (30 reps):
-  JumpProblem (SortingDirect) : 0.145 ms/rep
-  SellkeOrderStat (full path) : 0.357 ms/rep
-  SellkeFinalSize (time-free) : 0.279 ms/rep</code></pre>
-</div>
-</div>
+<hr>
 </section>
+<section id="scope-caveats" class="level2">
+<h2 class="anchored" data-anchor-id="scope-caveats">Scope &amp; Caveats</h2>
+<ul>
+<li><strong>Split coupling vs. Sellke coupling:</strong> Anderson (2012) split coupling operates directly on reaction-channel propensities (ideal for Markovian CTMCs and small parameter perturbations), whereas <code>SellkeNoise</code> coupling naturally extends to non-exponential dwell distributions, <code>@interventions</code>, <code>@flow</code> PDMPs, and structured contact networks (Bootsma &amp; van Boven 2026; Steele &amp; Warne 2026).</li>
+<li><strong>Never assume universal variance reduction:</strong> Always inspect empirical correlation and VRF alongside paired confidence intervals—especially for time-shifted, rebounding, or multi-strain feedback interventions.</li>
+</ul>
 </section>
-<section id="exact-erlang-linear-chain-expansion-expand_erlang-true" class="level2">
-<h2 class="anchored" data-anchor-id="exact-erlang-linear-chain-expansion-expand_erlang-true">3. Exact Erlang Linear-Chain Expansion (<code>expand_erlang = true</code>)</h2>
-<p>Passing <code>expand_erlang = true</code> automatically lowers integer-shape <code>Gamma(k, θ)</code> / <code>Erlang(k, θ)</code> dwells—including competing exponential exits (e.g. background mortality) and <code>@branch</code> Erlang chains—into an exact Markovian <code>ReactionSystem</code> with pure mass-action reactions (<code>S + I_j --&gt; I_1 + I_j</code>, <code>I_1 --&gt; I_2 --&gt; ... --&gt; I_k --&gt; R</code>):</p>
-<div id="12" class="cell" data-execution_count="1">
-<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb11"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb11-1"><a href="#cb11-1" aria-hidden="true" tabindex="-1"></a><span class="co"># Guardrail: refusing silent conversion unless expand_erlang = true is passed</span></span>
-<span id="cb11-2"><a href="#cb11-2" aria-hidden="true" tabindex="-1"></a><span class="cf">try</span></span>
-<span id="cb11-3"><a href="#cb11-3" aria-hidden="true" tabindex="-1"></a>    <span class="fu">JumpProblem</span>(prob_g3, <span class="fu">SortingDirect</span>())</span>
-<span id="cb11-4"><a href="#cb11-4" aria-hidden="true" tabindex="-1"></a>    <span class="fu">error</span>(<span class="st">&quot;Expected ArgumentError&quot;</span>)</span>
-<span id="cb11-5"><a href="#cb11-5" aria-hidden="true" tabindex="-1"></a><span class="cf">catch</span> err</span>
-<span id="cb11-6"><a href="#cb11-6" aria-hidden="true" tabindex="-1"></a>    <span class="fu">println</span>(<span class="st">&quot;Guardrail message:</span><span class="sc">\n</span><span class="st">  &quot;</span>, <span class="fu">sprint</span>(showerror, err))</span>
-<span id="cb11-7"><a href="#cb11-7" aria-hidden="true" tabindex="-1"></a><span class="cf">end</span></span>
-<span id="cb11-8"><a href="#cb11-8" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb11-9"><a href="#cb11-9" aria-hidden="true" tabindex="-1"></a><span class="co"># Exact 3-stage Erlang JumpProblem</span></span>
-<span id="cb11-10"><a href="#cb11-10" aria-hidden="true" tabindex="-1"></a>jprob_g3 <span class="op">=</span> <span class="fu">JumpProblem</span>(prob_g3, <span class="fu">SortingDirect</span>(); expand_erlang <span class="op">=</span> <span class="cn">true</span>)</span>
-<span id="cb11-11"><a href="#cb11-11" aria-hidden="true" tabindex="-1"></a>rng3 <span class="op">=</span> <span class="fu">Xoshiro</span>(<span class="fl">1203</span>)</span>
-<span id="cb11-12"><a href="#cb11-12" aria-hidden="true" tabindex="-1"></a>z_jp_g3 <span class="op">=</span> [<span class="fl">195</span> <span class="op">-</span> <span class="fu">solve</span>(jprob_g3, <span class="fu">SSAStepper</span>(); rng <span class="op">=</span> rng3).u[<span class="kw">end</span>][<span class="fl">1</span>] for _ <span class="kw">in</span> <span class="fl">1</span><span class="op">:</span>M]</span>
-<span id="cb11-13"><a href="#cb11-13" aria-hidden="true" tabindex="-1"></a>z_sk_g3 <span class="op">=</span> [<span class="fu">final_size</span>(prob_g3; seed <span class="op">=</span> <span class="fl">1203</span>, replicate <span class="op">=</span> r).total_infected for r <span class="kw">in</span> <span class="fl">1</span><span class="op">:</span>M]</span>
-<span id="cb11-14"><a href="#cb11-14" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb11-15"><a href="#cb11-15" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Gamma(3) SIR mean newly infected (M=</span><span class="sc">$</span>M<span class="st">): JumpProblem(Erlang) = &quot;</span>,</span>
-<span id="cb11-16"><a href="#cb11-16" aria-hidden="true" tabindex="-1"></a>        <span class="fu">round</span>(<span class="fu">mean</span>(z_jp_g3); digits <span class="op">=</span> <span class="fl">2</span>), <span class="st">&quot;, SellkeFinalSize = &quot;</span>, <span class="fu">round</span>(<span class="fu">mean</span>(z_sk_g3); digits <span class="op">=</span> <span class="fl">2</span>))</span>
-<span id="cb11-17"><a href="#cb11-17" aria-hidden="true" tabindex="-1"></a><span class="pp">@assert</span> <span class="fu">abs</span>(<span class="fu">mean</span>(z_jp_g3) <span class="op">-</span> <span class="fu">mean</span>(z_sk_g3)) <span class="op">&lt;</span> <span class="fl">5.0</span></span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
-<div class="cell-output cell-output-stdout">
-<pre><code>Guardrail message:
-  ArgumentError: Cannot convert non-exponential `SellkeProblem` to `JumpProblem` with `expand_erlang = false`. Pass `expand_erlang = true` for exact Erlang linear-chain expansion (or `approximate = :markov_surrogate`).
-Gamma(3) SIR mean newly infected (M=1000): JumpProblem(Erlang) = 153.26, SellkeFinalSize = 153.08</code></pre>
-</div>
-</div>
-<p>It also handles <strong>competing exponential mortality</strong> alongside a <code>Gamma(k)</code> dwell and <strong><code>@branch</code> SEIR</strong> models where newly exposed individuals split into distinct Erlang chains:</p>
-<div id="14" class="cell" data-execution_count="1">
-<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb13"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb13-1"><a href="#cb13-1" aria-hidden="true" tabindex="-1"></a>branch_seir <span class="op">=</span> <span class="pp">@sellke_network</span> <span class="cf">begin</span></span>
-<span id="cb13-2"><a href="#cb13-2" aria-hidden="true" tabindex="-1"></a>    <span class="pp">@parameters</span> β p_a γ N</span>
-<span id="cb13-3"><a href="#cb13-3" aria-hidden="true" tabindex="-1"></a>    β <span class="op">/</span> N, S <span class="op">+</span> Ia <span class="op">--&gt;</span> E <span class="op">+</span> Ia</span>
-<span id="cb13-4"><a href="#cb13-4" aria-hidden="true" tabindex="-1"></a>    β <span class="op">/</span> N, S <span class="op">+</span> Is <span class="op">--&gt;</span> E <span class="op">+</span> Is</span>
-<span id="cb13-5"><a href="#cb13-5" aria-hidden="true" tabindex="-1"></a>    <span class="pp">@branch</span> E <span class="cf">begin</span></span>
-<span id="cb13-6"><a href="#cb13-6" aria-hidden="true" tabindex="-1"></a>        p_a,     <span class="op">~</span> <span class="fu">Gamma</span>(<span class="fl">2</span>, <span class="fl">1.5</span>), E <span class="op">--&gt;</span> Ia</span>
-<span id="cb13-7"><a href="#cb13-7" aria-hidden="true" tabindex="-1"></a>        <span class="fl">1</span> <span class="op">-</span> p_a, <span class="op">~</span> <span class="fu">Gamma</span>(<span class="fl">3</span>, <span class="fl">1.0</span>), E <span class="op">--&gt;</span> Is</span>
-<span id="cb13-8"><a href="#cb13-8" aria-hidden="true" tabindex="-1"></a>    <span class="cf">end</span></span>
-<span id="cb13-9"><a href="#cb13-9" aria-hidden="true" tabindex="-1"></a>    γ, Ia <span class="op">--&gt;</span> R</span>
-<span id="cb13-10"><a href="#cb13-10" aria-hidden="true" tabindex="-1"></a>    γ, Is <span class="op">--&gt;</span> R</span>
-<span id="cb13-11"><a href="#cb13-11" aria-hidden="true" tabindex="-1"></a><span class="cf">end</span></span>
-<span id="cb13-12"><a href="#cb13-12" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb13-13"><a href="#cb13-13" aria-hidden="true" tabindex="-1"></a>prob_br <span class="op">=</span> <span class="fu">SellkeProblem</span>(branch_seir,</span>
-<span id="cb13-14"><a href="#cb13-14" aria-hidden="true" tabindex="-1"></a>                        [<span class="op">:</span>S <span class="op">=&gt;</span> <span class="fl">95</span>, <span class="op">:</span>E <span class="op">=&gt;</span> <span class="fl">0</span>, <span class="op">:</span>Ia <span class="op">=&gt;</span> <span class="fl">3</span>, <span class="op">:</span>Is <span class="op">=&gt;</span> <span class="fl">2</span>, <span class="op">:</span>R <span class="op">=&gt;</span> <span class="fl">0</span>],</span>
-<span id="cb13-15"><a href="#cb13-15" aria-hidden="true" tabindex="-1"></a>                        (<span class="fl">0.0</span>, <span class="fl">120.0</span>),</span>
-<span id="cb13-16"><a href="#cb13-16" aria-hidden="true" tabindex="-1"></a>                        [<span class="op">:</span>β <span class="op">=&gt;</span> <span class="fl">0.5</span>, <span class="op">:</span>p_a <span class="op">=&gt;</span> <span class="fl">0.4</span>, <span class="op">:</span>γ <span class="op">=&gt;</span> <span class="fl">0.2</span>, <span class="op">:</span>N <span class="op">=&gt;</span> <span class="fl">100.0</span>])</span>
-<span id="cb13-17"><a href="#cb13-17" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb13-18"><a href="#cb13-18" aria-hidden="true" tabindex="-1"></a><span class="pp">@assert</span> <span class="fu">convertible_types</span>(prob_br)[JumpProblem].status <span class="op">===</span> <span class="op">:</span>exact_erlang</span>
-<span id="cb13-19"><a href="#cb13-19" aria-hidden="true" tabindex="-1"></a>jp_br <span class="op">=</span> <span class="fu">JumpProblem</span>(prob_br, <span class="fu">SortingDirect</span>(); expand_erlang <span class="op">=</span> <span class="cn">true</span>)</span>
-<span id="cb13-20"><a href="#cb13-20" aria-hidden="true" tabindex="-1"></a>rng_br <span class="op">=</span> <span class="fu">Xoshiro</span>(<span class="fl">1204</span>)</span>
-<span id="cb13-21"><a href="#cb13-21" aria-hidden="true" tabindex="-1"></a>z_jp_br <span class="op">=</span> [<span class="fl">95</span> <span class="op">-</span> <span class="fu">solve</span>(jp_br, <span class="fu">SSAStepper</span>(); rng <span class="op">=</span> rng_br).u[<span class="kw">end</span>][<span class="fl">1</span>] for _ <span class="kw">in</span> <span class="fl">1</span><span class="op">:</span><span class="fl">500</span>]</span>
-<span id="cb13-22"><a href="#cb13-22" aria-hidden="true" tabindex="-1"></a>z_sk_br <span class="op">=</span> [<span class="fl">95</span> <span class="op">-</span> <span class="fu">solve</span>(prob_br, <span class="fu">SellkeIndividual</span>(); seed <span class="op">=</span> <span class="fl">1204</span>, replicate <span class="op">=</span> r, saveat <span class="op">=</span> [<span class="fl">120.0</span>])[<span class="op">:</span>S][<span class="kw">end</span>] for r <span class="kw">in</span> <span class="fl">1</span><span class="op">:</span><span class="fl">500</span>]</span>
-<span id="cb13-23"><a href="#cb13-23" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;@branch SEIR mean newly infected: JumpProblem(Erlang) = &quot;</span>,</span>
-<span id="cb13-24"><a href="#cb13-24" aria-hidden="true" tabindex="-1"></a>        <span class="fu">round</span>(<span class="fu">mean</span>(z_jp_br); digits <span class="op">=</span> <span class="fl">2</span>), <span class="st">&quot;, SellkeIndividual = &quot;</span>, <span class="fu">round</span>(<span class="fu">mean</span>(z_sk_br); digits <span class="op">=</span> <span class="fl">2</span>))</span>
-<span id="cb13-25"><a href="#cb13-25" aria-hidden="true" tabindex="-1"></a><span class="pp">@assert</span> <span class="fu">abs</span>(<span class="fu">mean</span>(z_jp_br) <span class="op">-</span> <span class="fu">mean</span>(z_sk_br)) <span class="op">&lt;</span> <span class="fl">4.0</span></span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
-<div class="cell-output cell-output-stdout">
-<pre><code>@branch SEIR mean newly infected: JumpProblem(Erlang) = 82.66, SellkeIndividual = 82.8</code></pre>
-</div>
-</div>
-<section id="contract-guardrail-coupled-labelled" class="level3">
-<h3 class="anchored" data-anchor-id="contract-guardrail-coupled-labelled">Contract Guardrail (<code>:coupled</code> / <code>:labelled</code>)</h3>
-<p>External backends do not preserve Philox4x64 pathwise coupling or individual identities, so converting a <code>:coupled</code> problem requires an explicit opt-in (<code>force_counts = true</code>):</p>
-<div id="16" class="cell" data-execution_count="1">
-<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb15"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb15-1"><a href="#cb15-1" aria-hidden="true" tabindex="-1"></a>prob_cpl <span class="op">=</span> <span class="fu">SellkeProblem</span>(sir, u0_sir, (<span class="fl">0.0</span>, <span class="fl">80.0</span>), p_sir; equivalence <span class="op">=</span> <span class="op">:</span>coupled)</span>
-<span id="cb15-2"><a href="#cb15-2" aria-hidden="true" tabindex="-1"></a><span class="cf">try</span></span>
-<span id="cb15-3"><a href="#cb15-3" aria-hidden="true" tabindex="-1"></a>    <span class="fu">JumpProblem</span>(prob_cpl)</span>
-<span id="cb15-4"><a href="#cb15-4" aria-hidden="true" tabindex="-1"></a>    <span class="fu">error</span>(<span class="st">&quot;Expected ArgumentError&quot;</span>)</span>
-<span id="cb15-5"><a href="#cb15-5" aria-hidden="true" tabindex="-1"></a><span class="cf">catch</span> err</span>
-<span id="cb15-6"><a href="#cb15-6" aria-hidden="true" tabindex="-1"></a>    <span class="fu">println</span>(<span class="st">&quot;Coupled guardrail:</span><span class="sc">\n</span><span class="st">  &quot;</span>, <span class="fu">sprint</span>(showerror, err))</span>
-<span id="cb15-7"><a href="#cb15-7" aria-hidden="true" tabindex="-1"></a><span class="cf">end</span></span>
-<span id="cb15-8"><a href="#cb15-8" aria-hidden="true" tabindex="-1"></a>jprob_forced <span class="op">=</span> <span class="fu">JumpProblem</span>(prob_cpl, <span class="fu">SortingDirect</span>(); force_counts <span class="op">=</span> <span class="cn">true</span>)</span>
-<span id="cb15-9"><a href="#cb15-9" aria-hidden="true" tabindex="-1"></a><span class="pp">@assert</span> jprob_forced isa JumpProblem</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
-<div class="cell-output cell-output-stdout">
-<pre><code>Coupled guardrail:
-  ArgumentError: Cannot convert `:coupled` `SellkeProblem` to `JumpProblem` without `force_counts = true` (external backends do not preserve `:coupled` Philox4x64 coupling or individual identities).</code></pre>
-</div>
-</div>
-</section>
-</section>
-<section id="mean-field-odeproblem-chemical-langevin-sdeproblem" class="level2">
-<h2 class="anchored" data-anchor-id="mean-field-odeproblem-chemical-langevin-sdeproblem">4. Mean-Field <code>ODEProblem</code> &amp; Chemical Langevin <code>SDEProblem</code></h2>
-<p><code>ODEProblem(prob)</code> and <code>SDEProblem(prob)</code> require <strong>no additional packages</strong> (both are core <code>SciMLBase</code> + <code>Catalyst</code> lowerings). They support: - exact Erlang stage expansion (<code>expand_erlang = true</code>), including <code>:equilibrium</code> uniform initial stage splitting, - explicit non-Erlang approximations (<code>approximate = :markov_surrogate</code> using ADR-001 routing-matched rates, or <code>approximate = :erlang</code> using moment-matched stages), and - coupled <code>ContinuousFlow</code> <code>(xd, xc)</code> ODEs.</p>
-<div id="18" class="cell" data-execution_count="1">
-<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb17"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb17-1"><a href="#cb17-1" aria-hidden="true" tabindex="-1"></a><span class="co"># Minimal RK4 integrator so this vignette needs no external ODE solver package</span></span>
-<span id="cb17-2"><a href="#cb17-2" aria-hidden="true" tabindex="-1"></a><span class="kw">function</span> <span class="fu">rk4_final</span>(oprob<span class="op">::</span><span class="dt">ODEProblem</span>; n_steps<span class="op">::</span><span class="dt">Int </span><span class="op">=</span> <span class="fl">800</span>)</span>
-<span id="cb17-3"><a href="#cb17-3" aria-hidden="true" tabindex="-1"></a>    t0, t1 <span class="op">=</span> oprob.tspan</span>
-<span id="cb17-4"><a href="#cb17-4" aria-hidden="true" tabindex="-1"></a>    h <span class="op">=</span> (t1 <span class="op">-</span> t0) <span class="op">/</span> n_steps</span>
-<span id="cb17-5"><a href="#cb17-5" aria-hidden="true" tabindex="-1"></a>    u <span class="op">=</span> <span class="fu">copy</span>(oprob.u0)</span>
-<span id="cb17-6"><a href="#cb17-6" aria-hidden="true" tabindex="-1"></a>    k1 <span class="op">=</span> <span class="fu">similar</span>(u); k2 <span class="op">=</span> <span class="fu">similar</span>(u); k3 <span class="op">=</span> <span class="fu">similar</span>(u); k4 <span class="op">=</span> <span class="fu">similar</span>(u); tmp <span class="op">=</span> <span class="fu">similar</span>(u)</span>
-<span id="cb17-7"><a href="#cb17-7" aria-hidden="true" tabindex="-1"></a>    t <span class="op">=</span> t0</span>
-<span id="cb17-8"><a href="#cb17-8" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> _ <span class="kw">in</span> <span class="fl">1</span><span class="op">:</span>n_steps</span>
-<span id="cb17-9"><a href="#cb17-9" aria-hidden="true" tabindex="-1"></a>        oprob.<span class="fu">f</span>(k1, u, oprob.p, t)</span>
-<span id="cb17-10"><a href="#cb17-10" aria-hidden="true" tabindex="-1"></a>        @. tmp <span class="op">=</span> u <span class="op">+</span> <span class="fl">0.5</span> <span class="op">*</span> h <span class="op">*</span> k1</span>
-<span id="cb17-11"><a href="#cb17-11" aria-hidden="true" tabindex="-1"></a>        oprob.<span class="fu">f</span>(k2, tmp, oprob.p, t <span class="op">+</span> <span class="fl">0.5</span> <span class="op">*</span> h)</span>
-<span id="cb17-12"><a href="#cb17-12" aria-hidden="true" tabindex="-1"></a>        @. tmp <span class="op">=</span> u <span class="op">+</span> <span class="fl">0.5</span> <span class="op">*</span> h <span class="op">*</span> k2</span>
-<span id="cb17-13"><a href="#cb17-13" aria-hidden="true" tabindex="-1"></a>        oprob.<span class="fu">f</span>(k3, tmp, oprob.p, t <span class="op">+</span> <span class="fl">0.5</span> <span class="op">*</span> h)</span>
-<span id="cb17-14"><a href="#cb17-14" aria-hidden="true" tabindex="-1"></a>        @. tmp <span class="op">=</span> u <span class="op">+</span> h <span class="op">*</span> k3</span>
-<span id="cb17-15"><a href="#cb17-15" aria-hidden="true" tabindex="-1"></a>        oprob.<span class="fu">f</span>(k4, tmp, oprob.p, t <span class="op">+</span> h)</span>
-<span id="cb17-16"><a href="#cb17-16" aria-hidden="true" tabindex="-1"></a>        @. u <span class="op">=</span> u <span class="op">+</span> (h <span class="op">/</span> <span class="fl">6.0</span>) <span class="op">*</span> (k1 <span class="op">+</span> <span class="fl">2.0</span> <span class="op">*</span> k2 <span class="op">+</span> <span class="fl">2.0</span> <span class="op">*</span> k3 <span class="op">+</span> k4)</span>
-<span id="cb17-17"><a href="#cb17-17" aria-hidden="true" tabindex="-1"></a>        t <span class="op">+=</span> h</span>
-<span id="cb17-18"><a href="#cb17-18" aria-hidden="true" tabindex="-1"></a>    <span class="cf">end</span></span>
-<span id="cb17-19"><a href="#cb17-19" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> u</span>
-<span id="cb17-20"><a href="#cb17-20" aria-hidden="true" tabindex="-1"></a><span class="kw">end</span></span>
-<span id="cb17-21"><a href="#cb17-21" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb17-22"><a href="#cb17-22" aria-hidden="true" tabindex="-1"></a><span class="co"># Pure Markov ODE &amp; SDE</span></span>
-<span id="cb17-23"><a href="#cb17-23" aria-hidden="true" tabindex="-1"></a>prob_ode_base <span class="op">=</span> <span class="fu">SellkeProblem</span>(sir, [<span class="op">:</span>S <span class="op">=&gt;</span> <span class="fl">990</span>, <span class="op">:</span>I <span class="op">=&gt;</span> <span class="fl">10</span>, <span class="op">:</span>R <span class="op">=&gt;</span> <span class="fl">0</span>], (<span class="fl">0.0</span>, <span class="fl">150.0</span>),</span>
-<span id="cb17-24"><a href="#cb17-24" aria-hidden="true" tabindex="-1"></a>                              [<span class="op">:</span>β <span class="op">=&gt;</span> <span class="fl">0.4</span>, <span class="op">:</span>γ <span class="op">=&gt;</span> <span class="fl">0.2</span>, <span class="op">:</span>N <span class="op">=&gt;</span> <span class="fl">1000.0</span>])</span>
-<span id="cb17-25"><a href="#cb17-25" aria-hidden="true" tabindex="-1"></a>oprob_markov <span class="op">=</span> <span class="fu">ODEProblem</span>(prob_ode_base)</span>
-<span id="cb17-26"><a href="#cb17-26" aria-hidden="true" tabindex="-1"></a>sprob_markov <span class="op">=</span> <span class="fu">SDEProblem</span>(prob_ode_base)</span>
-<span id="cb17-27"><a href="#cb17-27" aria-hidden="true" tabindex="-1"></a>u_end_markov <span class="op">=</span> <span class="fu">rk4_final</span>(oprob_markov)</span>
-<span id="cb17-28"><a href="#cb17-28" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb17-29"><a href="#cb17-29" aria-hidden="true" tabindex="-1"></a><span class="co"># Exact Gamma(3) Erlang ODE (:fresh vs :equilibrium initial stages)</span></span>
-<span id="cb17-30"><a href="#cb17-30" aria-hidden="true" tabindex="-1"></a>prob_g3_fluid <span class="op">=</span> <span class="fu">SellkeProblem</span>(gamma3_sir, [<span class="op">:</span>S <span class="op">=&gt;</span> <span class="fl">990</span>, <span class="op">:</span>I <span class="op">=&gt;</span> <span class="fl">12</span>, <span class="op">:</span>R <span class="op">=&gt;</span> <span class="fl">0</span>], (<span class="fl">0.0</span>, <span class="fl">150.0</span>),</span>
-<span id="cb17-31"><a href="#cb17-31" aria-hidden="true" tabindex="-1"></a>                              [<span class="op">:</span>β <span class="op">=&gt;</span> <span class="fl">0.4</span>, <span class="op">:</span>γ <span class="op">=&gt;</span> <span class="fl">0.2</span>, <span class="op">:</span>N <span class="op">=&gt;</span> <span class="fl">1002.0</span>])</span>
-<span id="cb17-32"><a href="#cb17-32" aria-hidden="true" tabindex="-1"></a>prob_g3_eq    <span class="op">=</span> <span class="fu">SellkeProblem</span>(gamma3_sir, [<span class="op">:</span>S <span class="op">=&gt;</span> <span class="fl">990</span>, <span class="op">:</span>I <span class="op">=&gt;</span> <span class="fl">12</span>, <span class="op">:</span>R <span class="op">=&gt;</span> <span class="fl">0</span>], (<span class="fl">0.0</span>, <span class="fl">150.0</span>),</span>
-<span id="cb17-33"><a href="#cb17-33" aria-hidden="true" tabindex="-1"></a>                              [<span class="op">:</span>β <span class="op">=&gt;</span> <span class="fl">0.4</span>, <span class="op">:</span>γ <span class="op">=&gt;</span> <span class="fl">0.2</span>, <span class="op">:</span>N <span class="op">=&gt;</span> <span class="fl">1002.0</span>]; initial_condition <span class="op">=</span> <span class="op">:</span>equilibrium)</span>
-<span id="cb17-34"><a href="#cb17-34" aria-hidden="true" tabindex="-1"></a>oprob_g3    <span class="op">=</span> <span class="fu">ODEProblem</span>(prob_g3_fluid; expand_erlang <span class="op">=</span> <span class="cn">true</span>)</span>
-<span id="cb17-35"><a href="#cb17-35" aria-hidden="true" tabindex="-1"></a>oprob_g3_eq <span class="op">=</span> <span class="fu">ODEProblem</span>(prob_g3_eq; expand_erlang <span class="op">=</span> <span class="cn">true</span>)</span>
-<span id="cb17-36"><a href="#cb17-36" aria-hidden="true" tabindex="-1"></a>sprob_g3    <span class="op">=</span> <span class="fu">SDEProblem</span>(prob_g3_fluid; expand_erlang <span class="op">=</span> <span class="cn">true</span>)</span>
-<span id="cb17-37"><a href="#cb17-37" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb17-38"><a href="#cb17-38" aria-hidden="true" tabindex="-1"></a><span class="co"># Explicit surrogate approximations on Weibull SIR</span></span>
-<span id="cb17-39"><a href="#cb17-39" aria-hidden="true" tabindex="-1"></a>oprob_wb_surr <span class="op">=</span> <span class="fu">ODEProblem</span>(prob_wb; approximate <span class="op">=</span> <span class="op">:</span>markov_surrogate)</span>
-<span id="cb17-40"><a href="#cb17-40" aria-hidden="true" tabindex="-1"></a>oprob_wb_erl  <span class="op">=</span> <span class="fu">ODEProblem</span>(prob_wb; approximate <span class="op">=</span> <span class="op">:</span>erlang)</span>
-<span id="cb17-41"><a href="#cb17-41" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb17-42"><a href="#cb17-42" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Markov ODE final state (S, I, R) : &quot;</span>, <span class="fu">round</span>.(u_end_markov; digits <span class="op">=</span> <span class="fl">2</span>))</span>
-<span id="cb17-43"><a href="#cb17-43" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Gamma(3) ODE u0 (:fresh)         : &quot;</span>, oprob_g3.u0)</span>
-<span id="cb17-44"><a href="#cb17-44" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Gamma(3) ODE u0 (:equilibrium)   : &quot;</span>, oprob_g3_eq.u0)</span>
-<span id="cb17-45"><a href="#cb17-45" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Markov SDE noise matrix size     : &quot;</span>, <span class="fu">size</span>(sprob_markov.noise_rate_prototype))</span>
-<span id="cb17-46"><a href="#cb17-46" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Gamma(3) SDE noise matrix size   : &quot;</span>, <span class="fu">size</span>(sprob_g3.noise_rate_prototype))</span>
-<span id="cb17-47"><a href="#cb17-47" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Weibull moment-matched Erlang ODE dim: &quot;</span>, <span class="fu">length</span>(oprob_wb_erl.u0),</span>
-<span id="cb17-48"><a href="#cb17-48" aria-hidden="true" tabindex="-1"></a>        <span class="st">&quot; (vs Markov surrogate dim &quot;</span>, <span class="fu">length</span>(oprob_wb_surr.u0), <span class="st">&quot;)&quot;</span>)</span>
-<span id="cb17-49"><a href="#cb17-49" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb17-50"><a href="#cb17-50" aria-hidden="true" tabindex="-1"></a><span class="pp">@assert</span> <span class="fu">isapprox</span>(<span class="fu">sum</span>(u_end_markov), <span class="fl">1000.0</span>; atol <span class="op">=</span> <span class="fl">1e-6</span>)</span>
-<span id="cb17-51"><a href="#cb17-51" aria-hidden="true" tabindex="-1"></a><span class="pp">@assert</span> oprob_g3_eq.u0 <span class="op">==</span> [<span class="fl">990.0</span>, <span class="fl">4.0</span>, <span class="fl">4.0</span>, <span class="fl">4.0</span>, <span class="fl">0.0</span>]</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
-<div class="cell-output cell-output-stdout">
-<pre><code>Markov ODE final state (S, I, R) : [199.8, 0.0, 800.2]
-Gamma(3) ODE u0 (:fresh)         : [990.0, 12.0, 0.0, 0.0, 0.0]
-Gamma(3) ODE u0 (:equilibrium)   : [990.0, 4.0, 4.0, 4.0, 0.0]
-Markov SDE noise matrix size     : (3, 2)
-Gamma(3) SDE noise matrix size   : (5, 6)
-Weibull moment-matched Erlang ODE dim: 7 (vs Markov surrogate dim 3)</code></pre>
-</div>
-</div>
-</section>
-<section id="o1-in-n-vectorized-chain-binomial-discreteproblem-sellkechainbinomial" class="level2">
-<h2 class="anchored" data-anchor-id="o1-in-n-vectorized-chain-binomial-discreteproblem-sellkechainbinomial">5. <span class="math inline">O(1)</span>-in-<span class="math inline">N</span> Vectorized Chain-Binomial <code>DiscreteProblem</code> &amp; <code>SellkeChainBinomial</code></h2>
-<p>While <code>SellkeDiscrete()</code> tracks individual thresholds (giving exact coupling, individual heterogeneity, discrete renewal, and transmission trees), for large well-mixed Markov / Reed–Frost / Erlang populations you can convert directly to an <strong><span class="math inline">O(1)</span>-in-<span class="math inline">N</span> vectorized chain-binomial <code>SciMLBase.DiscreteProblem</code></strong> and solve it with the built-in <code>SellkeChainBinomial()</code> solver (or <code>FunctionMap()</code> from <code>OrdinaryDiffEq</code>):</p>
-<div id="20" class="cell" data-execution_count="1">
-<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb19"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb19-1"><a href="#cb19-1" aria-hidden="true" tabindex="-1"></a><span class="co"># 5a. Exact Reed–Frost (:probability mode) parity with SellkeDiscrete</span></span>
-<span id="cb19-2"><a href="#cb19-2" aria-hidden="true" tabindex="-1"></a>rf_rn <span class="op">=</span> <span class="pp">@reaction_network</span> <span class="cf">begin</span></span>
-<span id="cb19-3"><a href="#cb19-3" aria-hidden="true" tabindex="-1"></a>    p_inf, S <span class="op">+</span> I <span class="op">--&gt;</span> <span class="fl">2</span>I</span>
-<span id="cb19-4"><a href="#cb19-4" aria-hidden="true" tabindex="-1"></a>    p_rec, I <span class="op">--&gt;</span> R</span>
-<span id="cb19-5"><a href="#cb19-5" aria-hidden="true" tabindex="-1"></a><span class="cf">end</span></span>
-<span id="cb19-6"><a href="#cb19-6" aria-hidden="true" tabindex="-1"></a>prob_rf <span class="op">=</span> <span class="fu">SellkeProblem</span>(rf_rn, [<span class="op">:</span>S <span class="op">=&gt;</span> <span class="fl">95</span>, <span class="op">:</span>I <span class="op">=&gt;</span> <span class="fl">5</span>, <span class="op">:</span>R <span class="op">=&gt;</span> <span class="fl">0</span>], (<span class="fl">0.0</span>, <span class="fl">20.0</span>),</span>
-<span id="cb19-7"><a href="#cb19-7" aria-hidden="true" tabindex="-1"></a>                        [<span class="op">:</span>p_inf <span class="op">=&gt;</span> <span class="fl">0.02</span>, <span class="op">:</span>p_rec <span class="op">=&gt;</span> <span class="fl">1.0</span>])</span>
-<span id="cb19-8"><a href="#cb19-8" aria-hidden="true" tabindex="-1"></a>dprob_rf <span class="op">=</span> <span class="fu">DiscreteProblem</span>(prob_rf; dt <span class="op">=</span> <span class="fl">1.0</span>, hazard_mode <span class="op">=</span> <span class="op">:</span>probability)</span>
-<span id="cb19-9"><a href="#cb19-9" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb19-10"><a href="#cb19-10" aria-hidden="true" tabindex="-1"></a>rng_rf <span class="op">=</span> <span class="fu">Xoshiro</span>(<span class="fl">1205</span>)</span>
-<span id="cb19-11"><a href="#cb19-11" aria-hidden="true" tabindex="-1"></a>z_cb <span class="op">=</span> [<span class="fl">95</span> <span class="op">-</span> <span class="fu">solve</span>(dprob_rf, <span class="fu">SellkeChainBinomial</span>(); rng <span class="op">=</span> rng_rf).u[<span class="kw">end</span>][<span class="fl">1</span>] for _ <span class="kw">in</span> <span class="fl">1</span><span class="op">:</span><span class="fl">1000</span>]</span>
-<span id="cb19-12"><a href="#cb19-12" aria-hidden="true" tabindex="-1"></a>z_sd <span class="op">=</span> [<span class="fl">95</span> <span class="op">-</span> <span class="fu">solve</span>(prob_rf, <span class="fu">SellkeDiscrete</span>(dt <span class="op">=</span> <span class="fl">1.0</span>, hazard_mode <span class="op">=</span> <span class="op">:</span>probability);</span>
-<span id="cb19-13"><a href="#cb19-13" aria-hidden="true" tabindex="-1"></a>                   seed <span class="op">=</span> <span class="fl">1205</span>, replicate <span class="op">=</span> r)[<span class="op">:</span>S][<span class="kw">end</span>] for r <span class="kw">in</span> <span class="fl">1</span><span class="op">:</span><span class="fl">1000</span>]</span>
-<span id="cb19-14"><a href="#cb19-14" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Reed–Frost mean Z (M=1000): DiscreteProblem/ChainBinomial = &quot;</span>,</span>
-<span id="cb19-15"><a href="#cb19-15" aria-hidden="true" tabindex="-1"></a>        <span class="fu">round</span>(<span class="fu">mean</span>(z_cb); digits <span class="op">=</span> <span class="fl">2</span>), <span class="st">&quot;, SellkeDiscrete = &quot;</span>, <span class="fu">round</span>(<span class="fu">mean</span>(z_sd); digits <span class="op">=</span> <span class="fl">2</span>))</span>
-<span id="cb19-16"><a href="#cb19-16" aria-hidden="true" tabindex="-1"></a><span class="pp">@assert</span> <span class="fu">abs</span>(<span class="fu">mean</span>(z_cb) <span class="op">-</span> <span class="fu">mean</span>(z_sd)) <span class="op">&lt;</span> <span class="fl">3.0</span></span>
-<span id="cb19-17"><a href="#cb19-17" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb19-18"><a href="#cb19-18" aria-hidden="true" tabindex="-1"></a><span class="co"># 5b. O(1)-in-N scaling at N = 10,000,000!</span></span>
-<span id="cb19-19"><a href="#cb19-19" aria-hidden="true" tabindex="-1"></a>prob_10m <span class="op">=</span> <span class="fu">SellkeProblem</span>(sir, [<span class="op">:</span>S <span class="op">=&gt;</span> <span class="fl">9_999_900</span>, <span class="op">:</span>I <span class="op">=&gt;</span> <span class="fl">100</span>, <span class="op">:</span>R <span class="op">=&gt;</span> <span class="fl">0</span>], (<span class="fl">0.0</span>, <span class="fl">120.0</span>),</span>
-<span id="cb19-20"><a href="#cb19-20" aria-hidden="true" tabindex="-1"></a>                         [<span class="op">:</span>β <span class="op">=&gt;</span> <span class="fl">0.4</span>, <span class="op">:</span>γ <span class="op">=&gt;</span> <span class="fl">0.2</span>, <span class="op">:</span>N <span class="op">=&gt;</span> <span class="fl">10_000_000.0</span>])</span>
-<span id="cb19-21"><a href="#cb19-21" aria-hidden="true" tabindex="-1"></a>dprob_10m <span class="op">=</span> <span class="fu">DiscreteProblem</span>(prob_10m; dt <span class="op">=</span> <span class="fl">1.0</span>, hazard_mode <span class="op">=</span> <span class="op">:</span>exp_survival)</span>
-<span id="cb19-22"><a href="#cb19-22" aria-hidden="true" tabindex="-1"></a><span class="fu">solve</span>(dprob_10m, <span class="fu">SellkeChainBinomial</span>(); rng <span class="op">=</span> <span class="fu">Xoshiro</span>(<span class="fl">1</span>)) <span class="co"># warm up</span></span>
-<span id="cb19-23"><a href="#cb19-23" aria-hidden="true" tabindex="-1"></a>t_10m <span class="op">=</span> <span class="pp">@elapsed</span> sol_10m <span class="op">=</span> <span class="fu">solve</span>(dprob_10m, <span class="fu">SellkeChainBinomial</span>(); rng <span class="op">=</span> <span class="fu">Xoshiro</span>(<span class="fl">1206</span>))</span>
-<span id="cb19-24"><a href="#cb19-24" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb19-25"><a href="#cb19-25" aria-hidden="true" tabindex="-1"></a><span class="pp">@assert</span> <span class="fu">all</span>(u <span class="op">-&gt;</span> <span class="fu">all</span>(<span class="op">&gt;=</span>(<span class="fl">0</span>), u) <span class="op">&amp;&amp;</span> <span class="fu">sum</span>(u) <span class="op">==</span> <span class="fl">10_000_000</span>, sol_10m.u)</span>
-<span id="cb19-26"><a href="#cb19-26" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;N = 10,000,000 (120 steps) solved in &quot;</span>, <span class="fu">round</span>(<span class="fl">1000</span> <span class="op">*</span> t_10m; digits <span class="op">=</span> <span class="fl">3</span>),</span>
-<span id="cb19-27"><a href="#cb19-27" aria-hidden="true" tabindex="-1"></a>        <span class="st">&quot; ms -&gt; final (S, I, R) = &quot;</span>, sol_10m.u[<span class="kw">end</span>])</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
-<div class="cell-output cell-output-stdout">
-<pre><code>Reed–Frost mean Z (M=1000): DiscreteProblem/ChainBinomial = 75.66, SellkeDiscrete = 75.64
-N = 10,000,000 (120 steps) solved in 0.102 ms -&gt; final (S, I, R) = [1545893, 1898, 8452209]</code></pre>
-</div>
-</div>
-</section>
-<section id="coupled-continuousflow-pdmpproblem-interoperability" class="level2">
-<h2 class="anchored" data-anchor-id="coupled-continuousflow-pdmpproblem-interoperability">6. Coupled <code>ContinuousFlow</code> &amp; <code>PDMPProblem</code> Interoperability</h2>
-<p>When a Markov <code>SellkeProblem</code> is paired with a <code>ContinuousFlow</code> (e.g., an environmental pathogen reservoir or behavioral awareness state <span class="math inline">x_c(t)</span> modulating transmission), <code>convertible_types(prob; continuous_flow = cf)</code> confirms eligibility for <code>JumpProblem</code>, <code>ODEProblem</code>, and <code>PDMPProblem</code>:</p>
-<div id="22" class="cell" data-execution_count="1">
-<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb21"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb21-1"><a href="#cb21-1" aria-hidden="true" tabindex="-1"></a>cf <span class="op">=</span> <span class="fu">ContinuousFlow</span>(</span>
-<span id="cb21-2"><a href="#cb21-2" aria-hidden="true" tabindex="-1"></a>    [<span class="fl">0.0</span>],</span>
-<span id="cb21-3"><a href="#cb21-3" aria-hidden="true" tabindex="-1"></a>    (dxc, xc, xd, t) <span class="op">-&gt;</span> (dxc[<span class="fl">1</span>] <span class="op">=</span> <span class="fl">0.05</span> <span class="op">*</span> xd[<span class="fl">2</span>] <span class="op">/</span> <span class="fl">200.0</span> <span class="op">-</span> <span class="fl">0.1</span> <span class="op">*</span> xc[<span class="fl">1</span>]);</span>
-<span id="cb21-4"><a href="#cb21-4" aria-hidden="true" tabindex="-1"></a>    hazard_multiplier <span class="op">=</span> (xc, xd, g_id, t) <span class="op">-&gt;</span> <span class="fl">1.0</span> <span class="op">/</span> (<span class="fl">1.0</span> <span class="op">+</span> <span class="fl">2.0</span> <span class="op">*</span> <span class="fu">max</span>(<span class="fl">0.0</span>, xc[<span class="fl">1</span>])),</span>
-<span id="cb21-5"><a href="#cb21-5" aria-hidden="true" tabindex="-1"></a>)</span>
-<span id="cb21-6"><a href="#cb21-6" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb21-7"><a href="#cb21-7" aria-hidden="true" tabindex="-1"></a>rep_cf <span class="op">=</span> <span class="fu">convertible_types</span>(prob_markov; continuous_flow <span class="op">=</span> cf)</span>
-<span id="cb21-8"><a href="#cb21-8" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(rep_cf)</span>
-<span id="cb21-9"><a href="#cb21-9" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb21-10"><a href="#cb21-10" aria-hidden="true" tabindex="-1"></a><span class="co"># Convert to coupled SciML ODEProblem + VariableRateJump JumpProblem</span></span>
-<span id="cb21-11"><a href="#cb21-11" aria-hidden="true" tabindex="-1"></a>jprob_cf <span class="op">=</span> <span class="fu">JumpProblem</span>(prob_markov, <span class="fu">Direct</span>(); continuous_flow <span class="op">=</span> cf)</span>
-<span id="cb21-12"><a href="#cb21-12" aria-hidden="true" tabindex="-1"></a>oprob_cf <span class="op">=</span> <span class="fu">ODEProblem</span>(prob_markov; continuous_flow <span class="op">=</span> cf)</span>
-<span id="cb21-13"><a href="#cb21-13" aria-hidden="true" tabindex="-1"></a>u_cf_end <span class="op">=</span> <span class="fu">rk4_final</span>(oprob_cf)</span>
-<span id="cb21-14"><a href="#cb21-14" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Coupled ContinuousFlow JumpProblem type : &quot;</span>, <span class="fu">nameof</span>(<span class="fu">typeof</span>(jprob_cf)))</span>
-<span id="cb21-15"><a href="#cb21-15" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Coupled ContinuousFlow ODE final [S,I,R,xc] = &quot;</span>, <span class="fu">round</span>.(u_cf_end; digits <span class="op">=</span> <span class="fl">3</span>))</span>
-<span id="cb21-16"><a href="#cb21-16" aria-hidden="true" tabindex="-1"></a><span class="pp">@assert</span> jprob_cf isa JumpProblem</span>
-<span id="cb21-17"><a href="#cb21-17" aria-hidden="true" tabindex="-1"></a><span class="pp">@assert</span> <span class="fu">length</span>(u_cf_end) <span class="op">==</span> <span class="fl">4</span></span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
-<div class="cell-output cell-output-stdout">
-<pre><code>Sellke ConversionReport
-  model       : 3 species, 2 reactions (Sellke level: :final_size, equivalence: :counts)
-  traits      : Markovian, ContinuousFlow
-  targets:
-    JumpProblem       exact           [ready]                                   
-        Exact coupled ODE + VariableRateJump PDMP via JumpProcesses.jl.
-    DiscreteProblem   unsupported     [ready]                                   
-        O(1)-in-N vectorized chain-binomial / multinomial discrete-time simulator.
-        x `ContinuousFlow` is not supported in discrete-time `DiscreteProblem`; use `SellkeHybrid` or `JumpProblem` / `PDMPProblem`.
-    PDMPProblem       exact           [load PiecewiseDeterministicMarkovProcesses]
-        Exact PDMP via `to_pdmp_problem(prob; continuous_flow=..., phantom_rate=...)` (pass `phantom_rate &gt; 0` if extinction I = 0 is reachable).
-    ODEProblem        approximate     [ready]                                   
-        Deterministic mean-field ODE coupled with `ContinuousFlow` (O(1) in N).
-        ! Deterministic large-N approximation (drops demographic stochasticity and extinction probability).
-    SDEProblem        unsupported     [ready]                                   
-        Chemical Langevin diffusion SDEProblem.
-        x `ContinuousFlow` is not supported in `SDEProblem`; use `ODEProblem`, `JumpProblem`, or `PDMPProblem`.
-
-Coupled ContinuousFlow JumpProblem type : JumpProblem
-Coupled ContinuousFlow ODE final [S,I,R,xc] = [47.166, 0.08, 152.754, 0.001]</code></pre>
-</div>
-</div>
-<p>If <code>PiecewiseDeterministicMarkovProcesses.jl</code> is loaded in your environment, the same call lowers directly via <code>to_pdmp_problem(prob_markov; continuous_flow = cf, phantom_rate = 0.2)</code> (where <code>phantom_rate &gt; 0</code> appends a zero-stoichiometry null-jump channel so <code>PDMP.CHV</code> never divides by zero upon epidemic extinction <span class="math inline">I = 0</span>).</p>
+<section id="references" class="level2">
+<h2 class="anchored" data-anchor-id="references">References</h2>
+<ul>
+<li>Anderson, D. F. (2012). An efficient finite difference method for parameter sensitivities of continuous time Markov chains. <em>SIAM Journal on Numerical Analysis</em>, 50(5), 2237–2258. <code>https://doi.org/10.1137/110849079</code></li>
+<li>Cook, A. R., Gibson, G. J., Gottwald, T. R., &amp; Gilligan, C. A. (2008). Constructing the effect of alternative intervention strategies on historic epidemics. <em>Journal of the Royal Society Interface</em>, 5(27), 1203–1213. <code>https://doi.org/10.1098/rsif.2008.0030</code></li>
+<li>Bootsma, M. C. J., &amp; van Boven, M. (2026). Efficient stochastic epidemic simulation via the Sellke construction. <em>medRxiv</em> preprint. <code>https://doi.org/10.64898/2026.07.16.26358219</code></li>
+<li>Steele, T. P., &amp; Warne, D. J. (2026). Simulation and inference methods for non-Markovian stochastic reaction networks. <em>PLOS Computational Biology</em>, 22(8), e1014687. <code>https://doi.org/10.1371/journal.pcbi.1014687</code></li>
+</ul>
 </section>
 
 </main>

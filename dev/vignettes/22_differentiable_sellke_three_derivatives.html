@@ -7,7 +7,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=yes">
 
 
-<title>14. High-Level DSL, Composable Interventions, Stratification &amp; Observation Models</title>
+<title>22. The Three Derivatives of a Stochastic Epidemic (Differentiable Sellke ABMs)</title>
 <style>
 
 code{white-space: pre-wrap;}
@@ -2288,15 +2288,14 @@ window.Quarto = {
    
   <ul>
   <li><a href="#overview" id="toc-overview" class="nav-link active" data-scroll-target="#overview">Overview</a></li>
-  <li><a href="#indexed-for-loops-description-bounds-observables" id="toc-indexed-for-loops-description-bounds-observables" class="nav-link" data-scroll-target="#indexed-for-loops-description-bounds-observables">1. Indexed <code>@for</code> Loops, <code>@description</code>, <code>[bounds]</code> &amp; <code>@observables</code></a></li>
-  <li><a href="#declarative-flow-continuous-states-rate-dist-physiological-delays" id="toc-declarative-flow-continuous-states-rate-dist-physiological-delays" class="nav-link" data-scroll-target="#declarative-flow-continuous-states-rate-dist-physiological-delays">2. Declarative <code>@flow</code> Continuous States &amp; <code>(rate, ~ Dist)</code> Physiological Delays</a>
+  <li><a href="#derivative-1-local-event-time-sensitivity-why-naive-count-ad-fails" id="toc-derivative-1-local-event-time-sensitivity-why-naive-count-ad-fails" class="nav-link" data-scroll-target="#derivative-1-local-event-time-sensitivity-why-naive-count-ad-fails">1. Derivative 1: Local Event-Time Sensitivity &amp; Why Naive Count AD Fails</a>
   <ul class="collapse">
-  <li><a href="#behavioral-feedback-sir" id="toc-behavioral-feedback-sir" class="nav-link" data-scroll-target="#behavioral-feedback-sir">2.1 Behavioral-Feedback SIR</a></li>
-  <li><a href="#dde-free-damselfly-model-flow-rate-diracm" id="toc-dde-free-damselfly-model-flow-rate-diracm" class="nav-link" data-scroll-target="#dde-free-damselfly-model-flow-rate-diracm">2.2 DDE-Free Damselfly Model (<code>@flow</code> + <code>(rate, ~ Dirac(m))</code>)</a></li>
+  <li><a href="#hybrid-saltation-matrix-verification-kong-et-al.-2024" id="toc-hybrid-saltation-matrix-verification-kong-et-al.-2024" class="nav-link" data-scroll-target="#hybrid-saltation-matrix-verification-kong-et-al.-2024">Hybrid Saltation Matrix Verification (Kong et al. 2024)</a></li>
   </ul></li>
-  <li><a href="#composable-categorical-style-interventions-state-pulses" id="toc-composable-categorical-style-interventions-state-pulses" class="nav-link" data-scroll-target="#composable-categorical-style-interventions-state-pulses">3. Composable Categorical-Style <code>@interventions</code> &amp; State Pulses</a></li>
-  <li><a href="#programmatic-stratify-lift_interventions" id="toc-programmatic-stratify-lift_interventions" class="nav-link" data-scroll-target="#programmatic-stratify-lift_interventions">4. Programmatic <code>stratify</code> &amp; <code>lift_interventions</code></a></li>
-  <li><a href="#declarative-observation-models-profile-log-likelihood" id="toc-declarative-observation-models-profile-log-likelihood" class="nav-link" data-scroll-target="#declarative-observation-models-profile-log-likelihood">5. Declarative Observation Models &amp; Profile Log-Likelihood</a></li>
+  <li><a href="#derivative-2-expectation-gradient-estimators-vs.-exact-ctmc-oracle" id="toc-derivative-2-expectation-gradient-estimators-vs.-exact-ctmc-oracle" class="nav-link" data-scroll-target="#derivative-2-expectation-gradient-estimators-vs.-exact-ctmc-oracle">2. Derivative 2: Expectation Gradient Estimators vs. Exact CTMC Oracle</a></li>
+  <li><a href="#non-markovian-complete-path-score-gradient" id="toc-non-markovian-complete-path-score-gradient" class="nav-link" data-scroll-target="#non-markovian-complete-path-score-gradient">3. Non-Markovian Complete-Path Score Gradient</a></li>
+  <li><a href="#scope-caveats" id="toc-scope-caveats" class="nav-link" data-scroll-target="#scope-caveats">Scope &amp; Caveats</a></li>
+  <li><a href="#references" id="toc-references" class="nav-link" data-scroll-target="#references">References</a></li>
   </ul>
 </nav>
 </div>
@@ -2304,8 +2303,8 @@ window.Quarto = {
 
 <header id="title-block-header" class="quarto-title-block default">
 <div class="quarto-title">
-<h1 class="title">14. High-Level DSL, Composable Interventions, Stratification &amp; Observation Models</h1>
-<p class="subtitle lead">Indexed <code>@for</code> loops, <code>@flow</code> continuous states, <code>[bounds]</code> &amp; <code>@observables</code>, categorical <code>@interventions</code> with state pulses, programmatic <code>stratify</code> + <code>lift_interventions</code>, and declarative surveillance observation models</p>
+<h1 class="title">22. The Three Derivatives of a Stochastic Epidemic (Differentiable Sellke ABMs)</h1>
+<p class="subtitle lead">Separating local event-time &amp; saltation derivatives, expectation gradient estimators (unbiased score &amp; Gupta–Khammash auxiliary paths vs. O(h²)-biased coupled FD), and exact CTMC oracle benchmarks</p>
 </div>
 
 
@@ -2324,291 +2323,186 @@ window.Quarto = {
 
 <section id="overview" class="level2">
 <h2 class="anchored" data-anchor-id="overview">Overview</h2>
-<p>This vignette showcases <code>Sellke.jl</code>’s high-level modeling layer—combining the best ergonomic patterns from <code>Catalyst.jl</code>, <code>ModelingToolkit.jl</code>, <code>CategoricalInterventions.jl</code>, and <code>ecorecipes</code> packages while preserving exact Sellke semantics underneath:</p>
+<p>In differentiable agent-based epidemic modelling, conflating <strong>pathwise differentiation of a single discrete realization</strong> with the <strong>gradient of an expected epidemic outcome</strong> leads to silently wrong gradients (most notoriously, zero almost everywhere for discrete final sizes). Synthesizing the sensitivity-analysis and differentiable-simulation literature (Glynn 1990; Glasserman &amp; Yao 1992; Rathinam, Sheppard &amp; Khammash 2010; Sheppard et al. 2012; Anderson 2012; Gupta &amp; Khammash 2013, 2014; Chopra et al. 2023; Kong et al. 2024), <code>Sellke.jl</code> organizes stochastic epidemic differentiation into three strictly distinct notions:</p>
 <ol type="1">
-<li><strong>Compact <code>@sellke_network</code> DSL v2:</strong> compile-time <code>@for</code> indexed loops, <code>@description</code> metadata, parameter <code>[bounds = (lo, hi)]</code> validation, Catalyst <code>@observables</code> indexing (<code>sol[:I_tot]</code>), and unified <code>(rate, ~ Dist)</code> physiological-delay syntax.</li>
-<li><strong>Declarative <code>@flow</code> blocks:</strong> write coupled <code>(xc, xd)</code> hybrid PDMPs (behavioral feedback, resource/food dynamics) directly inside <code>@sellke_network</code> without manual <code>ContinuousFlow</code> wiring or DDEs.</li>
-<li><strong>Composable categorical-style <code>@interventions</code>:</strong> <code>scale_param</code>, <code>set_param</code>, <code>add_param</code>, <code>cap_param</code>, <code>floor_param</code>, plus instantaneous population pulses <code>transfer_pop</code> (mass vaccination / quarantine) and <code>pulse_pop</code> (importation)—with algebraic overlap conflict checking, automatic baseline restoration at span end, and <code>carry_autonomous = true</code> mid-flight dwell rescaling.</li>
-<li><strong>Programmatic <code>stratify</code> &amp; <code>lift_interventions</code>:</strong> lift any base <code>@sellke_network</code> (including non-exponential dwells and <code>@branch</code> routing) across age, risk, or spatial strata with numeric or symbolic mixing matrices, and transport base intervention programs automatically via <code>stratify_map</code>.</li>
-<li><strong>Declarative observation models:</strong> separate latent epidemic trajectories from noisy surveillance (<code>BinomialReporting</code>, <code>PoissonReporting</code>, <code>NegativeBinomialReporting</code>, <code>PrevalenceSurvey</code>, <code>DelayedReporting</code>) with <code>observe</code> and AD-safe <code>observation_loglikelihood</code>.</li>
+<li><strong>Derivative 1 — Local Fixed-Tape Event-Time &amp; Saltation Derivatives (<code>local_event_sensitivities</code>, <code>hybrid_saltation_sensitivity</code>):</strong> Holding the random Sellke tape fixed on a locally stable event sequence, implicit differentiation of <span class="math inline">H_i(T_i; \theta) = Q_i</span> gives exact event-time sensitivities <span class="math inline">\frac{dT_i}{d\theta} = -\frac{\partial_\theta H_i}{\partial_t H_i}</span> and hybrid reset jump updates via the <strong>saltation matrix</strong> <span class="math inline">\Xi</span>. On the exact same tape, discrete counts <span class="math inline">C(T)</span> are piecewise constant, so their naive pathwise derivative is <strong><code>0.0</code> almost everywhere</strong>!</li>
+<li><strong>Derivative 2 — Expectation Gradients (<span class="math inline">\nabla_\theta \mathbb{E}[L(X)]</span>):</strong>
+<ul>
+<li>Strictly unbiased complete-path <strong>score / likelihood-ratio estimator</strong> (<code>score_function_gradient</code>, using exact <code>loglikelihood_jump_path</code> — introduced in Vignette 24 — or non-Markovian <code>loglikelihood_sellke_path</code> with a leave-one-out control variate; Glynn 1990);</li>
+<li>Strictly unbiased <strong>Gupta–Khammash (2013, 2014) generator / auxiliary-path estimator</strong> (<code>auxiliary_path_gradient</code>), with zero finite-difference step-size bias for arbitrary discontinuous terminal functionals;</li>
+<li>Low-variance <strong><span class="math inline">O(h^2)</span>-biased coupled finite differences</strong> (<code>coupled_fd_gradient</code>) under shared <code>SellkeNoise</code> (<code>:sellke</code>), <strong>Anderson (2012) split-coupled Poisson clocks</strong> (<code>:split</code>), and independent streams (<code>:independent</code>).</li>
+</ul></li>
+<li><strong>Derivative 3 — Surrogate / Approximation Sensitivity (<span class="math inline">\nabla_\theta \tilde{L}(\theta)</span>):</strong> Differentiating a smooth continuum or mean-field surrogate (such as <code>laplace_sellke_ode</code>, <code>to_volterra_flln</code>, or message passing) yields low-variance smooth gradients that differ from the exact finite-<span class="math inline">N</span> expectation gradient whenever finite-size or closure error is non-negligible. Below we benchmark Derivative 1 and Derivative 2 directly against the exact block-exponential CTMC oracle (<code>ctmc_sensitivity</code>).</li>
 </ol>
 <hr>
 </section>
-<section id="indexed-for-loops-description-bounds-observables" class="level2">
-<h2 class="anchored" data-anchor-id="indexed-for-loops-description-bounds-observables">1. Indexed <code>@for</code> Loops, <code>@description</code>, <code>[bounds]</code> &amp; <code>@observables</code></h2>
-<p>Instead of repeating reactions for multi-group models, use compile-time <code>@for</code> loops alongside parameter bounds, model descriptions, and Catalyst <code>@observables</code>:</p>
+<section id="derivative-1-local-event-time-sensitivity-why-naive-count-ad-fails" class="level2">
+<h2 class="anchored" data-anchor-id="derivative-1-local-event-time-sensitivity-why-naive-count-ad-fails">1. Derivative 1: Local Event-Time Sensitivity &amp; Why Naive Count AD Fails</h2>
+<p>Evaluate <code>local_event_sensitivities</code> on a small stochastic SIR epidemic across 10 fixed Sellke noise tapes. Notice that on every stable tape, event times differentiate smoothly (<span class="math inline">\frac{dT_k}{d\beta} &lt; 0</span>: higher transmission accelerates infection times), yet <code>naive_count_deriv</code> on final infections <span class="math inline">C(T)</span> is identically <code>0.0</code>:</p>
 <div id="2" class="cell" data-execution_count="1">
-<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb1"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb1-1"><a href="#cb1-1" aria-hidden="true" tabindex="-1"></a><span class="im">using</span> <span class="bu">Sellke</span>, <span class="bu">Catalyst</span>, <span class="bu">Distributions</span>, <span class="bu">SciMLBase</span>, <span class="bu">Random</span>, <span class="bu">Statistics</span></span>
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb1"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb1-1"><a href="#cb1-1" aria-hidden="true" tabindex="-1"></a><span class="im">using</span> <span class="bu">Sellke</span>, <span class="bu">Catalyst</span>, <span class="bu">Distributions</span>, <span class="bu">SciMLBase</span>, <span class="bu">Statistics</span></span>
 <span id="cb1-2"><a href="#cb1-2" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb1-3"><a href="#cb1-3" aria-hidden="true" tabindex="-1"></a>age_sir <span class="op">=</span> <span class="pp">@sellke_network</span> <span class="cf">begin</span></span>
-<span id="cb1-4"><a href="#cb1-4" aria-hidden="true" tabindex="-1"></a>    <span class="pp">@description</span> <span class="st">&quot;Two-group SIR with compile-time @for loops and parameter bounds&quot;</span></span>
-<span id="cb1-5"><a href="#cb1-5" aria-hidden="true" tabindex="-1"></a>    <span class="pp">@parameters</span> β [bounds <span class="op">=</span> (<span class="fl">0.0</span>, <span class="fl">5.0</span>)] γ [bounds <span class="op">=</span> (<span class="fl">0.01</span>, <span class="fl">5.0</span>)] N [bounds <span class="op">=</span> (<span class="fl">1.0</span>, <span class="fl">1e9</span>)]</span>
-<span id="cb1-6"><a href="#cb1-6" aria-hidden="true" tabindex="-1"></a>    <span class="pp">@for</span> g <span class="kw">in</span> (<span class="op">:</span>child, <span class="op">:</span>adult) <span class="cf">begin</span></span>
-<span id="cb1-7"><a href="#cb1-7" aria-hidden="true" tabindex="-1"></a>        γ, I[g] <span class="op">--&gt;</span> R[g]</span>
-<span id="cb1-8"><a href="#cb1-8" aria-hidden="true" tabindex="-1"></a>    <span class="cf">end</span></span>
-<span id="cb1-9"><a href="#cb1-9" aria-hidden="true" tabindex="-1"></a>    <span class="pp">@for</span> i <span class="kw">in</span> (<span class="op">:</span>child, <span class="op">:</span>adult), j <span class="kw">in</span> (<span class="op">:</span>child, <span class="op">:</span>adult) <span class="cf">begin</span></span>
-<span id="cb1-10"><a href="#cb1-10" aria-hidden="true" tabindex="-1"></a>        β <span class="op">/</span> N, S[i] <span class="op">+</span> I[j] <span class="op">--&gt;</span> I[i] <span class="op">+</span> I[j]</span>
-<span id="cb1-11"><a href="#cb1-11" aria-hidden="true" tabindex="-1"></a>    <span class="cf">end</span></span>
-<span id="cb1-12"><a href="#cb1-12" aria-hidden="true" tabindex="-1"></a>    <span class="pp">@observables</span> <span class="cf">begin</span></span>
-<span id="cb1-13"><a href="#cb1-13" aria-hidden="true" tabindex="-1"></a>        I_tot <span class="op">~</span> I_child <span class="op">+</span> I_adult</span>
-<span id="cb1-14"><a href="#cb1-14" aria-hidden="true" tabindex="-1"></a>        prev  <span class="op">~</span> (I_child <span class="op">+</span> I_adult) <span class="op">/</span> (S_child <span class="op">+</span> S_adult <span class="op">+</span> I_child <span class="op">+</span> I_adult <span class="op">+</span> R_child <span class="op">+</span> R_adult)</span>
-<span id="cb1-15"><a href="#cb1-15" aria-hidden="true" tabindex="-1"></a>    <span class="cf">end</span></span>
-<span id="cb1-16"><a href="#cb1-16" aria-hidden="true" tabindex="-1"></a><span class="cf">end</span></span>
-<span id="cb1-17"><a href="#cb1-17" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb1-18"><a href="#cb1-18" aria-hidden="true" tabindex="-1"></a>u0 <span class="op">=</span> [<span class="op">:</span>S_child <span class="op">=&gt;</span> <span class="fl">45</span>, <span class="op">:</span>S_adult <span class="op">=&gt;</span> <span class="fl">50</span>, <span class="op">:</span>I_child <span class="op">=&gt;</span> <span class="fl">5</span>, <span class="op">:</span>I_adult <span class="op">=&gt;</span> <span class="fl">0</span>, <span class="op">:</span>R_child <span class="op">=&gt;</span> <span class="fl">0</span>, <span class="op">:</span>R_adult <span class="op">=&gt;</span> <span class="fl">0</span>]</span>
-<span id="cb1-19"><a href="#cb1-19" aria-hidden="true" tabindex="-1"></a>p  <span class="op">=</span> [<span class="op">:</span>β <span class="op">=&gt;</span> <span class="fl">0.55</span>, <span class="op">:</span>γ <span class="op">=&gt;</span> <span class="fl">0.2</span>, <span class="op">:</span>N <span class="op">=&gt;</span> <span class="fl">100.0</span>]</span>
-<span id="cb1-20"><a href="#cb1-20" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb1-21"><a href="#cb1-21" aria-hidden="true" tabindex="-1"></a>prob <span class="op">=</span> <span class="fu">SellkeProblem</span>(age_sir, u0, (<span class="fl">0.0</span>, <span class="fl">50.0</span>), p; seed <span class="op">=</span> <span class="fl">42</span>)</span>
-<span id="cb1-22"><a href="#cb1-22" aria-hidden="true" tabindex="-1"></a><span class="fu">explain</span>(prob)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<span id="cb1-3"><a href="#cb1-3" aria-hidden="true" tabindex="-1"></a>sir <span class="op">=</span> <span class="pp">@reaction_network</span> <span class="cf">begin</span></span>
+<span id="cb1-4"><a href="#cb1-4" aria-hidden="true" tabindex="-1"></a>    β <span class="op">/</span> N, S <span class="op">+</span> I <span class="op">--&gt;</span> <span class="fl">2</span>I</span>
+<span id="cb1-5"><a href="#cb1-5" aria-hidden="true" tabindex="-1"></a>    γ, I <span class="op">--&gt;</span> R</span>
+<span id="cb1-6"><a href="#cb1-6" aria-hidden="true" tabindex="-1"></a><span class="cf">end</span></span>
+<span id="cb1-7"><a href="#cb1-7" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb1-8"><a href="#cb1-8" aria-hidden="true" tabindex="-1"></a>prob <span class="op">=</span> <span class="fu">SellkeProblem</span>(sir, [<span class="op">:</span>S <span class="op">=&gt;</span> <span class="fl">9</span>, <span class="op">:</span>I <span class="op">=&gt;</span> <span class="fl">1</span>, <span class="op">:</span>R <span class="op">=&gt;</span> <span class="fl">0</span>], (<span class="fl">0.0</span>, <span class="fl">6.0</span>),</span>
+<span id="cb1-9"><a href="#cb1-9" aria-hidden="true" tabindex="-1"></a>                     [<span class="op">:</span>β <span class="op">=&gt;</span> <span class="fl">0.55</span>, <span class="op">:</span>γ <span class="op">=&gt;</span> <span class="fl">0.25</span>, <span class="op">:</span>N <span class="op">=&gt;</span> <span class="fl">10.0</span>])</span>
+<span id="cb1-10"><a href="#cb1-10" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb1-11"><a href="#cb1-11" aria-hidden="true" tabindex="-1"></a><span class="kw">function</span> <span class="fu">inspect_local_traces</span>(prob; n_tapes <span class="op">=</span> <span class="fl">12</span>)</span>
+<span id="cb1-12"><a href="#cb1-12" aria-hidden="true" tabindex="-1"></a>    n_stable <span class="op">=</span> <span class="fl">0</span></span>
+<span id="cb1-13"><a href="#cb1-13" aria-hidden="true" tabindex="-1"></a>    n_zero_count_deriv <span class="op">=</span> <span class="fl">0</span></span>
+<span id="cb1-14"><a href="#cb1-14" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> r <span class="kw">in</span> <span class="fl">1</span><span class="op">:</span>n_tapes</span>
+<span id="cb1-15"><a href="#cb1-15" aria-hidden="true" tabindex="-1"></a>        ev <span class="op">=</span> <span class="fu">local_event_sensitivities</span>(prob, <span class="op">:</span>β; noise <span class="op">=</span> <span class="fu">SellkeNoise</span>(<span class="fl">2401</span>, r))</span>
+<span id="cb1-16"><a href="#cb1-16" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> ev.is_stable</span>
+<span id="cb1-17"><a href="#cb1-17" aria-hidden="true" tabindex="-1"></a>            n_stable <span class="op">+=</span> <span class="fl">1</span></span>
+<span id="cb1-18"><a href="#cb1-18" aria-hidden="true" tabindex="-1"></a>            ev.naive_count_deriv <span class="op">==</span> <span class="fl">0.0</span> <span class="op">&amp;&amp;</span> (n_zero_count_deriv <span class="op">+=</span> <span class="fl">1</span>)</span>
+<span id="cb1-19"><a href="#cb1-19" aria-hidden="true" tabindex="-1"></a>        <span class="cf">end</span></span>
+<span id="cb1-20"><a href="#cb1-20" aria-hidden="true" tabindex="-1"></a>        <span class="cf">if</span> r <span class="op">&lt;=</span> <span class="fl">5</span></span>
+<span id="cb1-21"><a href="#cb1-21" aria-hidden="true" tabindex="-1"></a>            first_d <span class="op">=</span> <span class="fu">isempty</span>(ev.event_time_derivs) ? <span class="cn">NaN</span> <span class="op">:</span> <span class="fu">round</span>(ev.event_time_derivs[<span class="fl">1</span>]; digits <span class="op">=</span> <span class="fl">3</span>)</span>
+<span id="cb1-22"><a href="#cb1-22" aria-hidden="true" tabindex="-1"></a>            <span class="fu">println</span>(<span class="st">&quot;  tape </span><span class="sc">$</span>r<span class="st"> : events=&quot;</span>, <span class="fu">lpad</span>(<span class="fu">string</span>(<span class="fu">length</span>(ev.event_times)), <span class="fl">2</span>),</span>
+<span id="cb1-23"><a href="#cb1-23" aria-hidden="true" tabindex="-1"></a>                    <span class="st">&quot;, stable=&quot;</span>, <span class="fu">rpad</span>(<span class="fu">string</span>(ev.is_stable), <span class="fl">5</span>),</span>
+<span id="cb1-24"><a href="#cb1-24" aria-hidden="true" tabindex="-1"></a>                    <span class="st">&quot;, dT_1/dβ=&quot;</span>, <span class="fu">lpad</span>(<span class="fu">string</span>(first_d), <span class="fl">7</span>),</span>
+<span id="cb1-25"><a href="#cb1-25" aria-hidden="true" tabindex="-1"></a>                    <span class="st">&quot;, naive dC(T)/dβ=&quot;</span>, ev.naive_count_deriv)</span>
+<span id="cb1-26"><a href="#cb1-26" aria-hidden="true" tabindex="-1"></a>        <span class="cf">end</span></span>
+<span id="cb1-27"><a href="#cb1-27" aria-hidden="true" tabindex="-1"></a>    <span class="cf">end</span></span>
+<span id="cb1-28"><a href="#cb1-28" aria-hidden="true" tabindex="-1"></a>    <span class="fu">println</span>(<span class="st">&quot;Stable traces: </span><span class="sc">$</span>n_stable<span class="st"> / </span><span class="sc">$</span>n_tapes<span class="st">  (naive dC(T)/dβ == 0 on </span><span class="sc">$</span>n_zero_count_deriv<span class="st"> / </span><span class="sc">$</span>n_stable<span class="st"> stable traces!)&quot;</span>)</span>
+<span id="cb1-29"><a href="#cb1-29" aria-hidden="true" tabindex="-1"></a><span class="kw">end</span></span>
+<span id="cb1-30"><a href="#cb1-30" aria-hidden="true" tabindex="-1"></a><span class="fu">inspect_local_traces</span>(prob)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <div class="cell-output cell-output-stdout">
-<pre><code>SellkeProblem diagnostic summary
-  Description          : Two-group SIR with compile-time @for loops and parameter bounds
-  Classification level : :final_size (equivalence = :counts)
-  Driven compartments  : S_child, S_adult
-  Autonomous compart.  : I_child, R_child, I_adult, R_adult
-  Observables          : I_tot, prev
-  Parameter bounds     : N ∈ [1.0, 1.0e9], β ∈ [0.0, 5.0], γ ∈ [0.01, 5.0]
-  SellkeAuto() engine  : SellkeIndividual
-  Convertible targets  :
-    - JumpProblem (exact)
-    - DiscreteProblem (exact)
-    - PDMPProblem (exact)
-    - ODEProblem (approximate)
-    - SDEProblem (approximate)</code></pre>
+<pre><code>  tape 1 : events= 1, stable=true , dT_1/dβ=    0.0, naive dC(T)/dβ=0.0
+  tape 2 : events= 1, stable=true , dT_1/dβ=    0.0, naive dC(T)/dβ=0.0
+  tape 3 : events= 1, stable=true , dT_1/dβ=    0.0, naive dC(T)/dβ=0.0
+  tape 4 : events=10, stable=true , dT_1/dβ= -2.046, naive dC(T)/dβ=0.0
+  tape 5 : events= 9, stable=true , dT_1/dβ= -0.958, naive dC(T)/dβ=0.0
+Stable traces: 12 / 12  (naive dC(T)/dβ == 0 on 12 / 12 stable traces!)</code></pre>
 </div>
 </div>
-<p>Direct indexing on <code>SellkeSolution</code> evaluates <code>@observables</code> automatically, and out-of-bounds parameters are rejected immediately at problem construction or <code>remake</code>:</p>
+<section id="hybrid-saltation-matrix-verification-kong-et-al.-2024" class="level3">
+<h3 class="anchored" data-anchor-id="hybrid-saltation-matrix-verification-kong-et-al.-2024">Hybrid Saltation Matrix Verification (Kong et al. 2024)</h3>
+<p>When continuous state dynamics <span class="math inline">\dot{y} = a</span> jump via a reset map <span class="math inline">y^+ = c y^- + d</span> at threshold crossing <span class="math inline">H(t^*) = Q</span> (where <span class="math inline">\dot{H} = \beta e^{\eta y}</span>), post-event sensitivities require the <strong>saltation correction</strong> <span class="math inline">\delta y(t^{*+}) = c\,\delta y(t^{*-}) + (c a - b)\,\delta t^*</span>. Verify <code>hybrid_saltation_sensitivity</code> against central finite differences:</p>
 <div id="4" class="cell" data-execution_count="1">
-<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb3"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb3-1"><a href="#cb3-1" aria-hidden="true" tabindex="-1"></a>sol <span class="op">=</span> <span class="fu">solve</span>(prob)</span>
-<span id="cb3-2"><a href="#cb3-2" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Peak total infected (I_tot) : &quot;</span>, <span class="fu">maximum</span>(sol[<span class="op">:</span>I_tot]))</span>
-<span id="cb3-3"><a href="#cb3-3" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Peak prevalence (prev)      : &quot;</span>, <span class="fu">round</span>(<span class="fu">maximum</span>(sol[<span class="op">:</span>prev]); digits <span class="op">=</span> <span class="fl">3</span>))</span>
-<span id="cb3-4"><a href="#cb3-4" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb3-5"><a href="#cb3-5" aria-hidden="true" tabindex="-1"></a><span class="cf">try</span></span>
-<span id="cb3-6"><a href="#cb3-6" aria-hidden="true" tabindex="-1"></a>    <span class="fu">remake</span>(prob; p <span class="op">=</span> [<span class="op">:</span>β <span class="op">=&gt;</span> <span class="op">-</span><span class="fl">0.2</span>])</span>
-<span id="cb3-7"><a href="#cb3-7" aria-hidden="true" tabindex="-1"></a><span class="cf">catch</span> err</span>
-<span id="cb3-8"><a href="#cb3-8" aria-hidden="true" tabindex="-1"></a>    <span class="fu">println</span>(<span class="st">&quot;Bounds guard caught         : &quot;</span>, err)</span>
-<span id="cb3-9"><a href="#cb3-9" aria-hidden="true" tabindex="-1"></a><span class="cf">end</span></span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb3"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb3-1"><a href="#cb3-1" aria-hidden="true" tabindex="-1"></a>a, b, β_h, η_h, c_h, d_h, Q_h <span class="op">=</span> <span class="fl">0.4</span>, <span class="op">-</span><span class="fl">0.3</span>, <span class="fl">0.5</span>, <span class="fl">0.8</span>, <span class="fl">0.7</span>, <span class="fl">0.25</span>, <span class="fl">0.9</span></span>
+<span id="cb3-2"><a href="#cb3-2" aria-hidden="true" tabindex="-1"></a>hs <span class="op">=</span> <span class="fu">hybrid_saltation_sensitivity</span>(a, b, β_h, η_h, c_h, d_h, Q_h; y0 <span class="op">=</span> <span class="fl">0.1</span>, T <span class="op">=</span> <span class="fl">3.0</span>)</span>
+<span id="cb3-3"><a href="#cb3-3" aria-hidden="true" tabindex="-1"></a>eps <span class="op">=</span> <span class="fl">1e-6</span></span>
+<span id="cb3-4"><a href="#cb3-4" aria-hidden="true" tabindex="-1"></a>fd_β <span class="op">=</span> (<span class="fu">hybrid_saltation_sensitivity</span>(a, b, β_h <span class="op">+</span> eps, η_h, c_h, d_h, Q_h; y0 <span class="op">=</span> <span class="fl">0.1</span>, T <span class="op">=</span> <span class="fl">3.0</span>).y_T <span class="op">-</span></span>
+<span id="cb3-5"><a href="#cb3-5" aria-hidden="true" tabindex="-1"></a>        <span class="fu">hybrid_saltation_sensitivity</span>(a, b, β_h <span class="op">-</span> eps, η_h, c_h, d_h, Q_h; y0 <span class="op">=</span> <span class="fl">0.1</span>, T <span class="op">=</span> <span class="fl">3.0</span>).y_T) <span class="op">/</span> (<span class="fl">2</span>eps)</span>
+<span id="cb3-6"><a href="#cb3-6" aria-hidden="true" tabindex="-1"></a>fd_η <span class="op">=</span> (<span class="fu">hybrid_saltation_sensitivity</span>(a, b, β_h, η_h <span class="op">+</span> eps, c_h, d_h, Q_h; y0 <span class="op">=</span> <span class="fl">0.1</span>, T <span class="op">=</span> <span class="fl">3.0</span>).y_T <span class="op">-</span></span>
+<span id="cb3-7"><a href="#cb3-7" aria-hidden="true" tabindex="-1"></a>        <span class="fu">hybrid_saltation_sensitivity</span>(a, b, β_h, η_h <span class="op">-</span> eps, c_h, d_h, Q_h; y0 <span class="op">=</span> <span class="fl">0.1</span>, T <span class="op">=</span> <span class="fl">3.0</span>).y_T) <span class="op">/</span> (<span class="fl">2</span>eps)</span>
+<span id="cb3-8"><a href="#cb3-8" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb3-9"><a href="#cb3-9" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Crossing time t* = &quot;</span>, <span class="fu">round</span>(hs.t_star; digits <span class="op">=</span> <span class="fl">5</span>), <span class="st">&quot;, terminal y(T) = &quot;</span>, <span class="fu">round</span>(hs.y_T; digits <span class="op">=</span> <span class="fl">5</span>))</span>
+<span id="cb3-10"><a href="#cb3-10" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;  ∂y(T)/∂β : saltation = &quot;</span>, <span class="fu">round</span>(hs.dyT_dβ; digits <span class="op">=</span> <span class="fl">6</span>), <span class="st">&quot;, central FD = &quot;</span>, <span class="fu">round</span>(fd_β; digits <span class="op">=</span> <span class="fl">6</span>))</span>
+<span id="cb3-11"><a href="#cb3-11" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;  ∂y(T)/∂η : saltation = &quot;</span>, <span class="fu">round</span>(hs.dyT_dη; digits <span class="op">=</span> <span class="fl">6</span>), <span class="st">&quot;, central FD = &quot;</span>, <span class="fu">round</span>(fd_η; digits <span class="op">=</span> <span class="fl">6</span>))</span>
+<span id="cb3-12"><a href="#cb3-12" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;  Saltation matrix Ξ = &quot;</span>, <span class="fu">round</span>.(hs.saltation_matrix; digits <span class="op">=</span> <span class="fl">4</span>))</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <div class="cell-output cell-output-stdout">
-<pre><code>Peak total infected (I_tot) : 22.0
-Peak prevalence (prev)      : 0.22
-Bounds guard caught         : DomainError(-0.2, &quot;Parameter `:β` = -0.2 violates declared bounds [0.0, 5.0].&quot;)</code></pre>
+<pre><code>Crossing time t* = 1.33246, terminal y(T) = 0.19283
+  ∂y(T)/∂β : saltation = -1.258372, central FD = -1.258372
+  ∂y(T)/∂η : saltation = -0.242472, central FD = -0.242472
+  Saltation matrix Ξ = [0.7 -0.6991; 0.0 0.0]</code></pre>
 </div>
 </div>
 <hr>
 </section>
-<section id="declarative-flow-continuous-states-rate-dist-physiological-delays" class="level2">
-<h2 class="anchored" data-anchor-id="declarative-flow-continuous-states-rate-dist-physiological-delays">2. Declarative <code>@flow</code> Continuous States &amp; <code>(rate, ~ Dist)</code> Physiological Delays</h2>
-<section id="behavioral-feedback-sir" class="level3">
-<h3 class="anchored" data-anchor-id="behavioral-feedback-sir">2.1 Behavioral-Feedback SIR</h3>
-<p>With <code>@flow</code>, continuous ODE variables are declared directly in <code>@sellke_network</code>. <code>SellkeAuto()</code> automatically lowers the model to <code>SellkeHybrid(CalendarTimeInversion())</code>, and <code>sol[:c]</code> indexes the continuous flow aligned to <code>sol.t</code>:</p>
+</section>
+<section id="derivative-2-expectation-gradient-estimators-vs.-exact-ctmc-oracle" class="level2">
+<h2 class="anchored" data-anchor-id="derivative-2-expectation-gradient-estimators-vs.-exact-ctmc-oracle">2. Derivative 2: Expectation Gradient Estimators vs. Exact CTMC Oracle</h2>
+<p>Now estimate <span class="math inline">\partial_\beta \mathbb{E}[C(6)]</span> (where naive local AD returned <code>0.0</code>!) using all five estimators (two strictly unbiased, three finite-difference couplings) and benchmark bias, standard error, and z-score against the exact block-exponential CTMC oracle:</p>
 <div id="6" class="cell" data-execution_count="1">
-<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb5"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb5-1"><a href="#cb5-1" aria-hidden="true" tabindex="-1"></a>beh_sir <span class="op">=</span> <span class="pp">@sellke_network</span> <span class="cf">begin</span></span>
-<span id="cb5-2"><a href="#cb5-2" aria-hidden="true" tabindex="-1"></a>    <span class="pp">@description</span> <span class="st">&quot;SIR with continuous behavioral caution flow c(t)&quot;</span></span>
-<span id="cb5-3"><a href="#cb5-3" aria-hidden="true" tabindex="-1"></a>    <span class="pp">@flow</span> <span class="fu">c</span>(t) <span class="op">=</span> <span class="fl">0.0</span> <span class="op">=&gt;</span> α <span class="op">*</span> I <span class="op">/</span> N <span class="op">-</span> δ <span class="op">*</span> c</span>
-<span id="cb5-4"><a href="#cb5-4" aria-hidden="true" tabindex="-1"></a>    β <span class="op">*</span> (<span class="fl">1</span> <span class="op">-</span> c) <span class="op">/</span> N, S <span class="op">+</span> I <span class="op">--&gt;</span> <span class="fl">2</span>I</span>
-<span id="cb5-5"><a href="#cb5-5" aria-hidden="true" tabindex="-1"></a>    γ, I <span class="op">--&gt;</span> R</span>
-<span id="cb5-6"><a href="#cb5-6" aria-hidden="true" tabindex="-1"></a><span class="cf">end</span></span>
-<span id="cb5-7"><a href="#cb5-7" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb5-8"><a href="#cb5-8" aria-hidden="true" tabindex="-1"></a>prob_beh <span class="op">=</span> <span class="fu">SellkeProblem</span>(</span>
-<span id="cb5-9"><a href="#cb5-9" aria-hidden="true" tabindex="-1"></a>    beh_sir,</span>
-<span id="cb5-10"><a href="#cb5-10" aria-hidden="true" tabindex="-1"></a>    [<span class="op">:</span>S <span class="op">=&gt;</span> <span class="fl">190</span>, <span class="op">:</span>I <span class="op">=&gt;</span> <span class="fl">10</span>, <span class="op">:</span>R <span class="op">=&gt;</span> <span class="fl">0</span>],</span>
-<span id="cb5-11"><a href="#cb5-11" aria-hidden="true" tabindex="-1"></a>    (<span class="fl">0.0</span>, <span class="fl">40.0</span>),</span>
-<span id="cb5-12"><a href="#cb5-12" aria-hidden="true" tabindex="-1"></a>    [<span class="op">:</span>β <span class="op">=&gt;</span> <span class="fl">0.8</span>, <span class="op">:</span>γ <span class="op">=&gt;</span> <span class="fl">0.2</span>, <span class="op">:</span>N <span class="op">=&gt;</span> <span class="fl">200.0</span>, <span class="op">:</span>α <span class="op">=&gt;</span> <span class="fl">0.6</span>, <span class="op">:</span>δ <span class="op">=&gt;</span> <span class="fl">0.1</span>];</span>
-<span id="cb5-13"><a href="#cb5-13" aria-hidden="true" tabindex="-1"></a>    seed <span class="op">=</span> <span class="fl">101</span>,</span>
-<span id="cb5-14"><a href="#cb5-14" aria-hidden="true" tabindex="-1"></a>)</span>
-<span id="cb5-15"><a href="#cb5-15" aria-hidden="true" tabindex="-1"></a>sol_beh <span class="op">=</span> <span class="fu">solve</span>(prob_beh)</span>
-<span id="cb5-16"><a href="#cb5-16" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Engine selected by SellkeAuto(): &quot;</span>, <span class="fu">typeof</span>(sol_beh.alg))</span>
-<span id="cb5-17"><a href="#cb5-17" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Final S = &quot;</span>, sol_beh[<span class="op">:</span>S][<span class="kw">end</span>], <span class="st">&quot;, peak caution c(t) = &quot;</span>, <span class="fu">round</span>(<span class="fu">maximum</span>(sol_beh[<span class="op">:</span>c]); digits <span class="op">=</span> <span class="fl">3</span>))</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb5"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb5-1"><a href="#cb5-1" aria-hidden="true" tabindex="-1"></a>orc <span class="op">=</span> <span class="fu">build_ctmc_oracle</span>(prob; params <span class="op">=</span> [<span class="op">:</span>β, <span class="op">:</span>γ])</span>
+<span id="cb5-2"><a href="#cb5-2" aria-hidden="true" tabindex="-1"></a>f_state <span class="op">=</span> u <span class="op">-&gt;</span> <span class="fu">Float64</span>(<span class="fl">9</span> <span class="op">-</span> u[<span class="fl">1</span>])</span>
+<span id="cb5-3"><a href="#cb5-3" aria-hidden="true" tabindex="-1"></a>f_sol   <span class="op">=</span> sol <span class="op">-&gt;</span> <span class="fu">Float64</span>(<span class="fl">9</span> <span class="op">-</span> sol.u[<span class="kw">end</span>][<span class="fl">1</span>])</span>
+<span id="cb5-4"><a href="#cb5-4" aria-hidden="true" tabindex="-1"></a>exact_β <span class="op">=</span> <span class="fu">ctmc_sensitivity</span>(orc, <span class="fl">6.0</span>, <span class="op">:</span>β; f <span class="op">=</span> f_state)</span>
+<span id="cb5-5"><a href="#cb5-5" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb5-6"><a href="#cb5-6" aria-hidden="true" tabindex="-1"></a>M <span class="op">=</span> <span class="fl">3000</span></span>
+<span id="cb5-7"><a href="#cb5-7" aria-hidden="true" tabindex="-1"></a>estimators <span class="op">=</span> [</span>
+<span id="cb5-8"><a href="#cb5-8" aria-hidden="true" tabindex="-1"></a>    (<span class="st">&quot;Score function (w/ CV)   &quot;</span>, <span class="fu">score_function_gradient</span>(prob, <span class="op">:</span>β, f_sol; n_replicates <span class="op">=</span> M, seed <span class="op">=</span> <span class="fl">241</span>)),</span>
+<span id="cb5-9"><a href="#cb5-9" aria-hidden="true" tabindex="-1"></a>    (<span class="st">&quot;Coupled FD (:sellke)     &quot;</span>, <span class="fu">coupled_fd_gradient</span>(prob, <span class="op">:</span>β, f_sol; h <span class="op">=</span> <span class="fl">1e-2</span>, coupling <span class="op">=</span> <span class="op">:</span>sellke, n_replicates <span class="op">=</span> M, seed <span class="op">=</span> <span class="fl">242</span>)),</span>
+<span id="cb5-10"><a href="#cb5-10" aria-hidden="true" tabindex="-1"></a>    (<span class="st">&quot;Coupled FD (:split)      &quot;</span>, <span class="fu">coupled_fd_gradient</span>(prob, <span class="op">:</span>β, f_state; h <span class="op">=</span> <span class="fl">1e-2</span>, coupling <span class="op">=</span> <span class="op">:</span>split, n_replicates <span class="op">=</span> M, seed <span class="op">=</span> <span class="fl">243</span>)),</span>
+<span id="cb5-11"><a href="#cb5-11" aria-hidden="true" tabindex="-1"></a>    (<span class="st">&quot;Coupled FD (:independent)&quot;</span>, <span class="fu">coupled_fd_gradient</span>(prob, <span class="op">:</span>β, f_sol; h <span class="op">=</span> <span class="fl">1e-2</span>, coupling <span class="op">=</span> <span class="op">:</span>independent, n_replicates <span class="op">=</span> M, seed <span class="op">=</span> <span class="fl">244</span>)),</span>
+<span id="cb5-12"><a href="#cb5-12" aria-hidden="true" tabindex="-1"></a>    (<span class="st">&quot;Auxiliary-path (G–K 2013)&quot;</span>, <span class="fu">auxiliary_path_gradient</span>(prob, <span class="op">:</span>β, f_state; n_replicates <span class="op">=</span> M, seed <span class="op">=</span> <span class="fl">245</span>)),</span>
+<span id="cb5-13"><a href="#cb5-13" aria-hidden="true" tabindex="-1"></a>]</span>
+<span id="cb5-14"><a href="#cb5-14" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb5-15"><a href="#cb5-15" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Exact CTMC oracle: E[C(6)] = &quot;</span>, <span class="fu">round</span>(exact_β.expectation; digits <span class="op">=</span> <span class="fl">4</span>),</span>
+<span id="cb5-16"><a href="#cb5-16" aria-hidden="true" tabindex="-1"></a>        <span class="st">&quot;, ∂E[C(6)]/∂β = &quot;</span>, <span class="fu">round</span>(exact_β.gradient; digits <span class="op">=</span> <span class="fl">4</span>))</span>
+<span id="cb5-17"><a href="#cb5-17" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>()</span>
+<span id="cb5-18"><a href="#cb5-18" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="fu">rpad</span>(<span class="st">&quot;Estimator&quot;</span>, <span class="fl">26</span>), <span class="st">&quot; |  Estimate  |    SE    | Est-Exact|  z-err &quot;</span>)</span>
+<span id="cb5-19"><a href="#cb5-19" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;-&quot;</span><span class="op">^</span><span class="fl">68</span>)</span>
+<span id="cb5-20"><a href="#cb5-20" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> (label, g) <span class="kw">in</span> estimators</span>
+<span id="cb5-21"><a href="#cb5-21" aria-hidden="true" tabindex="-1"></a>    err <span class="op">=</span> g.gradient <span class="op">-</span> exact_β.gradient</span>
+<span id="cb5-22"><a href="#cb5-22" aria-hidden="true" tabindex="-1"></a>    zerr <span class="op">=</span> err <span class="op">/</span> <span class="fu">max</span>(<span class="fl">1e-12</span>, g.se)</span>
+<span id="cb5-23"><a href="#cb5-23" aria-hidden="true" tabindex="-1"></a>    <span class="fu">println</span>(<span class="fu">rpad</span>(label, <span class="fl">26</span>), <span class="st">&quot; | &quot;</span>,</span>
+<span id="cb5-24"><a href="#cb5-24" aria-hidden="true" tabindex="-1"></a>            <span class="fu">lpad</span>(<span class="fu">string</span>(<span class="fu">round</span>(g.gradient; digits <span class="op">=</span> <span class="fl">4</span>)), <span class="fl">10</span>), <span class="st">&quot; | &quot;</span>,</span>
+<span id="cb5-25"><a href="#cb5-25" aria-hidden="true" tabindex="-1"></a>            <span class="fu">lpad</span>(<span class="fu">string</span>(<span class="fu">round</span>(g.se; digits <span class="op">=</span> <span class="fl">4</span>)), <span class="fl">8</span>), <span class="st">&quot; | &quot;</span>,</span>
+<span id="cb5-26"><a href="#cb5-26" aria-hidden="true" tabindex="-1"></a>            <span class="fu">lpad</span>(<span class="fu">string</span>(<span class="fu">round</span>(err; digits <span class="op">=</span> <span class="fl">4</span>)), <span class="fl">8</span>), <span class="st">&quot; | &quot;</span>,</span>
+<span id="cb5-27"><a href="#cb5-27" aria-hidden="true" tabindex="-1"></a>            <span class="fu">lpad</span>(<span class="fu">string</span>(<span class="fu">round</span>(zerr; digits <span class="op">=</span> <span class="fl">2</span>)), <span class="fl">6</span>))</span>
+<span id="cb5-28"><a href="#cb5-28" aria-hidden="true" tabindex="-1"></a><span class="cf">end</span></span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <div class="cell-output cell-output-stdout">
-<pre><code>Engine selected by SellkeAuto(): SellkeHybrid{CalendarTimeInversion{Nothing}, Nothing}
-Final S = 74, peak caution c(t) = 0.802</code></pre>
+<pre><code>Exact CTMC oracle: E[C(6)] = 2.7759, ∂E[C(6)]/∂β = 6.3254
+
+Estimator                  |  Estimate  |    SE    | Est-Exact|  z-err 
+--------------------------------------------------------------------
+Score function (w/ CV)     |     6.3602 |   0.2063 |   0.0348 |   0.17
+Coupled FD (:sellke)       |     5.9667 |   0.4121 |  -0.3587 |  -0.87
+Coupled FD (:split)        |     5.8833 |   0.4818 |  -0.4421 |  -0.92
+Coupled FD (:independent)  |       13.0 |   3.5687 |   6.6746 |   1.87
+Auxiliary-path (G–K 2013)  |     6.4484 |   0.1396 |   0.1231 |   0.88</code></pre>
 </div>
 </div>
+<p>Notice the stark contrast: - <strong>Independent FD</strong> explodes in variance (<span class="math inline">\propto h^{-2}</span>). - <strong>Coupled FD (<code>:sellke</code> and <code>:split</code>)</strong> dramatically cuts variance, trading a small <span class="math inline">O(h^2)</span> step-size bias for very small SE. - <strong>Score function</strong> and <strong>Gupta–Khammash auxiliary-path</strong> are <strong>strictly unbiased</strong> (zero step-size bias), with auxiliary-path split-coupled continuations achieving substantially lower variance than complete-path score!</p>
+<hr>
 </section>
-<section id="dde-free-damselfly-model-flow-rate-diracm" class="level3">
-<h3 class="anchored" data-anchor-id="dde-free-damselfly-model-flow-rate-diracm">2.2 DDE-Free Damselfly Model (<code>@flow</code> + <code>(rate, ~ Dirac(m))</code>)</h3>
-<p>Combining <code>@flow</code> with the unified <code>(rate, ~ Dist)</code> threshold syntax expresses Nisbet &amp; Gurney’s Type-5 state-dependent physiological delay (larvae mature once cumulative food assimilation reaches mass <span class="math inline">m</span>) in just 5 lines—with zero manual <code>ContinuousFlow</code> callbacks and zero DDEs:</p>
+<section id="non-markovian-complete-path-score-gradient" class="level2">
+<h2 class="anchored" data-anchor-id="non-markovian-complete-path-score-gradient">3. Non-Markovian Complete-Path Score Gradient</h2>
+<p>Because <code>score_function_gradient</code> dispatches to <code>loglikelihood_sellke_path</code> whenever non-exponential passage times are present, it estimates parameter sensitivities seamlessly for Gamma/Weibull epidemics too:</p>
 <div id="8" class="cell" data-execution_count="1">
-<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb7"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb7-1"><a href="#cb7-1" aria-hidden="true" tabindex="-1"></a>damselfly <span class="op">=</span> <span class="pp">@sellke_network</span> <span class="cf">begin</span></span>
-<span id="cb7-2"><a href="#cb7-2" aria-hidden="true" tabindex="-1"></a>    <span class="pp">@description</span> <span class="st">&quot;Stochastic Nisbet-Gurney Type-5 Damselfly model&quot;</span></span>
-<span id="cb7-3"><a href="#cb7-3" aria-hidden="true" tabindex="-1"></a>    <span class="pp">@flow</span> <span class="fu">f</span>(t) <span class="op">=</span> f0 <span class="op">=&gt;</span> r <span class="op">*</span> <span class="fu">max</span>(<span class="fl">0.0</span>, f) <span class="op">*</span> (<span class="fl">1</span> <span class="op">-</span> <span class="fu">max</span>(<span class="fl">0.0</span>, f) <span class="op">/</span> K) <span class="op">-</span> Af <span class="op">*</span> <span class="fu">max</span>(<span class="fl">0.0</span>, f) <span class="op">/</span> (Kf <span class="op">+</span> <span class="fu">max</span>(<span class="fl">0.0</span>, f)) <span class="op">*</span> L</span>
-<span id="cb7-4"><a href="#cb7-4" aria-hidden="true" tabindex="-1"></a>    (eps <span class="op">*</span> Af <span class="op">*</span> <span class="fu">max</span>(<span class="fl">0.0</span>, f) <span class="op">/</span> (Kf <span class="op">+</span> <span class="fu">max</span>(<span class="fl">0.0</span>, f)), <span class="op">~</span> <span class="fu">Dirac</span>(m)), L <span class="op">--&gt;</span> A</span>
-<span id="cb7-5"><a href="#cb7-5" aria-hidden="true" tabindex="-1"></a>    μL, L <span class="op">--&gt;</span> ∅</span>
-<span id="cb7-6"><a href="#cb7-6" aria-hidden="true" tabindex="-1"></a>    μA, A <span class="op">--&gt;</span> ∅</span>
-<span id="cb7-7"><a href="#cb7-7" aria-hidden="true" tabindex="-1"></a>    ρ, A <span class="op">--&gt;</span> A <span class="op">+</span> L</span>
-<span id="cb7-8"><a href="#cb7-8" aria-hidden="true" tabindex="-1"></a><span class="cf">end</span></span>
-<span id="cb7-9"><a href="#cb7-9" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb7-10"><a href="#cb7-10" aria-hidden="true" tabindex="-1"></a>p_damsel <span class="op">=</span> [<span class="op">:</span>f0 <span class="op">=&gt;</span> <span class="fl">2.5</span>, <span class="op">:</span>r <span class="op">=&gt;</span> <span class="fl">0.8</span>, <span class="op">:</span>K <span class="op">=&gt;</span> <span class="fl">10.0</span>, <span class="op">:</span>Af <span class="op">=&gt;</span> <span class="fl">1.2</span>, <span class="op">:</span>Kf <span class="op">=&gt;</span> <span class="fl">1.5</span>,</span>
-<span id="cb7-11"><a href="#cb7-11" aria-hidden="true" tabindex="-1"></a>            <span class="op">:</span>eps <span class="op">=&gt;</span> <span class="fl">0.6</span>, <span class="op">:</span>m <span class="op">=&gt;</span> <span class="fl">2.0</span>, <span class="op">:</span>μL <span class="op">=&gt;</span> <span class="fl">0.05</span>, <span class="op">:</span>μA <span class="op">=&gt;</span> <span class="fl">0.15</span>, <span class="op">:</span>ρ <span class="op">=&gt;</span> <span class="fl">0.6</span>]</span>
-<span id="cb7-12"><a href="#cb7-12" aria-hidden="true" tabindex="-1"></a>prob_damsel <span class="op">=</span> <span class="fu">SellkeProblem</span>(damselfly, [<span class="op">:</span>L <span class="op">=&gt;</span> <span class="fl">15</span>, <span class="op">:</span>A <span class="op">=&gt;</span> <span class="fl">3</span>], (<span class="fl">0.0</span>, <span class="fl">20.0</span>), p_damsel; seed <span class="op">=</span> <span class="fl">9</span>)</span>
-<span id="cb7-13"><a href="#cb7-13" aria-hidden="true" tabindex="-1"></a>sol_cal <span class="op">=</span> <span class="fu">solve</span>(prob_damsel, <span class="fu">SellkeHybrid</span>(<span class="fu">CalendarTimeInversion</span>()))</span>
-<span id="cb7-14"><a href="#cb7-14" aria-hidden="true" tabindex="-1"></a>sol_chv <span class="op">=</span> <span class="fu">solve</span>(prob_damsel, <span class="fu">SellkeHybrid</span>(<span class="fu">CHVInversion</span>(; phantom_rate <span class="op">=</span> <span class="fl">0.2</span>)))</span>
-<span id="cb7-15"><a href="#cb7-15" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;CalendarTime end state: L=</span><span class="sc">$</span>(sol_cal[<span class="op">:</span>L][<span class="kw">end</span>])<span class="st">, A=</span><span class="sc">$</span>(sol_cal[<span class="op">:</span>A][<span class="kw">end</span>])<span class="st">, f=</span><span class="sc">$</span>(<span class="fu">round</span>(sol_cal[<span class="op">:</span>f][<span class="kw">end</span>]; digits<span class="op">=</span><span class="fl">2</span>))<span class="st">&quot;</span>)</span>
-<span id="cb7-16"><a href="#cb7-16" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;CHVInversion end state: L=</span><span class="sc">$</span>(sol_chv[<span class="op">:</span>L][<span class="kw">end</span>])<span class="st">, A=</span><span class="sc">$</span>(sol_chv[<span class="op">:</span>A][<span class="kw">end</span>])<span class="st">, f=</span><span class="sc">$</span>(<span class="fu">round</span>(sol_chv[<span class="op">:</span>f][<span class="kw">end</span>]; digits<span class="op">=</span><span class="fl">2</span>))<span class="st">&quot;</span>)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb7"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb7-1"><a href="#cb7-1" aria-hidden="true" tabindex="-1"></a>sir_gam <span class="op">=</span> <span class="pp">@sellke_network</span> <span class="cf">begin</span></span>
+<span id="cb7-2"><a href="#cb7-2" aria-hidden="true" tabindex="-1"></a>    β <span class="op">/</span> N, S <span class="op">+</span> I <span class="op">--&gt;</span> <span class="fl">2</span>I</span>
+<span id="cb7-3"><a href="#cb7-3" aria-hidden="true" tabindex="-1"></a>    (<span class="op">~</span> <span class="fu">Gamma</span>(<span class="fl">3.0</span>, <span class="fl">1.0</span> <span class="op">/</span> (<span class="fl">3.0</span> <span class="op">*</span> γ))), I <span class="op">--&gt;</span> R</span>
+<span id="cb7-4"><a href="#cb7-4" aria-hidden="true" tabindex="-1"></a><span class="cf">end</span></span>
+<span id="cb7-5"><a href="#cb7-5" aria-hidden="true" tabindex="-1"></a>prob_gam <span class="op">=</span> <span class="fu">SellkeProblem</span>(sir_gam, [<span class="op">:</span>S <span class="op">=&gt;</span> <span class="fl">15</span>, <span class="op">:</span>I <span class="op">=&gt;</span> <span class="fl">2</span>, <span class="op">:</span>R <span class="op">=&gt;</span> <span class="fl">0</span>], (<span class="fl">0.0</span>, <span class="fl">10.0</span>),</span>
+<span id="cb7-6"><a href="#cb7-6" aria-hidden="true" tabindex="-1"></a>                         [<span class="op">:</span>β <span class="op">=&gt;</span> <span class="fl">0.45</span>, <span class="op">:</span>γ <span class="op">=&gt;</span> <span class="fl">0.25</span>, <span class="op">:</span>N <span class="op">=&gt;</span> <span class="fl">17.0</span>])</span>
+<span id="cb7-7"><a href="#cb7-7" aria-hidden="true" tabindex="-1"></a>f_gam <span class="op">=</span> sol <span class="op">-&gt;</span> <span class="fu">Float64</span>(<span class="fl">15</span> <span class="op">-</span> sol[<span class="op">:</span>S][<span class="kw">end</span>])</span>
+<span id="cb7-8"><a href="#cb7-8" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb7-9"><a href="#cb7-9" aria-hidden="true" tabindex="-1"></a>g_nm_score <span class="op">=</span> <span class="fu">score_function_gradient</span>(prob_gam, <span class="op">:</span>β, f_gam; n_replicates <span class="op">=</span> <span class="fl">2000</span>, seed <span class="op">=</span> <span class="fl">246</span>)</span>
+<span id="cb7-10"><a href="#cb7-10" aria-hidden="true" tabindex="-1"></a>g_nm_fd    <span class="op">=</span> <span class="fu">coupled_fd_gradient</span>(prob_gam, <span class="op">:</span>β, f_gam; h <span class="op">=</span> <span class="fl">1e-2</span>, coupling <span class="op">=</span> <span class="op">:</span>sellke, n_replicates <span class="op">=</span> <span class="fl">2000</span>, seed <span class="op">=</span> <span class="fl">247</span>)</span>
+<span id="cb7-11"><a href="#cb7-11" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Non-Markovian Gamma(3) SIR ∂E[C(10)]/∂β:&quot;</span>)</span>
+<span id="cb7-12"><a href="#cb7-12" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;  Sellke score gradient : &quot;</span>, <span class="fu">round</span>(g_nm_score.gradient; digits <span class="op">=</span> <span class="fl">4</span>), <span class="st">&quot; ± &quot;</span>, <span class="fu">round</span>(g_nm_score.se; digits <span class="op">=</span> <span class="fl">4</span>))</span>
+<span id="cb7-13"><a href="#cb7-13" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;  Sellke coupled FD     : &quot;</span>, <span class="fu">round</span>(g_nm_fd.gradient; digits <span class="op">=</span> <span class="fl">4</span>), <span class="st">&quot; ± &quot;</span>, <span class="fu">round</span>(g_nm_fd.se; digits <span class="op">=</span> <span class="fl">4</span>))</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <div class="cell-output cell-output-stdout">
-<pre><code>CalendarTime end state: L=5, A=0, f=-0.0
-CHVInversion end state: L=4, A=0, f=-0.0</code></pre>
+<pre><code>Non-Markovian Gamma(3) SIR ∂E[C(10)]/∂β:
+  Sellke score gradient : 20.7418 ± 0.5484
+  Sellke coupled FD     : 20.875 ± 1.0287</code></pre>
 </div>
 </div>
 <hr>
 </section>
+<section id="scope-caveats" class="level2">
+<h2 class="anchored" data-anchor-id="scope-caveats">Scope &amp; Caveats</h2>
+<ul>
+<li><strong>Never equate local event AD with <span class="math inline">\nabla_\theta \mathbb{E}[L(X)]</span>:</strong> As shown in Section 1, fixed-tape pathwise derivatives miss discrete crossing-boundary terms (Lee et al. 2018) and return <code>0</code> for piecewise-constant count summaries. Always use score, coupled-FD, auxiliary-path, or cavity-marginalized estimators when optimizing expected outcomes.</li>
+<li><strong>Step-size bias in coupled FD:</strong> Although <code>:sellke</code> and <code>:split</code> couplings reduce finite-difference variance dramatically, finite <span class="math inline">h</span> still introduces <span class="math inline">O(h^2)</span> bias (and too-small <span class="math inline">h</span> increases the variance of discrete jumps jumping at rate <span class="math inline">O(h)</span>). Always check sensitivity to <span class="math inline">h</span> or cross-check with unbiased <code>auxiliary_path_gradient</code> / <code>score_function_gradient</code>.</li>
+</ul>
 </section>
-<section id="composable-categorical-style-interventions-state-pulses" class="level2">
-<h2 class="anchored" data-anchor-id="composable-categorical-style-interventions-state-pulses">3. Composable Categorical-Style <code>@interventions</code> &amp; State Pulses</h2>
-<p><code>@interventions</code> builds an algebraic <code>InterventionProgram</code> where: - Overlapping <code>scale_param</code> spans compose multiplicatively (<code>0.5 * 0.8 = 0.4</code>), and baseline parameter values are restored automatically when spans end. - Conflicting absolute assignments (<code>set_param</code> vs. <code>set_param</code> with different values) or non-commuting <code>scale_param</code> + <code>add_param</code> overlaps raise <code>InterventionConflictError</code> unless <code>conflict_policy = :latest_wins</code> is explicitly requested. - Instantaneous population pulses (<code>transfer_pop</code> for vaccination/quarantine, <code>pulse_pop</code> for case importation) work in both <code>SellkeHybrid</code> and <code>SellkeDiscrete</code>.</p>
-<div id="10" class="cell" data-execution_count="1">
-<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb9"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb9-1"><a href="#cb9-1" aria-hidden="true" tabindex="-1"></a>npi_lockdown <span class="op">=</span> <span class="pp">@interventions</span> <span class="cf">begin</span></span>
-<span id="cb9-2"><a href="#cb9-2" aria-hidden="true" tabindex="-1"></a>    lockdown <span class="op">=</span> <span class="fu">scale_param</span>(<span class="op">:</span>β, <span class="fl">0.5</span>; during <span class="op">=</span> (<span class="fl">10.0</span>, <span class="fl">25.0</span>))</span>
-<span id="cb9-3"><a href="#cb9-3" aria-hidden="true" tabindex="-1"></a><span class="cf">end</span></span>
-<span id="cb9-4"><a href="#cb9-4" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb9-5"><a href="#cb9-5" aria-hidden="true" tabindex="-1"></a>npi_masks_vax <span class="op">=</span> <span class="pp">@interventions</span> <span class="cf">begin</span></span>
-<span id="cb9-6"><a href="#cb9-6" aria-hidden="true" tabindex="-1"></a>    masks       <span class="op">=</span> <span class="fu">scale_param</span>(<span class="op">:</span>β, <span class="fl">0.8</span>; during <span class="op">=</span> (<span class="fl">15.0</span>, <span class="fl">35.0</span>))</span>
-<span id="cb9-7"><a href="#cb9-7" aria-hidden="true" tabindex="-1"></a>    vaccination <span class="op">=</span> <span class="fu">transfer_pop</span>(<span class="op">:</span>S <span class="op">=&gt;</span> <span class="op">:</span>R, <span class="fl">40</span>; at <span class="op">=</span> <span class="fl">12.0</span>)</span>
-<span id="cb9-8"><a href="#cb9-8" aria-hidden="true" tabindex="-1"></a>    importation <span class="op">=</span> <span class="fu">pulse_pop</span>(<span class="op">:</span>I, <span class="fl">3</span>; at <span class="op">=</span> <span class="fl">28.0</span>)</span>
-<span id="cb9-9"><a href="#cb9-9" aria-hidden="true" tabindex="-1"></a><span class="cf">end</span></span>
-<span id="cb9-10"><a href="#cb9-10" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb9-11"><a href="#cb9-11" aria-hidden="true" tabindex="-1"></a>combined <span class="op">=</span> <span class="fu">compose_interventions</span>(npi_lockdown, npi_masks_vax)</span>
-<span id="cb9-12"><a href="#cb9-12" aria-hidden="true" tabindex="-1"></a><span class="fu">explain</span>(combined)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
-<div class="cell-output cell-output-stdout">
-<pre><code>Sellke InterventionProgram (4 atom(s), policy = :algebra)
-  Parameter epochs:
-    [10.0, 15.0) : lockdown(β: Sellke.ScaleEffect(0.5))
-    [15.0, 25.0) : lockdown(β: Sellke.ScaleEffect(0.5)), masks(β: Sellke.ScaleEffect(0.8))
-    [25.0, 35.0) : masks(β: Sellke.ScaleEffect(0.8))
-    [35.0, ∞) : (baseline restored)
-  State pulses:
-    t = 12.0 : vaccination(S: Sellke.TransferEffect(:R, 40, false))
-    t = 28.0 : importation(I: Sellke.PulseAddEffect(3))</code></pre>
-</div>
-</div>
-<p>Verify conflict detection and apply <code>combined</code> directly to a <code>SellkeProblem</code>:</p>
-<div id="12" class="cell" data-execution_count="1">
-<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb11"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb11-1"><a href="#cb11-1" aria-hidden="true" tabindex="-1"></a><span class="cf">try</span></span>
-<span id="cb11-2"><a href="#cb11-2" aria-hidden="true" tabindex="-1"></a>    <span class="fu">compose_interventions</span>(</span>
-<span id="cb11-3"><a href="#cb11-3" aria-hidden="true" tabindex="-1"></a>        <span class="fu">InterventionProgram</span>([<span class="fu">set_param</span>(<span class="op">:</span>β, <span class="fl">0.2</span>; during <span class="op">=</span> (<span class="fl">5.0</span>, <span class="fl">15.0</span>), id <span class="op">=</span> <span class="op">:</span>policy_a)]),</span>
-<span id="cb11-4"><a href="#cb11-4" aria-hidden="true" tabindex="-1"></a>        <span class="fu">InterventionProgram</span>([<span class="fu">set_param</span>(<span class="op">:</span>β, <span class="fl">0.3</span>; during <span class="op">=</span> (<span class="fl">10.0</span>, <span class="fl">20.0</span>), id <span class="op">=</span> <span class="op">:</span>policy_b)]),</span>
-<span id="cb11-5"><a href="#cb11-5" aria-hidden="true" tabindex="-1"></a>    )</span>
-<span id="cb11-6"><a href="#cb11-6" aria-hidden="true" tabindex="-1"></a><span class="cf">catch</span> err</span>
-<span id="cb11-7"><a href="#cb11-7" aria-hidden="true" tabindex="-1"></a>    <span class="fu">println</span>(<span class="st">&quot;Conflict guard caught: &quot;</span>, err)</span>
-<span id="cb11-8"><a href="#cb11-8" aria-hidden="true" tabindex="-1"></a><span class="cf">end</span></span>
-<span id="cb11-9"><a href="#cb11-9" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb11-10"><a href="#cb11-10" aria-hidden="true" tabindex="-1"></a>sir_base <span class="op">=</span> <span class="pp">@reaction_network</span> <span class="cf">begin</span></span>
-<span id="cb11-11"><a href="#cb11-11" aria-hidden="true" tabindex="-1"></a>    β <span class="op">/</span> N, S <span class="op">+</span> I <span class="op">--&gt;</span> <span class="fl">2</span>I</span>
-<span id="cb11-12"><a href="#cb11-12" aria-hidden="true" tabindex="-1"></a>    γ, I <span class="op">--&gt;</span> R</span>
-<span id="cb11-13"><a href="#cb11-13" aria-hidden="true" tabindex="-1"></a><span class="cf">end</span></span>
-<span id="cb11-14"><a href="#cb11-14" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb11-15"><a href="#cb11-15" aria-hidden="true" tabindex="-1"></a>prob_npi <span class="op">=</span> <span class="fu">SellkeProblem</span>(</span>
-<span id="cb11-16"><a href="#cb11-16" aria-hidden="true" tabindex="-1"></a>    sir_base, [<span class="op">:</span>S <span class="op">=&gt;</span> <span class="fl">190</span>, <span class="op">:</span>I <span class="op">=&gt;</span> <span class="fl">10</span>, <span class="op">:</span>R <span class="op">=&gt;</span> <span class="fl">0</span>], (<span class="fl">0.0</span>, <span class="fl">50.0</span>),</span>
-<span id="cb11-17"><a href="#cb11-17" aria-hidden="true" tabindex="-1"></a>    [<span class="op">:</span>β <span class="op">=&gt;</span> <span class="fl">0.6</span>, <span class="op">:</span>γ <span class="op">=&gt;</span> <span class="fl">0.2</span>, <span class="op">:</span>N <span class="op">=&gt;</span> <span class="fl">200.0</span>];</span>
-<span id="cb11-18"><a href="#cb11-18" aria-hidden="true" tabindex="-1"></a>    interventions <span class="op">=</span> combined, seed <span class="op">=</span> <span class="fl">77</span>,</span>
-<span id="cb11-19"><a href="#cb11-19" aria-hidden="true" tabindex="-1"></a>)</span>
-<span id="cb11-20"><a href="#cb11-20" aria-hidden="true" tabindex="-1"></a>prob_ctrl <span class="op">=</span> <span class="fu">remake</span>(prob_npi; interventions <span class="op">=</span> <span class="cn">nothing</span>)</span>
-<span id="cb11-21"><a href="#cb11-21" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb11-22"><a href="#cb11-22" aria-hidden="true" tabindex="-1"></a>sol_npi  <span class="op">=</span> <span class="fu">solve</span>(prob_npi)</span>
-<span id="cb11-23"><a href="#cb11-23" aria-hidden="true" tabindex="-1"></a>sol_ctrl <span class="op">=</span> <span class="fu">solve</span>(prob_ctrl)</span>
-<span id="cb11-24"><a href="#cb11-24" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Control final S      : &quot;</span>, sol_ctrl[<span class="op">:</span>S][<span class="kw">end</span>])</span>
-<span id="cb11-25"><a href="#cb11-25" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Intervention final S : &quot;</span>, sol_npi[<span class="op">:</span>S][<span class="kw">end</span>], <span class="st">&quot; (with 40 vaccinated at t=12 &amp; 3 imported at t=28)&quot;</span>)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
-<div class="cell-output cell-output-stdout">
-<pre><code>Conflict guard caught: InterventionConflictError(:policy_a, :policy_b, :β, (10.0, 15.0), &quot;overlapping absolute assignments (0.2 vs 0.3). Pass `conflict_policy = :latest_wins` to resolve by order.&quot;)
-Control final S      : 11
-Intervention final S : 2 (with 40 vaccinated at t=12 &amp; 3 imported at t=28)</code></pre>
-</div>
-</div>
-<hr>
-</section>
-<section id="programmatic-stratify-lift_interventions" class="level2">
-<h2 class="anchored" data-anchor-id="programmatic-stratify-lift_interventions">4. Programmatic <code>stratify</code> &amp; <code>lift_interventions</code></h2>
-<p>Start from a single-population Gamma-SEIR model with <code>@branch</code> hospitalization routing, then lift it cleanly across age strata with a WAIFW contact matrix—preserving every non-exponential dwell, <code>@branch</code> distribution, and parameter bound—and transport the base intervention policy onto the stratified model with <code>lift_interventions</code>:</p>
-<div id="14" class="cell" data-execution_count="1">
-<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb13"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb13-1"><a href="#cb13-1" aria-hidden="true" tabindex="-1"></a>seir_base <span class="op">=</span> <span class="pp">@sellke_network</span> <span class="cf">begin</span></span>
-<span id="cb13-2"><a href="#cb13-2" aria-hidden="true" tabindex="-1"></a>    <span class="pp">@description</span> <span class="st">&quot;Gamma-SEIR with branching hospitalization&quot;</span></span>
-<span id="cb13-3"><a href="#cb13-3" aria-hidden="true" tabindex="-1"></a>    <span class="pp">@parameters</span> β [bounds <span class="op">=</span> (<span class="fl">0.0</span>, <span class="fl">5.0</span>)] N [bounds <span class="op">=</span> (<span class="fl">1.0</span>, <span class="fl">1e9</span>)] μ_E μ_I p_hosp</span>
-<span id="cb13-4"><a href="#cb13-4" aria-hidden="true" tabindex="-1"></a>    β <span class="op">/</span> N, S <span class="op">+</span> I <span class="op">--&gt;</span> E <span class="op">+</span> I</span>
-<span id="cb13-5"><a href="#cb13-5" aria-hidden="true" tabindex="-1"></a>    (<span class="op">~</span> <span class="fu">Gamma</span>(<span class="fl">3.0</span>, μ_E <span class="op">/</span> <span class="fl">3.0</span>)), E <span class="op">--&gt;</span> I</span>
-<span id="cb13-6"><a href="#cb13-6" aria-hidden="true" tabindex="-1"></a>    <span class="pp">@branch</span> I <span class="cf">begin</span></span>
-<span id="cb13-7"><a href="#cb13-7" aria-hidden="true" tabindex="-1"></a>        p_hosp,     <span class="op">~</span> <span class="fu">Gamma</span>(<span class="fl">2.0</span>, μ_I <span class="op">/</span> <span class="fl">2.0</span>), I <span class="op">--&gt;</span> H</span>
-<span id="cb13-8"><a href="#cb13-8" aria-hidden="true" tabindex="-1"></a>        <span class="fl">1</span> <span class="op">-</span> p_hosp, <span class="op">~</span> <span class="fu">Gamma</span>(<span class="fl">2.0</span>, μ_I <span class="op">/</span> <span class="fl">2.0</span>), I <span class="op">--&gt;</span> R</span>
-<span id="cb13-9"><a href="#cb13-9" aria-hidden="true" tabindex="-1"></a>    <span class="cf">end</span></span>
-<span id="cb13-10"><a href="#cb13-10" aria-hidden="true" tabindex="-1"></a>    <span class="fl">0.2</span>, H <span class="op">--&gt;</span> R</span>
-<span id="cb13-11"><a href="#cb13-11" aria-hidden="true" tabindex="-1"></a><span class="cf">end</span></span>
-<span id="cb13-12"><a href="#cb13-12" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb13-13"><a href="#cb13-13" aria-hidden="true" tabindex="-1"></a><span class="co"># Lift across child &amp; adult age strata with asymmetric WAIFW mixing and stratum-specific p_hosp</span></span>
-<span id="cb13-14"><a href="#cb13-14" aria-hidden="true" tabindex="-1"></a>WAIFW <span class="op">=</span> [<span class="fl">2.4</span> <span class="fl">0.8</span>; <span class="fl">0.8</span> <span class="fl">1.4</span>]</span>
-<span id="cb13-15"><a href="#cb13-15" aria-hidden="true" tabindex="-1"></a>seir_age <span class="op">=</span> <span class="fu">stratify</span>(seir_base, <span class="op">:</span>age <span class="op">=&gt;</span> [<span class="op">:</span>child, <span class="op">:</span>adult];</span>
-<span id="cb13-16"><a href="#cb13-16" aria-hidden="true" tabindex="-1"></a>                    mixing <span class="op">=</span> WAIFW, split_params <span class="op">=</span> [<span class="op">:</span>p_hosp])</span>
-<span id="cb13-17"><a href="#cb13-17" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb13-18"><a href="#cb13-18" aria-hidden="true" tabindex="-1"></a><span class="co"># Lift a base vaccination + lockdown program onto the stratified compartments</span></span>
-<span id="cb13-19"><a href="#cb13-19" aria-hidden="true" tabindex="-1"></a>smap <span class="op">=</span> <span class="fu">stratify_map</span>(seir_base, <span class="op">:</span>age <span class="op">=&gt;</span> [<span class="op">:</span>child, <span class="op">:</span>adult]; split_params <span class="op">=</span> [<span class="op">:</span>p_hosp])</span>
-<span id="cb13-20"><a href="#cb13-20" aria-hidden="true" tabindex="-1"></a>base_policy <span class="op">=</span> <span class="pp">@interventions</span> <span class="cf">begin</span></span>
-<span id="cb13-21"><a href="#cb13-21" aria-hidden="true" tabindex="-1"></a>    lockdown <span class="op">=</span> <span class="fu">scale_param</span>(<span class="op">:</span>β, <span class="fl">0.5</span>; during <span class="op">=</span> (<span class="fl">8.0</span>, <span class="fl">22.0</span>))</span>
-<span id="cb13-22"><a href="#cb13-22" aria-hidden="true" tabindex="-1"></a>    vax      <span class="op">=</span> <span class="fu">transfer_pop</span>(<span class="op">:</span>S <span class="op">=&gt;</span> <span class="op">:</span>R, <span class="fl">30</span>; at <span class="op">=</span> <span class="fl">10.0</span>)</span>
-<span id="cb13-23"><a href="#cb13-23" aria-hidden="true" tabindex="-1"></a><span class="cf">end</span></span>
-<span id="cb13-24"><a href="#cb13-24" aria-hidden="true" tabindex="-1"></a>age_policy <span class="op">=</span> <span class="fu">lift_interventions</span>(base_policy, smap; split_counts <span class="op">=</span> <span class="cn">true</span>)</span>
-<span id="cb13-25"><a href="#cb13-25" aria-hidden="true" tabindex="-1"></a><span class="fu">explain</span>(age_policy)</span>
-<span id="cb13-26"><a href="#cb13-26" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb13-27"><a href="#cb13-27" aria-hidden="true" tabindex="-1"></a>u0_age <span class="op">=</span> [</span>
-<span id="cb13-28"><a href="#cb13-28" aria-hidden="true" tabindex="-1"></a>    <span class="op">:</span>S_child <span class="op">=&gt;</span> <span class="fl">75</span>, <span class="op">:</span>E_child <span class="op">=&gt;</span> <span class="fl">0</span>, <span class="op">:</span>I_child <span class="op">=&gt;</span> <span class="fl">5</span>, <span class="op">:</span>H_child <span class="op">=&gt;</span> <span class="fl">0</span>, <span class="op">:</span>R_child <span class="op">=&gt;</span> <span class="fl">0</span>,</span>
-<span id="cb13-29"><a href="#cb13-29" aria-hidden="true" tabindex="-1"></a>    <span class="op">:</span>S_adult <span class="op">=&gt;</span> <span class="fl">80</span>, <span class="op">:</span>E_adult <span class="op">=&gt;</span> <span class="fl">0</span>, <span class="op">:</span>I_adult <span class="op">=&gt;</span> <span class="fl">0</span>, <span class="op">:</span>H_adult <span class="op">=&gt;</span> <span class="fl">0</span>, <span class="op">:</span>R_adult <span class="op">=&gt;</span> <span class="fl">0</span>,</span>
-<span id="cb13-30"><a href="#cb13-30" aria-hidden="true" tabindex="-1"></a>]</span>
-<span id="cb13-31"><a href="#cb13-31" aria-hidden="true" tabindex="-1"></a>p_age <span class="op">=</span> [<span class="op">:</span>β <span class="op">=&gt;</span> <span class="fl">0.35</span>, <span class="op">:</span>N <span class="op">=&gt;</span> <span class="fl">160.0</span>, <span class="op">:</span>μ_E <span class="op">=&gt;</span> <span class="fl">2.0</span>, <span class="op">:</span>μ_I <span class="op">=&gt;</span> <span class="fl">4.0</span>,</span>
-<span id="cb13-32"><a href="#cb13-32" aria-hidden="true" tabindex="-1"></a>         <span class="op">:</span>p_hosp_child <span class="op">=&gt;</span> <span class="fl">0.05</span>, <span class="op">:</span>p_hosp_adult <span class="op">=&gt;</span> <span class="fl">0.35</span>]</span>
-<span id="cb13-33"><a href="#cb13-33" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb13-34"><a href="#cb13-34" aria-hidden="true" tabindex="-1"></a>prob_age_iv <span class="op">=</span> <span class="fu">SellkeProblem</span>(seir_age, u0_age, (<span class="fl">0.0</span>, <span class="fl">60.0</span>), p_age;</span>
-<span id="cb13-35"><a href="#cb13-35" aria-hidden="true" tabindex="-1"></a>                            interventions <span class="op">=</span> age_policy, seed <span class="op">=</span> <span class="fl">21</span>)</span>
-<span id="cb13-36"><a href="#cb13-36" aria-hidden="true" tabindex="-1"></a>sol_age_iv <span class="op">=</span> <span class="fu">solve</span>(prob_age_iv)</span>
-<span id="cb13-37"><a href="#cb13-37" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Remaining susceptibles: S_child=</span><span class="sc">$</span>(sol_age_iv[<span class="op">:</span>S_child][<span class="kw">end</span>])<span class="st">, S_adult=</span><span class="sc">$</span>(sol_age_iv[<span class="op">:</span>S_adult][<span class="kw">end</span>])<span class="st">&quot;</span>)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
-<div class="cell-output cell-output-stdout">
-<pre><code>Sellke InterventionProgram (3 atom(s), policy = :algebra)
-  Parameter epochs:
-    [8.0, 22.0) : lockdown(β: Sellke.ScaleEffect(0.5))
-    [22.0, ∞) : (baseline restored)
-  State pulses:
-    t = 10.0 : vax_S_child(S_child: Sellke.TransferEffect(:R_child, 15, false)), vax_S_adult(S_adult: Sellke.TransferEffect(:R_adult, 15, false))
-Remaining susceptibles: S_child=21, S_adult=31</code></pre>
-</div>
-</div>
-<hr>
-</section>
-<section id="declarative-observation-models-profile-log-likelihood" class="level2">
-<h2 class="anchored" data-anchor-id="declarative-observation-models-profile-log-likelihood">5. Declarative Observation Models &amp; Profile Log-Likelihood</h2>
-<p>Keep the latent stochastic trajectory clean and attach surveillance noise afterward via <code>observe</code> and <code>observation_loglikelihood</code> (written in generic <code>Real</code> arithmetic via <code>SpecialFunctions.loggamma</code> so it differentiates directly under <code>ForwardDiff.jl</code>):</p>
-<div id="16" class="cell" data-execution_count="1">
-<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb15"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb15-1"><a href="#cb15-1" aria-hidden="true" tabindex="-1"></a>prob_obs <span class="op">=</span> <span class="fu">SellkeProblem</span>(</span>
-<span id="cb15-2"><a href="#cb15-2" aria-hidden="true" tabindex="-1"></a>    sir_base, [<span class="op">:</span>S <span class="op">=&gt;</span> <span class="fl">480</span>, <span class="op">:</span>I <span class="op">=&gt;</span> <span class="fl">20</span>, <span class="op">:</span>R <span class="op">=&gt;</span> <span class="fl">0</span>], (<span class="fl">0.0</span>, <span class="fl">40.0</span>),</span>
-<span id="cb15-3"><a href="#cb15-3" aria-hidden="true" tabindex="-1"></a>    [<span class="op">:</span>β <span class="op">=&gt;</span> <span class="fl">0.55</span>, <span class="op">:</span>γ <span class="op">=&gt;</span> <span class="fl">0.2</span>, <span class="op">:</span>N <span class="op">=&gt;</span> <span class="fl">500.0</span>]; seed <span class="op">=</span> <span class="fl">314</span>,</span>
-<span id="cb15-4"><a href="#cb15-4" aria-hidden="true" tabindex="-1"></a>)</span>
-<span id="cb15-5"><a href="#cb15-5" aria-hidden="true" tabindex="-1"></a>sol_latent <span class="op">=</span> <span class="fu">solve</span>(prob_obs; save_events <span class="op">=</span> <span class="cn">true</span>)</span>
-<span id="cb15-6"><a href="#cb15-6" aria-hidden="true" tabindex="-1"></a>bin_edges <span class="op">=</span> <span class="fu">collect</span>(<span class="fl">0.0</span><span class="op">:</span><span class="fl">4.0</span><span class="op">:</span><span class="fl">40.0</span>)</span>
-<span id="cb15-7"><a href="#cb15-7" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb15-8"><a href="#cb15-8" aria-hidden="true" tabindex="-1"></a><span class="co"># Simulate under-reported, overdispersed, delayed case counts + cross-sectional prevalence survey</span></span>
-<span id="cb15-9"><a href="#cb15-9" aria-hidden="true" tabindex="-1"></a>obs_nb   <span class="op">=</span> <span class="fu">NegativeBinomialReporting</span>(<span class="fl">0.35</span>, <span class="fl">8.0</span>; background <span class="op">=</span> <span class="fl">0.5</span>)</span>
-<span id="cb15-10"><a href="#cb15-10" aria-hidden="true" tabindex="-1"></a>obs_del  <span class="op">=</span> <span class="fu">DelayedReporting</span>(<span class="fu">PoissonReporting</span>(<span class="fl">0.4</span>), [<span class="fl">0.3</span>, <span class="fl">0.5</span>, <span class="fl">0.2</span>])</span>
-<span id="cb15-11"><a href="#cb15-11" aria-hidden="true" tabindex="-1"></a>obs_surv <span class="op">=</span> <span class="fu">PrevalenceSurvey</span>(<span class="fl">100</span>; species <span class="op">=</span> <span class="op">:</span>I, sensitivity <span class="op">=</span> <span class="fl">0.9</span>, specificity <span class="op">=</span> <span class="fl">0.98</span>)</span>
-<span id="cb15-12"><a href="#cb15-12" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb15-13"><a href="#cb15-13" aria-hidden="true" tabindex="-1"></a>rng <span class="op">=</span> <span class="fu">MersenneTwister</span>(<span class="fl">2026</span>)</span>
-<span id="cb15-14"><a href="#cb15-14" aria-hidden="true" tabindex="-1"></a>dat_nb   <span class="op">=</span> <span class="fu">observe</span>(obs_nb,   sol_latent; times <span class="op">=</span> bin_edges, rng <span class="op">=</span> rng)</span>
-<span id="cb15-15"><a href="#cb15-15" aria-hidden="true" tabindex="-1"></a>dat_del  <span class="op">=</span> <span class="fu">observe</span>(obs_del,  sol_latent; times <span class="op">=</span> bin_edges, rng <span class="op">=</span> rng)</span>
-<span id="cb15-16"><a href="#cb15-16" aria-hidden="true" tabindex="-1"></a>dat_surv <span class="op">=</span> <span class="fu">observe</span>(obs_surv, sol_latent; times <span class="op">=</span> bin_edges, rng <span class="op">=</span> rng)</span>
-<span id="cb15-17"><a href="#cb15-17" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb15-18"><a href="#cb15-18" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;True 4-day incidence    : &quot;</span>, <span class="fu">Int</span>.(dat_nb.true_signal))</span>
-<span id="cb15-19"><a href="#cb15-19" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;NegBin observed cases   : &quot;</span>, dat_nb.counts)</span>
-<span id="cb15-20"><a href="#cb15-20" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Delayed Poisson cases   : &quot;</span>, dat_del.counts)</span>
-<span id="cb15-21"><a href="#cb15-21" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Prevalence survey (+/100): &quot;</span>, dat_surv.counts)</span>
-<span id="cb15-22"><a href="#cb15-22" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb15-23"><a href="#cb15-23" aria-hidden="true" tabindex="-1"></a><span class="co"># Profile log-likelihood over reporting probability ρ for NegativeBinomialReporting</span></span>
-<span id="cb15-24"><a href="#cb15-24" aria-hidden="true" tabindex="-1"></a>ρ_grid <span class="op">=</span> <span class="fl">0.15</span><span class="op">:</span><span class="fl">0.05</span><span class="op">:</span><span class="fl">0.60</span></span>
-<span id="cb15-25"><a href="#cb15-25" aria-hidden="true" tabindex="-1"></a>lls <span class="op">=</span> [<span class="fu">observation_loglikelihood</span>(<span class="fu">NegativeBinomialReporting</span>(ρ, <span class="fl">8.0</span>; background <span class="op">=</span> <span class="fl">0.5</span>),</span>
-<span id="cb15-26"><a href="#cb15-26" aria-hidden="true" tabindex="-1"></a>                                 sol_latent, dat_nb.counts; times <span class="op">=</span> bin_edges) for ρ <span class="kw">in</span> ρ_grid]</span>
-<span id="cb15-27"><a href="#cb15-27" aria-hidden="true" tabindex="-1"></a>best_idx <span class="op">=</span> <span class="fu">argmax</span>(lls)</span>
-<span id="cb15-28"><a href="#cb15-28" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;MLE reporting fraction ρ̂ = &quot;</span>, ρ_grid[best_idx], <span class="st">&quot; (true ρ = 0.35), max log-lik = &quot;</span>, <span class="fu">round</span>(lls[best_idx]; digits <span class="op">=</span> <span class="fl">2</span>))</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
-<div class="cell-output cell-output-stdout">
-<pre><code>True 4-day incidence    : [49, 134, 121, 61, 22, 9, 2, 5, 2, 1]
-NegBin observed cases   : [15, 41, 39, 28, 13, 10, 0, 2, 0, 0]
-Delayed Poisson cases   : [5, 26, 39, 51, 29, 15, 2, 1, 0, 4]
-Prevalence survey (+/100): [8, 12, 14, 26, 18, 5, 5, 5, 2, 4, 4]
-MLE reporting fraction ρ̂ = 0.4 (true ρ = 0.35), max log-lik = -26.13</code></pre>
-</div>
-</div>
+<section id="references" class="level2">
+<h2 class="anchored" data-anchor-id="references">References</h2>
+<ul>
+<li>Glynn, P. W. (1990). Likelihood ratio gradient estimation for stochastic systems. <em>Communications of the ACM</em>, 33(10), 75–84. <code>https://doi.org/10.1145/84537.84552</code></li>
+<li>Glasserman, P., &amp; Yao, D. D. (1992). Some guidelines and guarantees for common random numbers. <em>Management Science</em>, 38(6), 884–908. <code>https://doi.org/10.1287/mnsc.38.6.884</code></li>
+<li>Rathinam, M., Sheppard, P. W., &amp; Khammash, M. (2010). Efficient computation of parameter sensitivities of discrete stochastic chemical reaction networks. <em>Journal of Chemical Physics</em>, 132, 034103. <code>https://doi.org/10.1063/1.3280166</code></li>
+<li>Sheppard, P. W., Rathinam, M., &amp; Khammash, M. (2012). A pathwise derivative approach to the computation of parameter sensitivities in discrete stochastic chemical systems. <em>Journal of Chemical Physics</em>, 136, 034115. <code>https://doi.org/10.1063/1.3677230</code></li>
+<li>Anderson, D. F. (2012). An efficient finite difference method for parameter sensitivities of continuous time Markov chains. <em>SIAM Journal on Numerical Analysis</em>, 50(5), 2237–2258. <code>https://doi.org/10.1137/110849079</code></li>
+<li>Gupta, A., &amp; Khammash, M. (2013). Unbiased estimation of parameter sensitivities for stochastic chemical reaction networks. <em>SIAM Journal on Scientific Computing</em>, 35(6), A2598–A2620. <code>https://doi.org/10.1137/120898747</code></li>
+<li>Gupta, A., &amp; Khammash, M. (2014). An efficient and unbiased method for sensitivity analysis of stochastic reaction networks. <em>Journal of the Royal Society Interface</em>, 11, 20140979. <code>https://doi.org/10.1098/rsif.2014.0979</code></li>
+<li>Lee, W., Yu, H., &amp; Yang, H. (2018). Reparameterization gradient for non-differentiable models. <em>Advances in Neural Information Processing Systems (NeurIPS)</em>. <code>https://arxiv.org/abs/1806.00176</code></li>
+<li>Arya, G., Schauer, M., Schäfer, F., &amp; Rackauckas, C. (2022). Automatic differentiation of programs with discrete randomness. <em>NeurIPS</em> (<code>StochasticAD.jl</code>). <code>https://arxiv.org/abs/2210.08572</code></li>
+<li>Chopra, A., Rodríguez, A., Subramanian, J., Quera-Bofarull, A., Krishnamurthy, B., Prakash, B. A., &amp; Raskar, R. (2023). Differentiable agent-based epidemiology. <em>AAMAS 2023</em>. <code>https://arxiv.org/abs/2207.09714</code></li>
+<li>Pflug, G. C. (1996). <em>Optimization of Stochastic Models: The Interface Between Simulation and Optimization</em>. Kluwer Academic Publishers. <code>https://doi.org/10.1007/978-1-4613-1449-3</code></li>
+<li>Asmussen, S., &amp; Glynn, P. W. (2007). <em>Stochastic Simulation: Algorithms and Analysis</em>. Springer. <code>https://doi.org/10.1007/978-0-387-69033-9</code></li>
+<li>Kong, N. J., Payne, J. J., Zhu, J., &amp; Johnson, A. M. (2024). Saltation matrices: The essential tool for linearizing hybrid dynamical systems. <em>Proceedings of the IEEE</em>, 112(6), 585–608. <code>https://doi.org/10.1109/JPROC.2024.3440211</code></li>
+<li>Quera-Bofarull, A., et al. (2025). Automatic differentiation of agent-based models. Preprint <code>https://arxiv.org/abs/2509.03303</code></li>
+<li>Gao, Z., Li, S., &amp; An, B. (2026). DEpiABS: Differentiable epidemic agent-based simulator. Preprint <code>https://arxiv.org/abs/2602.12102</code></li>
+</ul>
 </section>
 
 </main>

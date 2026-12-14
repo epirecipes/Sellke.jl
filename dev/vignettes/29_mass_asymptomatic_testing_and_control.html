@@ -7,7 +7,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=yes">
 
 
-<title>4. Initial Conditions, Multi-Type Mixing &amp; Heterogeneity</title>
+<title>29. State-Triggered &amp; Mass Asymptomatic Testing Control in Structured Settings</title>
 <style>
 
 code{white-space: pre-wrap;}
@@ -2287,9 +2287,13 @@ window.Quarto = {
     <h2 id="toc-title">Table of contents</h2>
    
   <ul>
-  <li><a href="#why-initial-ages-matter-for-non-exponential-models" id="toc-why-initial-ages-matter-for-non-exponential-models" class="nav-link active" data-scroll-target="#why-initial-ages-matter-for-non-exponential-models">Why Initial Ages Matter for Non-Exponential Models</a></li>
-  <li><a href="#multi-type-populations-waifw-mixing-matrices" id="toc-multi-type-populations-waifw-mixing-matrices" class="nav-link" data-scroll-target="#multi-type-populations-waifw-mixing-matrices">Multi-Type Populations (WAIFW Mixing Matrices)</a></li>
-  <li><a href="#individual-level-susceptibility-superspreading-heterogeneity" id="toc-individual-level-susceptibility-superspreading-heterogeneity" class="nav-link" data-scroll-target="#individual-level-susceptibility-superspreading-heterogeneity">Individual-Level Susceptibility &amp; Superspreading Heterogeneity</a></li>
+  <li><a href="#overview" id="toc-overview" class="nav-link active" data-scroll-target="#overview">Overview</a></li>
+  <li><a href="#non-markovian-presymptomatic-asymptomatic-facility-model" id="toc-non-markovian-presymptomatic-asymptomatic-facility-model" class="nav-link" data-scroll-target="#non-markovian-presymptomatic-asymptomatic-facility-model">1. Non-Markovian Presymptomatic &amp; Asymptomatic Facility Model</a></li>
+  <li><a href="#scheduled-mass-testing-policies-frequency-sensitivity-turnaround-delay" id="toc-scheduled-mass-testing-policies-frequency-sensitivity-turnaround-delay" class="nav-link" data-scroll-target="#scheduled-mass-testing-policies-frequency-sensitivity-turnaround-delay">2. Scheduled Mass Testing Policies: Frequency, Sensitivity &amp; Turnaround Delay</a></li>
+  <li><a href="#state-triggered-reactive-control" id="toc-state-triggered-reactive-control" class="nav-link" data-scroll-target="#state-triggered-reactive-control">3. State-Triggered Reactive Control</a></li>
+  <li><a href="#structured-facility-multilayer-cells-wings-imperfect-surveillance" id="toc-structured-facility-multilayer-cells-wings-imperfect-surveillance" class="nav-link" data-scroll-target="#structured-facility-multilayer-cells-wings-imperfect-surveillance">4. Structured Facility (<code>MultiLayer</code> Cells + Wings) &amp; Imperfect Surveillance</a></li>
+  <li><a href="#scope-caveats" id="toc-scope-caveats" class="nav-link" data-scroll-target="#scope-caveats">Scope &amp; Caveats</a></li>
+  <li><a href="#references" id="toc-references" class="nav-link" data-scroll-target="#references">References</a></li>
   </ul>
 </nav>
 </div>
@@ -2297,8 +2301,8 @@ window.Quarto = {
 
 <header id="title-block-header" class="quarto-title-block default">
 <div class="quarto-title">
-<h1 class="title">4. Initial Conditions, Multi-Type Mixing &amp; Heterogeneity</h1>
-<p class="subtitle lead">Non-fresh outbreak initialization, WAIFW age classes, and individual-level susceptibility/infectivity</p>
+<h1 class="title">29. State-Triggered &amp; Mass Asymptomatic Testing Control in Structured Settings</h1>
+<p class="subtitle lead">Non-Markovian presymptomatic/asymptomatic facility outbreaks, MultiLayer cell-and-wing contact structure, scheduled vs. outbreak-triggered testing &amp; isolation (<span class="citation" data-cites="interventions">@interventions</span>), imperfect test sensitivity &amp; turnaround delay, and Sellke-coupled policy evaluation</p>
 </div>
 
 
@@ -2315,133 +2319,242 @@ window.Quarto = {
 </header>
 
 
-<section id="why-initial-ages-matter-for-non-exponential-models" class="level2">
-<h2 class="anchored" data-anchor-id="why-initial-ages-matter-for-non-exponential-models">Why Initial Ages Matter for Non-Exponential Models</h2>
-<p>When simulating an <strong>ongoing epidemic</strong> with peaked or deterministic infectious periods (e.g., <span class="math inline">\mathrm{Dirac}(\tau)</span> or <span class="math inline">\mathrm{Gamma}(5, \dots)</span>), starting a large cohort of <span class="math inline">I_0</span> initial infectives at age <span class="math inline">0</span> (<code>:fresh</code>) creates artificial cohort synchronization—all <span class="math inline">I_0</span> founders recover together.</p>
-<p><code>Sellke.jl</code> supports five exact initial-condition policies (ADR-006), using tail-safe conditional residual sampling <span class="math inline">\mathrm{invlogccdf}(D, \log \bar{F}_D(a) - E) - a</span>:</p>
-<table class="caption-top table">
-<colgroup>
-<col style="width: 50%">
-<col style="width: 50%">
-</colgroup>
-<thead>
-<tr class="header">
-<th>Policy</th>
-<th>Meaning</th>
-</tr>
-</thead>
-<tbody>
-<tr class="odd">
-<td><code>:fresh</code> (default)</td>
-<td>All initial individuals enter at age <span class="math inline">a = 0</span> (brand-new introduction).</td>
-</tr>
-<tr class="even">
-<td><code>GrowthAge(r)</code></td>
-<td>Exponentially growing epidemic at rate <span class="math inline">r &gt; 0</span>: Euler–Lotka backward-recurrence age density <span class="math inline">g_r(a) \propto e^{-ra}\bar{F}(a)</span>.</td>
-</tr>
-<tr class="odd">
-<td><code>:equilibrium</code></td>
-<td>Stationary renewal age density (<span class="math inline">r = 0</span>): <span class="math inline">g_0(a) = \bar{F}(a)/\mathbb{E}[D]</span>.</td>
-</tr>
-<tr class="even">
-<td><code>InitialHistory(ages)</code></td>
-<td>Exact observed ages <span class="math inline">a_1, \dots, a_{I_0}</span> for each initial individual.</td>
-</tr>
-<tr class="odd">
-<td><code>AgeDensity(source)</code></td>
-<td>Custom user-provided age distribution(s).</td>
-</tr>
-</tbody>
-</table>
+<section id="overview" class="level2">
+<h2 class="anchored" data-anchor-id="overview">Overview</h2>
+<p>Containing an infectious disease outbreak inside a semi-closed congregate facility—such as a prison, care home, or hospital ward—depends critically on the interplay between <strong>presymptomatic/asymptomatic transmission</strong>, <strong>testing frequency</strong>, <strong>assay sensitivity</strong>, <strong>turnaround delay</strong>, and <strong>contact structure</strong> (cf. Brooks et al. 2026, <em>medRxiv</em> <code>10.64898/2026.03.13.26348273</code>).</p>
+<p>This vignette combines <code>Sellke.jl</code>’s core building blocks to build an end-to-end operational outbreak control study:</p>
+<ol type="1">
+<li><strong>Non-Markovian branching natural history (<code>@sellke_network</code> + <code>@branch</code>):</strong> exposed hosts (<code>E</code>) progress with <code>Gamma</code> latency to either <strong>asymptomatic (<code>Ia</code>)</strong> or <strong>presymptomatic (<code>Ip</code>) <span class="math inline">\to</span> symptomatic (<code>Is</code>)</strong> infectious stages with distinct infectiousness and <code>Weibull</code>/<code>Gamma</code> durations.</li>
+<li><strong>Structured congregate setting (<code>MultiLayer</code> + <code>SellkeNetwork</code>):</strong> 128 residents organized into 32 four-person residential cells strictly nested inside 4 thirty-two-person housing wings, plus shared facility mixing—demonstrating structured outbreak containment.</li>
+<li><strong>Time-inhomogeneous mass asymptomatic testing (<code>@interventions</code>):</strong> pulsed mass screening rounds moving detected infectious cases to isolation (<code>Q</code>) with <code>carry_autonomous = true</code> (so already-infectious hosts are screened when each window opens and screening stops when the window closes), comparing <strong>weekly</strong> vs. <strong>twice-weekly</strong> screening across assay sensitivity and turnaround delay.</li>
+<li><strong>State-triggered outbreak response:</strong> evaluating a reactive trigger policy (launching rapid mass testing + movement restrictions once symptomatic prevalence reaches <code>Is &gt;= 2</code>) with Sellke-coupled counterfactuals (<code>SellkeNoise</code>) and imperfect surveillance (<code>PrevalenceSurvey</code>).</li>
+</ol>
+<hr>
+</section>
+<section id="non-markovian-presymptomatic-asymptomatic-facility-model" class="level2">
+<h2 class="anchored" data-anchor-id="non-markovian-presymptomatic-asymptomatic-facility-model">1. Non-Markovian Presymptomatic &amp; Asymptomatic Facility Model</h2>
+<p>Define a 7-compartment facility SEIR-type model with susceptible <code>S</code>, latent <code>E</code>, asymptomatic <code>Ia</code>, presymptomatic <code>Ip</code>, symptomatic <code>Is</code>, isolated <code>Q</code>, and recovered <code>R</code>, where mass testing activates a temporary continuous screening/isolation hazard <code>τ_screen</code>:</p>
 <div id="2" class="cell" data-execution_count="1">
-<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb1"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb1-1"><a href="#cb1-1" aria-hidden="true" tabindex="-1"></a><span class="im">using</span> <span class="bu">Catalyst</span></span>
-<span id="cb1-2"><a href="#cb1-2" aria-hidden="true" tabindex="-1"></a><span class="im">using</span> <span class="bu">Distributions</span></span>
-<span id="cb1-3"><a href="#cb1-3" aria-hidden="true" tabindex="-1"></a><span class="im">using</span> <span class="bu">Statistics</span></span>
-<span id="cb1-4"><a href="#cb1-4" aria-hidden="true" tabindex="-1"></a><span class="im">using</span> <span class="bu">Sellke</span></span>
-<span id="cb1-5"><a href="#cb1-5" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb1-6"><a href="#cb1-6" aria-hidden="true" tabindex="-1"></a>sir_dirac <span class="op">=</span> <span class="pp">@sellke_network</span> <span class="cf">begin</span></span>
-<span id="cb1-7"><a href="#cb1-7" aria-hidden="true" tabindex="-1"></a>    <span class="pp">@parameters</span> β τ N</span>
-<span id="cb1-8"><a href="#cb1-8" aria-hidden="true" tabindex="-1"></a>    β <span class="op">/</span> N, S <span class="op">+</span> I <span class="op">--&gt;</span> <span class="fl">2</span>I</span>
-<span id="cb1-9"><a href="#cb1-9" aria-hidden="true" tabindex="-1"></a>    <span class="op">~</span> <span class="fu">Dirac</span>(τ), I <span class="op">--&gt;</span> R</span>
-<span id="cb1-10"><a href="#cb1-10" aria-hidden="true" tabindex="-1"></a><span class="cf">end</span></span>
-<span id="cb1-11"><a href="#cb1-11" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb1-12"><a href="#cb1-12" aria-hidden="true" tabindex="-1"></a>u0 <span class="op">=</span> [<span class="op">:</span>S <span class="op">=&gt;</span> <span class="fl">180</span>, <span class="op">:</span>I <span class="op">=&gt;</span> <span class="fl">20</span>, <span class="op">:</span>R <span class="op">=&gt;</span> <span class="fl">0</span>]</span>
-<span id="cb1-13"><a href="#cb1-13" aria-hidden="true" tabindex="-1"></a>p  <span class="op">=</span> [<span class="op">:</span>β <span class="op">=&gt;</span> <span class="fl">0.35</span>, <span class="op">:</span>τ <span class="op">=&gt;</span> <span class="fl">6.0</span>, <span class="op">:</span>N <span class="op">=&gt;</span> <span class="fl">200.0</span>]</span>
-<span id="cb1-14"><a href="#cb1-14" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb1-15"><a href="#cb1-15" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> (label, ic) <span class="kw">in</span> [</span>
-<span id="cb1-16"><a href="#cb1-16" aria-hidden="true" tabindex="-1"></a>    (<span class="st">&quot;:fresh (all age 0)&quot;</span>,          <span class="op">:</span>fresh),</span>
-<span id="cb1-17"><a href="#cb1-17" aria-hidden="true" tabindex="-1"></a>    (<span class="st">&quot;:equilibrium (Uniform[0,6])&quot;</span>, <span class="op">:</span>equilibrium),</span>
-<span id="cb1-18"><a href="#cb1-18" aria-hidden="true" tabindex="-1"></a>    (<span class="st">&quot;GrowthAge(0.25)&quot;</span>,             <span class="fu">GrowthAge</span>(<span class="fl">0.25</span>)),</span>
-<span id="cb1-19"><a href="#cb1-19" aria-hidden="true" tabindex="-1"></a>    (<span class="st">&quot;InitialHistory (ages ≈ 4.5)&quot;</span>, <span class="fu">InitialHistory</span>([<span class="op">:</span>I <span class="op">=&gt;</span> <span class="fu">fill</span>(<span class="fl">4.5</span>, <span class="fl">20</span>)])),</span>
-<span id="cb1-20"><a href="#cb1-20" aria-hidden="true" tabindex="-1"></a>]</span>
-<span id="cb1-21"><a href="#cb1-21" aria-hidden="true" tabindex="-1"></a>    zs <span class="op">=</span> [<span class="fu">final_size</span>(sir_dirac, u0, p;</span>
-<span id="cb1-22"><a href="#cb1-22" aria-hidden="true" tabindex="-1"></a>                     noise <span class="op">=</span> <span class="fu">SellkeNoise</span>(<span class="fl">401</span>, r),</span>
-<span id="cb1-23"><a href="#cb1-23" aria-hidden="true" tabindex="-1"></a>                     initial_condition <span class="op">=</span> ic).total_infected for r <span class="kw">in</span> <span class="fl">1</span><span class="op">:</span><span class="fl">1_000</span>]</span>
-<span id="cb1-24"><a href="#cb1-24" aria-hidden="true" tabindex="-1"></a>    <span class="fu">println</span>(<span class="fu">rpad</span>(label, <span class="fl">30</span>), <span class="st">&quot; =&gt; mean final size Z = &quot;</span>, <span class="fu">round</span>(<span class="fu">mean</span>(zs); digits <span class="op">=</span> <span class="fl">1</span>))</span>
-<span id="cb1-25"><a href="#cb1-25" aria-hidden="true" tabindex="-1"></a><span class="cf">end</span></span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
-<div class="cell-output cell-output-stdout">
-<pre><code>:fresh (all age 0)             =&gt; mean final size Z = 148.9
-:equilibrium (Uniform[0,6])    =&gt; mean final size Z = 143.4
-GrowthAge(0.25)                =&gt; mean final size Z = 144.8
-InitialHistory (ages ≈ 4.5)    =&gt; mean final size Z = 139.7</code></pre>
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb1"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb1-1"><a href="#cb1-1" aria-hidden="true" tabindex="-1"></a><span class="im">using</span> <span class="bu">Sellke</span>, <span class="bu">Catalyst</span>, <span class="bu">Distributions</span>, <span class="bu">Random</span>, <span class="bu">SciMLBase</span>, <span class="bu">Statistics</span></span>
+<span id="cb1-2"><a href="#cb1-2" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb1-3"><a href="#cb1-3" aria-hidden="true" tabindex="-1"></a>facility_rn <span class="op">=</span> <span class="pp">@sellke_network</span> <span class="cf">begin</span></span>
+<span id="cb1-4"><a href="#cb1-4" aria-hidden="true" tabindex="-1"></a>    <span class="pp">@parameters</span> β_a β_p β_s p_a τ_screen γ_a γ_p γ_s γ_q</span>
+<span id="cb1-5"><a href="#cb1-5" aria-hidden="true" tabindex="-1"></a>    β_a <span class="op">/</span> (S <span class="op">+</span> E <span class="op">+</span> Ia <span class="op">+</span> Ip <span class="op">+</span> Is <span class="op">+</span> Q <span class="op">+</span> R), S <span class="op">+</span> Ia <span class="op">--&gt;</span> E <span class="op">+</span> Ia</span>
+<span id="cb1-6"><a href="#cb1-6" aria-hidden="true" tabindex="-1"></a>    β_p <span class="op">/</span> (S <span class="op">+</span> E <span class="op">+</span> Ia <span class="op">+</span> Ip <span class="op">+</span> Is <span class="op">+</span> Q <span class="op">+</span> R), S <span class="op">+</span> Ip <span class="op">--&gt;</span> E <span class="op">+</span> Ip</span>
+<span id="cb1-7"><a href="#cb1-7" aria-hidden="true" tabindex="-1"></a>    β_s <span class="op">/</span> (S <span class="op">+</span> E <span class="op">+</span> Ia <span class="op">+</span> Ip <span class="op">+</span> Is <span class="op">+</span> Q <span class="op">+</span> R), S <span class="op">+</span> Is <span class="op">--&gt;</span> E <span class="op">+</span> Is</span>
+<span id="cb1-8"><a href="#cb1-8" aria-hidden="true" tabindex="-1"></a>    <span class="pp">@branch</span> E <span class="cf">begin</span></span>
+<span id="cb1-9"><a href="#cb1-9" aria-hidden="true" tabindex="-1"></a>        p_a,     <span class="op">~</span> <span class="fu">Gamma</span>(<span class="fl">3.0</span>, <span class="fl">1.0</span>), E <span class="op">--&gt;</span> Ia</span>
+<span id="cb1-10"><a href="#cb1-10" aria-hidden="true" tabindex="-1"></a>        <span class="fl">1</span> <span class="op">-</span> p_a, <span class="op">~</span> <span class="fu">Gamma</span>(<span class="fl">3.0</span>, <span class="fl">1.0</span>), E <span class="op">--&gt;</span> Ip</span>
+<span id="cb1-11"><a href="#cb1-11" aria-hidden="true" tabindex="-1"></a>    <span class="cf">end</span></span>
+<span id="cb1-12"><a href="#cb1-12" aria-hidden="true" tabindex="-1"></a>    (<span class="op">~</span> <span class="fu">Gamma</span>(<span class="fl">3.0</span>, <span class="fl">1.0</span> <span class="op">/</span> (<span class="fl">3.0</span> <span class="op">*</span> γ_a))),   Ia <span class="op">--&gt;</span> R</span>
+<span id="cb1-13"><a href="#cb1-13" aria-hidden="true" tabindex="-1"></a>    (<span class="op">~</span> <span class="fu">Gamma</span>(<span class="fl">2.0</span>, <span class="fl">1.0</span> <span class="op">/</span> (<span class="fl">2.0</span> <span class="op">*</span> γ_p))),   Ip <span class="op">--&gt;</span> Is</span>
+<span id="cb1-14"><a href="#cb1-14" aria-hidden="true" tabindex="-1"></a>    (<span class="op">~</span> <span class="fu">Weibull</span>(<span class="fl">2.0</span>, <span class="fl">1.0</span> <span class="op">/</span> (<span class="fl">0.8862269254527579</span> <span class="op">*</span> γ_s))), Is <span class="op">--&gt;</span> R</span>
+<span id="cb1-15"><a href="#cb1-15" aria-hidden="true" tabindex="-1"></a>    τ_screen,                             Ia <span class="op">--&gt;</span> Q</span>
+<span id="cb1-16"><a href="#cb1-16" aria-hidden="true" tabindex="-1"></a>    τ_screen,                             Ip <span class="op">--&gt;</span> Q</span>
+<span id="cb1-17"><a href="#cb1-17" aria-hidden="true" tabindex="-1"></a>    τ_screen,                             Is <span class="op">--&gt;</span> Q</span>
+<span id="cb1-18"><a href="#cb1-18" aria-hidden="true" tabindex="-1"></a>    γ_q,                                  Q  <span class="op">--&gt;</span> R</span>
+<span id="cb1-19"><a href="#cb1-19" aria-hidden="true" tabindex="-1"></a><span class="cf">end</span></span>
+<span id="cb1-20"><a href="#cb1-20" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb1-21"><a href="#cb1-21" aria-hidden="true" tabindex="-1"></a>N_fac <span class="op">=</span> <span class="fl">200</span></span>
+<span id="cb1-22"><a href="#cb1-22" aria-hidden="true" tabindex="-1"></a>u0_fac <span class="op">=</span> [<span class="op">:</span>S <span class="op">=&gt;</span> N_fac <span class="op">-</span> <span class="fl">2</span>, <span class="op">:</span>E <span class="op">=&gt;</span> <span class="fl">0</span>, <span class="op">:</span>Ia <span class="op">=&gt;</span> <span class="fl">1</span>, <span class="op">:</span>Ip <span class="op">=&gt;</span> <span class="fl">1</span>, <span class="op">:</span>Is <span class="op">=&gt;</span> <span class="fl">0</span>, <span class="op">:</span>Q <span class="op">=&gt;</span> <span class="fl">0</span>, <span class="op">:</span>R <span class="op">=&gt;</span> <span class="fl">0</span>]</span>
+<span id="cb1-23"><a href="#cb1-23" aria-hidden="true" tabindex="-1"></a>p_fac <span class="op">=</span> [</span>
+<span id="cb1-24"><a href="#cb1-24" aria-hidden="true" tabindex="-1"></a>    <span class="op">:</span>β_a <span class="op">=&gt;</span> <span class="fl">0.25</span>, <span class="op">:</span>β_p <span class="op">=&gt;</span> <span class="fl">0.45</span>, <span class="op">:</span>β_s <span class="op">=&gt;</span> <span class="fl">0.60</span>,</span>
+<span id="cb1-25"><a href="#cb1-25" aria-hidden="true" tabindex="-1"></a>    <span class="op">:</span>p_a <span class="op">=&gt;</span> <span class="fl">0.35</span>, <span class="op">:</span>τ_screen <span class="op">=&gt;</span> <span class="fl">0.0</span>,</span>
+<span id="cb1-26"><a href="#cb1-26" aria-hidden="true" tabindex="-1"></a>    <span class="op">:</span>γ_a <span class="op">=&gt;</span> <span class="fl">0.14</span>, <span class="op">:</span>γ_p <span class="op">=&gt;</span> <span class="fl">0.40</span>, <span class="op">:</span>γ_s <span class="op">=&gt;</span> <span class="fl">0.16</span>, <span class="op">:</span>γ_q <span class="op">=&gt;</span> <span class="fl">0.12</span>,</span>
+<span id="cb1-27"><a href="#cb1-27" aria-hidden="true" tabindex="-1"></a>]</span>
+<span id="cb1-28"><a href="#cb1-28" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb1-29"><a href="#cb1-29" aria-hidden="true" tabindex="-1"></a>prob_base <span class="op">=</span> <span class="fu">SellkeProblem</span>(facility_rn, u0_fac, (<span class="fl">0.0</span>, <span class="fl">80.0</span>), p_fac)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<div class="cell-output cell-output-display" data-execution_count="1">
+<pre><code>SellkeProblem with 7 species and 9 active reaction(s)
+  tspan: (0.0, 80.0)
+  u0: S=198, Ia=1, E=0, Ip=1, Is=0, R=0, Q=0
+  level: :trajectory (equivalence=:counts, noise=SellkeNoise)</code></pre>
 </div>
 </div>
-<p>Notice how <code>InitialHistory</code> (where founders have only <span class="math inline">1.5</span> days of infectiousness remaining) and <code>:equilibrium</code> (mean residual <span class="math inline">3.0</span> days) produce dramatically smaller epidemics than <code>:fresh</code> (<span class="math inline">6.0</span> days), while <code>GrowthAge(0.25)</code> tilts initial ages younger (closer to newly infected cases in a growing wave)!</p>
+<hr>
 </section>
-<section id="multi-type-populations-waifw-mixing-matrices" class="level2">
-<h2 class="anchored" data-anchor-id="multi-type-populations-waifw-mixing-matrices">Multi-Type Populations (WAIFW Mixing Matrices)</h2>
-<p>Multi-type models (e.g., children <span class="math inline">S_1, I_1</span> and adults <span class="math inline">S_2, I_2</span> with asymmetric assortative contact matrix <span class="math inline">B</span>) classify directly as <strong>Level 1 (<code>:final_size</code>)</strong> whenever transmission is linear in infectious counts and routing is rank-1 within each susceptible class:</p>
+<section id="scheduled-mass-testing-policies-frequency-sensitivity-turnaround-delay" class="level2">
+<h2 class="anchored" data-anchor-id="scheduled-mass-testing-policies-frequency-sensitivity-turnaround-delay">2. Scheduled Mass Testing Policies: Frequency, Sensitivity &amp; Turnaround Delay</h2>
+<p>A mass asymptomatic testing campaign run every <span class="math inline">\Delta_{\text{test}}</span> days with assay sensitivity <span class="math inline">\mathrm{sens} \in (0, 1]</span> and turnaround delay <span class="math inline">d_{\text{lag}}</span> days activates a 1-day isolation hazard <span class="math inline">\tau_{\text{screen}} = -\log(1 - \mathrm{sens})</span> after each test’s turnaround window. Setting <code>carry_autonomous = true</code> ensures that <strong>already-infectious hosts are screened immediately when the window opens</strong> (giving detection probability <span class="math inline">1 - e^{-\tau_{\text{screen}}} = \mathrm{sens}</span> for any host infectious across the window) and that the screening clock is removed when the window closes:</p>
 <div id="4" class="cell" data-execution_count="1">
-<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb3"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb3-1"><a href="#cb3-1" aria-hidden="true" tabindex="-1"></a>two_age <span class="op">=</span> <span class="pp">@sellke_network</span> <span class="cf">begin</span></span>
-<span id="cb3-2"><a href="#cb3-2" aria-hidden="true" tabindex="-1"></a>    <span class="pp">@parameters</span> b11 b12 b21 b22 γ<span class="fl">1</span> γ<span class="fl">2</span> N1 N2</span>
-<span id="cb3-3"><a href="#cb3-3" aria-hidden="true" tabindex="-1"></a>    b11 <span class="op">/</span> N1, S1 <span class="op">+</span> I1 <span class="op">--&gt;</span> <span class="fl">2</span>I1</span>
-<span id="cb3-4"><a href="#cb3-4" aria-hidden="true" tabindex="-1"></a>    b12 <span class="op">/</span> N2, S1 <span class="op">+</span> I2 <span class="op">--&gt;</span> I1 <span class="op">+</span> I2</span>
-<span id="cb3-5"><a href="#cb3-5" aria-hidden="true" tabindex="-1"></a>    b21 <span class="op">/</span> N1, S2 <span class="op">+</span> I1 <span class="op">--&gt;</span> I2 <span class="op">+</span> I1</span>
-<span id="cb3-6"><a href="#cb3-6" aria-hidden="true" tabindex="-1"></a>    b22 <span class="op">/</span> N2, S2 <span class="op">+</span> I2 <span class="op">--&gt;</span> <span class="fl">2</span>I2</span>
-<span id="cb3-7"><a href="#cb3-7" aria-hidden="true" tabindex="-1"></a>    <span class="op">~</span> <span class="fu">Gamma</span>(<span class="fl">3.0</span>, <span class="fl">1</span> <span class="op">/</span> (<span class="fl">3</span> <span class="op">*</span> γ<span class="fl">1</span>)), I1 <span class="op">--&gt;</span> R1</span>
-<span id="cb3-8"><a href="#cb3-8" aria-hidden="true" tabindex="-1"></a>    <span class="op">~</span> <span class="fu">Gamma</span>(<span class="fl">2.0</span>, <span class="fl">1</span> <span class="op">/</span> (<span class="fl">2</span> <span class="op">*</span> γ<span class="fl">2</span>)), I2 <span class="op">--&gt;</span> R2</span>
-<span id="cb3-9"><a href="#cb3-9" aria-hidden="true" tabindex="-1"></a><span class="cf">end</span></span>
-<span id="cb3-10"><a href="#cb3-10" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb3-11"><a href="#cb3-11" aria-hidden="true" tabindex="-1"></a>u0_2 <span class="op">=</span> [<span class="op">:</span>S1 <span class="op">=&gt;</span> <span class="fl">95</span>, <span class="op">:</span>I1 <span class="op">=&gt;</span> <span class="fl">5</span>, <span class="op">:</span>R1 <span class="op">=&gt;</span> <span class="fl">0</span>, <span class="op">:</span>S2 <span class="op">=&gt;</span> <span class="fl">100</span>, <span class="op">:</span>I2 <span class="op">=&gt;</span> <span class="fl">0</span>, <span class="op">:</span>R2 <span class="op">=&gt;</span> <span class="fl">0</span>]</span>
-<span id="cb3-12"><a href="#cb3-12" aria-hidden="true" tabindex="-1"></a>p_2  <span class="op">=</span> [<span class="op">:</span>b11 <span class="op">=&gt;</span> <span class="fl">0.55</span>, <span class="op">:</span>b12 <span class="op">=&gt;</span> <span class="fl">0.12</span>, <span class="op">:</span>b21 <span class="op">=&gt;</span> <span class="fl">0.15</span>, <span class="op">:</span>b22 <span class="op">=&gt;</span> <span class="fl">0.30</span>,</span>
-<span id="cb3-13"><a href="#cb3-13" aria-hidden="true" tabindex="-1"></a>        <span class="op">:</span>γ<span class="fl">1</span> <span class="op">=&gt;</span> <span class="fl">0.25</span>, <span class="op">:</span>γ<span class="fl">2</span> <span class="op">=&gt;</span> <span class="fl">0.20</span>, <span class="op">:</span>N1 <span class="op">=&gt;</span> <span class="fl">100.0</span>, <span class="op">:</span>N2 <span class="op">=&gt;</span> <span class="fl">100.0</span>]</span>
-<span id="cb3-14"><a href="#cb3-14" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb3-15"><a href="#cb3-15" aria-hidden="true" tabindex="-1"></a>fs_2 <span class="op">=</span> <span class="fu">final_size</span>(two_age, u0_2, p_2; noise <span class="op">=</span> <span class="fu">SellkeNoise</span>(<span class="fl">402</span>, <span class="fl">1</span>))</span>
-<span id="cb3-16"><a href="#cb3-16" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Two-age final sizes: children Z1 = </span><span class="sc">$</span>(fs_2.final_size[<span class="op">:</span>S1])<span class="st">/95, adults Z2 = </span><span class="sc">$</span>(fs_2.final_size[<span class="op">:</span>S2])<span class="st">/100&quot;</span>)</span>
-<span id="cb3-17"><a href="#cb3-17" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Class pressures    : Λ1 = </span><span class="sc">$</span>(<span class="fu">round</span>(fs_2.total_pressure[<span class="op">:</span>S1]; digits<span class="op">=</span><span class="fl">3</span>))<span class="st">, Λ2 = </span><span class="sc">$</span>(<span class="fu">round</span>(fs_2.total_pressure[<span class="op">:</span>S2]; digits<span class="op">=</span><span class="fl">3</span>))<span class="st">&quot;</span>)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb3"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb3-1"><a href="#cb3-1" aria-hidden="true" tabindex="-1"></a><span class="kw">function</span> <span class="fu">build_testing_program</span>(interval<span class="op">::</span><span class="dt">Float64</span>, sens<span class="op">::</span><span class="dt">Float64</span>, turnaround<span class="op">::</span><span class="dt">Float64</span>;</span>
+<span id="cb3-2"><a href="#cb3-2" aria-hidden="true" tabindex="-1"></a>                               t_start<span class="op">::</span><span class="dt">Float64 </span><span class="op">=</span> <span class="fl">5.0</span>, t_end<span class="op">::</span><span class="dt">Float64 </span><span class="op">=</span> <span class="fl">75.0</span>)</span>
+<span id="cb3-3"><a href="#cb3-3" aria-hidden="true" tabindex="-1"></a>    <span class="co"># 1-day isolation window after turnaround with mid-flight carry_autonomous = true:</span></span>
+<span id="cb3-4"><a href="#cb3-4" aria-hidden="true" tabindex="-1"></a>    <span class="co"># P(isolated during 1-day window | infectious throughout window) = 1 - exp(-iso_rate) = sens</span></span>
+<span id="cb3-5"><a href="#cb3-5" aria-hidden="true" tabindex="-1"></a>    iso_rate <span class="op">=</span> <span class="fu">-log</span>(<span class="fu">max</span>(<span class="fl">1e-6</span>, <span class="fl">1.0</span> <span class="op">-</span> sens))</span>
+<span id="cb3-6"><a href="#cb3-6" aria-hidden="true" tabindex="-1"></a>    atoms <span class="op">=</span> InterventionAtom[]</span>
+<span id="cb3-7"><a href="#cb3-7" aria-hidden="true" tabindex="-1"></a>    t_test <span class="op">=</span> t_start</span>
+<span id="cb3-8"><a href="#cb3-8" aria-hidden="true" tabindex="-1"></a>    k <span class="op">=</span> <span class="fl">0</span></span>
+<span id="cb3-9"><a href="#cb3-9" aria-hidden="true" tabindex="-1"></a>    <span class="cf">while</span> t_test <span class="op">+</span> turnaround <span class="op">&lt;</span> t_end</span>
+<span id="cb3-10"><a href="#cb3-10" aria-hidden="true" tabindex="-1"></a>        k <span class="op">+=</span> <span class="fl">1</span></span>
+<span id="cb3-11"><a href="#cb3-11" aria-hidden="true" tabindex="-1"></a>        t_iso_start <span class="op">=</span> t_test <span class="op">+</span> turnaround</span>
+<span id="cb3-12"><a href="#cb3-12" aria-hidden="true" tabindex="-1"></a>        t_iso_end   <span class="op">=</span> <span class="fu">min</span>(t_end, t_iso_start <span class="op">+</span> <span class="fl">1.0</span>)</span>
+<span id="cb3-13"><a href="#cb3-13" aria-hidden="true" tabindex="-1"></a>        <span class="fu">push!</span>(atoms, <span class="fu">set_param</span>(<span class="op">:</span>τ_screen, iso_rate;</span>
+<span id="cb3-14"><a href="#cb3-14" aria-hidden="true" tabindex="-1"></a>                               during <span class="op">=</span> <span class="fu">TimeSpan</span>(t_iso_start, t_iso_end),</span>
+<span id="cb3-15"><a href="#cb3-15" aria-hidden="true" tabindex="-1"></a>                               carry_autonomous <span class="op">=</span> <span class="cn">true</span>,</span>
+<span id="cb3-16"><a href="#cb3-16" aria-hidden="true" tabindex="-1"></a>                               id <span class="op">=</span> <span class="fu">Symbol</span>(<span class="st">&quot;screen_&quot;</span>, k)))</span>
+<span id="cb3-17"><a href="#cb3-17" aria-hidden="true" tabindex="-1"></a>        t_test <span class="op">+=</span> interval</span>
+<span id="cb3-18"><a href="#cb3-18" aria-hidden="true" tabindex="-1"></a>    <span class="cf">end</span></span>
+<span id="cb3-19"><a href="#cb3-19" aria-hidden="true" tabindex="-1"></a>    <span class="cf">return</span> <span class="fu">InterventionProgram</span>(atoms)</span>
+<span id="cb3-20"><a href="#cb3-20" aria-hidden="true" tabindex="-1"></a><span class="kw">end</span></span>
+<span id="cb3-21"><a href="#cb3-21" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb3-22"><a href="#cb3-22" aria-hidden="true" tabindex="-1"></a>policies <span class="op">=</span> [</span>
+<span id="cb3-23"><a href="#cb3-23" aria-hidden="true" tabindex="-1"></a>    (<span class="st">&quot;Weekly, sens=85%, 1d lag    &quot;</span>, <span class="fu">build_testing_program</span>(<span class="fl">7.0</span>, <span class="fl">0.85</span>, <span class="fl">1.0</span>)),</span>
+<span id="cb3-24"><a href="#cb3-24" aria-hidden="true" tabindex="-1"></a>    (<span class="st">&quot;Weekly, sens=85%, 3d lag    &quot;</span>, <span class="fu">build_testing_program</span>(<span class="fl">7.0</span>, <span class="fl">0.85</span>, <span class="fl">3.0</span>)),</span>
+<span id="cb3-25"><a href="#cb3-25" aria-hidden="true" tabindex="-1"></a>    (<span class="st">&quot;Twice-wk, sens=65%, 0.5d lag&quot;</span>, <span class="fu">build_testing_program</span>(<span class="fl">3.5</span>, <span class="fl">0.65</span>, <span class="fl">0.5</span>)),</span>
+<span id="cb3-26"><a href="#cb3-26" aria-hidden="true" tabindex="-1"></a>    (<span class="st">&quot;Twice-wk, sens=85%, 0.5d lag&quot;</span>, <span class="fu">build_testing_program</span>(<span class="fl">3.5</span>, <span class="fl">0.85</span>, <span class="fl">0.5</span>)),</span>
+<span id="cb3-27"><a href="#cb3-27" aria-hidden="true" tabindex="-1"></a>]</span>
+<span id="cb3-28"><a href="#cb3-28" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb3-29"><a href="#cb3-29" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Coupled facility testing comparison (N = </span><span class="sc">$</span>N_fac<span class="st">, 80 days, M = 100 paired replicates):&quot;</span>)</span>
+<span id="cb3-30"><a href="#cb3-30" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="fu">rpad</span>(<span class="st">&quot;Testing Policy&quot;</span>, <span class="fl">30</span>), <span class="st">&quot; | Mean Cases | Averted ± SE  |  VRF &quot;</span>)</span>
+<span id="cb3-31"><a href="#cb3-31" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;-&quot;</span><span class="op">^</span><span class="fl">70</span>)</span>
+<span id="cb3-32"><a href="#cb3-32" aria-hidden="true" tabindex="-1"></a>base_cases_fn <span class="op">=</span> sol <span class="op">-&gt;</span> <span class="fu">Float64</span>((N_fac <span class="op">-</span> <span class="fl">2</span>) <span class="op">-</span> sol[<span class="op">:</span>S][<span class="kw">end</span>])</span>
+<span id="cb3-33"><a href="#cb3-33" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> (label, prog) <span class="kw">in</span> policies</span>
+<span id="cb3-34"><a href="#cb3-34" aria-hidden="true" tabindex="-1"></a>    cf <span class="op">=</span> <span class="fu">compare_interventions</span>(prob_base, <span class="cn">nothing</span>, prog, base_cases_fn;</span>
+<span id="cb3-35"><a href="#cb3-35" aria-hidden="true" tabindex="-1"></a>                               alg <span class="op">=</span> <span class="fu">SellkeHybrid</span>(), n_replicates <span class="op">=</span> <span class="fl">100</span>, seed <span class="op">=</span> <span class="fl">2901</span>)</span>
+<span id="cb3-36"><a href="#cb3-36" aria-hidden="true" tabindex="-1"></a>    <span class="fu">println</span>(<span class="fu">rpad</span>(label, <span class="fl">30</span>), <span class="st">&quot; | &quot;</span>,</span>
+<span id="cb3-37"><a href="#cb3-37" aria-hidden="true" tabindex="-1"></a>            <span class="fu">lpad</span>(<span class="fu">string</span>(<span class="fu">round</span>(cf.mean_alt; digits <span class="op">=</span> <span class="fl">1</span>)), <span class="fl">10</span>), <span class="st">&quot; | &quot;</span>,</span>
+<span id="cb3-38"><a href="#cb3-38" aria-hidden="true" tabindex="-1"></a>            <span class="fu">lpad</span>(<span class="fu">string</span>(<span class="fu">round</span>(<span class="op">-</span>cf.mean_diff; digits <span class="op">=</span> <span class="fl">1</span>)), <span class="fl">6</span>), <span class="st">&quot; ± &quot;</span>,</span>
+<span id="cb3-39"><a href="#cb3-39" aria-hidden="true" tabindex="-1"></a>            <span class="fu">rpad</span>(<span class="fu">string</span>(<span class="fu">round</span>(cf.se_diff; digits <span class="op">=</span> <span class="fl">1</span>)), <span class="fl">4</span>), <span class="st">&quot; | &quot;</span>,</span>
+<span id="cb3-40"><a href="#cb3-40" aria-hidden="true" tabindex="-1"></a>            <span class="fu">lpad</span>(<span class="fu">string</span>(<span class="fu">round</span>(cf.vrf; digits <span class="op">=</span> <span class="fl">2</span>)), <span class="fl">5</span>), <span class="st">&quot;x&quot;</span>)</span>
+<span id="cb3-41"><a href="#cb3-41" aria-hidden="true" tabindex="-1"></a><span class="cf">end</span></span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <div class="cell-output cell-output-stdout">
-<pre><code>Two-age final sizes: children Z1 = 85/95, adults Z2 = 87/100
-Class pressures    : Λ1 = 2.684, Λ2 = 1.959</code></pre>
+<pre><code>Coupled facility testing comparison (N = 200, 80 days, M = 100 paired replicates):
+Testing Policy                 | Mean Cases | Averted ± SE  |  VRF 
+----------------------------------------------------------------------
+Weekly, sens=85%, 1d lag       |       98.9 |   93.5 ± 5.0  |  1.01x
+Weekly, sens=85%, 3d lag       |      102.8 |   89.6 ± 4.7  |  1.02x
+Twice-wk, sens=65%, 0.5d lag   |       60.4 |  132.0 ± 4.0  |  1.03x
+Twice-wk, sens=85%, 0.5d lag   |       19.4 |  173.0 ± 1.5  |  0.99x</code></pre>
 </div>
 </div>
+<p>Compare the averted cases across the four regimes: consistent with mass-testing surveillance theory (Larremore et al. 2021; Paltiel et al. 2020), <strong>testing frequency and rapid turnaround</strong> dominate raw assay sensitivity—twice-weekly rapid screening with moderate sensitivity (65%, 0.5-day turnaround) rivals or outperforms weekly higher-sensitivity screening (85%) with longer turnaround lag!</p>
+<hr>
 </section>
-<section id="individual-level-susceptibility-superspreading-heterogeneity" class="level2">
-<h2 class="anchored" data-anchor-id="individual-level-susceptibility-superspreading-heterogeneity">Individual-Level Susceptibility &amp; Superspreading Heterogeneity</h2>
-<p>Continuous individual heterogeneity (<span class="math inline">\alpha_i</span> susceptibility multiplier on <span class="math inline">S</span>, <span class="math inline">\iota_j</span> infectivity multiplier on <span class="math inline">I</span>) is declared directly on <code>@species</code> metadata in <code>@sellke_network</code>. Under <code>SellkeNoise</code>, Level-1 <code>final_size</code> and Level-2 <code>SellkeIndividual</code> remain <strong>pathwise identical</strong>:</p>
+<section id="state-triggered-reactive-control" class="level2">
+<h2 class="anchored" data-anchor-id="state-triggered-reactive-control">3. State-Triggered Reactive Control</h2>
+<p>What if mass testing and movement restrictions are <strong>state-triggered</strong>—launched only once symptomatic prevalence reaches <code>Is &gt;= 2</code> in the facility? Simulate coupled trajectories where each replicate’s trigger time <span class="math inline">t_{\text{trig}}</span> is determined directly from the baseline trajectory (<code>sol_b[:Is]</code>), then re-simulated forward from <span class="math inline">t_{\text{trig}}</span> with transmission reduction (<code>scale_param</code> on <span class="math inline">\beta_a, \beta_p, \beta_s</span>) plus twice-weekly rapid testing:</p>
 <div id="6" class="cell" data-execution_count="1">
-<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb5"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb5-1"><a href="#cb5-1" aria-hidden="true" tabindex="-1"></a>het_sir <span class="op">=</span> <span class="pp">@sellke_network</span> <span class="cf">begin</span></span>
-<span id="cb5-2"><a href="#cb5-2" aria-hidden="true" tabindex="-1"></a>    <span class="pp">@parameters</span> β γ k_s k_i N</span>
-<span id="cb5-3"><a href="#cb5-3" aria-hidden="true" tabindex="-1"></a>    <span class="pp">@species</span> <span class="fu">S</span>(t) [susceptibility <span class="op">=</span> <span class="fu">Gamma</span>(k_s, <span class="fl">1</span> <span class="op">/</span> k_s)]</span>
-<span id="cb5-4"><a href="#cb5-4" aria-hidden="true" tabindex="-1"></a>    <span class="pp">@species</span> <span class="fu">I</span>(t) [infectivity <span class="op">=</span> <span class="fu">Gamma</span>(k_i, <span class="fl">1</span> <span class="op">/</span> k_i)]</span>
-<span id="cb5-5"><a href="#cb5-5" aria-hidden="true" tabindex="-1"></a>    <span class="pp">@species</span> <span class="fu">R</span>(t)</span>
-<span id="cb5-6"><a href="#cb5-6" aria-hidden="true" tabindex="-1"></a>    β <span class="op">/</span> N, S <span class="op">+</span> I <span class="op">--&gt;</span> <span class="fl">2</span>I</span>
-<span id="cb5-7"><a href="#cb5-7" aria-hidden="true" tabindex="-1"></a>    <span class="op">~</span> <span class="fu">Gamma</span>(<span class="fl">3.0</span>, <span class="fl">1</span> <span class="op">/</span> (<span class="fl">3</span> <span class="op">*</span> γ)), I <span class="op">--&gt;</span> R</span>
-<span id="cb5-8"><a href="#cb5-8" aria-hidden="true" tabindex="-1"></a><span class="cf">end</span></span>
-<span id="cb5-9"><a href="#cb5-9" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb5-10"><a href="#cb5-10" aria-hidden="true" tabindex="-1"></a>u0_het <span class="op">=</span> [<span class="op">:</span>S <span class="op">=&gt;</span> <span class="fl">195</span>, <span class="op">:</span>I <span class="op">=&gt;</span> <span class="fl">5</span>, <span class="op">:</span>R <span class="op">=&gt;</span> <span class="fl">0</span>]</span>
-<span id="cb5-11"><a href="#cb5-11" aria-hidden="true" tabindex="-1"></a><span class="co"># Compare homogeneous (k_s = k_i = 100) vs. high-heterogeneity / superspreading (k_s = 0.5, k_i = 0.2)</span></span>
-<span id="cb5-12"><a href="#cb5-12" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> (label, ks, ki) <span class="kw">in</span> [(<span class="st">&quot;Near-homogeneous (k=100)&quot;</span>, <span class="fl">100.0</span>, <span class="fl">100.0</span>),</span>
-<span id="cb5-13"><a href="#cb5-13" aria-hidden="true" tabindex="-1"></a>                        (<span class="st">&quot;Heterogeneous + superspreading (ks=0.5, ki=0.2)&quot;</span>, <span class="fl">0.5</span>, <span class="fl">0.2</span>)]</span>
-<span id="cb5-14"><a href="#cb5-14" aria-hidden="true" tabindex="-1"></a>    p_het <span class="op">=</span> [<span class="op">:</span>β <span class="op">=&gt;</span> <span class="fl">0.5</span>, <span class="op">:</span>γ <span class="op">=&gt;</span> <span class="fl">0.2</span>, <span class="op">:</span>k_s <span class="op">=&gt;</span> ks, <span class="op">:</span>k_i <span class="op">=&gt;</span> ki, <span class="op">:</span>N <span class="op">=&gt;</span> <span class="fl">200.0</span>]</span>
-<span id="cb5-15"><a href="#cb5-15" aria-hidden="true" tabindex="-1"></a>    zs <span class="op">=</span> [<span class="fu">final_size</span>(het_sir, u0_het, p_het; noise <span class="op">=</span> <span class="fu">SellkeNoise</span>(<span class="fl">403</span>, r)).total_infected for r <span class="kw">in</span> <span class="fl">1</span><span class="op">:</span><span class="fl">1_000</span>]</span>
-<span id="cb5-16"><a href="#cb5-16" aria-hidden="true" tabindex="-1"></a>    <span class="fu">println</span>(<span class="fu">rpad</span>(label, <span class="fl">50</span>), <span class="st">&quot; =&gt; mean Z = </span><span class="sc">$</span>(<span class="fu">round</span>(<span class="fu">mean</span>(zs); digits<span class="op">=</span><span class="fl">1</span>))<span class="st">, P(Z&gt;20) = </span><span class="sc">$</span>(<span class="fu">round</span>(<span class="fu">count</span>(<span class="fu">&gt;</span>(<span class="fl">20</span>), zs)<span class="op">/</span><span class="fl">1000</span>; digits<span class="op">=</span><span class="fl">3</span>))<span class="st">&quot;</span>)</span>
-<span id="cb5-17"><a href="#cb5-17" aria-hidden="true" tabindex="-1"></a><span class="cf">end</span></span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb5"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb5-1"><a href="#cb5-1" aria-hidden="true" tabindex="-1"></a>M_trig <span class="op">=</span> <span class="fl">80</span></span>
+<span id="cb5-2"><a href="#cb5-2" aria-hidden="true" tabindex="-1"></a>cases_none <span class="op">=</span> <span class="dt">Float64</span>[]</span>
+<span id="cb5-3"><a href="#cb5-3" aria-hidden="true" tabindex="-1"></a>cases_trig <span class="op">=</span> <span class="dt">Float64</span>[]</span>
+<span id="cb5-4"><a href="#cb5-4" aria-hidden="true" tabindex="-1"></a>trigger_times <span class="op">=</span> <span class="dt">Float64</span>[]</span>
+<span id="cb5-5"><a href="#cb5-5" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb5-6"><a href="#cb5-6" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> r <span class="kw">in</span> <span class="fl">1</span><span class="op">:</span>M_trig</span>
+<span id="cb5-7"><a href="#cb5-7" aria-hidden="true" tabindex="-1"></a>    nr <span class="op">=</span> <span class="fu">SellkeNoise</span>(<span class="fl">2902</span>, r)</span>
+<span id="cb5-8"><a href="#cb5-8" aria-hidden="true" tabindex="-1"></a>    sol_b <span class="op">=</span> <span class="fu">solve</span>(<span class="fu">remake</span>(prob_base; noise <span class="op">=</span> nr), <span class="fu">SellkeHybrid</span>())</span>
+<span id="cb5-9"><a href="#cb5-9" aria-hidden="true" tabindex="-1"></a>    <span class="fu">push!</span>(cases_none, (N_fac <span class="op">-</span> <span class="fl">2</span>) <span class="op">-</span> sol_b[<span class="op">:</span>S][<span class="kw">end</span>])</span>
+<span id="cb5-10"><a href="#cb5-10" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb5-11"><a href="#cb5-11" aria-hidden="true" tabindex="-1"></a>    <span class="co"># Find first time symptomatic prevalence Is &gt;= 2</span></span>
+<span id="cb5-12"><a href="#cb5-12" aria-hidden="true" tabindex="-1"></a>    idx_trig <span class="op">=</span> <span class="fu">findfirst</span>(<span class="op">&gt;=</span>(<span class="fl">2</span>), sol_b[<span class="op">:</span>Is])</span>
+<span id="cb5-13"><a href="#cb5-13" aria-hidden="true" tabindex="-1"></a>    <span class="cf">if</span> idx_trig <span class="op">===</span> <span class="cn">nothing</span></span>
+<span id="cb5-14"><a href="#cb5-14" aria-hidden="true" tabindex="-1"></a>        <span class="fu">push!</span>(cases_trig, (N_fac <span class="op">-</span> <span class="fl">2</span>) <span class="op">-</span> sol_b[<span class="op">:</span>S][<span class="kw">end</span>])</span>
+<span id="cb5-15"><a href="#cb5-15" aria-hidden="true" tabindex="-1"></a>    <span class="cf">else</span></span>
+<span id="cb5-16"><a href="#cb5-16" aria-hidden="true" tabindex="-1"></a>        t_trig <span class="op">=</span> sol_b.t[idx_trig]</span>
+<span id="cb5-17"><a href="#cb5-17" aria-hidden="true" tabindex="-1"></a>        <span class="fu">push!</span>(trigger_times, t_trig)</span>
+<span id="cb5-18"><a href="#cb5-18" aria-hidden="true" tabindex="-1"></a>        iv_react <span class="op">=</span> <span class="fu">compose_interventions</span>(</span>
+<span id="cb5-19"><a href="#cb5-19" aria-hidden="true" tabindex="-1"></a>            <span class="fu">build_testing_program</span>(<span class="fl">3.5</span>, <span class="fl">0.80</span>, <span class="fl">0.5</span>; t_start <span class="op">=</span> t_trig <span class="op">+</span> <span class="fl">1.0</span>, t_end <span class="op">=</span> <span class="fl">78.0</span>),</span>
+<span id="cb5-20"><a href="#cb5-20" aria-hidden="true" tabindex="-1"></a>            <span class="pp">@interventions</span> <span class="cf">begin</span></span>
+<span id="cb5-21"><a href="#cb5-21" aria-hidden="true" tabindex="-1"></a>                <span class="fu">scale_param</span>(<span class="op">:</span>β_a, <span class="fl">0.65</span>; during <span class="op">=</span> <span class="fu">TimeSpan</span>(t_trig <span class="op">+</span> <span class="fl">1.0</span>, <span class="fl">80.0</span>))</span>
+<span id="cb5-22"><a href="#cb5-22" aria-hidden="true" tabindex="-1"></a>                <span class="fu">scale_param</span>(<span class="op">:</span>β_p, <span class="fl">0.65</span>; during <span class="op">=</span> <span class="fu">TimeSpan</span>(t_trig <span class="op">+</span> <span class="fl">1.0</span>, <span class="fl">80.0</span>))</span>
+<span id="cb5-23"><a href="#cb5-23" aria-hidden="true" tabindex="-1"></a>                <span class="fu">scale_param</span>(<span class="op">:</span>β_s, <span class="fl">0.50</span>; during <span class="op">=</span> <span class="fu">TimeSpan</span>(t_trig <span class="op">+</span> <span class="fl">1.0</span>, <span class="fl">80.0</span>))</span>
+<span id="cb5-24"><a href="#cb5-24" aria-hidden="true" tabindex="-1"></a>            <span class="cf">end</span></span>
+<span id="cb5-25"><a href="#cb5-25" aria-hidden="true" tabindex="-1"></a>        )</span>
+<span id="cb5-26"><a href="#cb5-26" aria-hidden="true" tabindex="-1"></a>        sol_t <span class="op">=</span> <span class="fu">solve</span>(<span class="fu">remake</span>(prob_base; noise <span class="op">=</span> nr, interventions <span class="op">=</span> iv_react), <span class="fu">SellkeHybrid</span>())</span>
+<span id="cb5-27"><a href="#cb5-27" aria-hidden="true" tabindex="-1"></a>        <span class="fu">push!</span>(cases_trig, (N_fac <span class="op">-</span> <span class="fl">2</span>) <span class="op">-</span> sol_t[<span class="op">:</span>S][<span class="kw">end</span>])</span>
+<span id="cb5-28"><a href="#cb5-28" aria-hidden="true" tabindex="-1"></a>    <span class="cf">end</span></span>
+<span id="cb5-29"><a href="#cb5-29" aria-hidden="true" tabindex="-1"></a><span class="cf">end</span></span>
+<span id="cb5-30"><a href="#cb5-30" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb5-31"><a href="#cb5-31" aria-hidden="true" tabindex="-1"></a>averted <span class="op">=</span> cases_none <span class="op">.-</span> cases_trig</span>
+<span id="cb5-32"><a href="#cb5-32" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;State-triggered response (triggered when Is &gt;= 2, M = </span><span class="sc">$</span>M_trig<span class="st">):&quot;</span>)</span>
+<span id="cb5-33"><a href="#cb5-33" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;  Outbreaks triggering alert : &quot;</span>, <span class="fu">length</span>(trigger_times), <span class="st">&quot; / </span><span class="sc">$</span>M_trig<span class="st"> (mean trigger day = &quot;</span>,</span>
+<span id="cb5-34"><a href="#cb5-34" aria-hidden="true" tabindex="-1"></a>        <span class="fu">round</span>(<span class="fu">mean</span>(trigger_times); digits <span class="op">=</span> <span class="fl">1</span>), <span class="st">&quot;)&quot;</span>)</span>
+<span id="cb5-35"><a href="#cb5-35" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;  Mean cases (no response)   : &quot;</span>, <span class="fu">round</span>(<span class="fu">mean</span>(cases_none); digits <span class="op">=</span> <span class="fl">1</span>))</span>
+<span id="cb5-36"><a href="#cb5-36" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;  Mean cases (state-trigger) : &quot;</span>, <span class="fu">round</span>(<span class="fu">mean</span>(cases_trig); digits <span class="op">=</span> <span class="fl">1</span>))</span>
+<span id="cb5-37"><a href="#cb5-37" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;  Mean cases averted         : &quot;</span>, <span class="fu">round</span>(<span class="fu">mean</span>(averted); digits <span class="op">=</span> <span class="fl">1</span>),</span>
+<span id="cb5-38"><a href="#cb5-38" aria-hidden="true" tabindex="-1"></a>        <span class="st">&quot; ± &quot;</span>, <span class="fu">round</span>(<span class="fu">std</span>(averted) <span class="op">/</span> <span class="fu">sqrt</span>(M_trig); digits <span class="op">=</span> <span class="fl">1</span>))</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <div class="cell-output cell-output-stdout">
-<pre><code>Near-homogeneous (k=100)                           =&gt; mean Z = 173.0, P(Z&gt;20) = 1.0
-Heterogeneous + superspreading (ks=0.5, ki=0.2)    =&gt; mean Z = 56.4, P(Z&gt;20) = 0.667</code></pre>
+<pre><code>State-triggered response (triggered when Is &gt;= 2, M = 80):
+  Outbreaks triggering alert : 79 / 80 (mean trigger day = 7.1)
+  Mean cases (no response)   : 190.2
+  Mean cases (state-trigger) : 16.6
+  Mean cases averted         : 173.7 ± 2.4</code></pre>
 </div>
 </div>
-<p>Susceptibility heterogeneity lowers the herd-immunity threshold (shifting the endemic/final size down), while superspreading infectivity (<span class="math inline">k_i = 0.2</span>) increases extinction probability—both captured exactly without discretization!</p>
+<hr>
+</section>
+<section id="structured-facility-multilayer-cells-wings-imperfect-surveillance" class="level2">
+<h2 class="anchored" data-anchor-id="structured-facility-multilayer-cells-wings-imperfect-surveillance">4. Structured Facility (<code>MultiLayer</code> Cells + Wings) &amp; Imperfect Surveillance</h2>
+<p>Finally, simulate the outbreak on a realistic <strong>two-tier prison/facility contact network</strong> (<code>MultiLayer</code>: 32 four-person cells strictly nested inside 4 thirty-two-person wings + facility-wide mixing, <span class="math inline">N = 128</span>) with <code>SellkeNetwork</code> and observe noisy weekly prevalence surveys via <code>PrevalenceSurvey(50; sensitivity = 0.80, specificity = 0.995)</code>. Note that seeding both index cases in cell 1 inside wing 1 with day-0 wing cohorting (<code>β_global = 0.0</code>) represents a best-case containment bound where transmission is structurally confined to the seeded wing of 32 residents:</p>
+<div id="8" class="cell" data-execution_count="1">
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb7"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb7-1"><a href="#cb7-1" aria-hidden="true" tabindex="-1"></a>net_rn <span class="op">=</span> <span class="pp">@sellke_network</span> <span class="cf">begin</span></span>
+<span id="cb7-2"><a href="#cb7-2" aria-hidden="true" tabindex="-1"></a>    <span class="pp">@parameters</span> β γ</span>
+<span id="cb7-3"><a href="#cb7-3" aria-hidden="true" tabindex="-1"></a>    β, S <span class="op">+</span> I <span class="op">--&gt;</span> <span class="fl">2</span>I</span>
+<span id="cb7-4"><a href="#cb7-4" aria-hidden="true" tabindex="-1"></a>    (<span class="op">~</span> <span class="fu">Gamma</span>(<span class="fl">3.0</span>, <span class="fl">1.0</span> <span class="op">/</span> (<span class="fl">3.0</span> <span class="op">*</span> γ))), I <span class="op">--&gt;</span> R</span>
+<span id="cb7-5"><a href="#cb7-5" aria-hidden="true" tabindex="-1"></a><span class="cf">end</span></span>
+<span id="cb7-6"><a href="#cb7-6" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb7-7"><a href="#cb7-7" aria-hidden="true" tabindex="-1"></a>N_ml <span class="op">=</span> <span class="fl">128</span></span>
+<span id="cb7-8"><a href="#cb7-8" aria-hidden="true" tabindex="-1"></a>cells <span class="op">=</span> [<span class="fu">collect</span>((<span class="fl">4</span>k <span class="op">-</span> <span class="fl">3</span>)<span class="op">:</span>(<span class="fl">4</span>k)) for k <span class="kw">in</span> <span class="fl">1</span><span class="op">:</span><span class="fl">32</span>]     <span class="co"># 32 cells of 4 residents (8 cells per wing)</span></span>
+<span id="cb7-9"><a href="#cb7-9" aria-hidden="true" tabindex="-1"></a>wings <span class="op">=</span> [<span class="fu">collect</span>((<span class="fl">32</span>w <span class="op">-</span> <span class="fl">31</span>)<span class="op">:</span>(<span class="fl">32</span>w)) for w <span class="kw">in</span> <span class="fl">1</span><span class="op">:</span><span class="fl">4</span>]   <span class="co"># 4 wings of 32 residents (strict nesting!)</span></span>
+<span id="cb7-10"><a href="#cb7-10" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb7-11"><a href="#cb7-11" aria-hidden="true" tabindex="-1"></a>ml_open <span class="op">=</span> <span class="fu">MultiLayer</span>(N_ml, [</span>
+<span id="cb7-12"><a href="#cb7-12" aria-hidden="true" tabindex="-1"></a>    (groups <span class="op">=</span> cells, β <span class="op">=</span> <span class="fl">0.90</span>, freq_dep <span class="op">=</span> <span class="cn">true</span>),</span>
+<span id="cb7-13"><a href="#cb7-13" aria-hidden="true" tabindex="-1"></a>    (groups <span class="op">=</span> wings, β <span class="op">=</span> <span class="fl">0.35</span>, freq_dep <span class="op">=</span> <span class="cn">true</span>),</span>
+<span id="cb7-14"><a href="#cb7-14" aria-hidden="true" tabindex="-1"></a>]; β_global <span class="op">=</span> <span class="fl">0.08</span>)</span>
+<span id="cb7-15"><a href="#cb7-15" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb7-16"><a href="#cb7-16" aria-hidden="true" tabindex="-1"></a><span class="co"># Wing-cohorting lockdown: eliminates cross-wing mixing (β_global = 0.0) &amp; halves wing contact</span></span>
+<span id="cb7-17"><a href="#cb7-17" aria-hidden="true" tabindex="-1"></a>ml_cohort <span class="op">=</span> <span class="fu">MultiLayer</span>(N_ml, [</span>
+<span id="cb7-18"><a href="#cb7-18" aria-hidden="true" tabindex="-1"></a>    (groups <span class="op">=</span> cells, β <span class="op">=</span> <span class="fl">0.90</span>, freq_dep <span class="op">=</span> <span class="cn">true</span>),</span>
+<span id="cb7-19"><a href="#cb7-19" aria-hidden="true" tabindex="-1"></a>    (groups <span class="op">=</span> wings, β <span class="op">=</span> <span class="fl">0.18</span>, freq_dep <span class="op">=</span> <span class="cn">true</span>),</span>
+<span id="cb7-20"><a href="#cb7-20" aria-hidden="true" tabindex="-1"></a>]; β_global <span class="op">=</span> <span class="fl">0.0</span>)</span>
+<span id="cb7-21"><a href="#cb7-21" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb7-22"><a href="#cb7-22" aria-hidden="true" tabindex="-1"></a>prob_ml <span class="op">=</span> <span class="fu">SellkeProblem</span>(net_rn, [<span class="op">:</span>S <span class="op">=&gt;</span> N_ml <span class="op">-</span> <span class="fl">2</span>, <span class="op">:</span>I <span class="op">=&gt;</span> <span class="fl">2</span>, <span class="op">:</span>R <span class="op">=&gt;</span> <span class="fl">0</span>], (<span class="fl">0.0</span>, <span class="fl">70.0</span>), [<span class="op">:</span>β <span class="op">=&gt;</span> <span class="fl">1.0</span>, <span class="op">:</span>γ <span class="op">=&gt;</span> <span class="fl">0.18</span>])</span>
+<span id="cb7-23"><a href="#cb7-23" aria-hidden="true" tabindex="-1"></a>z_open   <span class="op">=</span> [(N_ml <span class="op">-</span> <span class="fl">2</span>) <span class="op">-</span> <span class="fu">solve</span>(<span class="fu">remake</span>(prob_ml; noise <span class="op">=</span> <span class="fu">SellkeNoise</span>(<span class="fl">2903</span>, r)),</span>
+<span id="cb7-24"><a href="#cb7-24" aria-hidden="true" tabindex="-1"></a>                               <span class="fu">SellkeNetwork</span>(ml_open; initial_infected <span class="op">=</span> [<span class="fl">1</span>, <span class="fl">2</span>]))[<span class="op">:</span>S][<span class="kw">end</span>] for r <span class="kw">in</span> <span class="fl">1</span><span class="op">:</span><span class="fl">60</span>]</span>
+<span id="cb7-25"><a href="#cb7-25" aria-hidden="true" tabindex="-1"></a>z_cohort <span class="op">=</span> [(N_ml <span class="op">-</span> <span class="fl">2</span>) <span class="op">-</span> <span class="fu">solve</span>(<span class="fu">remake</span>(prob_ml; noise <span class="op">=</span> <span class="fu">SellkeNoise</span>(<span class="fl">2903</span>, r)),</span>
+<span id="cb7-26"><a href="#cb7-26" aria-hidden="true" tabindex="-1"></a>                               <span class="fu">SellkeNetwork</span>(ml_cohort; initial_infected <span class="op">=</span> [<span class="fl">1</span>, <span class="fl">2</span>]))[<span class="op">:</span>S][<span class="kw">end</span>] for r <span class="kw">in</span> <span class="fl">1</span><span class="op">:</span><span class="fl">60</span>]</span>
+<span id="cb7-27"><a href="#cb7-27" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb7-28"><a href="#cb7-28" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;MultiLayer facility (32 cells nested in 4 wings, N = </span><span class="sc">$</span>N_ml<span class="st">, M = 60 paired runs):&quot;</span>)</span>
+<span id="cb7-29"><a href="#cb7-29" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;  Open facility mean cases    : &quot;</span>, <span class="fu">round</span>(<span class="fu">mean</span>(z_open); digits <span class="op">=</span> <span class="fl">1</span>))</span>
+<span id="cb7-30"><a href="#cb7-30" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;  Wing-cohorted mean cases    : &quot;</span>, <span class="fu">round</span>(<span class="fu">mean</span>(z_cohort); digits <span class="op">=</span> <span class="fl">1</span>))</span>
+<span id="cb7-31"><a href="#cb7-31" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;  Cases averted by cohorting  : &quot;</span>, <span class="fu">round</span>(<span class="fu">mean</span>(z_open <span class="op">.-</span> z_cohort); digits <span class="op">=</span> <span class="fl">1</span>),</span>
+<span id="cb7-32"><a href="#cb7-32" aria-hidden="true" tabindex="-1"></a>        <span class="st">&quot; ± &quot;</span>, <span class="fu">round</span>(<span class="fu">std</span>(z_open <span class="op">.-</span> z_cohort) <span class="op">/</span> <span class="fu">sqrt</span>(<span class="fl">60</span>); digits <span class="op">=</span> <span class="fl">1</span>))</span>
+<span id="cb7-33"><a href="#cb7-33" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb7-34"><a href="#cb7-34" aria-hidden="true" tabindex="-1"></a><span class="co"># Simulate weekly imperfect prevalence screening (50 residents tested per week, sens=80%, spec=99.5%)</span></span>
+<span id="cb7-35"><a href="#cb7-35" aria-hidden="true" tabindex="-1"></a>sol_one <span class="op">=</span> <span class="fu">solve</span>(<span class="fu">remake</span>(prob_ml; noise <span class="op">=</span> <span class="fu">SellkeNoise</span>(<span class="fl">2903</span>, <span class="fl">4</span>)),</span>
+<span id="cb7-36"><a href="#cb7-36" aria-hidden="true" tabindex="-1"></a>                <span class="fu">SellkeNetwork</span>(ml_open; initial_infected <span class="op">=</span> [<span class="fl">1</span>, <span class="fl">2</span>]))</span>
+<span id="cb7-37"><a href="#cb7-37" aria-hidden="true" tabindex="-1"></a>surv <span class="op">=</span> <span class="fu">PrevalenceSurvey</span>(<span class="fl">50</span>; sensitivity <span class="op">=</span> <span class="fl">0.80</span>, specificity <span class="op">=</span> <span class="fl">0.995</span>)</span>
+<span id="cb7-38"><a href="#cb7-38" aria-hidden="true" tabindex="-1"></a>obs_prev <span class="op">=</span> <span class="fu">observe</span>(surv, sol_one; times <span class="op">=</span> <span class="fu">collect</span>(<span class="fl">7.0</span><span class="op">:</span><span class="fl">7.0</span><span class="op">:</span><span class="fl">56.0</span>), species <span class="op">=</span> <span class="op">:</span>I,</span>
+<span id="cb7-39"><a href="#cb7-39" aria-hidden="true" tabindex="-1"></a>                   mode <span class="op">=</span> <span class="op">:</span>prevalence, rng <span class="op">=</span> <span class="bu">Random</span>.<span class="fu">Xoshiro</span>(<span class="fl">2904</span>))</span>
+<span id="cb7-40"><a href="#cb7-40" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Weekly 50-resident screening positives (days 7..56): &quot;</span>, obs_prev.counts)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<div class="cell-output cell-output-stdout">
+<pre><code>MultiLayer facility (32 cells nested in 4 wings, N = 128, M = 60 paired runs):
+  Open facility mean cases    : 125.3
+  Wing-cohorted mean cases    : 26.1
+  Cases averted by cohorting  : 99.2 ± 0.9
+Weekly 50-resident screening positives (days 7..56): [5, 13, 5, 2, 0, 1, 2, 0]</code></pre>
+</div>
+</div>
+<hr>
+</section>
+<section id="scope-caveats" class="level2">
+<h2 class="anchored" data-anchor-id="scope-caveats">Scope &amp; Caveats</h2>
+<ul>
+<li><strong>State-triggered vs. exogenous interventions:</strong> In Section 3, because the intervention trigger time <span class="math inline">t_{\text{trig}}</span> depends on the realized pre-trigger trajectory (and the pre-trigger path up to <span class="math inline">t_{\text{trig}}</span> is identical under baseline and reactive control on the same <code>SellkeNoise</code> tape), causality is strictly preserved (<span class="math inline">t_{\text{trig}}</span> is a stopping time with respect to the natural filtration).</li>
+<li><strong>Testing pulse approximation:</strong> Representing discrete-day mass screening campaigns via 1-day <code>@interventions</code> windows on <code>τ_screen</code> with <code>carry_autonomous = true</code> screens all currently active infectious individuals during each post-turnaround window and removes the screening clock when the window closes; for exact individual swab-day snapshot <span class="math inline">\to</span> lab-delay <span class="math inline">\to</span> isolation accounting (where individuals sampled on test day continue transmitting during lab turnaround and are isolated even if they became infectious before the window), add an explicit “swab-positive awaiting result” compartment or use <code>SellkeDiscrete</code>.</li>
+</ul>
+</section>
+<section id="references" class="level2">
+<h2 class="anchored" data-anchor-id="references">References</h2>
+<ul>
+<li>Larremore, D. B., Wilder, B., Lester, E., Shehata, S., Burke, J. M., Hay, J. A., Tambe, M., Mina, M. J., &amp; Parker, R. (2021). Test sensitivity is secondary to frequency and turnaround time for COVID-19 screening. <em>Science Advances</em>, 7(1), eabd5393. <code>https://doi.org/10.1126/sciadv.abd5393</code></li>
+<li>Paltiel, A. D., Zheng, A., &amp; Walensky, R. P. (2020). Assessment of SARS-CoV-2 screening strategies to permit the safe reopening of college campuses in the United States. <em>JAMA Network Open</em>, 3(7), e2016818. <code>https://doi.org/10.1001/jamanetworkopen.2020.16818</code></li>
+<li>Brooks, J., et al. (2026). Modelling mass asymptomatic testing strategies for early containment of infectious disease outbreaks in prisons. <em>medRxiv</em> preprint. <code>https://doi.org/10.64898/2026.03.13.26348273</code></li>
+<li>Bootsma, M. C. J., &amp; van Boven, M. (2026). Efficient stochastic epidemic simulation via the Sellke construction. <em>medRxiv</em> preprint. <code>https://doi.org/10.64898/2026.07.16.26358219</code></li>
+<li>Ball, F., Mollison, D., &amp; Scalia-Tomba, G. (1997). Epidemics with two levels of mixing. <em>Annals of Applied Probability</em>, 7(1), 46–89. <code>https://doi.org/10.1214/aoap/1034625252</code></li>
+<li>Ball, F., &amp; Neal, P. (2002). A general model for stochastic SIR epidemics with two levels of mixing. <em>Mathematical Biosciences</em>, 180(1–2), 73–102. <code>https://doi.org/10.1016/S0025-5564(02)00125-6</code></li>
+<li>Ball, F., &amp; Critcher, L. (2026). Multitype SIR epidemics among a population partitioned into households with proportionate global mixing. <em>Journal of Mathematical Biology</em>, 92, 77. <code>https://doi.org/10.1007/s00285-026-02359-5</code></li>
+</ul>
 </section>
 
 </main>
