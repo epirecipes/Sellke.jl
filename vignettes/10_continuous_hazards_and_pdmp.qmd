@@ -1,5 +1,5 @@
 ---
-title: "8. Continuous Hazards, Interventions, Renewal & PDMPs"
+title: "10. Continuous Hazards, Interventions, Renewal & PDMPs"
 subtitle: "Seasonal forcing, ScheduledIntervention, @infectivity kernels, ContinuousFlow, and five hazard inverters"
 engine: julia
 ---
@@ -19,7 +19,7 @@ $$\int_{t_k}^{t} h_g(x_c(s), x_d, s)\,ds = \Delta \Lambda_g.$$
 | `CHVInversion(phantom_rate=...)` | Veltz (2015) Change-of-Variable ODE with mandatory horizon cutoff; `:counts`-law backend. |
 | `ThinningInversion(upper_bound)` | Lewis–Shedler rejection sampling with enforced candidate-point bound checking. |
 
-## Seasonal Forcing (`T11`): Comparing Inverters Pathwise
+## Seasonal Forcing: Comparing Inverters Pathwise
 
 Loading `QuadGK` activates `SellkeQuadGKExt` automatically. Under the same `SellkeNoise`, `CalendarTimeInversion`, `AnalyticInversion`, and `QuadratureInversion` produce the **same discrete trajectory** and matching event times:
 
@@ -123,3 +123,10 @@ sol_km = solve(prob_km, SellkeAuto())
 println("Kermack–McKendrick renewal engine: ", typeof(sol_km.alg),
         " | Final infected: ", 95 - sol_km[:S][end], "/95")
 ```
+
+## References
+
+- Davis, M. H. A. (1984). Piecewise-deterministic Markov processes: A general class of non-diffusion stochastic models. *Journal of the Royal Statistical Society: Series B*, 46(3), 353–376. `https://doi.org/10.1111/j.2517-6161.1984.tb01308.x`
+- Lewis, P. A. W., & Shedler, G. S. (1979). Simulation of nonhomogeneous Poisson processes by thinning. *Naval Research Logistics Quarterly*, 26(3), 403–413. `https://doi.org/10.1002/nav.3800260304`
+- Kermack, W. O., & McKendrick, A. G. (1927). A contribution to the mathematical theory of epidemics. *Proceedings of the Royal Society of London A*, 115(772), 700–721. `https://doi.org/10.1098/rspa.1927.0118`
+- Veltz, R. (2015). A new twist for the simulation of hybrid systems using the true jump method. `https://arxiv.org/abs/1504.06873`

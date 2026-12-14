@@ -1,5 +1,5 @@
 ---
-title: "11. Discrete-Time Sellke Simulation"
+title: "27. Discrete-Time Sellke Simulation"
 subtitle: "Reed–Frost chain-binomial models, discrete renewal, open populations, networks, and continuous-time coupling"
 ---
 
@@ -154,12 +154,13 @@ println("Discrete households final infected: ", 196 - sol_hh[:S][end], " / 196")
 ## Scope & Caveats
 
 - **Native synchronous semantics vs. sampled CTMC:** `SellkeDiscrete` uses synchronous beginning-of-step frozen hazards (newly infected individuals do not transmit or recover in the same step), matching Reed–Frost and chain-binomial models natively. An exact continuous-time CTMC sampled on the same grid has kernel $e^{\Delta Q}$ with $O(\Delta)$ global weak discrepancy from the synchronous discrete kernel.
-- **Mutually exclusive competing exits:** For mutually exclusive probability rows $(p_1, \dots, p_M)$ with $p_\bullet = \sum_j p_j \le 1$, use total-exit hazard $-\log(1 - p_\bullet)$ with categorical destination mark $p_j / p_\bullet$ (`discrete_competing_exit`, Vignette 30) rather than naive independent $-\log(1 - p_j)$ clocks.
+- **Mutually exclusive competing exits:** For mutually exclusive probability rows $(p_1, \dots, p_M)$ with $p_\bullet = \sum_j p_j \le 1$, use total-exit hazard $-\log(1 - p_\bullet)$ with categorical destination mark $p_j / p_\bullet$ (`discrete_competing_exit`, Vignette 28) rather than naive independent $-\log(1 - p_j)$ clocks.
 
 ## References
 
+- Abbey, H. (1952). An examination of the Reed–Frost theory of epidemics. *Human Biology*, 24(3), 201–233.
 - Sellke, T. (1983). On the asymptotic distribution of the size of a stochastic epidemic. *Journal of Applied Probability*, 20(2), 390–394. `https://doi.org/10.2307/3213811`
 - Pellis, L., Ferguson, N. M., & Fraser, C. (2008). The relationship between real-time and discrete-generation models of epidemic spread. *Mathematical Biosciences*, 216(1), 63–70. `https://doi.org/10.1016/j.mbs.2008.08.009`
 - Ball, F. (2019). Susceptibility sets and the final outcome of collective Reed–Frost epidemics. *Methodology and Computing in Applied Probability*, 21, 401–421. `https://doi.org/10.1007/s11009-018-9631-6`
 - Bootsma, M. C. J., & van Boven, M. (2026). Efficient stochastic epidemic simulation via the Sellke construction. *medRxiv* preprint. `https://doi.org/10.64898/2026.07.16.26358219`
-- Frost, S. D. W., et al. (2026). Discrete dynamic survival analysis of epidemic case line lists. *medRxiv* preprint. `https://doi.org/10.64898/2026.11.10.26367756`
+- Montes-Olivas, S., Abbott, S., Funk, S., Gravenor, M. B., & Frost, S. D. W. (2026). Discrete dynamic survival analysis of epidemic case line lists. *medRxiv* preprint. `https://doi.org/10.64898/2026.11.10.26367756`

@@ -1,11 +1,11 @@
 ---
-title: "23. Exact Small-Population Distributional & Gradient Oracles"
+title: "3. Exact Small-Population Distributional & Gradient Oracles"
 subtitle: "Independent finite-state CTMC enumeration, matrix exponential vs. uniformization, absorbing-chain & Ball (1986) final-size oracles, and exact block-exponential parameter sensitivities"
 ---
 
 ## Overview
 
-Validating stochastic epidemic simulators—and especially stochastic gradient estimators—against *other* noisy Monte Carlo runs risks circular confirmation or masking small systematic bias behind sampling noise. Following **Sellke_Catalyst_Implementation_Specification (§10.3)** and **Differentiable_Sellke_Agent_Based_Models (§12.2)**, `Sellke.jl` provides an independent finite-state continuous-time Markov chain (CTMC) oracle suite (`ExactCTMCOracle`) that enumerates reachable discrete states directly from reaction stoichiometry and propensities without calling any Sellke solver:
+Validating stochastic epidemic simulators—and especially stochastic gradient estimators—against *other* noisy Monte Carlo runs risks circular confirmation or masking small systematic bias behind sampling noise. `Sellke.jl` provides an independent finite-state continuous-time Markov chain (CTMC) oracle suite (`ExactCTMCOracle`) that enumerates reachable discrete states directly from reaction stoichiometry and propensities without calling any Sellke solver:
 
 1. **Exact transient distributions (`ctmc_transient`):** computes $p(t) = p(0)^\top e^{t Q}$ via both dense matrix exponential (`:expm`) and exact uniformization (`:uniformization`) with a Poisson tail bound.
 2. **Exact absorbing-chain final-size distributions & sensitivities (`ctmc_absorption`):** solves $-Q_{TT} B = Q_{TA}$ and $\partial_\theta B = -Q_{TT}^{-1}(\partial_\theta Q_{TT}\, B + \partial_\theta Q_{TA})$ directly (never relying on an arbitrary finite horizon $T$).
@@ -148,5 +148,6 @@ println("  E[C(5)] = ", round(s_star.expectation; digits = 4),
 - Sellke, T. (1983). On the asymptotic distribution of the size of a stochastic epidemic. *Journal of Applied Probability*, 20(2), 390–394. `https://doi.org/10.2307/3213811`
 - Ball, F. (1986). A unified approach to the distribution of total size and total area under the trajectory of infectives in epidemic models. *Advances in Applied Probability*, 18(2), 289–310. `https://doi.org/10.2307/1427301`
 - Ball, F., & O'Neill, P. (1999). The distribution of general final state random variables for stochastic epidemic models. *Journal of Applied Probability*, 36(2), 473–491. `https://doi.org/10.1239/jap/1032374466`
+- Van Loan, C. F. (1978). Computing integrals involving the matrix exponential. *IEEE Transactions on Automatic Control*, 23(3), 395–404. `https://doi.org/10.1109/TAC.1978.1101743`
+- Reibman, A., & Trivedi, K. (1988). Numerical transient analysis of Markov models. *Computers & Operations Research*, 15(1), 19–36. `https://doi.org/10.1016/0305-0548(88)90026-3`
 - House, T., Ross, J. V., & Sirl, D. (2013). How big is an outbreak likely to be? Methods for epidemic final-size calculation. *Proceedings of the Royal Society A*, 469, 20120436. `https://doi.org/10.1098/rspa.2012.0436`
-- Ball, F. (2026). The final outcome of SIR epidemics with infectivity profiles. *Journal of Applied Probability*, 63(4), 1458–1480. `https://doi.org/10.1017/jpr.2026.10085`

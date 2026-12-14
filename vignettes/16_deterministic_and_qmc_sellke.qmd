@@ -1,5 +1,5 @@
 ---
-title: "15. Truly Deterministic & Quasi-Monte Carlo Sellke Trajectories"
+title: "16. Truly Deterministic & Quasi-Monte Carlo Sellke Trajectories"
 subtitle: "Zero-variance harmonic expected order statistics, midpoint quantiles, van der Corput stratified sojourns, continuum renewal limits, and Cranley–Patterson randomized Halton QMC ensembles"
 ---
 
@@ -7,7 +7,7 @@ subtitle: "Zero-variance harmonic expected order statistics, midpoint quantiles,
 
 In the classical Sellke (1983) construction, an epidemic trajectory is *conditionally* deterministic once random resistance thresholds $\mathbf{Q}$ and infectious durations $\boldsymbol{\tau}$ are drawn. Going one step further, replacing pseudo-random draws with structured deterministic or low-discrepancy sequences yields **truly deterministic, zero-variance Sellke trajectories** and **Quasi-Monte Carlo (QMC) ensembles** across any `SellkeProblem`:
 
-1. **Harmonic & Midpoint Order-Statistic Thresholds (`DeterministicSellke`):** using Rényi's exact identity $Q_{(k)} = \sum_{j=1}^k E_j / (S_0 - j + 1)$ with $E_j \equiv 1$ produces the exact expected order statistics $q_k^{\mathrm{harm}} = H_{S_0} - H_{S_0 - k}$, whose spacing $\Delta q_k = (S_0 - k + 1)^{-1}$ yields the exact expected inter-infection waiting time while keeping integer counts.
+1. **Harmonic & Midpoint Order-Statistic Thresholds (`DeterministicSellke`):** using Rényi's exact identity $Q_{(k)} = \sum_{j=1}^k E_j / (S_0 - j + 1)$ with $E_j \equiv 1$ produces the exact expected order statistics $q_k^{\mathrm{harm}} = H_{S_0} - H_{S_0 - k}$, whose spacing $\Delta q_k = (S_0 - k + 1)^{-1}$ yields the exact expected threshold spacing (in cumulative hazard) while keeping integer counts.
 2. **Stratified vs. Mean Sojourns (`dwell_mode = :stratified` vs. `:mean`):** collapsing random sojourns to a constant $\mathbb{E}[\tau]$ alters wave shape via Jensen's inequality; assigning van der Corput radical-inverse quantiles $\phi_2(i) \in (0, 1)$ preserves full sojourn dispersion across every cohort.
 3. **Continuum Measure-Valued Sellke (`continuum_sellke`):** passing from empirical threshold/sojourn measures to their continuum limits directly recovers the exact deterministic Kermack–McKendrick renewal equation.
 4. **Randomized QMC Ensembles (`QMCSellkeNoise`, `qmc_ensemble`):** driving leading high-variance Sellke coordinates with Cranley–Patterson shifted Halton points delivers unbiased expectation estimates with shift-based standard errors and empirical Variance Reduction Factors (VRFs).
@@ -166,9 +166,11 @@ println("  Plain Sellke Monte Carlo  : ", round(mc_mean; digits = 2), " ± ", ro
 
 ## References
 
-- Sellke, T. (1983). On the asymptotic distribution of the size of a stochastic epidemic. *Journal of Applied Probability*, 20(2), 390–394. `https://doi.org/10.2307/3213811`
+- van der Corput, J. G. (1935). Verteilungsfunktionen I. *Proceedings of the Koninklijke Nederlandse Akademie van Wetenschappen*, 38, 813–821.
 - Rényi, A. (1953). On the theory of order statistics. *Acta Mathematica Academiae Scientiarum Hungaricae*, 4, 191–231. `https://doi.org/10.1007/BF02127580`
-- Kurtz, T. G. (1970). Solutions of ordinary differential equations as limits of pure jump Markov processes. *Journal of Applied Probability*, 7(1), 49–58. `https://doi.org/10.1017/S0021900200026929`
-- Reinert, G. (1995). The asymptotic evolution of the general stochastic epidemic. *Annals of Applied Probability*, 5(4), 1061–1086.
+- Halton, J. H. (1960). On the efficiency of certain quasi-random sequences of points in evaluating multi-dimensional integrals. *Numerische Mathematik*, 2, 84–90. `https://doi.org/10.1007/BF01386213`
+- Kurtz, T. G. (1970). Solutions of ordinary differential equations as limits of pure jump Markov processes. *Journal of Applied Probability*, 7(1), 49–58. `https://doi.org/10.2307/3212147`
 - Cranley, R., & Patterson, T. N. L. (1976). Randomization of number theoretic methods for multiple integration. *SIAM Journal on Numerical Analysis*, 13(6), 904–914. `https://doi.org/10.1137/0713071`
+- Sellke, T. (1983). On the asymptotic distribution of the size of a stochastic epidemic. *Journal of Applied Probability*, 20(2), 390–394. `https://doi.org/10.2307/3213811`
 - Ball, F. (1986). A unified approach to the distribution of total size and total area under the trajectory of infectives in epidemic models. *Advances in Applied Probability*, 18(2), 289–310. `https://doi.org/10.2307/1427301`
+- Reinert, G. (1995). The asymptotic evolution of the general stochastic epidemic. *Annals of Applied Probability*, 5(4), 1061–1086. `https://doi.org/10.1214/aoap/1177004606`

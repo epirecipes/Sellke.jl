@@ -300,7 +300,10 @@ function _summarize_rare_estimates(log_est::Vector{Float64}, method::Symbol,
     # Work in log-space shifted by max to avoid Float64 underflow when prob ~ 1e-100
     lmax = maximum(log_est)
     if !isfinite(lmax)
-        return RareEventResult(0.0, 0.0, (0.0, 0.0), 0.0, 0.0, M, method, tilt_param, 1.0, k)
+        # Zero observed hits: Clopper-Pearson exact 95% upper confidence bound is only valid
+        # for unweighted Bernoulli (:naive_mc); weighted IS estimators report (0.0, NaN).
+        upper_ci = (method === :naive_mc && M >= 1) ? (1.0 - 0.05^(1.0 / Float64(M))) : NaN
+        return RareEventResult(0.0, 0.0, (0.0, upper_ci), Inf, 0.0, M, method, tilt_param, 1.0, k)
     end
     scaled = [isfinite(le) ? exp(le - lmax) : 0.0 for le in log_est]
     s_mean = sum(scaled) / M
@@ -324,11 +327,35 @@ function _summarize_rare_estimates(log_est::Vector{Float64}, method::Symbol,
     return RareEventResult(prob, se, ci, rel_err, ess, M, method, tilt_param, vrf, k)
 end
 
-function _extract_single_sir_params(prob::SellkeProblem)
+function _extract_single_sir_params(prob::SellkeProblem;
+                                    allow_susceptibility_kernel::Bool = false,
+                                    allow_infectivity_kernel::Bool = false)
     sc = prob.report.structural
     ad = sc.adapted
+    if _has_problem_flow(prob) || _has_problem_interventions(prob) ||
+       !ad.is_autonomous || any(rx -> rx.time_dependent, ad.reactions)
+        throw(ArgumentError("Requires an autonomous closed SIR/SEIR SellkeProblem without continuous flows or interventions."))
+    end
+    if any(r -> sc.reaction_kinds[r] === :entry, prob.report.active_reactions)
+        throw(ArgumentError("Requires a closed population without entry/birth reactions."))
+    end
+    if !allow_susceptibility_kernel && _has_susceptibility_kernels(ad)
+        throw(ArgumentError("Does not support `@susceptibility` waning immunity kernels; use `SellkeWaning()`."))
+    end
+    if !allow_infectivity_kernel && _has_infectivity_kernels(ad)
+        throw(ArgumentError("Does not support `@infectivity` age-of-infection kernels."))
+    end
+    prob.initial_condition === :fresh ||
+        throw(ArgumentError("Requires `initial_condition = :fresh`; got `$(prob.initial_condition)`."))
+    sus_dists, inf_dists = _get_cached_het_dists(prob.report)
+    if any(!isnothing, sus_dists) || any(!isnothing, inf_dists)
+        throw(ArgumentError("Requires homogeneous susceptibility and infectivity (no individual trait heterogeneity)."))
+    end
+    if !isempty(_compile_driven_thresholds(prob.report))
+        throw(ArgumentError("Requires standard Exp(1) driven Sellke thresholds (no custom `[threshold]` distributions)."))
+    end
     (length(sc.driven) == 1 && !isempty(sc.autonomous)) ||
-        throw(ArgumentError("`rare_event_final_size(prob, k)` requires a single-susceptible Level-1 SIR/SEIR SellkeProblem."))
+        throw(ArgumentError("Requires a single-susceptible Level-1 SIR/SEIR SellkeProblem."))
     s_idx = sc.driven[1]
     S0 = prob.u0[s_idx]
     N = sum(prob.u0)
@@ -336,13 +363,16 @@ function _extract_single_sir_params(prob::SellkeProblem)
     auto_specs = compile_autonomous_exits(prob.report)
     plan = _get_cached_driven_plan(prob.report, prob.exit_grouping)
     length(plan.groups) == 1 ||
-        throw(ArgumentError("`rare_event_final_size(prob, k)` requires a single driven infection group."))
+        throw(ArgumentError("Requires a single driven infection group."))
     h_buf = zeros(Float64, length(plan.driven_rx_list))
 
     # Find which non-absorbing autonomous species drives infection hazard
     inf_species = Int[]
     β_unit = 0.0
-    abs_sp = findfirst(j -> j != s_idx && (!haskey(auto_specs, j) || isempty(auto_specs[j].dists)),
+    h_at_I1 = 0.0
+    counter_set = Set(sc.counter_indices)
+    abs_sp = findfirst(j -> j != s_idx && !(j in counter_set) &&
+                            (!haskey(auto_specs, j) || isempty(auto_specs[j].dists)),
                        1:length(ad.species))
     for a_idx in sc.autonomous
         (haskey(auto_specs, a_idx) && !isempty(auto_specs[a_idx].dists)) || continue
@@ -356,18 +386,48 @@ function _extract_single_sir_params(prob::SellkeProblem)
         h_tot = sum(h_buf[p] for p in plan.grp_rx_pos[1])
         if h_tot > 0.0
             push!(inf_species, a_idx)
+            h_at_I1 = h_tot
             β_unit = h_tot * sum(u_probe)
+            # Check linearity in I (reject saturating hazards like β*S*I/(1 + c*I))
+            if N >= 3 && abs_sp !== nothing && abs_sp != a_idx
+                u_probe2 = copy(u_probe)
+                u_probe2[a_idx] = 2.0
+                u_probe2[abs_sp] = max(0.0, Float64(N - 3))
+                h_buf2 = zeros(Float64, length(plan.driven_rx_list))
+                plan.driven_h_eval(h_buf2, u_probe2, prob.tspan[1])
+                h_tot2 = sum(h_buf2[p] for p in plan.grp_rx_pos[1])
+                if !isapprox(h_tot2, 2.0 * h_tot; rtol = 1e-6, atol = 1e-12)
+                    throw(ArgumentError("Requires infection hazard linear in the infectious count; detected nonlinear hazard."))
+                end
+            end
         end
     end
     length(inf_species) == 1 ||
-        throw(ArgumentError("`rare_event_final_size(prob, k)` requires exactly one infectious compartment; found $(length(inf_species))."))
+        throw(ArgumentError("Requires exactly one infectious compartment; found $(length(inf_species))."))
     i_idx = inf_species[1]
-    # Total initial infectives (non-absorbing autonomous compartments that enter/start in I)
-    I0 = sum(prob.u0[a] for a in sc.autonomous if haskey(auto_specs, a) && !isempty(auto_specs[a].dists))
+
+    # Verify non-infectious active autonomous stages only deterministically feed upstream into i_idx (e.g. E -> I -> R),
+    # rejecting downstream/branching stages (e.g. I -> H -> R) that do NOT enter I!
+    I0 = prob.u0[i_idx]
+    for a_idx in sc.autonomous
+        a_idx == i_idx && continue
+        (haskey(auto_specs, a_idx) && !isempty(auto_specs[a_idx].dists)) || continue
+        sp_a = auto_specs[a_idx]
+        # Must deterministically transition into i_idx (single exit whose destination is i_idx)
+        if length(sp_a.dists) == 1 && !isempty(sp_a.dest_idxs) && sp_a.dest_idxs[1] == i_idx
+            I0 += prob.u0[a_idx]
+        else
+            throw(ArgumentError("Unsupported multi-stage autonomous compartment `:$(ad.species_names[a_idx])` that does not deterministically feed into `:$(ad.species_names[i_idx])`."))
+        end
+    end
+
     spec = auto_specs[i_idx]
     length(spec.dists) == 1 ||
-        throw(ArgumentError("`rare_event_final_size(prob, k)` requires a single exit distribution from the infectious compartment."))
-    return (S0 = S0, I0 = I0, N = N, β = β_unit, dwell_dist = spec.dists[1])
+        throw(ArgumentError("Requires a single exit distribution from the infectious compartment."))
+    if !isempty(spec.dest_idxs) && spec.dest_idxs[1] == s_idx
+        throw(ArgumentError("Requires an SIR/SEIR model without direct re-entry from infectious to susceptible."))
+    end
+    return (S0 = S0, I0 = I0, N = N, β = β_unit, h_at_I1 = h_at_I1, dwell_dist = spec.dists[1])
 end
 
 """
@@ -428,11 +488,12 @@ function rare_event_final_size(S0::Integer, I0::Integer, β::Real,
     end
 
     if method === :rb_esscher || method === :rb_plain
-        # Exact joint Cramér–Chernoff saddlepoint for RB + Esscher dwell tilting:
+        # Joint Cramér–Chernoff saddlepoint mean target for RB + dwell tilting:
         # Since rb_order_stat_logprob integrates out Q_(1..k) analytically, the conditional
         # saddlepoint splits the rare-event deviation between thresholds Q and dwells τ:
         #   μ* / μ0 = (α_eff + 1) / (α_eff + R_eff)   where α_eff = μ0^2 / Var(τ)
-        # (100% exact for Exponential α=1 and Gamma(α, θ), and asymptotically optimal for general dwells!).
+        # (Exact exponential tilt for Exponential/Gamma; asymptotically efficient scale/location
+        # shift for Weibull/LogNormal dwells).
         μ0 = Float64(Distributions.mean(dwell_dist))
         v0 = Float64(Distributions.var(dwell_dist))
         s_avg = max(1.0, Float64(s0) - 0.5 * Float64(kf - 1))
@@ -631,9 +692,24 @@ end
 
 function rare_event_exceedance_posterior(prob::SellkeProblem, k::Integer,
                                          beta_prior::UnivariateDistribution;
+                                         param::Symbol = :β,
                                          n_samples::Integer = 2000,
                                          seed::Integer = 1)::RareEventResult
     p = _extract_single_sir_params(prob)
+    ad = prob.report.structural.adapted
+    pidx = findfirst(==(param), ad.parameter_names)
+    pidx !== nothing ||
+        throw(ArgumentError("Parameter `:$param` not found in model parameters $(ad.parameter_names)."))
+    p_val = prob.report.param_values[ad.parameters[pidx]]
+    (isfinite(p_val) && p_val > 0.0 && p.h_at_I1 > 0.0) ||
+        throw(ArgumentError("`rare_event_exceedance_posterior` requires positive baseline value for `:$param` and positive infection hazard."))
+    # Verify infection hazard scales linearly in `param` (no additive offset or nonlinear dependence)
+    prob_half = SciMLBase.remake(prob; p = [param => 0.5 * p_val])
+    p_half = _extract_single_sir_params(prob_half)
+    if !isapprox(p_half.h_at_I1, 0.5 * p.h_at_I1; rtol = 1e-6, atol = 1e-12)
+        throw(ArgumentError("`rare_event_exceedance_posterior` requires per-susceptible infection hazard linear in `:$param` (got h(0.5*$param)/h($param) = $(p_half.h_at_I1 / p.h_at_I1))."))
+    end
+    N_eff = p_val / p.h_at_I1
     return rare_event_exceedance_posterior(p.S0, p.I0, p.dwell_dist, k, beta_prior;
-                                           N = p.N, n_samples = n_samples, seed = seed)
+                                           N = N_eff, n_samples = n_samples, seed = seed)
 end

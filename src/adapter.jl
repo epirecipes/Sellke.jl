@@ -570,6 +570,16 @@ function _get_param_propensity_rgf(adapted::AdaptedSystem)
     end
 end
 
+function _compile_param_propensity_deriv_rgf(adapted::AdaptedSystem, pidx::Int)
+    pvar = adapted.parameters[pidx]
+    return Base.@lock _SYMBOLICS_LOCK begin
+        deriv_exprs = Any[Symbolics.derivative(rx.propensity_expr, pvar) for rx in adapted.reactions]
+        _, eval! = Symbolics.build_function(deriv_exprs, adapted.species, adapted.parameters,
+                                            adapted.iv; expression = Val(false))
+        eval!
+    end
+end
+
 """
     compile_propensities(adapted::AdaptedSystem, pmap) -> CompiledPropensities
 

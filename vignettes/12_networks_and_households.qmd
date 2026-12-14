@@ -1,5 +1,5 @@
 ---
-title: "9. Structured Populations: Networks, Households & Space"
+title: "12. Structured Populations: Networks, Households & Space"
 subtitle: "Bootsma & van Boven (2026) indexed-heap SellkeNetwork, Graphs.jl, two-level Households, MultiLayer, and SpatialKernel"
 engine: julia
 ---
@@ -108,6 +108,6 @@ println("SpatialKernel epidemic (N=$N_sp): final infected = ", (N_sp - 2) - sol_
 
 - Bootsma, M. C. J., & van Boven, M. (2026). Efficient stochastic epidemic simulation via the Sellke construction. *medRxiv* preprint. `https://doi.org/10.64898/2026.07.16.26358219`
 - Ball, F., Mollison, D., & Scalia-Tomba, G. (1997). Epidemics with two levels of mixing. *Annals of Applied Probability*, 7(1), 46–89. `https://doi.org/10.1214/aoap/1034625252`
-- Ball, F., & Critcher, C. (2026). Multitype SIR epidemics among a population partitioned into households with proportionate global mixing. *Journal of Mathematical Biology*. `https://doi.org/10.1007/s00285-026-02359-5`
+- Ball, F., & Critcher, L. (2026). Multitype SIR epidemics among a population partitioned into households with proportionate global mixing. *Journal of Mathematical Biology*, 92, 77. `https://doi.org/10.1007/s00285-026-02359-5`
 - Janson, S., Luczak, M., Windridge, P., & House, T. (2017). Near-critical SIR epidemic on a random graph with given degrees. *Journal of Mathematical Biology*, 74, 843–886. `https://doi.org/10.1007/s00285-016-1043-z`
 - Benincà, E., Hagenaars, T., Boender, G. J., van de Kassteele, J., & van Boven, M. (2020). Trade-off between local transmission and long-range dispersal drives infectious disease outbreak size in spatially structured populations. *PLOS Computational Biology*, 16(7), e1008009. `https://doi.org/10.1371/journal.pcbi.1008009`

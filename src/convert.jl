@@ -160,6 +160,7 @@ function Base.show(io::IO, rep::ConversionReport)
     tr.time_dependent         && push!(flags, "time-varying")
     tr.has_heterogeneity      && push!(flags, "heterogeneous")
     tr.has_infectivity_kernel && push!(flags, "@infectivity")
+    tr.has_susceptibility_kernel && push!(flags, "@susceptibility")
     tr.has_continuous_flow    && push!(flags, "ContinuousFlow")
     tr.has_interventions      && push!(flags, "interventions")
     !(tr.contact_type === WellMixed) && push!(flags, string(nameof(tr.contact_type)))
@@ -557,6 +558,7 @@ function _analyze_conversion_traits(prob::SellkeProblem;
     time_dep = !ad.is_autonomous || any(rx -> rx.time_dependent, ad.reactions)
     has_het = _has_any_heterogeneity(rep)
     has_inf_k = _has_infectivity_kernels(ad)
+    has_sus_k = _has_susceptibility_kernels(ad)
     has_cf = continuous_flow !== nothing || _has_problem_flow(prob)
     has_ivs = _has_problem_interventions(prob)
     multi_sub = _has_multi_consumed_substrate(ad)
@@ -664,6 +666,7 @@ function _analyze_conversion_traits(prob::SellkeProblem;
         time_dependent = time_dep,
         has_heterogeneity = has_het,
         has_infectivity_kernel = has_inf_k,
+        has_susceptibility_kernel = has_sus_k,
         has_continuous_flow = has_cf,
         has_interventions = has_ivs,
         contact_type = typeof(contact),
@@ -714,6 +717,7 @@ function convertible_types(prob::SellkeProblem;
         blockers = String[]
         caveats = String[]
         tr.has_infectivity_kernel && push!(blockers, "Age-of-infection `@infectivity` kernel requires `SellkeHybrid` / `SellkeRenewal` / `SellkeDiscrete`.")
+        tr.has_susceptibility_kernel && push!(blockers, "Continuous waning `@susceptibility` kernel requires `SellkeWaning()`.")
         tr.has_interventions      && push!(blockers, "Scheduled interventions / `InterventionProgram` are not lowered to `JumpProblem`; use `SellkeHybrid` or `SellkeDiscrete`.")
         tr.has_heterogeneity      && push!(blockers, "Individual susceptibility/infectivity heterogeneity cannot be represented in count-level `JumpProblem`.")
         !(contact isa WellMixed)  && push!(blockers, "Structured contact `$(nameof(tr.contact_type))` is not lowered; use `SellkeNetwork()` or `SellkeDiscrete()` (already faster than per-edge SSA).")
@@ -756,6 +760,7 @@ function convertible_types(prob::SellkeProblem;
         blockers = String[]
         caveats = String[]
         tr.has_infectivity_kernel   && push!(blockers, "Age-of-infection `@infectivity` kernel requires `SellkeDiscrete` / `SellkeRenewal`.")
+        tr.has_susceptibility_kernel && push!(blockers, "Continuous waning `@susceptibility` kernel requires `SellkeWaning()`.")
         tr.has_interventions        && push!(blockers, "Scheduled interventions / `InterventionProgram` are not lowered to `DiscreteProblem`; use `SellkeDiscrete` or `SellkeHybrid`.")
         tr.has_heterogeneity        && push!(blockers, "Individual susceptibility/infectivity heterogeneity cannot be represented in aggregate binomial counts.")
         !(contact isa WellMixed)    && push!(blockers, "Structured contact `$(nameof(tr.contact_type))` requires `SellkeDiscrete(; contact = ...)` or `SellkeNetwork()`.")
@@ -794,6 +799,7 @@ function convertible_types(prob::SellkeProblem;
         blockers = String[]
         caveats = String[]
         tr.has_infectivity_kernel && push!(blockers, "Age-of-infection `@infectivity` kernel cannot be represented in `PDMPProblem`.")
+        tr.has_susceptibility_kernel && push!(blockers, "Continuous waning `@susceptibility` kernel cannot be represented in `PDMPProblem`.")
         tr.has_interventions      && push!(blockers, "Scheduled interventions / `InterventionProgram` are not lowered to `PDMPProblem`; use `SellkeHybrid`.")
         tr.has_heterogeneity      && push!(blockers, "Individual susceptibility/infectivity heterogeneity cannot be represented in `PDMPProblem`.")
         !(contact isa WellMixed)  && push!(blockers, "Structured contact `$(nameof(tr.contact_type))` is not lowered to `PDMPProblem`.")
@@ -830,6 +836,7 @@ function convertible_types(prob::SellkeProblem;
         blockers = String[]
         caveats = String[]
         tr.has_infectivity_kernel       && push!(blockers, "Age-of-infection `@infectivity` kernel cannot be lowered to a finite-dimensional ODE.")
+        tr.has_susceptibility_kernel    && push!(blockers, "Continuous waning `@susceptibility` kernel cannot be lowered to a finite-dimensional ODE; use `waning_flln`.")
         tr.has_interventions            && push!(blockers, "Scheduled interventions / `InterventionProgram` are not lowered to `ODEProblem`; use `SellkeHybrid` or attach callbacks manually.")
         !(contact isa WellMixed)        && push!(blockers, "Structured contact `$(nameof(tr.contact_type))` cannot be lowered to a well-mixed ODE.")
         tr.has_heterogeneity            && push!(blockers, "Individual heterogeneity requires `allow_heterogeneity = true` (replaces multipliers by mean values).")
@@ -868,6 +875,7 @@ function convertible_types(prob::SellkeProblem;
         blockers = String[]
         caveats = String[]
         tr.has_infectivity_kernel       && push!(blockers, "Age-of-infection `@infectivity` kernel cannot be lowered to a finite-dimensional SDE.")
+        tr.has_susceptibility_kernel    && push!(blockers, "Continuous waning `@susceptibility` kernel cannot be lowered to a finite-dimensional SDE.")
         tr.has_interventions            && push!(blockers, "Scheduled interventions / `InterventionProgram` are not lowered to `SDEProblem`; use `SellkeHybrid`.")
         !(contact isa WellMixed)        && push!(blockers, "Structured contact `$(nameof(tr.contact_type))` cannot be lowered to a well-mixed SDE.")
         tr.has_continuous_flow          && push!(blockers, "`ContinuousFlow` is not supported in `SDEProblem`; use `ODEProblem`, `JumpProblem`, or `PDMPProblem`.")
@@ -931,6 +939,9 @@ function _validate_conversion_common(prob::SellkeProblem, tr, target_name::Strin
 
     tr.has_infectivity_kernel &&
         throw(ArgumentError("Cannot convert to `$target_name`: model uses age-of-infection `@infectivity` kernel (requires `SellkeHybrid`, `SellkeRenewal`, or `SellkeDiscrete`)."))
+
+    tr.has_susceptibility_kernel &&
+        throw(ArgumentError("Cannot convert to `$target_name`: model uses continuous waning `@susceptibility` kernel (requires `SellkeWaning()` or `waning_flln`)."))
 
     tr.has_interventions &&
         throw(ArgumentError("Cannot convert to `$target_name`: `SellkeProblem` carries scheduled interventions / `InterventionProgram` (use `SellkeHybrid` or `SellkeDiscrete`)."))

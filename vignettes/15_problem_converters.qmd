@@ -1,5 +1,5 @@
 ---
-title: "12. Problem Converters & Ecosystem Interoperability"
+title: "15. Problem Converters & Ecosystem Interoperability"
 subtitle: "Inspecting convertible targets with `convertible_types`, exact Erlang expansion, `JumpProcesses.jl`, `ODEProblem`/`SDEProblem`, and O(1)-in-N chain-binomial `DiscreteProblem`"
 ---
 
@@ -116,7 +116,7 @@ println("Markov SIR mean newly infected (M=$M): JumpProblem = ", round(mean(z_jp
 
 ### When to Convert vs. Stay in Sellke
 
-At $N = 2,000$, `JumpProblem` is faster for full Markov CTMC trajectories, whereas time-free `final_size(prob)` is faster when you only need final outbreak size:
+At $N = 2,000$, comparing `JumpProblem`, `SellkeOrderStat`, and time-free `final_size(prob)` illustrates the tradeoff between full-trajectory Markov SSA speed and $O(Z)$ time-free final-size queries (exact relative timings depend on hardware, population size, and saving options):
 
 ```{julia}
 N_bench = 2_000
@@ -221,7 +221,7 @@ jprob_forced = JumpProblem(prob_cpl, SortingDirect(); force_counts = true)
 
 `ODEProblem(prob)` and `SDEProblem(prob)` require **no additional packages** (both are core `SciMLBase` + `Catalyst` lowerings). They support:
 - exact Erlang stage expansion (`expand_erlang = true`), including `:equilibrium` uniform initial stage splitting,
-- explicit non-Erlang approximations (`approximate = :markov_surrogate` using ADR-001 routing-matched rates, or `approximate = :erlang` using moment-matched stages), and
+- explicit non-Erlang approximations (`approximate = :markov_surrogate` using moment-and-routing-matched rates, or `approximate = :erlang` using moment-matched stages), and
 - coupled `ContinuousFlow` `(xd, xc)` ODEs.
 
 ```{julia}
@@ -337,3 +337,10 @@ println("Coupled ContinuousFlow ODE final [S,I,R,xc] = ", round.(u_cf_end; digit
 ```
 
 If `PiecewiseDeterministicMarkovProcesses.jl` is loaded in your environment, the same call lowers directly via `to_pdmp_problem(prob_markov; continuous_flow = cf, phantom_rate = 0.2)` (where `phantom_rate > 0` appends a zero-stoichiometry null-jump channel so `PDMP.CHV` never divides by zero upon epidemic extinction $I = 0$).
+
+## References
+
+- Rackauckas, C., & Nie, Q. (2017). DifferentialEquations.jl – A performant and feature-rich ecosystem for solving differential equations in Julia. *Journal of Open Research Software*, 5(1), 15. `https://doi.org/10.5334/jors.151`
+- Loman, T. E., Ma, Y., Ilin, V., Gowda, S., Korsbo, N., Yewale, N., Rackauckas, C., & Isaacson, S. A. (2023). Catalyst: Fast and flexible modeling of reaction networks. *PLoS Computational Biology*, 19(10), e1011530. `https://doi.org/10.1371/journal.pcbi.1011530`
+- Lloyd, A. L. (2001). Destabilization of epidemic models with the inclusion of realistic distributions of infectious periods. *Proceedings of the Royal Society B*, 268(1470), 985–993. `https://doi.org/10.1098/rspb.2001.1599`
+- Veltz, R. (2015). A new twist for the simulation of hybrid systems using the true jump method. `https://arxiv.org/abs/1504.06873`

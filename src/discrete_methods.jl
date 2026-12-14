@@ -68,11 +68,15 @@ derivative matrices `∂P / ∂β`, `∂P / ∂γ` over all states `(S, I, R)` w
 `S + I + R = N` and `S <= S0`.
 """
 function build_discrete_sir_oracle(S0::Int, I0::Int, β::Real, γ::Real;
-                                   N::Int = S0 + I0, dt::Real = 1.0)::ExactDiscreteOracle
-    (S0 >= 0 && I0 >= 0 && N >= S0 + I0 && β >= 0 && γ >= 0 && dt > 0) ||
+                                   N::Int = S0 + I0, dt::Real = 1.0,
+                                   max_states::Int = 5000)::ExactDiscreteOracle
+    (S0 >= 0 && I0 >= 0 && N >= S0 + I0 && β >= 0 && γ >= 0 && dt > 0 && max_states >= 1) ||
         throw(ArgumentError("Invalid parameters for build_discrete_sir_oracle."))
     βf, γf, dtf = Float64(β), Float64(γ), Float64(dt)
     R0_init = N - S0 - I0
+    est_states = (S0 + 1) * (S0 + 2 * I0 + 2) ÷ 2
+    est_states <= max_states ||
+        throw(ArgumentError("build_discrete_sir_oracle: state space size $est_states exceeds max_states = $max_states; pass a larger `max_states` if intended."))
 
     states = Tuple{Int, Int, Int}[]
     state_index = Dict{Tuple{Int, Int, Int}, Int}()
@@ -123,8 +127,7 @@ end
                               f = nothing) -> NamedTuple
 
 Propagate the exact state distribution `μ_K = μ_0 * P^K` and, when `param` is
-specified, the exact sensitivity recursion `μ̇_{k+1} = μ̇_k * P + μ_k * Ṗ`
-(`Discrete_Sellke_Research_and_Implementation.md` §9.2).
+specified, the exact sensitivity recursion `μ̇_{k+1} = μ̇_k * P + μ_k * Ṗ`.
 
 If `f` is provided (callable `(S, I, R) -> Real` or vector of length `n_states`),
 also returns exact `expectation = dot(μ_K, fv)` and `gradient = dot(μ̇_K, fv)`.
@@ -205,7 +208,7 @@ function discrete_boundary_gradient(p_vec::AbstractVector{<:Real},
 
     probs = Vector{Float64}(undef, K + 1)
     for k in 1:K
-        probs[k] = exp(-H[k]) - exp(-H[k + 1])
+        probs[k] = exp(-H[k]) * Float64(p_vec[k])
     end
     probs[K + 1] = exp(-H[K + 1])
 
@@ -241,7 +244,15 @@ function discrete_score_gradient(S0::Int, I0::Int, β::Real, γ::Real, K::Int;
     t0 = time()
     (param === :β || param === :γ) || throw(ArgumentError("param must be :β or :γ."))
     βf, γf, dtf = Float64(β), Float64(γ), Float64(dt)
+    (βf >= 0.0 && γf >= 0.0 && dtf > 0.0 && N >= S0 + I0 && n_replicates >= 1) ||
+        throw(ArgumentError("Invalid arguments for discrete_score_gradient."))
+    if param === :β && (βf <= 0.0)
+        throw(DomainError(βf, "discrete_score_gradient is singular at the support-changing boundary β = 0 (p_I = 0); use discrete_weak_derivative_gradient or discrete_boundary_gradient."))
+    end
     pR = -expm1(-γf * dtf)
+    if param === :γ && (pR <= 0.0 || pR >= 1.0)
+        throw(DomainError(γf, "discrete_score_gradient is singular at the recovery probability boundary p_R ∈ {0, 1}; use discrete_weak_derivative_gradient or discrete_boundary_gradient."))
+    end
     dpR_dγ = dtf * exp(-γf * dtf)
     R0_init = N - S0 - I0
 
@@ -257,10 +268,13 @@ function discrete_score_gradient(S0::Int, I0::Int, β::Real, γ::Real, K::Int;
             pI = -expm1(-hI)
             c = (s > 0 && pI > 0.0) ? rand(rng, Distributions.Binomial(s, pI)) : 0
             d = (i > 0 && pR > 0.0) ? rand(rng, Distributions.Binomial(i, pR)) : 0
-            if param === :β && s > 0 && 0.0 < pI < 1.0
+            if param === :β && s > 0 && i > 0
+                if pI >= 1.0
+                    throw(DomainError(pI, "discrete_score_gradient encountered saturated infection probability p_I = 1; use discrete_weak_derivative_gradient."))
+                end
                 dpI_dβ = (i * dtf / N) * exp(-hI)
                 sc += (c / pI - (s - c) / (1.0 - pI)) * dpI_dβ
-            elseif param === :γ && i > 0 && 0.0 < pR < 1.0
+            elseif param === :γ && i > 0
                 sc += (d / pR - (i - d) / (1.0 - pR)) * dpR_dγ
             end
             s -= c
@@ -271,8 +285,13 @@ function discrete_score_gradient(S0::Int, I0::Int, β::Real, γ::Real, K::Int;
         scores[r] = sc
     end
 
-    b = control_variate ? (sum(vals) / n_replicates) : 0.0
-    grads = [(vals[r] - b) * scores[r] for r in 1:n_replicates]
+    # Exact unbiased leave-one-out control variate baseline (zero finite-sample bias)
+    sum_vals = sum(vals)
+    grads = Vector{Float64}(undef, n_replicates)
+    @inbounds for r in 1:n_replicates
+        b_loo = (control_variate && n_replicates >= 2) ? ((sum_vals - vals[r]) / Float64(n_replicates - 1)) : 0.0
+        grads[r] = (vals[r] - b_loo) * scores[r]
+    end
     return _make_gradient_estimate(param, :discrete_score, vals, grads, t0)
 end
 
@@ -315,7 +334,13 @@ function discrete_weak_derivative_gradient(S0::Int, I0::Int, β::Real, γ::Real,
                                            seed::Integer = 1)::GradientEstimate
     t0 = time()
     (param === :β || param === :γ) || throw(ArgumentError("param must be :β or :γ."))
+    (S0 >= 0 && I0 >= 0 && N >= S0 + I0 && N >= 1) ||
+        throw(ArgumentError("Require S0 >= 0, I0 >= 0, and N >= max(1, S0 + I0); got S0=$S0, I0=$I0, N=$N."))
+    K >= 0 || throw(ArgumentError("K must be >= 0; got $K."))
+    n_replicates >= 1 || throw(ArgumentError("n_replicates must be >= 1; got $n_replicates."))
     βf, γf, dtf = Float64(β), Float64(γ), Float64(dt)
+    (isfinite(βf) && βf >= 0.0 && isfinite(γf) && γf >= 0.0 && isfinite(dtf) && dtf > 0.0) ||
+        throw(ArgumentError("Require finite β >= 0, γ >= 0, and dt > 0."))
     pR = -expm1(-γf * dtf)
     dpR_dγ = dtf * exp(-γf * dtf)
     R0_init = N - S0 - I0
@@ -446,21 +471,28 @@ function discrete_competing_exit(probs::AbstractVector{<:Real},
     ptot = min(ptot, 1.0)
     qf = Float64(q_thresh)
     qf > 0.0 || throw(DomainError(qf, "q_thresh must be > 0."))
+    um = Float64(u_mark)
+    (0.0 <= um <= 1.0) || throw(DomainError(um, "u_mark must lie in [0, 1]."))
     if ptot == 0.0
         return (exited = false, dest = 0, residual = qf, h_tot = 0.0)
     end
     htot = ptot == 1.0 ? Inf : -log1p(-ptot)
     if ptot == 1.0 || qf <= htot
-        target = Float64(u_mark) * ptot
+        target = um * ptot
         acc = 0.0
-        dest = length(probs)
+        dest = 0
+        last_pos = 0
         for j in eachindex(probs)
-            acc += Float64(probs[j])
-            if target <= acc
+            pj = Float64(probs[j])
+            pj > 0.0 || continue
+            last_pos = j
+            acc += pj
+            if target < acc
                 dest = j
                 break
             end
         end
+        dest == 0 && (dest = last_pos)
         return (exited = true, dest = dest, residual = 0.0, h_tot = htot)
     else
         return (exited = false, dest = 0, residual = qf - htot, h_tot = htot)
@@ -491,6 +523,7 @@ function discrete_episode_mcmc(prob::SellkeProblem,
                                latent_dim = :auto,
                                seed::Integer = 1,
                                init_params = nothing,
+                               allow_frozen_fallback::Bool = false,
                                kwargs...)::NCPInferenceResult
     ns = Int(n_samples)
     nb = Int(burnin)
@@ -503,7 +536,7 @@ function discrete_episode_mcmc(prob::SellkeProblem,
     p_names = Symbol[first(pr) for pr in priors]
     p_dists = UnivariateDistribution[last(pr) for pr in priors]
     bijs = [_make_bijection(d) for d in p_dists]
-    rng = Random.Xoshiro(UInt64(seed) ⊻ 0x94d049bb133111eb)
+    rng = Random.Xoshiro((seed % UInt64) ⊻ 0x94d049bb133111eb)
     alg = SellkeDiscrete(; dt = Float64(dt))
 
     dims = if latent_dim === :auto
@@ -514,6 +547,8 @@ function discrete_episode_mcmc(prob::SellkeProblem,
         d_int = Int(latent_dim)
         (n_thresh = d_int ÷ 2, n_dwell = d_int - d_int ÷ 2, total_dim = d_int)
     end
+    _validate_gaussian_lane_census!(prob, alg, dims, seed;
+                                    allow_frozen_fallback = allow_frozen_fallback, kwargs...)
     D = dims.total_dim
     fb_noise = SellkeNoise(seed, 1)
     p_pairs = Vector{Pair{Symbol, Float64}}(undef, np)
@@ -523,7 +558,7 @@ function discrete_episode_mcmc(prob::SellkeProblem,
             p_pairs[j] = p_names[j] => θ[j]
         end
         pr = SciMLBase.remake(prob; p = p_pairs)
-        gn = GaussianSellkeNoise(z, dims.n_thresh, dims.n_dwell; fallback = fb_noise)
+        gn = GaussianSellkeNoise(z, dims; fallback = fb_noise)
         sol = SciMLBase.solve(pr, alg; noise = gn, kwargs...)
         ll = Float64(loglik_fn(sol))
         return isfinite(ll) ? ll : -Inf
@@ -575,7 +610,7 @@ function discrete_episode_mcmc(prob::SellkeProblem,
         if isfinite(ll_z) && log(rand(rng)) < (ll_z - ll_cur)
             copyto!(z_cur, z_prop)
             ll_cur = ll_z
-            n_z_acc += 1
+            it > nb && (n_z_acc += 1)
         end
 
         # 2. Non-centered MH update on θ | (z_cur, y_obs)
@@ -584,7 +619,7 @@ function discrete_episode_mcmc(prob::SellkeProblem,
             η_prop[j] += step[j] * randn(rng)
         end
         θ_prop, lp_prop, lj_prop = eval_lp_jac(η_prop)
-        n_prop += 1
+        it > nb && (n_prop += 1)
         acc = false
         if isfinite(lp_prop)
             ll_prop = eval_ll(θ_prop, z_cur)
@@ -595,7 +630,7 @@ function discrete_episode_mcmc(prob::SellkeProblem,
                 lp_cur = lp_prop
                 lj_cur = lj_prop
                 ll_cur = ll_prop
-                n_acc += 1
+                it > nb && (n_acc += 1)
                 acc = true
             end
         end
@@ -616,8 +651,9 @@ function discrete_episode_mcmc(prob::SellkeProblem,
         end
     end
 
+    post_iters = max(1, total_iters - nb)
     return _summarize_ncp(p_names, samples, logliks, logpriors,
-                          n_acc / max(1, n_prop), n_z_acc / max(1, total_iters),
+                          n_acc / max(1, n_prop), n_z_acc / post_iters,
                           :discrete_episode_mcmc, NaN, Float64[], nothing)
 end
 
@@ -879,15 +915,21 @@ function discrete_network_sir_cavity(P_edge::AbstractMatrix{<:Real},
 
     node_ind = vec(sum(ind_mat; dims = 1)) ./ n_replicates
     node_cav = vec(sum(cav_mat; dims = 1)) ./ n_replicates
-    node_se_ind = [sqrt(sum((ind_mat[r, i] - node_ind[i])^2 for r in 1:n_replicates) / (n_replicates * (n_replicates - 1))) for i in 1:N]
-    node_se_cav = [sqrt(sum((cav_mat[r, i] - node_cav[i])^2 for r in 1:n_replicates) / (n_replicates * (n_replicates - 1))) for i in 1:N]
+    node_se_ind = n_replicates > 1 ?
+        [sqrt(sum((ind_mat[r, i] - node_ind[i])^2 for r in 1:n_replicates) / (n_replicates * (n_replicates - 1))) for i in 1:N] :
+        zeros(Float64, N)
+    node_se_cav = n_replicates > 1 ?
+        [sqrt(sum((cav_mat[r, i] - node_cav[i])^2 for r in 1:n_replicates) / (n_replicates * (n_replicates - 1))) for i in 1:N] :
+        zeros(Float64, N)
 
     tot_ind = [sum(@view ind_mat[r, :]) for r in 1:n_replicates]
     tot_cav = [sum(@view cav_mat[r, :]) for r in 1:n_replicates]
     m_ind = sum(tot_ind) / n_replicates
     m_cav = sum(tot_cav) / n_replicates
-    se_ind = sqrt(sum((x - m_ind)^2 for x in tot_ind) / (n_replicates * (n_replicates - 1)))
-    se_cav = sqrt(sum((x - m_cav)^2 for x in tot_cav) / (n_replicates * (n_replicates - 1)))
+    se_ind = n_replicates > 1 ?
+        sqrt(sum((x - m_ind)^2 for x in tot_ind) / (n_replicates * (n_replicates - 1))) : 0.0
+    se_cav = n_replicates > 1 ?
+        sqrt(sum((x - m_cav)^2 for x in tot_cav) / (n_replicates * (n_replicates - 1))) : 0.0
 
     return CavityResult(node_ind, node_cav, node_se_ind, node_se_cav,
                         m_ind, m_cav, se_ind, se_cav, matches, total_checks)

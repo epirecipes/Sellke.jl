@@ -28,9 +28,9 @@ println(rep_sir)
 
 Let's compare three distinct epidemiological models:
 
-1. **SIRS (`T10`)**: waning immunity $R \to S$ re-enters $D$, violating `L1.3` $\implies$ Level 2 (`:trajectory`).
-2. **Saturating incidence (`T12`)**: $\beta I / (1 + \alpha I)$ is nonlinear in $I$, violating `L1.4` $\implies$ Level 2 (`:trajectory`).
-3. **Dimerisation (`T18`)**: $2X \to Y$ consumes two individuals simultaneously $\implies$ `:rtc` under `:counts` (or `:unsupported` under `:labelled`).
+1. **SIRS**: waning immunity $R \to S$ re-enters $D$, violating acyclicity into driven compartments $\implies$ Level 2 (`:trajectory`).
+2. **Saturating incidence**: $\beta I / (1 + \alpha I)$ is nonlinear in $I$, violating hazard linearity $\implies$ Level 2 (`:trajectory`).
+3. **Dimerisation**: $2X \to Y$ consumes two individuals simultaneously $\implies$ `:rtc` under `:counts` (or `:unsupported` under `:labelled`).
 
 ```{julia}
 rn_sirs = @reaction_network begin
@@ -108,3 +108,10 @@ prob_dim = SellkeProblem(rn_dimer, [:X => 30, :Y => 0], (0.0, 20.0), [:k => 0.01
 sol_rtc = solve(prob_dim, SellkeRTC(); noise = SellkeNoise(11, 1))
 println("Dimerisation via SellkeRTC: final X = $(sol_rtc[:X][end]), Y = $(sol_rtc[:Y][end])")
 ```
+
+## References
+
+- Sellke, T. (1983). On the asymptotic distribution of the size of a stochastic epidemic. *Journal of Applied Probability*, 20(2), 390–394. `https://doi.org/10.2307/3213811`
+- Ball, F. (1986). A unified approach to the distribution of total size and total area under the trajectory of infectives in epidemic models. *Advances in Applied Probability*, 18(2), 289–310. `https://doi.org/10.2307/1427301`
+- Anderson, D. F. (2007). A modified next reaction method for simulating chemical systems with time dependent propensities and delays. *The Journal of Chemical Physics*, 127(21), 214107. `https://doi.org/10.1063/1.2799998`
+- Kurtz, T. G. (1980). Representations of Markov processes as multiparameter time changes. *The Annals of Probability*, 8(4), 682–715. `https://doi.org/10.1214/aop/1176994660`

@@ -1,5 +1,5 @@
 ---
-title: "5. Waning Immunity, Demography & Environmental Shedding"
+title: "8. Waning Immunity, Demography & Environmental Shedding"
 subtitle: "Level-2 endemic dynamics, event-count rebasing, and the proved shed-species Level-1 extension"
 engine: julia
 ---
@@ -53,11 +53,11 @@ println("Final susceptible count under saturating treatment capacity: S = ", sol
 
 ## Proved Environmental Shed-Species Level-1 Extension
 
-Consider an environmentally transmitted pathogen (`T19`): infected hosts shed pathogen particles $W$ into the environment at rate $\rho$, particles decay at constant rate $\delta$, and susceptibles are infected at rate $\beta_W W / N$:
+Consider an environmentally transmitted pathogen: infected hosts shed pathogen particles $W$ into the environment at rate $\rho$, particles decay at constant rate $\delta$, and susceptibles are infected at rate $\beta_W W / N$:
 
 $$I \xrightarrow{\rho} I + W, \qquad W \xrightarrow{\delta} \varnothing, \qquad S + W \xrightarrow{\beta_W / N} I + W, \qquad I \xrightarrow{\gamma} R.$$
 
-By default, `classify` conservatively assigns `:trajectory` because $W$ is created catalytically. Passing `allow_shed_species = true` invokes `Sellke.jl`'s **exact symbolic shed-species proof** (ADR-005 §4): each case with infectious duration $\tau_j$ and infectivity $\iota_j$ sheds $K_j \sim \mathrm{Poisson}(\rho \iota_j \tau_j)$ environmental particles whose total lifetime is $L_j \sim \mathrm{Gamma}(K_j, 1/\delta)$, recovering **exact finite-$N$ Level-1 `final_size`**!
+By default, `classify` conservatively assigns `:trajectory` because $W$ is created catalytically. Passing `allow_shed_species = true` invokes `Sellke.jl`'s **exact symbolic shed-species reduction**: each case with infectious duration $\tau_j$ and infectivity $\iota_j$ sheds $K_j \sim \mathrm{Poisson}(\rho \iota_j \tau_j)$ environmental particles whose total lifetime is $L_j \sim \mathrm{Gamma}(K_j, 1/\delta)$, recovering **exact finite-$N$ Level-1 `final_size`**!
 
 ```{julia}
 rn_shed = @reaction_network begin
@@ -81,3 +81,10 @@ z_l1  = mean(final_size(rep_shed, [38, 2, 0, 0]; noise = SellkeNoise(503, r)).to
 z_rtc = mean(38 - simulate_rtc(rep_base, [38, 2, 0, 0], (0.0, 300.0); seed = 504, replicate = r, saveat = [300.0]).u[end][1] for r in 1:M)
 println("Mean final size: Level-1 exact shed = $(round(z_l1; digits=2))  vs.  full SellkeRTC = $(round(z_rtc; digits=2))")
 ```
+
+## References
+
+- Sellke, T. (1983). On the asymptotic distribution of the size of a stochastic epidemic. *Journal of Applied Probability*, 20(2), 390–394. `https://doi.org/10.2307/3213811`
+- Ball, F. (1986). A unified approach to the distribution of total size and total area under the trajectory of infectives in epidemic models. *Advances in Applied Probability*, 18(2), 289–310. `https://doi.org/10.2307/1427301`
+- Anderson, D. F. (2007). A modified next reaction method for simulating chemical systems with time dependent propensities and delays. *The Journal of Chemical Physics*, 127(21), 214107. `https://doi.org/10.1063/1.2799998`
+- Keeling, M. J., & Rohani, P. (2008). *Modeling Infectious Diseases in Humans and Animals*. Princeton University Press.

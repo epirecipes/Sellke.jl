@@ -43,6 +43,25 @@ struct SellkeProblem{RS, U, P, T, R, N<:AbstractSellkeNoise} <: SciMLBase.Abstra
     kwargs::T
 end
 
+function Base.show(io::IO, prob::SellkeProblem)
+    sc = prob.report.structural
+    print(io, "SellkeProblem(species=", length(sc.adapted.species),
+          ", tspan=", prob.tspan,
+          ", level=:", prob.report.level, ")")
+end
+
+function Base.show(io::IO, ::MIME"text/plain", prob::SellkeProblem)
+    sc = prob.report.structural
+    adapted = sc.adapted
+    println(io, "SellkeProblem with ", length(adapted.species), " species and ",
+            length(prob.report.active_reactions), " active reaction(s)")
+    println(io, "  tspan: ", prob.tspan)
+    println(io, "  u0: ", join(["$(adapted.species_names[i])=$(prob.u0[i])" for i in eachindex(prob.u0)], ", "))
+    print(io, "  level: :", prob.report.level,
+          " (equivalence=:", prob.equivalence,
+          ", noise=", typeof(prob.noise).name.name, ")")
+end
+
 function _validate_u0_vec(u0_raw, adapted::AdaptedSystem)::Vector{Int}
     u0 = if u0_raw isa AbstractVector{<:Real}
         all(x -> isfinite(Float64(x)) && isinteger(x) && x >= 0, u0_raw) ||
@@ -111,7 +130,7 @@ end
 function SellkeProblem(rn::ReactionSystem, u0map, tspan::Tuple{<:Real, <:Real}, pmap;
                        equivalence::Symbol = :counts,
                        initial_condition = :fresh,
-                       noise::Union{Nothing, SellkeNoise} = nothing,
+                       noise::Union{Nothing, AbstractSellkeNoise} = nothing,
                        seed::Integer = 1,
                        replicate::Integer = 1,
                        exit_grouping::Symbol = :role,
@@ -280,6 +299,22 @@ struct SellkeSolution{P, A}
     transmission_tree::Union{Nothing, TransmissionTree}
     hybrid_metadata::Union{Nothing, HybridMetadata}
     observation_mode::Symbol
+end
+
+function Base.show(io::IO, sol::SellkeSolution)
+    print(io, "SellkeSolution(retcode=", sol.retcode,
+          ", events=", sol.n_events,
+          ", saved=", length(sol.t),
+          ", alg=", typeof(sol.alg).name.name, ")")
+end
+
+function Base.show(io::IO, ::MIME"text/plain", sol::SellkeSolution)
+    println(io, "SellkeSolution (retcode=", sol.retcode, ", alg=", typeof(sol.alg).name.name, ")")
+    println(io, "  t: ", isempty(sol.t) ? "[]" : "[$(sol.t[1]), ..., $(sol.t[end])] ($(length(sol.t)) points, $(sol.n_events) events)")
+    if !isempty(sol.u)
+        u_end = sol.u[end]
+        print(io, "  u(end): ", join(["$(sol.species_names[i])=$(u_end[i])" for i in eachindex(u_end)], ", "))
+    end
 end
 
 SellkeSolution(t, u, prob, alg, retcode, species_names, events, n_events,
@@ -516,6 +551,17 @@ function _has_infectivity_kernels(adapted::AdaptedSystem)::Bool
     return false
 end
 
+function _has_susceptibility_kernels(adapted::AdaptedSystem)::Bool
+    meta = adapted.system_metadata
+    meta === nothing && return false
+    for (_, v) in meta.species_specs
+        if v isa SusceptibilityKernel
+            return true
+        end
+    end
+    return false
+end
+
 function _has_problem_flow(prob::SellkeProblem)::Bool
     prob.continuous_flow !== nothing && return true
     meta = prob.report.structural.adapted.system_metadata
@@ -603,7 +649,9 @@ end
 
 function _select_auto_alg(report::CompilationReport)
     adapted = report.structural.adapted
-    if !adapted.is_autonomous || any(rx -> rx.time_dependent, adapted.reactions) ||
+    if _has_susceptibility_kernels(adapted)
+        return SellkeWaning()
+    elseif !adapted.is_autonomous || any(rx -> rx.time_dependent, adapted.reactions) ||
        _has_infectivity_kernels(adapted) ||
        (adapted.system_metadata !== nothing && adapted.system_metadata.flow_spec !== nothing)
         return SellkeHybrid(CalendarTimeInversion())
@@ -617,6 +665,9 @@ function _select_auto_alg(report::CompilationReport)
 end
 
 function _select_auto_alg(prob::SellkeProblem)
+    if _has_susceptibility_kernels(prob.report.structural.adapted)
+        return SellkeWaning()
+    end
     if _has_problem_flow(prob) || _has_problem_interventions(prob)
         return SellkeHybrid(CalendarTimeInversion())
     end
@@ -664,6 +715,14 @@ function SciMLBase.solve(prob::SellkeProblem, alg = SellkeAuto();
             throw(ArgumentError("Unknown keyword argument(s) for `SellkeChainBinomial`: $(join(bad_cb, ", "))."))
     end
 
+    if resolved_alg isa SellkeWaning
+        return SciMLBase.solve(prob, resolved_alg;
+                               saveat = saveat_eff, noise = tape, kwargs...)
+    end
+    if _has_susceptibility_kernels(prob.report.structural.adapted)
+        throw(ArgumentError("`$(typeof(resolved_alg))` does not support `@susceptibility` continuous waning immunity kernels; use `SellkeAuto()` or `SellkeWaning()`."))
+    end
+
     if resolved_alg isa SellkeIndividual
         (_has_problem_flow(prob) || _has_problem_interventions(prob)) &&
             throw(ArgumentError("SellkeProblem has `@flow`/`continuous_flow` or `interventions`; use `SellkeAuto()`, `SellkeHybrid(...)`, or `SellkeDiscrete(...)` instead of `SellkeIndividual()`."))
@@ -704,7 +763,8 @@ function SciMLBase.solve(prob::SellkeProblem, alg = SellkeAuto();
         eff_ivs = _resolve_problem_interventions(prob, resolved_alg.interventions)
         eff_alg = (eff_cf === resolved_alg.continuous_flow && eff_ivs === resolved_alg.interventions) ?
                   resolved_alg :
-                  SellkeHybrid(resolved_alg.inversion; continuous_flow = eff_cf, interventions = eff_ivs)
+                  SellkeHybrid(resolved_alg.inversion; continuous_flow = eff_cf,
+                               interventions = eff_ivs, force_per_agent = resolved_alg.force_per_agent)
         res = _simulate_hybrid(prob.report, prob.u0, prob.tspan, eff_alg;
                                noise = tape, saveat = saveat_eff, save_events = save_events_eff,
                                maxevents = maxevents_eff,
@@ -793,6 +853,8 @@ function final_size(prob::SellkeProblem;
         throw(ArgumentError("`final_size(prob)` is time-free and does not support time-scheduled `interventions`; simulate trajectories with `solve(prob)` (or clear via `remake(prob; interventions = nothing)`)."))
     _has_infectivity_kernels(prob.report.structural.adapted) &&
         throw(ArgumentError("`final_size(prob)` does not support `@infectivity` age-of-infection kernels; simulate trajectories with `solve(prob, SellkeHybrid(...))` or `SellkeDiscrete(...)`."))
+    _has_susceptibility_kernels(prob.report.structural.adapted) &&
+        throw(ArgumentError("`final_size(prob)` does not support `@susceptibility` continuous waning immunity kernels; use `solve(prob, SellkeWaning())` or `waning_endemic_equilibrium`."))
     tape = if noise !== nothing
         noise
     elseif seed !== nothing || replicate !== nothing

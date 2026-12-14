@@ -110,3 +110,10 @@ println("Attack rate           = $(round(100 * (N - 5 - sol[:S][end]) / (N - 5);
 using Plots
 plot(sol; species = [:S, :I, :R], title = "Stochastic SIR (Sellke Construction)")
 ```
+
+## References
+
+- Sellke, T. (1983). On the asymptotic distribution of the size of a stochastic epidemic. *Journal of Applied Probability*, 20(2), 390–394. `https://doi.org/10.2307/3213811`
+- Kermack, W. O., & McKendrick, A. G. (1927). A contribution to the mathematical theory of epidemics. *Proceedings of the Royal Society of London A*, 115(772), 700–721. `https://doi.org/10.1098/rspa.1927.0118`
+- Ball, F. (1986). A unified approach to the distribution of total size and total area under the trajectory of infectives in epidemic models. *Advances in Applied Probability*, 18(2), 289–310. `https://doi.org/10.2307/1427301`
+- Andersson, H., & Britton, T. (2000). *Stochastic Epidemic Models and Their Statistical Analysis*. Lecture Notes in Statistics, Vol. 151, Springer. `https://doi.org/10.1007/978-1-4612-1158-7`

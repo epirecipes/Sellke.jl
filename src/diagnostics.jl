@@ -296,7 +296,21 @@ function loglikelihood_jump_path(sol::SellkeSolution, pmap = nothing; net_jump::
         throw(ArgumentError("`loglikelihood_jump_path` requires homogeneous susceptibility and infectivity."))
     end
 
-    cp = pmap === nothing ? _get_cached_propensities(sol.report) : compile_propensities(adapted, pmap)
+    cp = if pmap === nothing
+        _get_cached_propensities(sol.report)
+    else
+        p_merged = copy(sol.report.param_values)
+        p_iter = pmap isa Pair ? (pmap,) : pmap
+        vmap = Catalyst.symmap_to_varmap(adapted.system, p_iter)
+        for (k, v) in vmap
+            (v isa Real && isfinite(Float64(v))) ||
+                throw(AdapterError(["Parameter `$k` must be a finite real number; got `$v`."]))
+            idx = _find_species_index(Symbolics.unwrap(k), adapted.parameters)
+            idx === nothing && throw(AdapterError(["Unknown parameter `$k` supplied to `loglikelihood_jump_path`."]))
+            p_merged[adapted.parameters[idx]] = Float64(v)
+        end
+        compile_propensities(adapted, p_merged)
+    end
     n_rx = length(adapted.reactions)
     rates = Vector{Float64}(undef, n_rx)
 

@@ -1,11 +1,11 @@
 ---
-title: "28. Centered vs. Non-Centered vs. Interwoven (ASIS) Inference Under Weak vs. Tight Surveillance Data"
+title: "26. Centered vs. Non-Centered vs. Interwoven (ASIS) Inference Under Weak vs. Tight Surveillance Data"
 subtitle: "Comparing global non-centered Sellke ESS (ncp_elliptical_slice), centered DA-MCMC (centered_da_mcmc), and Yu–Meng (2011) Ancillarity–Sufficiency Interweaving (asis_sellke_mcmc) across noisy vs. tightly observed outbreaks"
 ---
 
 ## Overview
 
-A classic pitfall in Bayesian data augmentation for stochastic epidemics is assuming that **non-centered** parameterizations always outperform **centered** ones. As established by **Neal & Roberts (2005)**, **Yu & Meng (2011)**, and the recent **Rippler** study (*Statistics and Computing* 2026, `arXiv:2504.11836`), mixing efficiency depends sharply on how strongly the surveillance data constrain the latent epidemic trajectory:
+A classic pitfall in Bayesian data augmentation for stochastic epidemics is assuming that **non-centered** parameterizations always outperform **centered** ones. As established by **Neal & Roberts (2005)**, **Papaspiliopoulos, Roberts & Sköld (2007)**, **Yu & Meng (2011)**, and the recent discrete non-centering / **Rippler** studies (Neill et al. 2026, *Statistics and Computing*, `arXiv:2504.11836`; Neill, Chapman & Jewell 2026, `arXiv:2602.10924`), mixing efficiency depends sharply on how strongly the surveillance data constrain the latent epidemic trajectory:
 
 - **Weak / noisy surveillance data** (low reporting probability, strong overdispersion, coarse reporting bins): the likelihood $p(y_{\mathrm{obs}} \mid X(\theta, \mathbf{z}))$ is broad, so **non-centered** updates (`ncp_elliptical_slice`, holding the Gaussian Sellke tape $\mathbf{z}$ fixed) take large, well-mixing moves in $\theta$, whereas centered updates get dragged back by strong $\theta$–$X$ dependence.
 - **Tight / high-precision surveillance data** (high reporting coverage, fine time bins, narrow observation noise): holding a fixed Sellke tape $\mathbf{z}$ while proposing $\theta' \neq \theta$ shifts the entire trajectory $X(\theta', \mathbf{z})$ outside the razor-thin data corridor, causing global non-centered acceptance to collapse! Conversely, **centered DA-MCMC** (`centered_da_mcmc`, holding $X$ fixed and accepting via exact `loglikelihood_jump_path` + exact inverse-Sellke threshold reconstruction) mixes effortlessly because $p(y_{\mathrm{obs}} \mid X)$ does not change at all.
@@ -16,7 +16,7 @@ A classic pitfall in Bayesian data augmentation for stochastic epidemics is assu
 ## 1. Same Outbreak Observed Under Two Surveillance Regimes
 
 Simulate one stochastic SIR outbreak ($N = 100$, true $\beta = 0.42$, $\gamma = 0.18$) and generate two synthetic surveillance datasets from the exact same trajectory:
-1. **Weak / noisy data:** 7-day bins with 30% reporting and high overdispersion (`NegativeBinomialReporting(0.30, 3.0)`).
+1. **Weak / noisy data:** 6-day bins with 30% reporting and high overdispersion (`NegativeBinomialReporting(0.30, 3.0)`).
 2. **Tight / high-precision data:** 2-day bins with 95% Poisson reporting (`PoissonReporting(0.95)`).
 
 ```{julia}
@@ -48,27 +48,18 @@ println("Tight data (2-day Pois, 95%): ", y_tight.counts, " (sum = ", sum(y_tigh
 
 ---
 
-## 2. Helper: Lag-1 Autocorrelation & Initial-Positive-Sequence ESS
+## 2. Helper: Lag-1 Autocorrelation Diagnostic
 
-Define a lightweight effective sample size (ESS) diagnostic so we can compare mixing efficiency fairly across `ncp_elliptical_slice`, `centered_da_mcmc`, and `asis_sellke_mcmc`:
+Define a lightweight lag-1 autocorrelation diagnostic to pair with `Sellke.jl`'s built-in Geyer (1992) Initial Monotone Sequence ESS (`res.ess_per_param`) when comparing mixing efficiency across `ncp_elliptical_slice`, `centered_da_mcmc`, and `asis_sellke_mcmc`:
 
 ```{julia}
-function chain_mixing_stats(x::AbstractVector{<:Real})
+function lag1_acf(x::AbstractVector{<:Real})
     n = length(x)
     m = mean(x)
     v = var(x)
-    v <= 0.0 && return (acf1 = 1.0, ess = 1.0)
+    v <= 0.0 && return 1.0
     xc = x .- m
-    max_lag = min(25, n ÷ 3)
-    tau = 1.0
-    acf1 = 0.0
-    for k in 1:max_lag
-        rk = sum(xc[i] * xc[i + k] for i in 1:(n - k)) / ((n - 1) * v)
-        k == 1 && (acf1 = rk)
-        rk <= 0.0 && break
-        tau += 2.0 * rk
-    end
-    return (acf1 = acf1, ess = n / max(1.0, tau))
+    return sum(xc[i] * xc[i + 1] for i in 1:(n - 1)) / ((n - 1) * v)
 end
 ```
 
@@ -81,7 +72,7 @@ Run all three samplers (`ncp_elliptical_slice`, `centered_da_mcmc`, `asis_sellke
 ```{julia}
 priors = [:β => Uniform(0.15, 0.85)]
 
-function benchmark_regime(label, obs_m, y_dat; n_samp = 200, burn = 80, seed = 17)
+function benchmark_regime(label, obs_m, y_dat; n_samp = 300, burn = 100, seed = 17)
     r_ncp  = ncp_elliptical_slice(prob, priors, obs_m, y_dat; n_samples = n_samp, burnin = burn, seed = seed)
     r_cen  = centered_da_mcmc(prob, priors, obs_m, y_dat;     n_samples = n_samp, burnin = burn, seed = seed)
     r_asis = asis_sellke_mcmc(prob, priors, obs_m, y_dat;     n_samples = n_samp, burnin = burn, seed = seed)
@@ -92,13 +83,13 @@ function benchmark_regime(label, obs_m, y_dat; n_samp = 200, burn = 80, seed = 1
     for (name, res) in [("NCP-ESS (global)", r_ncp),
                         ("Centered DA-MCMC", r_cen),
                         ("ASIS Interwoven ", r_asis)]
-        st = chain_mixing_stats(@view res.samples[:, 1])
+        acf1 = lag1_acf(@view res.samples[:, 1])
         println(rpad(name, 18), " | ",
                 lpad(string(round(res.param_means[:β]; digits = 3)), 6), " ± ",
                 rpad(string(round(res.param_sds[:β]; digits = 3)), 6), " | ",
                 lpad(string(round(100 * res.accept_rate; digits = 1), "%"), 7), " | ",
-                lpad(string(round(st.acf1; digits = 3)), 9), " | ",
-                lpad(string(round(st.ess; digits = 1)), 5))
+                lpad(string(round(acf1; digits = 3)), 9), " | ",
+                lpad(string(round(res.ess_per_param[:β]; digits = 1)), 5))
     end
     println()
 end
@@ -107,22 +98,24 @@ benchmark_regime("Regime A: Weak / Noisy Surveillance", obs_weak_model, y_weak; 
 benchmark_regime("Regime B: Tight / High-Precision Surveillance", obs_tight_model, y_tight; seed = 282)
 ```
 
-Notice the exact theoretical pattern:
-- All three samplers recover closely matching posterior means and standard deviations (confirming all three target the exact same posterior $p(\beta \mid y_{\mathrm{obs}})$).
-- Under **weak / noisy surveillance**, global NCP-ESS mixes smoothly without getting pinned down by a single latent trajectory.
-- Under **tight / high-precision surveillance**, global NCP-ESS suffers higher autocorrelation because fixed-tape $\theta$ proposals shift trajectories off the narrow data corridor, while **Centered DA-MCMC** and **ASIS Interweaving** maintain high ESS!
+Compare the diagnostics directly across both regimes:
+- All three samplers target the exact same posterior $p(\beta \mid y_{\mathrm{obs}})$ (and should be checked for agreement in posterior means and SDs, increasing `n_samples` when tight data lowers ESS).
+- Because all three share the same global Elliptical Slice Sampling step on $\mathbf{z}$, overall mixing reflects both the parameter update ($\theta \mid \mathbf{z}$ vs. $\theta \mid X$) and the trajectory update ($\mathbf{z} \mid \theta, y_{\mathrm{obs}}$); interweaving (`asis_sellke_mcmc`) protects against poor parameter acceptance in either extreme.
 
 ---
 
 ## Scope & Caveats
 
-- **Comparison with Rippler (`arXiv:2504.11836`):** Global non-centering (`ncp_elliptical_slice`) updates the entire latent trajectory simultaneously; local discrete-event non-centering algorithms like Rippler (*Statistics and Computing* 2026) mitigate global-tape stiffness by propagating localized ripples across discrete transition times.
-- **Centered bijection scope:** The exact inverse-Sellke threshold reconstruction in `centered_da_mcmc` and `asis_sellke_mcmc` applies to single-driven-class order-statistic models (`SellkeOrderStat`) when updating transmission/driven parameters; for general joint multi-parameter or multi-class models, use `ncp_elliptical_slice` or adaptively tempered `ncp_smc`.
+- **Comparison with Rippler (`arXiv:2602.10924`):** Global non-centering (`ncp_elliptical_slice`) updates the entire latent trajectory simultaneously; local discrete-event non-centering algorithms like Rippler (Neill, Chapman & Jewell 2026) mitigate global-tape stiffness by propagating localized ripples across discrete transition times.
+- **Centered bijection scope:** The exact inverse-Sellke threshold reconstruction in `centered_da_mcmc` and `asis_sellke_mcmc` applies to single-driven-class closed Markovian order-statistic models (`SellkeOrderStat`) when updating transmission/driven parameters; for general closed homogeneous non-Markovian models, use `ncp_elliptical_slice` or adaptively tempered `ncp_smc`.
 
 ## References
 
-- Neal, P., & Roberts, G. (2005). A case study of non-centering for data augmentation: stochastic epidemics. *Statistics and Computing*, 15, 315–327. `https://doi.org/10.1007/s11222-005-4074-7`
+- Geyer, C. J. (1992). Practical Markov chain Monte Carlo. *Statistical Science*, 7(4), 473–483. `https://doi.org/10.1214/ss/1177011137`
+- Neal, P., & Roberts, G. (2005). A case study in non-centering for data augmentation: stochastic epidemics. *Statistics and Computing*, 15, 315–327. `https://doi.org/10.1007/s11222-005-4074-7`
+- Papaspiliopoulos, O., Roberts, G. O., & Sköld, M. (2007). A general framework for the parametrization of hierarchical models. *Statistical Science*, 22(1), 59–73. `https://doi.org/10.1214/088342307000000014`
+- Murray, I., Adams, R. P., & MacKay, D. J. C. (2010). Elliptical slice sampling. *Proceedings of AISTATS 2010*, JMLR W&CP 9, 541–548.
 - Yu, Y., & Meng, X.-L. (2011). To center or not to center: That is not the question—An Ancillarity–Sufficiency Interweaving Strategy (ASIS) for boosting MCMC efficiency. *Journal of Computational and Graphical Statistics*, 20(3), 531–570. `https://doi.org/10.1198/jcgs.2011.203main`
 - Xiang, F., & Neal, P. (2014). Efficient MCMC for temporal epidemics via parameter reduction. *Computational Statistics & Data Analysis*, 80, 240–250. `https://doi.org/10.1016/j.csda.2014.07.002`
-- Murray, I., Adams, R. P., & MacKay, D. J. C. (2010). Elliptical slice sampling. *Proceedings of AISTATS 2010*, JMLR W&CP 9, 541–548.
-- Non-centering for discrete-valued state transition models: an application to ESBL-producing *E. coli* transmission in Malawi (Rippler). (2026). *Statistics and Computing*. `https://doi.org/10.1007/s11222-026-10956-z` (preprint `https://arxiv.org/abs/2504.11836`)
+- Neill, A., Lester, R., Bakali, W., Roberts, A. P., Feasey, N. A., Chapman, L. A. C., & Jewell, C. P. (2026). Non-centering for discrete-valued state transition models: an application to ESBL-producing *E. coli* transmission in Malawi. *Statistics and Computing*. `https://doi.org/10.1007/s11222-026-10956-z` (`arXiv:2504.11836`)
+- Neill, A., Chapman, L. A. C., & Jewell, C. P. (2026). Non-centred Bayesian inference for discrete-valued state-transition models: the Rippler algorithm. Preprint `https://arxiv.org/abs/2602.10924`

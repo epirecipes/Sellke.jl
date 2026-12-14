@@ -409,8 +409,17 @@ function mix_noise(a::SellkeNoise, b::SellkeNoise; lanes)::SplitSellkeNoise
     return SplitSellkeNoise(a.seed, a.replicate, b.seed, b.replicate, _lanes_to_mask(lanes))
 end
 
-next_replicate(noise::SplitSellkeNoise, rep::Integer) =
-    SplitSellkeNoise(noise.seed_a, rep % UInt64, noise.seed_b, rep % UInt64, noise.lane_mask)
+function next_replicate(noise::SplitSellkeNoise, rep::Integer)
+    r = rep % UInt64
+    if noise.seed_a == noise.seed_b && noise.rep_a == noise.rep_b
+        return SplitSellkeNoise(noise.seed_a, r, noise.seed_b, r, noise.lane_mask)
+    end
+    delta = r - noise.rep_a
+    # Bijective Weyl-sequence offset prevents sequential rep_b from colliding with rep_a
+    # when seed_a == seed_b and rep_b == rep_a + 1.
+    rb = delta == UInt64(0) ? noise.rep_b : (noise.rep_b + delta * 0x9e3779b97f4a7c15)
+    return SplitSellkeNoise(noise.seed_a, r, noise.seed_b, rb, noise.lane_mask)
+end
 
 @inline _noise_seed(noise::SplitSellkeNoise)::UInt64 = noise.seed_a
 @inline _noise_replicate(noise::SplitSellkeNoise)::UInt64 = noise.rep_a
@@ -491,26 +500,39 @@ struct DeterministicSellkeNoise <: AbstractSellkeNoise
     dwell_mode::Symbol
     n_sus::Int
     seed_offset::UInt64
+    class_n_sus::Vector{Int}
     function DeterministicSellkeNoise(threshold_mode::Symbol, dwell_mode::Symbol,
-                                      n_sus::Integer, seed_offset::Integer = 0)
+                                      n_sus::Integer, seed_offset::Integer = 0,
+                                      class_n_sus::AbstractVector{<:Integer} = Int[])
         threshold_mode in (:harmonic, :midpoint, :median) ||
             throw(ArgumentError("threshold_mode must be :harmonic, :midpoint, or :median; got :$threshold_mode."))
         dwell_mode in (:stratified, :mean, :median) ||
             throw(ArgumentError("dwell_mode must be :stratified, :mean, or :median; got :$dwell_mode."))
         ns = Int(n_sus)
         ns >= 0 || throw(ArgumentError("n_sus must be >= 0; got $ns."))
-        return new(threshold_mode, dwell_mode, ns, seed_offset % UInt64)
+        cns = Int[Int(x) for x in class_n_sus]
+        all(>=(0), cns) || throw(ArgumentError("class_n_sus entries must be >= 0."))
+        return new(threshold_mode, dwell_mode, ns, seed_offset % UInt64, cns)
     end
 end
 
 DeterministicSellkeNoise(; threshold_mode::Symbol = :harmonic,
                            dwell_mode::Symbol = :stratified,
                            n_sus::Integer = 0,
-                           seed_offset::Integer = 0) =
-    DeterministicSellkeNoise(threshold_mode, dwell_mode, n_sus, seed_offset)
+                           seed_offset::Integer = 0,
+                           class_n_sus::AbstractVector{<:Integer} = Int[]) =
+    DeterministicSellkeNoise(threshold_mode, dwell_mode, n_sus, seed_offset, class_n_sus)
 
 next_replicate(noise::DeterministicSellkeNoise, rep::Integer) =
-    DeterministicSellkeNoise(noise.threshold_mode, noise.dwell_mode, noise.n_sus, (rep - 1) % UInt64)
+    DeterministicSellkeNoise(noise.threshold_mode, noise.dwell_mode, noise.n_sus,
+                             (rep - 1) % UInt64, noise.class_n_sus)
+
+@inline function _det_class_nsus(noise::DeterministicSellkeNoise, class_idx::Int)::Int
+    if 1 <= class_idx <= length(noise.class_n_sus)
+        return @inbounds noise.class_n_sus[class_idx]
+    end
+    return noise.n_sus
+end
 
 @inline _noise_seed(noise::DeterministicSellkeNoise)::UInt64 = noise.seed_offset
 @inline _noise_replicate(::DeterministicSellkeNoise)::UInt64 = UInt64(1)
@@ -524,35 +546,43 @@ next_replicate(noise::DeterministicSellkeNoise, rep::Integer) =
     return acc
 end
 
+@inline function _cantor_pair(a::Int, b::Int)::Int
+    s = a + b
+    return ((s * (s + 1)) >> 1) + b
+end
+
 @inline function _det_draw_index(entity_id::Integer, sub_id::Integer, step::Integer)::Int
-    lo = Int(UInt64(entity_id) & 0x0000_ffff_ffff_ffff)
-    cls = Int(UInt64(entity_id) >> 48)
-    s = Int(step)
-    sub = Int(sub_id)
-    # Most solvers emit consecutive 1-based entity_id (with step=1) OR consecutive 1-based step (with fixed entity_id)
-    idx = if lo == 0
-        s + 31 * sub + 131 * cls
-    elseif s == 1 && sub == 0 && cls == 0
-        lo
-    elseif s == 1 && sub == 0
-        lo + 97 * cls
-    else
-        lo + 1009 * (s - 1) + 31 * sub + 97 * cls
+    lo = max(0, Int(UInt64(entity_id) & 0x0000_ffff_ffff_ffff))
+    cls = max(0, Int(UInt64(entity_id) >> 48))
+    s = max(0, Int(step) - 1)
+    sub = max(0, Int(sub_id))
+    # Preserve exact 1-based sequential van der Corput order for single-stream draws
+    # while remaining strictly injective across (cls, lo, sub, step) for all multi-class/multi-stage draws.
+    if cls == 0 && sub == 0 && s == 0 && lo >= 1
+        return lo
     end
+    p1 = _cantor_pair(lo, s)
+    p2 = _cantor_pair(cls, sub)
+    idx = _cantor_pair(p1, p2) + 1
     return idx >= 1 ? idx : 1
 end
 
 @inline function philox_word(noise::DeterministicSellkeNoise, lane::UInt64,
                              entity_id::UInt64, sub_id::UInt64, step::Integer)::UInt64
-    # Deterministic word used by draw_permutation and fallbacks
+    # Deterministic full-64-bit word (SplitMix64 finalizer avoids zeroed low bits in draw_permutation)
     u = draw_uniform(noise, lane, entity_id, sub_id, step)
-    return UInt64(floor(clamp(u, 0.0, 1.0 - 2.220446049250313e-16) * 4503599627370496.0)) << 12
+    x = UInt64(floor(clamp(u, 0.0, 1.0 - 2.220446049250313e-16) * 4503599627370496.0)) ⊻
+        (lane * 0x9e3779b97f4a7c15) ⊻ (entity_id * 0xbf58476d1ce4e5b9) ⊻
+        (sub_id * 0x94d049bb133111eb) ⊻ UInt64(step)
+    x = (x ⊻ (x >> 30)) * 0xbf58476d1ce4e5b9
+    x = (x ⊻ (x >> 27)) * 0x94d049bb133111eb
+    return x ⊻ (x >> 31)
 end
 
 @inline function draw_uniform(noise::DeterministicSellkeNoise, lane::UInt64,
                               entity_id::Integer, sub_id::Integer, step::Integer)::Float64
     idx = _det_draw_index(entity_id, sub_id, step) + Int(noise.seed_offset & 0xffff)
-    # Assign distinct orthogonal prime bases per semantic lane
+    # Assign strictly distinct prime bases per semantic lane (no lane collisions)
     dim = if lane == LANE_DWELL
         1   # base 2 (van der Corput)
     elseif lane == LANE_BRANCH
@@ -565,12 +595,26 @@ end
         5   # base 11
     elseif lane == LANE_INIT
         6   # base 13
-    elseif lane == LANE_THRESH || lane == LANE_REENTRY
+    elseif lane == LANE_THRESH
         7   # base 17
-    elseif lane == LANE_Q_ORD || lane == LANE_Q_IND
+    elseif lane == LANE_Q_ORD
         8   # base 19
+    elseif lane == LANE_Q_IND
+        9   # base 23
+    elseif lane == LANE_PERM
+        10  # base 29
+    elseif lane == LANE_REENTRY
+        11  # base 31
+    elseif lane == LANE_CHANNEL
+        12  # base 37
+    elseif lane == LANE_CARRY
+        13  # base 41
+    elseif lane == LANE_PULSE
+        14  # base 43
+    elseif lane == LANE_NULL
+        15  # base 47
     else
-        clamp(Int(lane), 1, length(_QMC_PRIMES))
+        clamp(16 + Int(lane & UInt64(31)), 16, length(_QMC_PRIMES))
     end
     return halton_point(idx, dim)
 end
@@ -584,18 +628,37 @@ end
             return 0.6931471805599453  # log(2)
         else # :midpoint
             k = Int(step)
-            S0 = max(noise.n_sus, k)
-            if k <= 1
-                dq = -log1p(-0.5 / Float64(S0))
-            else
-                dq = log((Float64(S0 - k) + 1.5) / (Float64(S0 - k) + 0.5))
+            c_idx = Int(UInt64(entity_id) & 0x0000_ffff_ffff_ffff)
+            S0 = _det_class_nsus(noise, c_idx)
+            if S0 >= 1 && 1 <= k <= S0
+                if k <= 1
+                    dq = -log1p(-0.5 / Float64(S0))
+                else
+                    dq = log((Float64(S0 - k) + 1.5) / (Float64(S0 - k) + 0.5))
+                end
+                return Float64(S0 - k + 1) * dq
             end
-            return Float64(S0 - k + 1) * dq
+            # Fallback for open populations / unknown n_sus: stratified van der Corput quantiles
+            u = draw_uniform(noise, LANE_Q_ORD, entity_id, sub_id, step)
+            return -log1p(-u)
         end
     elseif lane == LANE_Q_IND
         lo = Int(UInt64(entity_id) & 0x0000_ffff_ffff_ffff)
-        k = (Int(step) > 1 && lo <= 16) ? Int(step) : (lo >= 1 ? lo : Int(step))
-        S0 = noise.n_sus
+        s = Int(step)
+        has_cls_vec = !isempty(noise.class_n_sus)
+        if has_cls_vec && 1 <= lo <= length(noise.class_n_sus) && s >= 1
+            k = s
+            S0 = @inbounds noise.class_n_sus[lo]
+        elseif !has_cls_vec && lo == 1 && s >= 1
+            k = s
+            S0 = noise.n_sus
+        elseif !has_cls_vec && s == 1 && lo >= 1
+            k = lo
+            S0 = noise.n_sus
+        else
+            k = 0
+            S0 = 0
+        end
         if S0 >= 1 && 1 <= k <= S0
             if noise.threshold_mode === :harmonic
                 return _harmonic_threshold(k, S0)
@@ -606,9 +669,18 @@ end
                 return -log1p(-u)
             end
         end
-        # Fallback for open populations / unknown n_sus: stratified van der Corput quantiles
-        u = halton_point(max(k, 1), 8)
+        # Injective stratified fallback (never aliases across classes)
+        u = draw_uniform(noise, LANE_Q_IND, entity_id, sub_id, step)
         return -log1p(-u)
+    elseif lane == LANE_DWELL
+        if noise.dwell_mode === :mean
+            return 1.0
+        elseif noise.dwell_mode === :median
+            return 0.6931471805599453  # log(2) = median(Exp(1))
+        else # :stratified
+            u = draw_uniform(noise, LANE_DWELL, entity_id, sub_id, step)
+            return -log1p(-u)
+        end
     else
         u = draw_uniform(noise, lane, entity_id, sub_id, step)
         return -log1p(-u)
@@ -649,41 +721,103 @@ struct QMCSellkeNoise <: AbstractSellkeNoise
     replicate::UInt64
     shift_seed::UInt64
     max_qmc_dim::Int
-    function QMCSellkeNoise(replicate::Integer, shift_seed::Integer = 0, max_qmc_dim::Integer = 32)
+    n_founders::Int
+    dwell_sub::Int
+    n_classes::Int
+    function QMCSellkeNoise(replicate::Integer, shift_seed::Integer = 0,
+                            max_qmc_dim::Integer = 32,
+                            n_founders::Integer = 0,
+                            dwell_sub::Integer = -1,
+                            n_classes::Integer = 1)
         rep = Int(replicate)
         rep >= 1 || throw(ArgumentError("QMCSellkeNoise replicate must be >= 1; got $rep."))
         md = clamp(Int(max_qmc_dim), 1, length(_QMC_PRIMES))
-        return new(UInt64(rep), shift_seed % UInt64, md)
+        nf = Int(n_founders)
+        nf >= 0 || throw(ArgumentError("n_founders must be >= 0; got $nf."))
+        nc = max(1, Int(n_classes))
+        return new(UInt64(rep), shift_seed % UInt64, md, nf, Int(dwell_sub), nc)
     end
 end
 
-QMCSellkeNoise(; replicate::Integer = 1, shift_seed::Integer = 0, max_qmc_dim::Integer = 32) =
-    QMCSellkeNoise(replicate, shift_seed, max_qmc_dim)
+QMCSellkeNoise(; replicate::Integer = 1, shift_seed::Integer = 0,
+                 max_qmc_dim::Integer = 32, n_founders::Integer = 0,
+                 dwell_sub::Integer = -1, n_classes::Integer = 1) =
+    QMCSellkeNoise(replicate, shift_seed, max_qmc_dim, n_founders, dwell_sub, n_classes)
 
 next_replicate(noise::QMCSellkeNoise, rep::Integer) =
-    QMCSellkeNoise(rep, noise.shift_seed, noise.max_qmc_dim)
+    QMCSellkeNoise(rep, noise.shift_seed, noise.max_qmc_dim, noise.n_founders,
+                   noise.dwell_sub, noise.n_classes)
 
 @inline _noise_seed(noise::QMCSellkeNoise)::UInt64 = noise.shift_seed
 @inline _noise_replicate(noise::QMCSellkeNoise)::UInt64 = noise.replicate
 
-@inline function _qmc_coord(lane::UInt64, entity_id::Integer, sub_id::Integer,
-                            step::Integer, max_dim::Int)::Int
+@inline function _qmc_coord(noise::QMCSellkeNoise, lane::UInt64, entity_id::Integer,
+                            sub_id::Integer, step::Integer)::Int
     lo = Int(UInt64(entity_id) & 0x0000_ffff_ffff_ffff)
     cls = Int(UInt64(entity_id) >> 48)
     s = Int(step)
     sub = Int(sub_id)
-    if lane == LANE_Q_ORD && sub == 0 && lo <= 1 && s >= 1
-        d = 2 * s - 1
+    max_dim = noise.max_qmc_dim
+    nc = noise.n_classes
+    if lane == LANE_Q_ORD && cls == 0 && sub == 0 && 1 <= lo <= nc && s >= 1
+        # Interleave early thresholds across all classes injectively (no class >= 2 aliasing)
+        k = (s - 1) * nc + lo
+        d = 2 * k - 1
         return d <= max_dim ? d : 0
     elseif lane == LANE_Q_IND && sub == 0 && cls == 0
-        k = (s > 1 && lo <= 1) ? s : lo
+        k = if nc == 1
+            if lo == 1 && s >= 1
+                s
+            elseif s == 1 && lo >= 1
+                lo
+            else
+                0
+            end
+        else
+            (1 <= lo <= nc && s >= 1) ? ((s - 1) * nc + lo) : 0
+        end
         if k >= 1
             d = 2 * k - 1
             return d <= max_dim ? d : 0
         end
-    elseif lane == LANE_DWELL && sub == 0 && s == 1 && lo >= 1
-        d = 2 * lo
-        return d <= max_dim ? d : 0
+    elseif lane == LANE_DWELL && s == 1 && lo >= 1
+        # Injective agent slot across founders (cls == 0) and secondary infectees (1 <= cls <= nc)
+        agent_slot = if noise.n_founders > 0
+            if cls == 0 && lo <= noise.n_founders
+                lo
+            elseif 1 <= cls <= nc
+                noise.n_founders + (lo - 1) * nc + cls
+            else
+                0
+            end
+        else
+            if cls == 0
+                2 * lo - 1
+            elseif 1 <= cls <= nc
+                2 * ((lo - 1) * nc + cls)
+            else
+                0
+            end
+        end
+        agent_slot <= 0 && return 0
+        if noise.dwell_sub >= 0
+            # Model-aware single primary sub_id (0 for Markov/branching, 1 for competing)
+            sub == noise.dwell_sub || return 0
+            d = 2 * agent_slot
+            return d <= max_dim ? d : 0
+        else
+            # Generic constructor: keep sub == 0 and sub == 1 strictly disjoint
+            slot2 = if sub == 0
+                2 * agent_slot - 1
+            elseif sub == 1
+                2 * agent_slot
+            else
+                0
+            end
+            slot2 <= 0 && return 0
+            d = 2 * slot2
+            return d <= max_dim ? d : 0
+        end
     end
     return 0
 end
@@ -700,7 +834,7 @@ end
 
 @inline function draw_uniform(noise::QMCSellkeNoise, lane::UInt64,
                               entity_id::Integer, sub_id::Integer, step::Integer)::Float64
-    d = _qmc_coord(lane, entity_id, sub_id, step, noise.max_qmc_dim)
+    d = _qmc_coord(noise, lane, entity_id, sub_id, step)
     if d > 0
         x = halton_point(Int(noise.replicate), d)
         if noise.shift_seed != UInt64(0)

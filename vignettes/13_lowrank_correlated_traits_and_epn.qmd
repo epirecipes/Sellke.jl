@@ -1,5 +1,5 @@
 ---
-title: "21. Dynamic Low-Rank Graphon Mixing, Correlated Traits & Epidemic Percolation Networks"
+title: "13. Dynamic Low-Rank Graphon Mixing, Correlated Traits & Epidemic Percolation Networks"
 subtitle: "Exact O(R N log N) competing-channel simulation for dense rank-R separable networks (LowRankContact), correlated individual (A_i, B_i) traits vs. BivariateTraitLaplace, and directed Epidemic Percolation Networks (Kenah & Miller 2011)"
 ---
 
@@ -45,6 +45,29 @@ println("Dense activity-driven graphon (N = $N_big): final_size = ", sol_big.fin
         ", peak I = ", maximum(sol_big.I), "  (runtime = $(elapsed_ms) ms)")
 ```
 
+### Comparison with Time-Free Geometric Hyperplane Clocks (`Sellke.Experimental.LowRankMixing`)
+
+When only the **time-free final size** is needed on a rank-$R$ separable population ($w_{ir} \ge 0$), `Sellke.Experimental.LowRankMixing` evaluates the exact hyperplane crossing condition $w_i^\top H \ge Q_i$ directly without simulating event times:
+
+```{julia}
+const SellkeExp = Sellke.Experimental
+
+N_lr = 60
+W_sus = zeros(Float64, N_lr, 2)
+W_inf = zeros(Float64, N_lr, 2)
+for i in 1:N_lr
+    α = (i - 1) / (N_lr - 1)
+    W_sus[i, 1] = 1.0 - α
+    W_sus[i, 2] = α
+    W_inf[i, 1] = (0.8 / N_lr) * (1.0 - α)
+    W_inf[i, 2] = (0.8 / N_lr) * α
+end
+lr_exp = SellkeExp.LowRankMixing(W_sus, W_inf)
+dwell_lr = Gamma(3.0, 1.0 / (3.0 * 0.2))  # mean infectious period 5.0
+zs_exp = [SellkeExp.lowrank_final_size(lr_exp, [1, N_lr], dwell_lr; noise = SellkeNoise(1001, r)).final_size for r in 1:200]
+println("Experimental.LowRankMixing (N=$N_lr, Gamma(3) dwell): mean final size = ", round(mean(zs_exp); digits = 1))
+```
+
 ---
 
 ## 2. Correlated Individual $(A_i, B_i)$ Traits vs. `BivariateTraitLaplace`
@@ -70,9 +93,9 @@ R0_eff = β_tr * mean(d_tr) * mean_sus_inf_product(bv_lp)
 fs_exact = laplace_final_size(bv_lp, R0_eff; s0 = 0.99, i0 = 0.01)
 z_emp = mean(final_size_correlated_traits(gl_tr, 1980, 20, β_tr, d_tr;
                                           noise = SellkeNoise(31, r)).attack_rate for r in 1:25)
-println("\nBivariateTraitLaplace check (k = 1, ρ = 0.8, R0_eff = ", round(R0_eff; digits = 2), "):")
-println("  Exact Laplace attack rate   : ", round(100 * fs_exact.final_size; digits = 2), "%")
-println("  Finite-N (N=2000) Sellke    : ", round(100 * z_emp; digits = 2), "%")
+println("\nBivariateTraitLaplace check (k = 1, mixing weight corr = 0.8, R0_eff = ", round(R0_eff; digits = 2), "):")
+println("  Exact Laplace attack rate (% of S0) : ", round(100 * fs_exact.final_size / 0.99; digits = 2), "%")
+println("  Finite-N (N=2000) Sellke (% of S0)  : ", round(100 * z_emp; digits = 2), "%")
 ```
 
 ---
@@ -118,5 +141,5 @@ println("\nHouseholds EPN (25 × 4, Gamma dwell): invasion = ",
 - Kenah, E., & Miller, J. C. (2011). Epidemic percolation networks, epidemic outcomes, and interventions. *Interdisciplinary Perspectives on Infectious Diseases*, 2011, 543520. `https://doi.org/10.1155/2011/543520`
 - House, T. (2014). Non-Markovian stochastic epidemics in extremely heterogeneous populations. *Mathematical Modelling of Natural Phenomena*, 9(2), 153–160. `https://doi.org/10.1051/mmnp/20149210`
 - Ball, F., & Clancy, D. (1993). The final size and severity of a generalised stochastic multitype epidemic model. *Advances in Applied Probability*, 25(4), 721–736. `https://doi.org/10.2307/1427788`
-- Ball, F., & Critcher, C. (2026). Multitype SIR epidemics among a population partitioned into households with proportionate global mixing. *Journal of Mathematical Biology*. `https://doi.org/10.1007/s00285-026-02359-5`
-- Pang, G., Pardoux, E., & Velleret, A. (2025). Graphon-valued epidemic models and scaling limits. Preprint `https://arxiv.org/abs/2502.04225`
+- Ball, F., & Critcher, L. (2026). Multitype SIR epidemics among a population partitioned into households with proportionate global mixing. *Journal of Mathematical Biology*, 92, 77. `https://doi.org/10.1007/s00285-026-02359-5`
+- Pang, G., Pardoux, E., & Velleret, A. (2025). Stochastic heterogeneous SIR model with infection-age dependent infectivity on large random graphs. Preprint `https://arxiv.org/abs/2502.04225`

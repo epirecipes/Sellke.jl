@@ -48,7 +48,7 @@ end
     InverseGaussianFrailty(σ2::Real; mean_a::Real = 1.0)
 
 Inverse-Gaussian susceptibility frailty with mean `mean_a` and variance `σ2`:
-`L_A(H) = exp((mean_a / σ2) * (1 - sqrt(1 + 2 σ2 H / mean_a)))`.
+`L_A(H) = exp((mean_a^2 / σ2) * (1 - sqrt(1 + 2 σ2 H / mean_a)))`.
 """
 struct InverseGaussianFrailty{T<:Real} <: AbstractSusceptibilityMap
     σ2::T
@@ -219,7 +219,15 @@ Bernstein's theorem indicator: `true` if `survival_laplace(m, H)` is completely 
 (hence representable as the Laplace transform of a nonnegative frailty distribution `A`),
 `false` for multi-hit increasing-hazard threshold distributions (`Gamma(k>1)`, `Weibull(α>1)`).
 """
-is_completely_monotone(::AbstractSusceptibilityMap) = true
+is_completely_monotone(::AbstractSusceptibilityMap) = false
+is_completely_monotone(::HomogeneousSusceptibility) = true
+is_completely_monotone(::GammaFrailty) = true
+is_completely_monotone(::InverseGaussianFrailty) = true
+is_completely_monotone(::TweedieFrailty) = true
+is_completely_monotone(::AllOrNothingVaccine) = true
+is_completely_monotone(::LeakyVaccine) = true
+is_completely_monotone(::DegreePGF) = true
+is_completely_monotone(::BivariateTraitLaplace) = true
 function is_completely_monotone(m::MultiHitThreshold)
     d = m.dist
     d isa Exponential && return true
@@ -279,7 +287,7 @@ Evaluate the generalized Sellke survival probability `S(H) / S₀ = L_A(H)` (or 
 survival_laplace(::HomogeneousSusceptibility, H::Real) = exp(-H)
 survival_laplace(m::GammaFrailty, H::Real) = (one(H) + m.mean_a * H / m.k)^(-m.k)
 function survival_laplace(m::InverseGaussianFrailty, H::Real)
-    c = m.mean_a / m.σ2
+    c = (m.mean_a * m.mean_a) / m.σ2
     r = sqrt(one(H) + 2 * m.σ2 * H / m.mean_a)
     return exp(c * (one(r) - r))
 end
@@ -521,7 +529,33 @@ governing secondary transmission along an already-traversed edge in a configurat
 function excess_degree_pgf(m::DegreePGF, H::Real)
     μ = mean_susceptibility(m)
     μ > 0.0 || throw(DomainError(μ, "Degree distribution must have positive mean for excess_degree_pgf."))
-    return exp(H) * (-survival_laplace_deriv(m, H)) / μ
+    Hf = float(H)
+    x = exp(-Hf)
+    d = m.dist
+    if d isa Poisson
+        λ = Distributions.rate(d)
+        return exp(-λ * (-expm1(-Hf)))
+    elseif d isa NegativeBinomial
+        r, p = Distributions.params(d)
+        return (p / (one(x) - (one(p) - p) * x))^(r + 1)
+    elseif d isa Binomial
+        n, p = Distributions.params(d)
+        return n >= 1 ? (one(p) - p + p * x)^(n - 1) : zero(Hf)
+    elseif d isa Geometric
+        p = Distributions.succprob(d)
+        return (p / (one(x) - (one(p) - p) * x))^2
+    else
+        xs = Distributions.support(d)
+        ps = Distributions.probs(d)
+        acc = zero(Hf)
+        @inbounds for i in eachindex(xs)
+            k = xs[i]
+            if k >= 1
+                acc += ps[i] * k * exp(-(k - 1) * Hf)
+            end
+        end
+        return acc / μ
+    end
 end
 
 """
@@ -600,7 +634,9 @@ function herd_immunity_threshold(m::AbstractSusceptibilityMap, R0::Real)::Float6
     end
     # General completely-monotone or bivariate map: R_eff(H) = R0 * (-Φ'(H)) / (-Φ'(0))
     d0 = -infectivity_laplace_deriv(m, 0.0)
-    d0 > 0.0 || return 0.0
+    if !(isfinite(d0) && d0 > 0.0)
+        throw(ArgumentError("`herd_immunity_threshold` requires finite positive initial susceptibility hazard 0 < -Φ'(0) < ∞; got $d0 for `$(typeof(m))`."))
+    end
     f(H) = r0 * (-infectivity_laplace_deriv(m, H) / d0) - 1.0
     # Bracket root H_crit > 0
     hi = 1.0
@@ -624,6 +660,112 @@ Solve the exact generalized Sellke macroscopic final-size fixed-point equation:
 
 Returns `(final_size, total_hazard, susceptible_final, hit)`.
 """
+function _solve_laplace_fixed_point(m::AbstractSusceptibilityMap, scale_β::Float64,
+                                    s0f::Float64, i0f::Float64)
+    eb = mean_infectivity(m)
+    @inline function delta_phi(h::Float64)::Float64
+        if m isa HomogeneousSusceptibility
+            return -expm1(-h)
+        end
+        return eb - Float64(infectivity_laplace(m, h))
+    end
+    g(h) = scale_β * (s0f * delta_phi(h) + i0f * eb) - h
+    h_max = max(1.0, scale_β * (s0f + i0f) * eb + 1.0)
+    while g(h_max) > 0.0 && h_max < 1e12
+        h_max *= 2.0
+    end
+
+    h = 0.0
+    if i0f > 0.0
+        if is_completely_monotone(m)
+            # g(0) = scale_β * i0f * eb > 0, g(h_max) <= 0, concave => unique positive root on [0, h_max]
+            h = g(0.0) <= 0.0 ? 0.0 : Roots.find_zero(g, (0.0, h_max), Roots.Brent(); xatol = 1e-14, xrtol = 1e-13)
+        else
+            # Non-monotone / multi-hit maps can have multiple roots when i0 > 0:
+            # monotone fixed-point iteration h_{k+1} = F(h_k) from h_0 = 0 converges upward
+            # to the smallest positive root (the physical equilibrium reached from seed i0).
+            F_iter(x) = scale_β * (s0f * delta_phi(x) + i0f * eb)
+            h_lo = 0.0
+            for _ in 1:400
+                h_nxt = F_iter(h_lo)
+                if abs(h_nxt - h_lo) <= 1e-13 * (1.0 + h_nxt)
+                    h_lo = h_nxt
+                    break
+                end
+                h_lo = h_nxt
+            end
+            # Polish smallest root with Brent on tight bracket if possible
+            hi_pol = min(h_max, h_lo + max(1e-6, 1e-3 * max(1.0, h_lo)))
+            if g(h_lo) >= 0.0 && g(hi_pol) <= 0.0
+                h = Roots.find_zero(g, (h_lo, hi_pol), Roots.Brent(); xatol = 1e-14, xrtol = 1e-13)
+            else
+                h = h_lo
+            end
+        end
+    elseif is_completely_monotone(m)
+        # Concave on [0, ∞): unique positive root iff g'(0) = scale_β * s0 * E[AB] - 1 > 0
+        eab = mean_sus_inf_product(m)
+        slope0 = isfinite(eab) ? (scale_β * s0f * eab - 1.0) : Inf
+        if slope0 > 0.0
+            lo = min(h_max * 0.25, isfinite(slope0) ? max(1e-12, 0.25 * slope0) : 1e-8)
+            while lo > 1e-15 && g(lo) <= 0.0
+                lo *= 0.25
+            end
+            if g(lo) > 0.0
+                h = Roots.find_zero(g, (lo, h_max), Roots.Brent(); xatol = 1e-14, xrtol = 1e-13)
+            end
+        end
+    else
+        # Non-monotone / multi-hit map at i0 = 0: h = 0 is a trivial equilibrium;
+        # scan from upper bound to return the supercritical upper-branch positive root if one exists
+        # (for the physical equilibrium reached from a small finite seed, pass `i0 > 0`).
+        n_scan = 256
+        prev_x = h_max
+        prev_v = g(prev_x)
+        bracketed = false
+        for k in 1:n_scan
+            u = k / n_scan
+            x = h_max * exp(-30.0 * u)
+            v = g(x)
+            if v >= 0.0 && prev_v <= 0.0
+                h = Roots.find_zero(g, (x, prev_x), Roots.Brent(); xatol = 1e-14, xrtol = 1e-13)
+                bracketed = true
+                break
+            end
+            prev_x = x
+            prev_v = v
+        end
+        if !bracketed && g(1e-12) > 0.0
+            h = Roots.find_zero(g, (1e-12, h_max), Roots.Brent(); xatol = 1e-14, xrtol = 1e-13)
+        end
+    end
+    s_fin = s0f * Float64(survival_laplace(m, h))
+    z_fin = s0f - s_fin
+    return (final_size = z_fin, total_hazard = h, susceptible_final = s_fin)
+end
+
+"""
+    laplace_final_size_by_scale(m::AbstractSusceptibilityMap, scale_β::Real;
+                                s0::Real = 1.0, i0::Real = 0.0)
+
+Solve the generalized Sellke final-size equation directly in unnormalized transmission
+scale `scale_β = β / γ`:
+`h* = scale_β * (s0 * (E[B] - Φ(h*)) + i0 * E[B])`, `z* = s0 * (1 - L_A(h*))`.
+Works for all susceptibility maps including multi-hit threshold models (`Gamma(k > 1)`,
+`Weibull(α > 1)`) where `pdf(dist, 0) == 0` makes `R0`-normalized scaling undefined.
+"""
+function laplace_final_size_by_scale(m::AbstractSusceptibilityMap, scale_β::Real;
+                                     s0::Real = 1.0, i0::Real = 0.0)
+    sb = Float64(scale_β)
+    s0f = Float64(s0)
+    i0f = Float64(i0)
+    (isfinite(sb) && sb >= 0.0) || throw(ArgumentError("scale_β must be finite and >= 0."))
+    (isfinite(s0f) && 0.0 <= s0f <= 1.0 && isfinite(i0f) && i0f >= 0.0) ||
+        throw(ArgumentError("Require 0 <= s0 <= 1 and i0 >= 0."))
+    sb == 0.0 && return (final_size = 0.0, total_hazard = 0.0, susceptible_final = s0f)
+    return _solve_laplace_fixed_point(m, sb, s0f, i0f)
+end
+
 function laplace_final_size(m::AbstractSusceptibilityMap, R0::Real;
                             s0::Real = 1.0, i0::Real = 0.0)
     r0 = Float64(R0)
@@ -633,39 +775,17 @@ function laplace_final_size(m::AbstractSusceptibilityMap, R0::Real;
     (isfinite(s0f) && 0.0 <= s0f <= 1.0 && isfinite(i0f) && i0f >= 0.0) ||
         throw(ArgumentError("Require 0 <= s0 <= 1 and i0 >= 0."))
     eab = mean_sus_inf_product(m)
-    eb = mean_infectivity(m)
-    eab > 0.0 || return (final_size = 0.0, total_hazard = 0.0, susceptible_final = s0f, hit = 0.0)
+    if !(isfinite(eab) && eab > 0.0)
+        throw(ArgumentError("`laplace_final_size(m, R0)` requires finite positive initial susceptibility hazard 0 < E[AB] < ∞ (got $eab for `$(typeof(m))`); for singular multi-hit maps (e.g. Gamma/Weibull with shape != 1), call `laplace_final_size_by_scale(m, β / γ; s0, i0)` instead."))
+    end
     scale_β = r0 / eab
     if r0 == 0.0 || (i0f == 0.0 && r0 * s0f <= 1.0 && is_completely_monotone(m))
         return (final_size = 0.0, total_hazard = 0.0, susceptible_final = s0f,
                 hit = herd_immunity_threshold(m, r0))
     end
-    # Fixed point g(h) = scale_β * (s0 * (E[B] - Φ(h)) + i0 * E[B]) - h = 0
-    g(h) = scale_β * (s0f * (eb - Float64(infectivity_laplace(m, h))) + i0f * eb) - h
-    h_max = max(1.0, scale_β * (s0f + i0f) * eb + 1.0)
-    # Monotone fixed-point iteration from upper bound (finds largest / physical positive root)
-    h = h_max
-    for _ in 1:400
-        h_new = scale_β * (s0f * (eb - Float64(infectivity_laplace(m, h))) + i0f * eb)
-        if abs(h_new - h) <= 1e-13 * max(1.0, h_new)
-            h = h_new
-            break
-        end
-        h = h_new
-    end
-    # Polish with Brent if strictly positive
-    if h > 1e-12
-        lo = max(1e-14, 0.5 * h)
-        hi = max(h_max, 2.0 * h)
-        if g(lo) * g(hi) <= 0.0
-            h = Roots.find_zero(g, (lo, hi), Roots.Brent())
-        end
-    else
-        h = 0.0
-    end
-    s_fin = s0f * Float64(survival_laplace(m, h))
-    z_fin = s0f - s_fin
-    return (final_size = z_fin, total_hazard = h, susceptible_final = s_fin,
+    sol = _solve_laplace_fixed_point(m, scale_β, s0f, i0f)
+    return (final_size = sol.final_size, total_hazard = sol.total_hazard,
+            susceptible_final = sol.susceptible_final,
             hit = herd_immunity_threshold(m, r0))
 end
 
@@ -771,15 +891,16 @@ function laplace_renewal_trajectory(m::AbstractSusceptibilityMap, β::Real,
                                     dwell_dist::UnivariateDistribution,
                                     tspan::Tuple{Real, Real};
                                     S0::Real = 1.0, I0::Real = 1e-3,
+                                    R0::Real = 0.0,
                                     dt::Real = 0.05,
                                     infectivity = nothing)
     βf = Float64(β)
     t0, t1 = Float64(tspan[1]), Float64(tspan[2])
-    s0f, i0f, dtf = Float64(S0), Float64(I0), Float64(dt)
+    s0f, i0f, r0f, dtf = Float64(S0), Float64(I0), Float64(R0), Float64(dt)
     (isfinite(βf) && βf >= 0.0) || throw(ArgumentError("β must be finite and >= 0."))
     (isfinite(t0) && isfinite(t1) && t1 >= t0 && dtf > 0.0) ||
         throw(ArgumentError("Invalid tspan or dt."))
-    (s0f >= 0.0 && i0f >= 0.0) || throw(ArgumentError("S0 and I0 must be >= 0."))
+    (s0f >= 0.0 && i0f >= 0.0 && r0f >= 0.0) || throw(ArgumentError("S0, I0, and R0 must be >= 0."))
 
     n_steps = max(1, ceil(Int, (t1 - t0) / dtf))
     h = (t1 - t0) / n_steps
@@ -820,7 +941,7 @@ function laplace_renewal_trajectory(m::AbstractSusceptibilityMap, β::Real,
     S_vec[1] = s0f
     I_vec[1] = i0f * S_init[1]
     Ieff_vec[1] = i0f * eb * K_init[1]
-    R_vec[1] = i0f * (1.0 - S_init[1])
+    R_vec[1] = r0f + i0f * (1.0 - S_init[1])
     heff_vec[1] = Float64(effective_hazard(m, 0.0))
 
     C_count_prev = 0.0
@@ -871,7 +992,7 @@ function laplace_renewal_trajectory(m::AbstractSusceptibilityMap, β::Real,
         S_vec[n + 1] = s0f - C_count_cur
         I_vec[n + 1] = max(0.0, hist_I + dCc * S_kern_half[1])
         Ieff_vec[n + 1] = max(0.0, hist_Ieff + dCe * K_kern_half[1])
-        R_vec[n + 1] = max(0.0, (s0f + i0f) - S_vec[n + 1] - I_vec[n + 1])
+        R_vec[n + 1] = max(0.0, (s0f + i0f + r0f) - S_vec[n + 1] - I_vec[n + 1])
         heff_vec[n + 1] = Float64(effective_hazard(m, H_cur))
     end
     return (t = ts, S = S_vec, I = I_vec, I_eff = Ieff_vec, R = R_vec, H = H_vec, h_eff = heff_vec)
@@ -920,14 +1041,68 @@ function dwell_laplace(d::UnivariateDistribution, s::Real)::Float64
         end
         return acc
     else
-        # 64-point quantile midpoint quadrature: E[exp(-s τ)] = ∫_0^1 exp(-s Q(u)) du
-        n = 64
-        acc = 0.0
-        for i in 1:n
-            u = (i - 0.5) / n
-            acc += exp(-sf * Float64(Distributions.quantile(d, u)))
+        # Check known MGF divergence for s < 0 (heavy-tailed distributions)
+        if sf < 0.0
+            if d isa LogNormal || (d isa Weibull && Float64(Distributions.shape(d)) < 1.0) ||
+               d isa Pareto || d isa Cauchy
+                return Inf
+            elseif d isa Weibull && Float64(Distributions.shape(d)) == 1.0
+                θ = Float64(Distributions.scale(d))
+                return (1.0 + sf * θ) > 0.0 ? 1.0 / (1.0 + sf * θ) : Inf
+            elseif !isfinite(Float64(Distributions.maximum(d))) && !(d isa Weibull)
+                # Conservative divergence check in upper tail: if -s * Q(1 - 10^-k) - k*log(10) grows, MGF diverges
+                q6 = Float64(Distributions.quantile(d, 1.0 - 1e-6))
+                q9 = Float64(Distributions.quantile(d, 1.0 - 1e-9))
+                if (-sf * q9 - 9.0 * log(10.0)) > (-sf * q6 - 6.0 * log(10.0)) + 2.0
+                    return Inf
+                end
+            end
         end
-        return acc / n
+        # High-accuracy composite 4-point Gauss-Legendre on u ∈ [0, 1 - 1e-12]
+        # splitting bulk [0, 0.99] and upper tail [0.99, 1 - 1e-12] in log-survival coordinates
+        gl_x = (-0.8611363115940526, -0.3399810435848563, 0.3399810435848563, 0.8611363115940526)
+        gl_w = ( 0.3478548451374538,  0.6521451548625461, 0.6521451548625461, 0.3478548451374538)
+        acc = 0.0
+        n_bulk = 32
+        u_split = 0.99
+        du = u_split / n_bulk
+        @inbounds for j in 1:n_bulk
+            a = (j - 1) * du
+            mid = a + 0.5 * du
+            half = 0.5 * du
+            for q in 1:4
+                u = mid + half * gl_x[q]
+                acc += half * gl_w[q] * exp(-sf * Float64(Distributions.quantile(d, u)))
+            end
+        end
+        # Tail integral via t = -log(1 - u) ∈ [-log(0.01), 28]: ∫ exp(-s Q(1 - e^-t) - t) dt
+        t_lo = -log(1.0 - u_split)
+        t_hi = 28.0
+        n_tail = 16
+        dt_t = (t_hi - t_lo) / n_tail
+        last_panel = 0.0
+        @inbounds for j in 1:n_tail
+            a = t_lo + (j - 1) * dt_t
+            mid = a + 0.5 * dt_t
+            half = 0.5 * dt_t
+            panel = 0.0
+            for q in 1:4
+                t = mid + half * gl_x[q]
+                u = 1.0 - exp(-t)
+                u < 1.0 || continue
+                val = exp(-sf * Float64(Distributions.quantile(d, u)) - t)
+                isfinite(val) || return Inf
+                panel += half * gl_w[q] * val
+            end
+            acc += panel
+            j == n_tail && (last_panel = panel)
+        end
+        # Guard against silent upper-tail truncation when s < 0 on unbounded distributions
+        if sf < 0.0 && !isfinite(Float64(Distributions.maximum(d))) &&
+           acc > 0.0 && last_panel > 1e-4 * acc
+            return Inf
+        end
+        return acc
     end
 end
 
@@ -1032,7 +1207,7 @@ so empirical `h_eff(H) = -d/dH log S(H)` is non-increasing) versus multi-hit / c
 infection thresholds (increasing `h_eff(H)`).
 
 Returns `(classification, H_mid, h_eff, slope, frac_increasing)` where `classification`
-is `:frailty_consistent`, `:homogeneous`, or `:multihit_violation`.
+is `:frailty_consistent`, `:homogeneous`, `:multihit_violation`, or `:nonmonotone`.
 """
 function diagnose_frailty_vs_multihit(H_grid::AbstractVector{<:Real},
                                       S_grid::AbstractVector{<:Real};
@@ -1063,13 +1238,20 @@ function diagnose_frailty_vs_multihit(H_grid::AbstractVector{<:Real},
 
     n_inc = count(i -> heff[i + 1] > heff[i] + Float64(tol) * max(1.0, abs(heff[i])),
                   1:(length(heff) - 1))
+    n_dec = count(i -> heff[i + 1] < heff[i] - Float64(tol) * max(1.0, abs(heff[i])),
+                  1:(length(heff) - 1))
     frac_inc = n_inc / (length(heff) - 1)
+    frac_dec = n_dec / (length(heff) - 1)
 
     scale_h = max(1.0, abs(ym)) / max(1e-12, H_mid[end] - H_mid[1])
-    cls = if slope > Float64(tol) * scale_h && frac_inc > 0.5
+    cls = if frac_inc >= 0.25 && frac_dec >= 0.25
+        :nonmonotone
+    elseif slope > Float64(tol) * scale_h && frac_inc > 0.5
         :multihit_violation
     elseif slope < -Float64(tol) * scale_h && frac_inc < 0.5
         :frailty_consistent
+    elseif n_inc > 0 && n_dec > 0
+        :nonmonotone
     else
         :homogeneous
     end

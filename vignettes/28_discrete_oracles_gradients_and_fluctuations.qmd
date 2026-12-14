@@ -1,11 +1,11 @@
 ---
-title: "30. Discrete-Time Sellke Oracles, Weak Derivatives, Empirical-Process Bounds & Episode MCMC"
+title: "28. Discrete-Time Sellke Oracles, Weak Derivatives, Empirical-Process Bounds & Episode MCMC"
 subtitle: "Exact finite-state DTMC sensitivity recursion, single-episode boundary & local weak-derivative gradients, persistent-threshold vs. stepwise-uniform coupling, Massart (1990) DKW bands, discrete Gaussian fluctuation covariance, and native discrete episode non-centered MCMC"
 ---
 
 ## Overview
 
-In discrete-time epidemic models (`SellkeDiscrete`, Vignette 11), every event time is integer-valued and piecewise constant in model parameters $\theta$, so naive automatic differentiation of discrete counts or infection days returns zero almost everywhere. Following **Discrete_Sellke_Research_and_Implementation.md** (and building on Ball 2019; Massart 1990; McVinish & Pollett 2012; Bootsma & van Boven 2026; Rippler 2026; Frost et al. 2026), `Sellke.jl` provides native discrete-time oracles, unbiased gradient estimators, finite-sample empirical-process diagnostics, and episode-based non-centered MCMC:
+In discrete-time epidemic models (`SellkeDiscrete`, Vignette 27), every event time is integer-valued and piecewise constant in model parameters $\theta$, so naive automatic differentiation of discrete counts or infection days returns zero almost everywhere. Building on the discrete-time epidemic and empirical-process literature (Ball 2019; Massart 1990; McVinish & Pollett 2012; Bootsma & van Boven 2026; Neill et al. 2026; Montes-Olivas et al. 2026), `Sellke.jl` provides native discrete-time oracles, unbiased gradient estimators, finite-sample empirical-process diagnostics, and episode-based non-centered MCMC:
 
 1. **Exact Discrete Finite-State Transition-Matrix & Sensitivity Oracle (`build_discrete_sir_oracle`, `discrete_oracle_propagate`):** propagates exact synchronous binomial distributions $\mu_K = \mu_0 P^K$ and exact sensitivities $\dot{\mu}_{k+1} = \dot{\mu}_k P + \mu_k \dot{P}$.
 2. **Exact Discrete Stochastic Differentiation (`discrete_boundary_gradient`, `discrete_score_gradient`, `discrete_weak_derivative_gradient`):** contrasts single-episode boundary differentiation $\nabla J = \sum p_k^* \nabla L_k + \sum e^{-H_k}\nabla H_k(L_k - L_{k+1})$, complete-path Binomial score gradients, and strictly unbiased **Local Weak Derivatives** using the exact Binomial weak-derivative identity $\partial_p \mathrm{Bin}(S, p) = S(\mathrm{Bin}(S-1, p) + 1 - \mathrm{Bin}(S-1, p))$.
@@ -69,7 +69,7 @@ println("Single-episode boundary gradient: exact = ", round(bg.gradient; digits 
 
 ## 2. Mutually Exclusive Competing Exits & Persistent vs. Stepwise Coupling
 
-Verify two subtle discrete-time principles from §§4 & 6:
+Verify two subtle discrete-time principles:
 1. For mutually exclusive probabilities $(p_1, p_2) = (0.2, 0.3)$, `discrete_competing_exit` uses total exit hazard $h = -\log(1 - 0.5)$ + categorical mark $(0.4, 0.6)$ to recover exact `(0.50, 0.20, 0.30)`, whereas racing naive independent clocks $-\log(1 - 0.2)$ and $-\log(1 - 0.3)$ gives the wrong stay probability $0.8 \times 0.7 = 0.56$!
 2. Under two delayed exposure schedules $p^A = (0.5, 0)$ vs. $p^B = (0, 0.5)$, **persistent Sellke thresholds** infect the **exact same individuals** by day 2 ($\mathrm{Var}(Y_A - Y_B) = 0$), whereas **time-indexed stepwise uniforms** (shared day-by-day) infect independent sets!
 
@@ -89,25 +89,31 @@ println("Competing exits probs=[0.2, 0.3] (true = [0.50, 0.20, 0.30]):")
 println("  Exact total-exit + mark : ", round.(cnt_exact ./ M_c; digits = 3))
 println("  Naive independent clocks: ", round.(cnt_naive ./ M_c; digits = 3), "  <- WRONG stay prob 0.56!")
 
-# Persistent thresholds vs. stepwise time-indexed uniforms on (0.5, 0) vs (0, 0.5)
-h05 = -log1p(-0.5)
+# Persistent Sellke threshold vs. stepwise time-indexed uniforms under a timing shift + reduction:
+# Scenario A: step probs (0.45, 0.15)  vs.  Scenario B: step probs (0.15, 0.35)
+# Both have distinct day-1/day-2 profiles (H_A = 0.760, H_B = 0.593); compare coupled Var(Y_A - Y_B)!
+hA1, hA2 = -log1p(-0.45), -log1p(-0.15)
+hB1, hB2 = -log1p(-0.15), -log1p(-0.35)
 diff_persist = Float64[]
 diff_stepwise = Float64[]
-for _ in 1:2000
+for _ in 1:4000
     Q = -log(rand(rng))
-    # Persistent threshold: total exposure is h05 in both A and B -> identical indicator!
-    yA_p = (h05 >= Q) ? 1.0 : 0.0
-    yB_p = (h05 >= Q) ? 1.0 : 0.0
+    # Persistent Sellke threshold: infected by day 2 iff cumulative hazard >= Q (monotone coupling!)
+    yA_p = ((hA1 >= Q) || (hA1 + hA2 >= Q)) ? 1.0 : 0.0
+    yB_p = ((hB1 >= Q) || (hB1 + hB2 >= Q)) ? 1.0 : 0.0
     push!(diff_persist, yA_p - yB_p)
-    # Time-indexed stepwise uniforms (U1 on day 1, U2 on day 2) -> independent!
+    # Time-indexed stepwise uniforms (U1 on day 1, U2 on day 2) lose cross-day monotonicity!
     u1, u2 = rand(rng), rand(rng)
-    yA_s = (u1 <= 0.5) ? 1.0 : 0.0
-    yB_s = (u2 <= 0.5) ? 1.0 : 0.0
+    yA_s = ((u1 <= 0.45) || (u2 <= 0.15)) ? 1.0 : 0.0
+    yB_s = ((u1 <= 0.15) || (u2 <= 0.35)) ? 1.0 : 0.0
     push!(diff_stepwise, yA_s - yB_s)
 end
-println("\nDelayed exposure (0.5, 0) vs (0, 0.5) coupling variance:")
-println("  Persistent Sellke threshold : Var(Y_A - Y_B) = ", round(var(diff_persist); digits = 4))
-println("  Stepwise time-indexed U_k   : Var(Y_A - Y_B) = ", round(var(diff_stepwise); digits = 4))
+println("\nShifted exposure (0.45, 0.15) vs (0.15, 0.35) coupling variance:")
+println("  Persistent Sellke threshold : Δ = ", round(mean(diff_persist); digits = 4),
+        ", Var(Y_A - Y_B) = ", round(var(diff_persist); digits = 4))
+println("  Stepwise time-indexed U_k   : Δ = ", round(mean(diff_stepwise); digits = 4),
+        ", Var(Y_A - Y_B) = ", round(var(diff_stepwise); digits = 4),
+        "  (VRF = ", round(var(diff_stepwise) / max(1e-12, var(diff_persist)); digits = 2), "x)")
 ```
 
 ---
@@ -163,6 +169,14 @@ cav_d = discrete_network_sir_cavity(P_net, fill(0.25, 5), [1], 8; n_replicates =
 println("Discrete network SIR cavity (5-node loopy graph, K = 8):")
 println("  ", cav_d, "  (VRF = ", round((cav_d.se_indicator / cav_d.se_cavity)^2; digits = 2), "x)")
 
+# Exact conditional truncated-exponential threshold sampler (used in discrete Gibbs/DA updates)
+a_tr, b_tr = 0.4, 1.8
+q_tr = [draw_truncated_exp(a_tr, b_tr, rng) for _ in 1:4000]
+w_tr = b_tr - a_tr
+exact_tr_mean = a_tr + 1.0 - w_tr / expm1(w_tr)
+println("\nExact truncated Exp(1) on ($a_tr, $b_tr]: sample mean = ",
+        round(mean(q_tr); digits = 4), " (exact = ", round(exact_tr_mean; digits = 4), ")")
+
 # Native discrete episode non-centered pCN MCMC on SellkeDiscrete
 sir = @reaction_network begin
     β / N, S + I --> 2I
@@ -176,7 +190,7 @@ y_obs = observe(obs_m, sol_d; times = collect(0.0:5.0:25.0), mode = :incidence,
                 rng = Random.Xoshiro(3010))
 
 res_ep = discrete_episode_mcmc(prob_d, [:β => Uniform(0.15, 0.85)], obs_m, y_obs;
-                               dt = 1.0, n_samples = 220, burnin = 80, pcn_rho = 0.88, seed = 3011)
+                               dt = 1.0, n_samples = 300, burnin = 100, pcn_rho = 0.88, seed = 3011)
 println("\nNative discrete episode pCN MCMC (true β = 0.42):")
 println("  Post mean β = ", round(res_ep.param_means[:β]; digits = 3),
         " ± ", round(res_ep.param_sds[:β]; digits = 3),
@@ -197,10 +211,11 @@ println("  Post mean β = ", round(res_ep.param_means[:β]; digits = 3),
 
 - Sellke, T. (1983). On the asymptotic distribution of the size of a stochastic epidemic. *Journal of Applied Probability*, 20(2), 390–394. `https://doi.org/10.2307/3213811`
 - Massart, P. (1990). The tight constant in the Dvoretzky–Kiefer–Wolfowitz inequality. *Annals of Probability*, 18(3), 1269–1283. `https://doi.org/10.1214/aop/1176990746`
-- McVinish, R., & Pollett, P. (2012). A central limit theorem for a discrete-time SIS model with individual variation. *Journal of Applied Probability*, 49(3), 779–794. `https://doi.org/10.1239/jap/1339878802`
+- Buckley, F. M., & Pollett, P. K. (2010). Limit theorems for discrete-time metapopulation models. *Probability Surveys*, 7, 53–83. `https://doi.org/10.1214/10-PS158`
+- McVinish, R., & Pollett, P. (2012). The limiting behaviour of a stochastic patch occupancy model. *Journal of Applied Probability*, 49(2), 521–530. `https://doi.org/10.1239/jap/1339878802`
+- Cotter, S. L., Roberts, G. O., Stuart, A. M., & White, D. (2013). MCMC methods for functions: Modifying old algorithms to make them faster. *Statistical Science*, 28(3), 424–446. `https://doi.org/10.1214/13-STS421`
 - Ball, F. (2019). Susceptibility sets and the final outcome of collective Reed–Frost epidemics. *Methodology and Computing in Applied Probability*, 21, 401–421. `https://doi.org/10.1007/s11009-018-9631-6`
 - Bootsma, M. C. J., & van Boven, M. (2026). Efficient stochastic epidemic simulation via the Sellke construction. *medRxiv* preprint. `https://doi.org/10.64898/2026.07.16.26358219`
-- Non-centering for discrete-valued state transition models: an application to ESBL-producing *E. coli* transmission in Malawi. (2026). *Statistics and Computing*. `https://doi.org/10.1007/s11222-026-10956-z` (`arXiv:2504.11836`)
-- Non-centred Bayesian inference for discrete-valued state-transition models: the Rippler algorithm. (2026). Preprint `https://arxiv.org/abs/2602.10924`
-- Frost, S. D. W., et al. (2026). Discrete dynamic survival analysis of epidemic case line lists. *medRxiv* preprint. `https://doi.org/10.64898/2026.11.10.26367756`
-- Lynch, O., Myers, D. J., Rischel, E. F., & Staton, S. (2026). Clock systems for stochastic and non-deterministic categorical systems theories. Preprint `https://arxiv.org/abs/2603.29573`
+- Neill, A., Lester, R., Bakali, W., Roberts, A. P., Feasey, N. A., Chapman, L. A. C., & Jewell, C. P. (2026). Non-centering for discrete-valued state transition models: an application to ESBL-producing *E. coli* transmission in Malawi. *Statistics and Computing*. `https://doi.org/10.1007/s11222-026-10956-z` (`arXiv:2504.11836`)
+- Neill, A., Chapman, L. A. C., & Jewell, C. P. (2026). Non-centred Bayesian inference for discrete-valued state-transition models: the Rippler algorithm. Preprint `https://arxiv.org/abs/2602.10924`
+- Montes-Olivas, S., Abbott, S., Funk, S., Gravenor, M. B., & Frost, S. D. W. (2026). Discrete dynamic survival analysis of epidemic case line lists. *medRxiv* preprint. `https://doi.org/10.64898/2026.11.10.26367756`

@@ -1,5 +1,5 @@
 ---
-title: "13. Competing-Clock Extensions & Stochastic Nisbet–Gurney Models"
+title: "7. Competing-Clock Extensions & Stochastic Nisbet–Gurney Models"
 subtitle: "Mean/SD helpers, enabling-time dwells `~ Dist(t)`, mid-flight quantile-carry interventions, differentiable non-Markovian path likelihoods, and Type-2/Type-3/Type-5 physiological-delay population models"
 ---
 
@@ -70,7 +70,7 @@ $$
 \frac{S_{\text{new}}(\tau_{\text{new}})}{S_{\text{new}}(a)} = \frac{S_{\text{old}}(\tau_{\text{old}})}{S_{\text{old}}(a)}.
 $$
 
-This guarantees exact bit-for-bit invariance when parameters are unchanged, exact memoryless rate rescaling for `Exponential` dwells, and strict pathwise monotonicity when an intervention (such as antiviral treatment) shortens remaining infectious periods:
+This guarantees numerical invariance within solver tolerance when parameters are unchanged, exact memoryless rate rescaling for `Exponential` dwells, and strict pathwise monotonicity when an intervention (such as antiviral treatment) shortens remaining infectious periods:
 
 ```{julia}
 sir_antiviral = @sellke_network begin
@@ -273,3 +273,10 @@ cflow_bng = ContinuousFlow(
 sol_bng = solve(prob_bng, SellkeHybrid(CalendarTimeInversion(); continuous_flow = cflow_bng))
 println("Blythe–Nisbet–Gurney Damselfly (cv=0.3) -> final (A, L)=$(sol_bng.u[end]), food=$(round(sol_bng.hybrid_metadata.xc[end][1]; digits=4)), events=$(sol_bng.n_events)")
 ```
+
+## References
+
+- Nisbet, R. M., & Gurney, W. S. C. (1983). The systematic formulation of population models for insects with dynamically varying instar duration. *Theoretical Population Biology*, 23(1), 114–135. `https://doi.org/10.1016/0040-5809(83)90008-4`
+- Gurney, W. S. C., Nisbet, R. M., & Lawton, J. H. (1983). The systematic formulation of tractable single-species population models incorporating age structure. *Journal of Animal Ecology*, 52(2), 479–495. `https://doi.org/10.2307/4567`
+- Blythe, S. P., Nisbet, R. M., & Gurney, W. S. C. (1984). The dynamics of population models with distributed maturation periods. *Theoretical Population Biology*, 25(3), 289–311. `https://doi.org/10.1016/0040-5809(84)90011-X`
+- Anderson, D. F. (2007). A modified next reaction method for simulating chemical systems with time dependent propensities and delays. *The Journal of Chemical Physics*, 127(21), 214107. `https://doi.org/10.1063/1.2799998`

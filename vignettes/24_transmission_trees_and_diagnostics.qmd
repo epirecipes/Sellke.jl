@@ -1,6 +1,6 @@
 ---
-title: "7. Transmission Trees, Phylogenies & Diagnostics"
-subtitle: "O(log I) Fenwick infector attribution, Newick / Phylodynamics export, right-censored Sellke residuals, and exact CTMC log-likelihoods"
+title: "24. Transmission Trees, Diagnostics & Dynamic Survival Analysis"
+subtitle: "O(log I) Fenwick infector attribution, Newick / Phylodynamics export, right-censored Sellke residuals, exact CTMC log-likelihoods, and mean-field Dynamic Survival Analysis (DSASpec)"
 engine: julia
 ---
 
@@ -92,3 +92,44 @@ ll_net   = loglikelihood_jump_path(sol_sir; net_jump = true)
 @assert isapprox(ll_exact, ll_net; rtol = 1e-12)
 println("Exact CTMC jump-path log-likelihood: ", round(ll_exact; digits = 4))
 ```
+
+## Mean-Field Dynamic Survival Analysis (`Sellke.Experimental.DSASpec`)
+
+In the large-population limit (KhudaBukhsh et al. 2020; Di Lauro et al. 2022), the Sellke susceptible survival probability $S(t) = P(Q_i > \Lambda(t))$ solves the deterministic ODE
+$$\frac{dS}{dt} = -\beta S I, \qquad \frac{dI}{dt} = \beta S I - \gamma I, \qquad S(0) = 1,\; I(0) = \rho = \frac{I_0}{S_0}.$$
+
+Given a sample of observed infection times $0 < t_1 \le \dots \le t_k \le T_{\mathrm{obs}}$ from a large stochastic SIR epidemic, `Sellke.Experimental.dsa_loglikelihood` evaluates the conditional individual-level density likelihood $\ell_{\mathrm{DSA}}(\beta, \gamma, \rho) = \sum_{i=1}^k \log\!\big(-\dot{S}(t_i) / (1 - S(T_{\mathrm{obs}}))\big)$:
+
+```{julia}
+const SellkeExp = Sellke.Experimental
+
+β_true, γ_true, ρ_target = 0.60, 0.20, 0.02
+N_big = 2_000
+I0 = round(Int, ρ_target * N_big / (1.0 + ρ_target))
+S0 = N_big - I0
+ρ_exact = I0 / S0
+β_sir = β_true * N_big / S0  # exact match to DSA scaling S(0) = 1, I(0) = ρ = I0 / S0
+
+prob_dsa = SellkeProblem(sir, [:S => S0, :I => I0, :R => 0], (0.0, 20.0),
+                         [:β => β_sir, :γ => γ_true, :N => Float64(N_big)];
+                         equivalence = :counts, noise = SellkeNoise(1002, 1))
+sol_dsa = solve(prob_dsa, SellkeOrderStat(); save_events = true)
+
+inf_times = [sol_dsa.events.times[k] for k in eachindex(sol_dsa.events.times)
+             if sol_dsa.events.reaction_ids[k] == 1 && 0.0 < sol_dsa.events.times[k] <= 20.0]
+
+β_grid = 0.40:0.05:0.80
+lls = [SellkeExp.dsa_loglikelihood(SellkeExp.DSASpec(b, γ_true, ρ_exact), inf_times, 20.0) for b in β_grid]
+best_idx = argmax(lls)
+println("Observed infection times: ", length(inf_times), " (ρ = I0/S0 = ", round(ρ_exact; digits = 4), ")")
+println("True β = $β_true | DSA grid MLE = $(β_grid[best_idx]) (ℓ_DSA = $(round(lls[best_idx]; digits = 2)))")
+```
+
+> **Large-$N$ survival caveat:** In Dynamic Survival Analysis, $S(t) = e^{-\Lambda(t)}$ is derived in the deterministic large-population limit for closed epidemics; on finite-population trajectories with endogenous feedback, exact individual survival requires an exogenous hazard or a cavity construction (Vignette 14).
+
+## References
+
+- Sellke, T. (1983). On the asymptotic distribution of the size of a stochastic epidemic. *Journal of Applied Probability*, 20(2), 390–394. `https://doi.org/10.2307/3213811`
+- Lau, M. S. Y., Marion, G., Streftaris, G., & Gibson, G. J. (2014). New model diagnostics for spatio-temporal systems in epidemiology and ecology. *Journal of the Royal Society Interface*, 11(93), 20131093. `https://doi.org/10.1098/rsif.2013.1093`
+- KhudaBukhsh, W. R., Choi, B., Kenah, E., & Rempała, G. A. (2020). Survival dynamical systems: individual-level survival analysis from population-level epidemic models. *Interface Focus*, 10(1), 20190048. `https://doi.org/10.1098/rsfs.2019.0048`
+- Di Lauro, F., KhudaBukhsh, W. R., Kiss, I. Z., Kenah, E., Jensen, M., & Rempała, G. A. (2022). Dynamic survival analysis for non-Markovian epidemic models. *Journal of the Royal Society Interface*, 19(191), 20220124. `https://doi.org/10.1098/rsif.2022.0124`

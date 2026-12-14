@@ -1,5 +1,5 @@
 ---
-title: "3. Non-Exponential Passage Times & `@sellke_network`"
+title: "4. Non-Exponential Passage Times & `@sellke_network`"
 subtitle: "Gamma, Weibull, LogNormal, and Dirac dwells, `@branch` vs. `CompetingRisks`, and `[misc]` metadata"
 engine: julia
 ---
@@ -130,3 +130,11 @@ prob_m = SellkeProblem(rn_misc, [:S => 195, :E => 0, :I => 5, :R => 0], (0.0, 12
 sol_m = solve(prob_m, SellkeAuto())
 println("Zero-macro [misc] SEIR final R = ", sol_m[:R][end], " in ", sol_m.n_events, " events")
 ```
+
+## References
+
+- Sellke, T. (1983). On the asymptotic distribution of the size of a stochastic epidemic. *Journal of Applied Probability*, 20(2), 390–394. `https://doi.org/10.2307/3213811`
+- Ball, F. (1986). A unified approach to the distribution of total size and total area under the trajectory of infectives in epidemic models. *Advances in Applied Probability*, 18(2), 289–310. `https://doi.org/10.2307/1427301`
+- Lloyd, A. L. (2001). Realistic distributions of infectious periods in epidemic models: changing patterns of persistence and dynamics. *Theoretical Population Biology*, 60(1), 59–71. `https://doi.org/10.1006/tpbi.2001.1525`
+- Wearing, H. J., Rohani, P., & Keeling, M. J. (2005). Appropriate models for the management of infectious diseases. *PLoS Medicine*, 2(7), e174. `https://doi.org/10.1371/journal.pmed.0020174`
+- Loman, T. E., Ma, Y., Ilin, V., Gowda, S., Korsbo, N., Yewale, N., Rackauckas, C., & Isaacson, S. A. (2023). Catalyst: Fast and flexible modeling of reaction networks. *PLoS Computational Biology*, 19(10), e1011530. `https://doi.org/10.1371/journal.pcbi.1011530`

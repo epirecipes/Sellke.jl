@@ -73,9 +73,13 @@ function local_event_sensitivities(prob::SellkeProblem, param::Symbol;
     ev_hi = sol_hi.events
     ev_lo = sol_lo.events
 
+    has_eids = length(ev_b.entity_ids) == length(ev_b.times) &&
+               length(ev_hi.entity_ids) == length(ev_hi.times) &&
+               length(ev_lo.entity_ids) == length(ev_lo.times)
     stable = (length(ev_b.reaction_ids) == length(ev_hi.reaction_ids) == length(ev_lo.reaction_ids)) &&
              (ev_b.reaction_ids == ev_hi.reaction_ids) &&
-             (ev_b.reaction_ids == ev_lo.reaction_ids)
+             (ev_b.reaction_ids == ev_lo.reaction_ids) &&
+             (!has_eids || (ev_b.entity_ids == ev_hi.entity_ids && ev_b.entity_ids == ev_lo.entity_ids))
 
     times_b = copy(ev_b.times)
     derivs = if stable
@@ -98,8 +102,7 @@ end
     hybrid_saltation_sensitivity(a, b, β, η, c, d, Q; y0 = 0.0, T = 2.0) -> NamedTuple
 
 Exact analytical & saltation-matrix sensitivity oracle for the canonical hybrid
-threshold-crossing system (Kong et al. 2024; Experiment C of
-`Differentiable_Sellke_Agent_Based_Models.md`):
+threshold-crossing system (Kong et al. 2024):
 
 - Pre-event flow (`t < t*`): `y'(t) = a`, `H'(t) = β * exp(η * y(t))`, `y(0) = y0`, `H(0) = 0`.
 - Crossing guard: `g(t, y, H) = H(t*) - Q = 0`.
@@ -131,10 +134,10 @@ function hybrid_saltation_sensitivity(a::Real, b::Real, β::Real, η::Real,
         # H(t) = (β * exp(η*y0) / k) * (exp(k*t) - 1) = Q
         arg = 1.0 + (k * Qf) / (βf * exp(ηf * y0f))
         if arg <= 0.0
-            return (crossed = false, t_star = Inf, y_T = y0f + af * Tf,
+            return (crossed = false, t_star = Inf, y_minus = NaN, y_plus = NaN, y_T = y0f + af * Tf,
                     dt_star_dβ = 0.0, dt_star_dη = 0.0,
                     dyT_dβ = 0.0, dyT_dη = 0.0, dyT_dc = 0.0, dyT_dd = 0.0,
-                    saltation_y = 1.0)
+                    saltation_matrix = [1.0 0.0; 0.0 1.0])
         end
         t_star = log(arg) / k
         crossed = t_star < Tf
@@ -147,10 +150,10 @@ function hybrid_saltation_sensitivity(a::Real, b::Real, β::Real, η::Real,
     end
 
     if !crossed
-        return (crossed = false, t_star = t_star, y_T = y0f + af * Tf,
+        return (crossed = false, t_star = t_star, y_minus = NaN, y_plus = NaN, y_T = y0f + af * Tf,
                 dt_star_dβ = 0.0, dt_star_dη = 0.0,
                 dyT_dβ = 0.0, dyT_dη = 0.0, dyT_dc = 0.0, dyT_dd = 0.0,
-                saltation_y = 1.0)
+                saltation_matrix = [1.0 0.0; 0.0 1.0])
     end
 
     y_plus = cf * y_minus + df
@@ -261,25 +264,156 @@ function score_function_gradient(prob::SellkeProblem, param::Symbol, f;
     p_lo = [ad.parameter_names[i] => (i == pidx ? pval - h : pvec[i]) for i in eachindex(ad.parameter_names)]
 
     is_markov = _is_pure_markov(prob)
+    is_time_dep = !ad.is_autonomous || any(rx -> rx.time_dependent, ad.reactions)
+    is_markov_inhom = !is_markov && is_time_dep &&
+                      !_has_problem_flow(prob) && !_has_problem_interventions(prob) &&
+                      !_has_infectivity_kernels(ad) && !_has_susceptibility_kernels(ad) &&
+                      let (sd, id) = _get_cached_het_dists(prob.report)
+                          !any(!isnothing, sd) && !any(!isnothing, id)
+                      end &&
+                      all(sp -> (sp.policy === :markov || sp.policy === :absorbing),
+                          values(compile_autonomous_exits(prob.report))) &&
+                      isempty(_compile_driven_thresholds(prob.report))
     use_alg = if alg isa SellkeAuto
-        is_markov ? SellkeOrderStat() : SellkeIndividual()
+        is_markov ? SellkeOrderStat() : (is_markov_inhom ? SellkeHybrid() : SellkeIndividual())
     else
         alg
     end
 
     vals = Vector{Float64}(undef, n_replicates)
     scores = Vector{Float64}(undef, n_replicates)
-    for r in 1:n_replicates
-        pr = remake(prob; noise = SellkeNoise(seed, r))
-        sol = solve(pr, use_alg; save_events = true)
-        vals[r] = Float64(f(sol))
-        ll_hi = is_markov ? loglikelihood_jump_path(sol, p_hi) : loglikelihood_sellke_path(sol, p_hi)
-        ll_lo = is_markov ? loglikelihood_jump_path(sol, p_lo) : loglikelihood_sellke_path(sol, p_lo)
-        scores[r] = (ll_hi - ll_lo) / (2.0 * h)
+
+    if is_markov || is_markov_inhom
+        # Exact analytical complete-path CTMC score via symbolic propensity derivatives
+        # (uses composite 4-point Gauss-Legendre quadrature when propensities are time-dependent)
+        rgf!, has_params = _get_param_propensity_rgf(ad)
+        deriv_rgf! = _compile_param_propensity_deriv_rgf(ad, pidx)
+        net_stoich = _dense_net_stoich(ad)
+        n_sp = length(ad.species_names)
+        n_rx = length(ad.reactions)
+        rates = zeros(Float64, n_rx)
+        drates = zeros(Float64, n_rx)
+        u_cur = Vector{Int}(undef, n_sp)
+        u_float = zeros(Float64, n_sp)
+        gl_x = (-0.8611363115940526, -0.3399810435848563, 0.3399810435848563, 0.8611363115940526)
+        gl_w = ( 0.3478548451374538,  0.6521451548625461, 0.6521451548625461, 0.3478548451374538)
+        @inline function _int_da_tot(ta::Float64, tb::Float64)::Float64
+            dt = tb - ta
+            dt <= 0.0 && return 0.0
+            if !is_markov_inhom
+                _eval_prop_pvec!(rgf!, has_params, rates, u_float, pvec, ta)
+                deriv_rgf!(drates, u_float, pvec, ta)
+                da_tot = 0.0
+                @inbounds for j in 1:n_rx
+                    if rates[j] > 0.0 || drates[j] > 0.0
+                        da_tot += drates[j]
+                    end
+                end
+                return da_tot * dt
+            end
+            n_sub = max(1, ceil(Int, dt / 0.25))
+            h_sub = dt / n_sub
+            acc = 0.0
+            for sub_i in 1:n_sub
+                a_i = ta + (sub_i - 1) * h_sub
+                mid = a_i + 0.5 * h_sub
+                half = 0.5 * h_sub
+                for q in 1:4
+                    tq = mid + half * gl_x[q]
+                    _eval_prop_pvec!(rgf!, has_params, rates, u_float, pvec, tq)
+                    deriv_rgf!(drates, u_float, pvec, tq)
+                    da_q = 0.0
+                    @inbounds for j in 1:n_rx
+                        if rates[j] > 0.0 || drates[j] > 0.0
+                            da_q += drates[j]
+                        end
+                    end
+                    acc += half * gl_w[q] * da_q
+                end
+            end
+            return acc
+        end
+        # Map grouped representative driven rx_idx -> member rx_idxs (mirrors loglikelihood_jump_path)
+        grouped_map = Dict{Int, Vector{Int}}()
+        if !(use_alg isa SellkeRTC)
+            plan = _get_cached_driven_plan(prob.report, prob.exit_grouping)
+            for grp in plan.groups
+                for r_cands in grp.outcome_rx_groups
+                    if length(r_cands) > 1
+                        rxs_in_grp = Int[grp.rx_idxs[li] for li in r_cands]
+                        grouped_map[rxs_in_grp[1]] = rxs_in_grp
+                    end
+                end
+            end
+        end
+        t_start = Float64(prob.tspan[1])
+        t_end = Float64(prob.tspan[2])
+
+        for r in 1:n_replicates
+            pr = remake(prob; noise = SellkeNoise(seed, r))
+            sol = solve(pr, use_alg; save_events = true)
+            vals[r] = Float64(f(sol))
+            copyto!(u_cur, prob.u0)
+            t_cur = t_start
+            sc = 0.0
+            ev_t = sol.events.times
+            ev_r = sol.events.reaction_ids
+            for k in eachindex(ev_t)
+                tk = ev_t[k]
+                rk = ev_r[k]
+                @inbounds for j in 1:n_sp
+                    u_float[j] = Float64(u_cur[j])
+                end
+                sc -= _int_da_tot(t_cur, tk)
+                t_ev = is_markov_inhom ? tk : t_cur
+                _eval_prop_pvec!(rgf!, has_params, rates, u_float, pvec, t_ev)
+                deriv_rgf!(drates, u_float, pvec, t_ev)
+                if haskey(grouped_map, rk)
+                    ark = 0.0; dark = 0.0
+                    for rj in grouped_map[rk]
+                        ark += max(0.0, rates[rj])
+                        dark += drates[rj]
+                    end
+                    sc += dark / ark
+                else
+                    sc += drates[rk] / rates[rk]
+                end
+                ns = net_stoich[rk]
+                @inbounds for j in 1:n_sp
+                    u_cur[j] += ns[j]
+                end
+                t_cur = tk
+            end
+            dt_rem = t_end - t_cur
+            if dt_rem > 0.0
+                @inbounds for j in 1:n_sp
+                    u_float[j] = Float64(u_cur[j])
+                end
+                sc -= _int_da_tot(t_cur, t_end)
+            end
+            scores[r] = sc
+        end
+    else
+        h_eff = pval > 0.0 ? min(h, 0.25 * pval) : h
+        p_hi = [ad.parameter_names[i] => (i == pidx ? pval + h_eff : pvec[i]) for i in eachindex(ad.parameter_names)]
+        p_lo = [ad.parameter_names[i] => (i == pidx ? pval - h_eff : pvec[i]) for i in eachindex(ad.parameter_names)]
+        for r in 1:n_replicates
+            pr = remake(prob; noise = SellkeNoise(seed, r))
+            sol = solve(pr, use_alg; save_events = true)
+            vals[r] = Float64(f(sol))
+            ll_hi = loglikelihood_sellke_path(sol, p_hi)
+            ll_lo = loglikelihood_sellke_path(sol, p_lo)
+            scores[r] = (ll_hi - ll_lo) / (2.0 * h_eff)
+        end
     end
 
-    baseline = control_variate ? (sum(vals) / n_replicates) : 0.0
-    grads = [(vals[r] - baseline) * scores[r] for r in 1:n_replicates]
+    # Exact unbiased leave-one-out control variate baseline (zero finite-sample bias)
+    sum_vals = sum(vals)
+    grads = Vector{Float64}(undef, n_replicates)
+    @inbounds for r in 1:n_replicates
+        b_loo = (control_variate && n_replicates >= 2) ? ((sum_vals - vals[r]) / Float64(n_replicates - 1)) : 0.0
+        grads[r] = (vals[r] - b_loo) * scores[r]
+    end
     return _make_gradient_estimate(param, :score_function, vals, grads, t0)
 end
 
@@ -467,13 +601,12 @@ function auxiliary_path_gradient(prob::SellkeProblem, param::Symbol, f_state;
     h = max(fd_eps, fd_eps * abs(pval))
 
     rgf!, has_params = _get_param_propensity_rgf(ad)
+    deriv_rgf! = _compile_param_propensity_deriv_rgf(ad, pidx)
     net_stoich = _dense_net_stoich(ad)
     n_sp = length(ad.species_names)
     n_rx = length(net_stoich)
 
     p_base = copy(pvec)
-    p_hi = copy(pvec); p_hi[pidx] = pval + h
-    p_lo = copy(pvec); p_lo[pidx] = pval - h
     u0 = Int.(prob.u0)
     t_start, t_end = Float64(prob.tspan[1]), Float64(prob.tspan[2])
 
@@ -482,8 +615,7 @@ function auxiliary_path_gradient(prob::SellkeProblem, param::Symbol, f_state;
 
     fa = zeros(Float64, n_sp)
     ra = zeros(Float64, n_rx)
-    rhi = zeros(Float64, n_rx)
-    rlo = zeros(Float64, n_rx)
+    dra = zeros(Float64, n_rx)
 
     for r in 1:n_replicates
         rng = Random.Xoshiro(UInt64(seed) * 0xbf58476d1ce4e5b9 + UInt64(r))
@@ -501,8 +633,7 @@ function auxiliary_path_gradient(prob::SellkeProblem, param::Symbol, f_state;
                 fa[k] = Float64(u[k])
             end
             _eval_prop_pvec!(rgf!, has_params, ra, fa, p_base, t)
-            _eval_prop_pvec!(rgf!, has_params, rhi, fa, p_hi, t)
-            _eval_prop_pvec!(rgf!, has_params, rlo, fa, p_lo, t)
+            deriv_rgf!(dra, fa, p_base, t)
 
             tot_rate = 0.0
             da = Vector{Float64}(undef, n_rx)
@@ -511,7 +642,7 @@ function auxiliary_path_gradient(prob::SellkeProblem, param::Symbol, f_state;
                 rj = ra[j] > 0.0 ? ra[j] : 0.0
                 ra[j] = rj
                 tot_rate += rj
-                daj = (max(0.0, rhi[j]) - max(0.0, rlo[j])) / (2.0 * h)
+                daj = (rj > 0.0 || dra[j] > 0.0) ? dra[j] : 0.0
                 da[j] = daj
                 w_seg += abs(daj)
             end
@@ -788,15 +919,19 @@ function network_sir_cavity_exact(W::AbstractMatrix{<:Real},
 
     node_ind = vec(sum(ind_mat; dims = 1)) ./ n_replicates
     node_cav = vec(sum(cav_mat; dims = 1)) ./ n_replicates
-    node_se_ind = [sqrt(sum((ind_mat[r, i] - node_ind[i])^2 for r in 1:n_replicates) / (n_replicates * (n_replicates - 1))) for i in 1:N]
-    node_se_cav = [sqrt(sum((cav_mat[r, i] - node_cav[i])^2 for r in 1:n_replicates) / (n_replicates * (n_replicates - 1))) for i in 1:N]
+    node_se_ind = n_replicates > 1 ?
+        [sqrt(sum((ind_mat[r, i] - node_ind[i])^2 for r in 1:n_replicates) / (n_replicates * (n_replicates - 1))) for i in 1:N] :
+        zeros(Float64, N)
+    node_se_cav = n_replicates > 1 ?
+        [sqrt(sum((cav_mat[r, i] - node_cav[i])^2 for r in 1:n_replicates) / (n_replicates * (n_replicates - 1))) for i in 1:N] :
+        zeros(Float64, N)
 
     tot_ind = [sum(@view ind_mat[r, :]) for r in 1:n_replicates]
     tot_cav = [sum(@view cav_mat[r, :]) for r in 1:n_replicates]
     m_ind = sum(tot_ind) / n_replicates
     m_cav = sum(tot_cav) / n_replicates
-    se_ind = sqrt(sum((x - m_ind)^2 for x in tot_ind) / (n_replicates * (n_replicates - 1)))
-    se_cav = sqrt(sum((x - m_cav)^2 for x in tot_cav) / (n_replicates * (n_replicates - 1)))
+    se_ind = n_replicates > 1 ? sqrt(sum((x - m_ind)^2 for x in tot_ind) / (n_replicates * (n_replicates - 1))) : 0.0
+    se_cav = n_replicates > 1 ? sqrt(sum((x - m_cav)^2 for x in tot_cav) / (n_replicates * (n_replicates - 1))) : 0.0
 
     return CavityResult(node_ind, node_cav, node_se_ind, node_se_cav,
                         m_ind, m_cav, se_ind, se_cav, matches, total_checks)
@@ -886,8 +1021,7 @@ function randomized_cavity_gradient(W::AbstractMatrix{<:Real},
         end
     end
 
-    node_b = [node_cnt[i] > 0 ? (node_p_sum[i] / node_cnt[i]) : 0.0 for i in 1:N]
-
+    # Exact unbiased per-node leave-one-out control variate baseline (never zeroes singleton nodes!)
     vals = Vector{Float64}(undef, n_replicates)
     grads = Vector{Float64}(undef, n_replicates)
     for r in 1:n_replicates
@@ -896,9 +1030,10 @@ function randomized_cavity_gradient(W::AbstractMatrix{<:Real},
         for s in 1:k_use
             node = picked_nodes[r, s]
             pi = p_vals[r, s]
-            b = control_variate ? node_b[node] : 0.0
+            cnt = node_cnt[node]
+            b_loo = (control_variate && cnt >= 2) ? ((node_p_sum[node] - pi) / Float64(cnt - 1)) : 0.0
             v_acc += pi
-            g_acc += path_derivs[r, s] + (pi - b) * scores[r, s]
+            g_acc += path_derivs[r, s] + (pi - b_loo) * scores[r, s]
         end
         vals[r] = scale_k * v_acc
         grads[r] = scale_k * g_acc

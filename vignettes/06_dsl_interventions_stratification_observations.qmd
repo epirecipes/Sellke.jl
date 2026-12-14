@@ -1,5 +1,5 @@
 ---
-title: "14. High-Level DSL, Composable Interventions, Stratification & Observation Models"
+title: "6. High-Level DSL, Composable Interventions, Stratification & Observation Models"
 subtitle: "Indexed `@for` loops, `@flow` continuous states, `[bounds]` & `@observables`, categorical `@interventions` with state pulses, programmatic `stratify` + `lift_interventions`, and declarative surveillance observation models"
 ---
 
@@ -245,3 +245,10 @@ lls = [observation_loglikelihood(NegativeBinomialReporting(ρ, 8.0; background =
 best_idx = argmax(lls)
 println("MLE reporting fraction ρ̂ = ", ρ_grid[best_idx], " (true ρ = 0.35), max log-lik = ", round(lls[best_idx]; digits = 2))
 ```
+
+## References
+
+- Loman, T. E., Ma, Y., Ilin, V., Gowda, S., Korsbo, N., Yewale, N., Rackauckas, C., & Isaacson, S. A. (2023). Catalyst: Fast and flexible modeling of reaction networks. *PLoS Computational Biology*, 19(10), e1011530. `https://doi.org/10.1371/journal.pcbi.1011530`
+- Nisbet, R. M., & Gurney, W. S. C. (1982). *Modelling Fluctuating Populations*. Wiley, Chichester.
+- Sellke, T. (1983). On the asymptotic distribution of the size of a stochastic epidemic. *Journal of Applied Probability*, 20(2), 390–394. `https://doi.org/10.2307/3213811`
+- Anderson, D. F. (2007). A modified next reaction method for simulating chemical systems with time dependent propensities and delays. *The Journal of Chemical Physics*, 127(21), 214107. `https://doi.org/10.1063/1.2799998`

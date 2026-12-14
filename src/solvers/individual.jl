@@ -17,9 +17,12 @@ Supports:
 """
 struct SellkeIndividual <: AbstractSellkeAlgorithm
     rebase_interval::Int
+    force_per_agent::Bool
 end
 
-SellkeIndividual(; rebase_interval::Int = 10_000) = SellkeIndividual(rebase_interval)
+SellkeIndividual(rebase_interval::Int) = SellkeIndividual(rebase_interval, false)
+SellkeIndividual(; rebase_interval::Int = 10_000, force_per_agent::Bool = false) =
+    SellkeIndividual(rebase_interval, force_per_agent)
 
 """
     SellkeAuto()
@@ -1672,7 +1675,9 @@ function _simulate_individual(report::CompilationReport,
     Λ = zeros(Float64, nG)
     total_Λ = zeros(Float64, nG)
     group_h = zeros(Float64, nG)
-    pools = _init_driven_pools(active_driven, groups, groups_by_class, u0, sus_dists, noise, report.equivalence)
+    fpa_set = alg.force_per_agent ? Set(active_driven) : Set{Int}()
+    pools = _init_driven_pools(active_driven, groups, groups_by_class, u0, sus_dists, noise, report.equivalence;
+                               force_per_agent_species = fpa_set)
 
     # Optional TransmissionTree tracking (allocated only when requested!)
     tree = nothing

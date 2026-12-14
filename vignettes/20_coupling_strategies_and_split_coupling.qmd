@@ -1,5 +1,5 @@
 ---
-title: "27. Coupling Strategies: Order-Statistic, Individual & Anderson Split Coupling"
+title: "20. Coupling Strategies: Order-Statistic, Individual & Anderson Split Coupling"
 subtitle: "Comparing independent runs, Fréchet–Hoeffding order-statistic coupling, entity-keyed individual coupling, and Anderson (2012) split-coupled Poisson clocks across monotone, pulse, and non-monotone seasonal interventions"
 ---
 
@@ -16,11 +16,11 @@ This vignette benchmarks **four coupling schemes** directly in `Sellke.jl` (`com
 3. **Entity-Keyed Individual Sellke (`:individual`):** shares personal thresholds and dwells keyed by `(entity_id, visit_idx)` (`SellkeIndividual` / `SellkeHybrid`), essential for heterogeneous, network, and `StatePulse` models.
 4. **Anderson (2012) Split-Coupled CTMC (`:split`):** drives shared reaction channels at common rate $\min(a_j(x), b_j(y))$ and unmatched residuals at $(a_j - b_j)_+$, $(b_j - a_j)_+$ (`simulate_split_coupled`).
 
-Crucially, we also construct a **non-monotone seasonal-rebound scenario** where common random numbers produce **negative correlation ($\mathrm{VRF} < 1$)**, illustrating why empirical VRF reporting is mandatory rather than assuming common randomness always helps!
+Crucially, we also examine a **non-monotone seasonal-rebound scenario** where shifting wave timing erodes common-random-number correlation (potentially down to $\mathrm{VRF} \approx 1$ or $< 1$), illustrating why empirical VRF reporting is mandatory rather than assuming common randomness always helps!
 
 ---
 
-## 1. Monotone Transmission Reduction: All Three Couplings Shine
+## 1. Monotone Transmission Reduction: Comparing All Four Couplings
 
 Compare a baseline SIR epidemic ($\beta = 0.45$) against a $20\%$ transmission reduction ($\beta = 0.36$) across all four coupling strategies ($N = 100$, $M = 400$ replicates):
 
@@ -66,21 +66,29 @@ println("  First divergence time        : ", round(sc.first_divergence_time; dig
 
 ## 2. Instantaneous Pulse Vaccination (`StatePulse` on `LANE_PULSE`)
 
-When an intervention instantaneously transfers 25 susceptibles to `R` on day 6 (`transfer_pop`), naive sequential RNG streams desynchronize completely. Because `Sellke.jl` isolates random pulse selection onto dedicated `LANE_PULSE`, entity-keyed coupling preserves strong positive correlation across all remaining hosts:
+When an intervention instantaneously transfers 25 susceptibles to a dedicated vaccinated compartment `V` on day 6 (`transfer_pop(:S => :V, 25; at = 6.0)`), naive sequential RNG streams desynchronize completely. Because `Sellke.jl` isolates random pulse selection onto dedicated `LANE_PULSE`, entity-keyed coupling preserves strong positive correlation across all remaining hosts while keeping natural recoveries `R` cleanly separated from vaccinated individuals `V`:
 
 ```{julia}
-iv_vax = @interventions begin
-    transfer_pop(:S, :R, 25; at = TimeInstant(6.0))
+sir_vax = @reaction_network begin
+    β / N, S + I --> 2I
+    γ, I --> R
+    0.0, V --> V
 end
-p_vax = remake(p_base; interventions = iv_vax)
 
-# Count natural infections averted (subtracting the 25 vaccinated individuals)
-rows_vax = compare_couplings(p_base, p_vax, u -> Float64(u[3]);
+p_base_v = SellkeProblem(sir_vax, [:S => 95, :I => 5, :R => 0, :V => 0], (0.0, 50.0),
+                         [:β => 0.45, :γ => 0.20, :N => 100.0])
+iv_vax = @interventions begin
+    transfer_pop(:S => :V, 25; at = 6.0)
+end
+p_vax = remake(p_base_v; interventions = iv_vax)
+
+# Count total natural secondary infections via I(T) + R(T) - I0 (excluding vaccinated V!)
+rows_vax = compare_couplings(p_base_v, p_vax, u -> Float64(u[2] + u[3] - 5);
                              couplings = [:independent, :individual],
                              n_replicates = 250, seed = 2702)
-println("Day-6 pulse vaccination (25 susceptibles transferred S -> R):")
+println("Day-6 pulse vaccination (25 susceptibles transferred S -> V):")
 for r in rows_vax
-    println("  ", rpad(string(r.coupling), 12), " : ΔR = ", round(r.diff_mean; digits = 2),
+    println("  ", rpad(string(r.coupling), 12), " : Δ Natural Infections = ", round(r.diff_mean; digits = 2),
             " ± ", round(r.diff_se; digits = 2),
             "  (Corr = ", round(r.corr; digits = 3), ", VRF = ", round(r.vrf; digits = 2), "x)")
 end
@@ -88,9 +96,9 @@ end
 
 ---
 
-## 3. Non-Monotone Feedback Warning: When Common Randomness Can Hurt (`VRF < 1`)
+## 3. Non-Monotone Feedback Warning: When Common Randomness Loses Power
 
-In a time-varying seasonal epidemic ($\beta(t) = \beta_0(1 + 0.7 \cos(2\pi t / 40))$), a temporary early lockdown shifts an outbreak out of the low-season trough into a high-season rebound peak. For outcomes like **prevalence at a fixed date $I(35)$**, baseline epidemics that burned fast are already *over* by day 35, whereas delayed lockdown waves are *peaking* on day 35—creating **negative covariance** between paired runs:
+In a time-varying seasonal epidemic ($\beta(t) = \beta_0(1 + 0.65 \cos(2\pi t / 40))$), a temporary early lockdown shifts an outbreak out of the initial wave into a delayed rebound. For outcomes like **prevalence at a fixed late date $I(38)$**, baseline epidemics that burned fast are already subsiding while delayed lockdown waves are rebounding—eroding or even inverting the correlation between paired runs compared to cumulative final size $Z(45)$:
 
 ```{julia}
 sir_seas = @reaction_network begin

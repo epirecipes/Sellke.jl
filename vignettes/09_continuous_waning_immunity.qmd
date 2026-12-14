@@ -1,5 +1,5 @@
 ---
-title: "19. Continuous Waning Immunity, Immune Boosting & Repeat-Infection Dynamics"
+title: "9. Continuous Waning Immunity, Immune Boosting & Repeat-Infection Dynamics"
 subtitle: "Individual-based Sellke epidemics with age-since-recovery susceptibility curves (@susceptibility), stochastic waning speeds, repeat-infection boosting, and exact Forien–Pang–Pardoux–Zotsa-Ngoufack (2025) PDE limits & endemic equilibria"
 ---
 
@@ -17,7 +17,7 @@ Following **Forien, Pang, Pardoux & Zotsa-Ngoufack (*Ann. Appl. Probab.* 2025)**
 
 ## 1. Declaring `@susceptibility` Inside `@sellke_network`
 
-Declare a non-Markovian Gamma-infectious SIR model with continuous exponential waning immunity $\sigma(a) = 1 - e^{-\omega a}$ and solve it with `SellkeWaning()`:
+Declare a non-Markovian Gamma-infectious SIR model with continuous exponential waning immunity $\sigma(a) = 1 - e^{-\omega a}$ and solve it with `SellkeWaning()` (also selected automatically by `SellkeAuto()` whenever `@susceptibility` is declared):
 
 ```{julia}
 using Sellke, Catalyst, Distributions, SciMLBase, Statistics
@@ -117,7 +117,6 @@ println("  Stochastic waning + age kernel  : total inf = ", s_het.total_infectio
 
 ## References
 
-- Forien, R., Pang, G., Pardoux, E., & Zotsa-Ngoufack, A.-B. (2025). Stochastic epidemic models with varying infectivity and waning immunity. *Annals of Applied Probability*, 35(3), 2175–2216. `https://doi.org/10.1214/25-AAP2170`
+- Forien, R., Pang, G., Pardoux, E., & Zotsa-Ngoufack, A.-B. (2025). Stochastic epidemic models with varying infectivity and susceptibility. *Annals of Applied Probability*, 35(3), 2175–2216. `https://doi.org/10.1214/25-AAP2170`
 - Forien, R., & Pardoux, E. (2026). Stochastic epidemic model with varying infectivity and waning immunity: the law of large numbers with unbounded infectivity. Preprint `https://arxiv.org/abs/2606.11845`
 - Sellke, T. (1983). On the asymptotic distribution of the size of a stochastic epidemic. *Journal of Applied Probability*, 20(2), 390–394. `https://doi.org/10.2307/3213811`
-- Ball, F. (2026). The final outcome of SIR epidemics with infectivity profiles. *Journal of Applied Probability*, 63(4), 1458–1480. `https://doi.org/10.1017/jpr.2026.10085`

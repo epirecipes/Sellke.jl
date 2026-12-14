@@ -389,7 +389,7 @@ function simulate_waning(S0::Integer, I0::Integer, β::Real,
     I_out = Int[n_I]
     R_out = Int[n_R]
     Seff_out = Float64[total_s_eff(t0)]
-    save_idx = 2
+    save_idx = 1
     if save_grid !== nothing
         while save_idx <= length(save_grid) && save_grid[save_idx] <= t0
             save_idx += 1
@@ -538,19 +538,20 @@ function SciMLBase.solve(prob::SellkeProblem, alg::SellkeWaning;
                          seed::Union{Nothing, Integer} = nothing,
                          replicate::Union{Nothing, Integer} = nothing,
                          kwargs...)
-    p = _extract_single_sir_params(prob)
+    p = _extract_single_sir_params(prob; allow_susceptibility_kernel = true,
+                                   allow_infectivity_kernel = true)
     ad = prob.report.structural.adapted
     meta = ad.system_metadata
     p_sym = Dict{Symbol, Float64}(ad.parameter_names[i] => prob.report.param_values[ad.parameters[i]]
                                   for i in eachindex(ad.parameters))
 
-    # Locate compiled @susceptibility kernel on metadata
-    sus_kernel = nothing
+    # Locate compiled @susceptibility kernel on metadata and validate declared species binding
+    sus_kernels = SusceptibilityKernel[]
     inf_kernel = nothing
     if meta !== nothing
         for (_, v) in meta.species_specs
             if v isa SusceptibilityKernel
-                sus_kernel = v
+                push!(sus_kernels, v)
             elseif v isa InfectivityKernel
                 inf_kernel = v
             elseif v isa SpeciesSellkeSpec && v.infectivity_kernel !== nothing
@@ -558,8 +559,19 @@ function SciMLBase.solve(prob::SellkeProblem, alg::SellkeWaning;
             end
         end
     end
-    sus_kernel !== nothing ||
-        throw(ArgumentError("`solve(prob, SellkeWaning())` requires a `@susceptibility R(a) = ...` declaration on `@sellke_network` (or call `simulate_waning(...)` directly)."))
+    length(sus_kernels) == 1 ||
+        throw(ArgumentError("`solve(prob, SellkeWaning())` requires exactly one `@susceptibility R(a) = ...` declaration on `@sellke_network`; found $(length(sus_kernels))."))
+    sus_kernel = sus_kernels[1]
+
+    sc = prob.report.structural
+    auto_specs = compile_autonomous_exits(prob.report)
+    r_idx = findfirst(==(sus_kernel.species), ad.species_names)
+    r_idx !== nothing ||
+        throw(ArgumentError("`@susceptibility` declared on unknown species `:$(sus_kernel.species)`; model species are $(ad.species_names)."))
+    if r_idx in sc.driven || (haskey(auto_specs, r_idx) && !isempty(auto_specs[r_idx].dists))
+        throw(ArgumentError("`@susceptibility` species `:$(sus_kernel.species)` must be the recovered (absorbing) compartment, not a driven or active infectious stage."))
+    end
+    R0_init = prob.u0[r_idx]
 
     w_fn = sus_kernel.bind_fn !== nothing ? sus_kernel.bind_fn(p_sym) : (a -> sus_kernel.kernel_fn(p_sym, a))
     w_curve = CallableWaning(w_fn)
@@ -568,12 +580,6 @@ function SciMLBase.solve(prob::SellkeProblem, alg::SellkeWaning;
     else
         nothing
     end
-
-    # Initial R0_init count (absorbing compartment)
-    sc = prob.report.structural
-    r0_idx = findfirst(k -> !(k in sc.driven) && !(k in sc.autonomous && haskey(compile_autonomous_exits(prob.report), k) && !isempty(compile_autonomous_exits(prob.report)[k].dists)),
-                       1:length(ad.species))
-    R0_init = r0_idx === nothing ? 0 : prob.u0[r0_idx]
 
     tape = if noise !== nothing
         noise
@@ -625,22 +631,27 @@ function waning_endemic_equilibrium(β::Real, dwell_dist::UnivariateDistribution
                 mean_wait_R = Inf, S_eff_star = σ_inf)
     end
 
-    # Compute T_R(λ) = ∫_0^∞ exp(-λ Σ(a)) da via adaptive stretched grid + analytic exponential tail
+    # Compute T_R(λ) = ∫_0^∞ exp(-λ Σ(a)) da with exact refractory-plateau handling + dynamic domain extension
     function mean_wait_R(λ::Float64)::Float64
         λ <= 0.0 && return Inf
-        # Integrate on [0, A_cut] using adaptive step sizes in a, plus exact tail if σ(A_cut) > 0
-        # Choose A_cut large enough that λ * Σ(A_cut) > 30 or a_max
-        A_cut = min(Float64(a_max), max(50.0, 40.0 / max(1e-6, λ * max(1e-4, σ_inf))))
+        # Analytic exact integral over known zero-susceptibility refractory interval [0, d]
+        a_start = waning_curve isa DelayedExponentialWaning ? max(0.0, waning_curve.delay) : 0.0
+        base_wait = a_start
+        # Choose active integration window [a_start, A_cut] dynamically so λ * Σ(A_cut) >= 35 (never truncating a refractory plateau!)
+        span = max(50.0, 40.0 / max(1e-6, λ * max(1e-4, σ_inf)))
+        A_cut = max(Float64(a_max), a_start + span)
+        while A_cut < 1e8 && λ * _waning_interval_integral(waning_curve, a_start, A_cut) < 35.0
+            A_cut = a_start + 2.0 * (A_cut - a_start)
+        end
         n_sub = 400
-        # Non-uniform quadratic grid concentrates points near a = 0 where σ(a) changes rapidly
-        acc = 0.0
+        acc = base_wait
         Σ_prev = 0.0
-        a_prev = 0.0
+        a_prev = a_start
+        len_win = A_cut - a_start
         for k in 1:n_sub
             u = k / n_sub
-            a_cur = A_cut * u * u
+            a_cur = a_start + len_win * u * u
             Σ_cur = Σ_prev + _waning_interval_integral(waning_curve, a_prev, a_cur)
-            # Midpoint Simpson/trapezoidal on [a_prev, a_cur]
             a_mid = 0.5 * (a_prev + a_cur)
             Σ_mid = Σ_prev + _waning_interval_integral(waning_curve, a_prev, a_mid)
             acc += (a_cur - a_prev) / 6.0 * (exp(-λ * Σ_prev) + 4.0 * exp(-λ * Σ_mid) + exp(-λ * Σ_cur))
@@ -741,6 +752,8 @@ function waning_flln(β::Real, dwell_dist::UnivariateDistribution,
 
     dC = zeros(Float64, n_steps)  # new infections in interval n
 
+    N_tot = s0f + i0f + r0f
+    N_tot > 0.0 || throw(ArgumentError("Total population S0 + I0 + R0_init must be > 0."))
     S_cur = s0f
     I_cur = i0f
     R_cur = r0f
@@ -748,10 +761,10 @@ function waning_flln(β::Real, dwell_dist::UnivariateDistribution,
     I_vec[1] = I_cur
     R_vec[1] = R_cur
     Seff_vec[1] = S_cur + r0f * σ_age[1]
-    foi_vec[1] = βf * I_cur
+    foi_vec[1] = βf * (I_cur / N_tot)
 
     for n in 1:n_steps
-        λ_n = βf * I_cur
+        λ_n = βf * (I_cur / N_tot)
         # New infections in step n from naive S and waning R bins (exact exponential depletion per bin)
         surv_S = exp(-λ_n * h)
         inf_S = S_cur * (-expm1(-λ_n * h))
@@ -808,7 +821,7 @@ function waning_flln(β::Real, dwell_dist::UnivariateDistribution,
         R_vec[n + 1] = R_cur
         Seff_vec[n + 1] = seff
         inc_vec[n + 1] = dC_n / h
-        foi_vec[n + 1] = βf * I_cur
+        foi_vec[n + 1] = βf * (I_cur / N_tot)
     end
 
     return (t = ts, S_naive = S_vec, I = I_vec, R_waning = R_vec,

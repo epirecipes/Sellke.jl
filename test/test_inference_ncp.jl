@@ -17,7 +17,8 @@ using Sellke
     # 1. GaussianSellkeNoise probability integral transform & solver compatibility
     dims = gaussian_noise_dim(prob)
     @test dims.n_thresh == 180
-    @test dims.n_dwell == 200
+    @test dims.n_agents == 200
+    @test dims.n_dwell >= 200
     rng = Random.Xoshiro(123)
     z = randn(rng, dims.total_dim)
     gn = GaussianSellkeNoise(z, dims.n_thresh, dims.n_dwell)

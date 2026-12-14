@@ -415,7 +415,7 @@ function _simulate_order_stat(report::CompilationReport,
     adapted = sc.adapted
     validate_initial_history(initial_condition, adapted, u0)
     if report.equivalence !== :counts
-        throw(ArgumentError("SellkeOrderStat is strictly a `:counts`-contract optimization (ADR-002); got `equivalence = :$(report.equivalence)`. Use `SellkeIndividual()` for `:labelled` or `:coupled` contracts."))
+        throw(ArgumentError("SellkeOrderStat is strictly a `:counts`-contract optimization; got `equivalence = :$(report.equivalence)`. Use `SellkeIndividual()` for `:labelled` or `:coupled` contracts."))
     end
 
     if !adapted.is_autonomous || any(rx -> rx.time_dependent, adapted.reactions)

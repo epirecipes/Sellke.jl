@@ -1,7 +1,6 @@
 # ===========================================================================
 # Exact Small-Population Finite-State CTMC Oracles & Block-Exponential Sensitivities
-# (Sellke_Catalyst_Implementation_Specification.md §10.3;
-#  Differentiable_Sellke_Agent_Based_Models.md §12.2; Ball 1986)
+# (Ball 1986; Van Loan 1978; uniformization)
 # ===========================================================================
 
 """
@@ -112,6 +111,16 @@ function _prob_pvec(prob::SellkeProblem)::Vector{Float64}
 end
 
 function _is_pure_markov(prob::SellkeProblem)::Bool
+    ad = prob.report.structural.adapted
+    if !ad.is_autonomous || any(rx -> rx.time_dependent, ad.reactions) ||
+       _has_problem_flow(prob) || _has_problem_interventions(prob) ||
+       _has_infectivity_kernels(ad) || _has_susceptibility_kernels(ad)
+        return false
+    end
+    sus_dists, inf_dists = _get_cached_het_dists(prob.report)
+    if any(!isnothing, sus_dists) || any(!isnothing, inf_dists)
+        return false
+    end
     auto_specs = compile_autonomous_exits(prob.report)
     return all(sp -> (sp.policy === :markov || sp.policy === :absorbing), values(auto_specs)) &&
            isempty(_compile_driven_thresholds(prob.report))
@@ -125,11 +134,12 @@ function build_ctmc_oracle(prob::SellkeProblem;
     if !ad.is_autonomous || any(rx -> rx.time_dependent, ad.reactions)
         throw(ArgumentError("`build_ctmc_oracle` requires an autonomous Markovian model."))
     end
-    if _has_problem_flow(prob) || _has_problem_interventions(prob) || _has_infectivity_kernels(ad)
-        throw(ArgumentError("`build_ctmc_oracle` does not support `@flow`, `@interventions`, or `@infectivity`."))
+    if _has_problem_flow(prob) || _has_problem_interventions(prob) ||
+       _has_infectivity_kernels(ad) || _has_susceptibility_kernels(ad)
+        throw(ArgumentError("`build_ctmc_oracle` does not support `@flow`, `@interventions`, `@infectivity`, or `@susceptibility`."))
     end
     if !_is_pure_markov(prob)
-        throw(ArgumentError("`build_ctmc_oracle` applies to pure Markovian CTMC models (no non-exponential passage times)."))
+        throw(ArgumentError("`build_ctmc_oracle` applies to pure homogeneous Markovian CTMC models (no non-exponential passage times or heterogeneity)."))
     end
 
     rgf!, has_params = _get_param_propensity_rgf(ad)
@@ -138,12 +148,33 @@ function build_ctmc_oracle(prob::SellkeProblem;
     n_sp = length(ad.species_names)
     n_rx = length(ad.reactions)
 
+    pnames = ad.parameter_names
+    target_params = params === nothing ? pnames : Symbol[Symbol(p) for p in params]
+    target_pidxs = Int[]
+    for psym in target_params
+        pidx = findfirst(==(psym), pnames)
+        pidx === nothing && throw(ArgumentError("Parameter :$psym not found in model parameters $(pnames)."))
+        push!(target_pidxs, pidx)
+    end
+
+    # Enumerate union support across pvec and positive parameter perturbations
+    # so boundary sensitivities (e.g., β = 0+) include states reachable as θ increases
+    p_union = copy(pvec)
+    has_zero_target = false
+    for pidx in target_pidxs
+        if pvec[pidx] == 0.0
+            p_union[pidx] = max(1e-3, fd_eps)
+            has_zero_target = true
+        end
+    end
+
     u0 = Int.(prob.u0)
     states = Vector{Vector{Int}}([copy(u0)])
     state_index = Dict{Vector{Int}, Int}(copy(u0) => 1)
     queue = Vector{Int}([1])
     head = 1
     rates = zeros(Float64, n_rx)
+    rates_u = zeros(Float64, n_rx)
     u_float = zeros(Float64, n_sp)
 
     while head <= length(queue)
@@ -154,8 +185,11 @@ function build_ctmc_oracle(prob::SellkeProblem;
             u_float[k] = Float64(st[k])
         end
         _eval_prop_pvec!(rgf!, has_params, rates, u_float, pvec, 0.0)
+        if has_zero_target
+            _eval_prop_pvec!(rgf!, has_params, rates_u, u_float, p_union, 0.0)
+        end
         for r in 1:n_rx
-            rates[r] > 0.0 || continue
+            (rates[r] > 0.0 || (has_zero_target && rates_u[r] > 0.0)) || continue
             ns = net_stoich[r]
             u_next = Vector{Int}(undef, n_sp)
             feasible = true
@@ -181,28 +215,44 @@ function build_ctmc_oracle(prob::SellkeProblem;
 
     Q = _assemble_ctmc_generator(states, state_index, net_stoich, rgf!, has_params, pvec)
 
-    # Parameter derivative matrices ∂Q / ∂θ_k via central finite differences on exact propensities
-    pnames = ad.parameter_names
-    target_params = params === nothing ? pnames : Symbol[Symbol(p) for p in params]
+    # Exact symbolic generator derivative matrices ∂Q / ∂θ_k (boundary-exact at θ = 0+)
+    n_st = length(states)
     dQ = Dict{Symbol, Matrix{Float64}}()
-    p_plus = copy(pvec)
-    p_minus = copy(pvec)
-    for psym in target_params
-        pidx = findfirst(==(psym), pnames)
-        pidx === nothing && throw(ArgumentError("Parameter :$psym not found in model parameters $(pnames)."))
-        val = pvec[pidx]
-        h = max(fd_eps, fd_eps * abs(val))
-        p_plus .= pvec
-        p_minus .= pvec
-        p_plus[pidx] = val + h
-        p_minus[pidx] = val - h
-        Qp = _assemble_ctmc_generator(states, state_index, net_stoich, rgf!, has_params, p_plus)
-        Qm = _assemble_ctmc_generator(states, state_index, net_stoich, rgf!, has_params, p_minus)
-        dQ_mat = (Qp .- Qm) ./ (2.0 * h)
-        # Enforce exact zero row-sum conservation on derivative generator
-        for i in 1:size(dQ_mat, 1)
-            dQ_mat[i, i] = 0.0
-            dQ_mat[i, i] = -sum(@view dQ_mat[i, :])
+    drates = zeros(Float64, n_rx)
+    u_next = similar(u0)
+    for (ti, psym) in enumerate(target_params)
+        pidx = target_pidxs[ti]
+        deriv_rgf! = _compile_param_propensity_deriv_rgf(ad, pidx)
+        dQ_mat = zeros(Float64, n_st, n_st)
+        for i in 1:n_st
+            st = states[i]
+            @inbounds for k in 1:n_sp
+                u_float[k] = Float64(st[k])
+            end
+            _eval_prop_pvec!(rgf!, has_params, rates, u_float, pvec, 0.0)
+            deriv_rgf!(drates, u_float, pvec, 0.0)
+            row_sum = 0.0
+            for r in 1:n_rx
+                dr = drates[r]
+                (dr != 0.0 && (rates[r] > 0.0 || dr > 0.0)) || continue
+                ns = net_stoich[r]
+                feasible = true
+                @inbounds for k in 1:n_sp
+                    v = st[k] + ns[k]
+                    u_next[k] = v
+                    if v < 0
+                        feasible = false
+                        break
+                    end
+                end
+                feasible || continue
+                j = get(state_index, u_next, 0)
+                if j > 0 && j != i
+                    dQ_mat[i, j] += dr
+                    row_sum += dr
+                end
+            end
+            dQ_mat[i, i] = -row_sum
         end
         dQ[psym] = dQ_mat
     end
@@ -364,15 +414,15 @@ function ctmc_transient(oracle::ExactCTMCOracle, t::Real;
         acc = zeros(Float64, n)
         v = copy(p0)
         log_w = -qt
-        rem_tail = 1.0
+        sum_w = 0.0
         k = 0
-        while rem_tail > tol || k < ceil(Int, qt)
+        while (1.0 - sum_w) > tol || k < ceil(Int, qt)
             w = exp(log_w)
             if w > 0.0
                 @inbounds for i in 1:n
                     acc[i] += w * v[i]
                 end
-                rem_tail -= w
+                sum_w += w
             end
             k += 1
             log_w += log(qt) - log(k)
@@ -506,6 +556,14 @@ function ball_final_size_exact(n::Int, m::Int, β::Real, N::Real,
         elseif dwell isa Dirac
             vb = BigFloat(dwell.value)
             θ -> exp(-θ * vb)
+        elseif dwell isa InverseGaussian
+            μb = BigFloat(Distributions.mean(dwell))
+            λb = BigFloat(Distributions.shape(dwell))
+            θ -> exp((λb / μb) * (one(BigFloat) - sqrt(one(BigFloat) + BigFloat(2) * μb * μb * θ / λb)))
+        elseif dwell isa DiscreteNonParametric
+            xsb = BigFloat.(Distributions.support(dwell))
+            psb = BigFloat.(Distributions.probs(dwell))
+            θ -> sum(psb[i] * exp(-θ * xsb[i]) for i in eachindex(xsb))
         else
             θ -> BigFloat(dwell_laplace(dwell, Float64(θ)))
         end
@@ -521,6 +579,11 @@ function ball_final_size_exact(n::Int, m::Int, β::Real, N::Real,
             end
             pz[l + 1] = (rhs - acc) * (ϕθ^(l + m))
         end
-        return clamp.(Float64.(pz), 0.0, 1.0)
+        p_raw = Float64.(pz)
+        s_raw = sum(p_raw)
+        if any(x -> !isfinite(x) || x < -1e-6, p_raw) || abs(s_raw - 1.0) > 1e-4
+            throw(ErrorException("ball_final_size_exact numerical instability (sum=$s_raw, min=$(minimum(p_raw))) for n=$n, dwell=$(typeof(dwell)); increase `bits` or use a distribution with exact BigFloat Laplace transform (Exponential, Gamma, Erlang, Dirac, InverseGaussian, DiscreteNonParametric)."))
+        end
+        return clamp.(p_raw, 0.0, 1.0)
     end
 end

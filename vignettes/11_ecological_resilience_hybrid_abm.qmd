@@ -1,5 +1,5 @@
 ---
-title: "26. Ecological Resilience Hybrid ABMs: Continuous Physiology, Exogenous Forcing & Resource Feedback"
+title: "11. Ecological Resilience Hybrid ABMs: Continuous Physiology, Exogenous Forcing & Resource Feedback"
 subtitle: "Applying Sellke integrated hazards beyond infectious disease: continuous energy/stress ODEs (@flow), genotype-by-environment mortality hazards, exact exogenous survival gradients, heatwave @interventions, and stochastic shared-resource feedback"
 ---
 
@@ -7,7 +7,7 @@ subtitle: "Applying Sellke integrated hazards beyond infectious disease: continu
 
 A Sellke integrated-hazard process is not limited to infectious disease transmission: any agent undergoing discrete state transitions (mortality, migration, dispersal, cell differentiation, or component failure) in response to accumulated continuous hazards fits the exact same representation.
 
-Following **§8.1 of `Differentiable_Sellke_Agent_Based_Models.md`**, this vignette builds a heterogeneous ecological resilience hybrid agent-based model in `Sellke.jl`:
+This vignette builds a heterogeneous ecological resilience hybrid agent-based model in `Sellke.jl`:
 
 - Organisms carry continuous physiological energy $e(t)$ and stress $s(t)$ driven by an environmental forcing $E(t)$:
   $$\dot{e} = f_{\mathrm{intake}}(E) - f_{\mathrm{expenditure}}(e), \qquad \dot{s} = g(E) - \kappa s,$$
@@ -15,7 +15,7 @@ Following **§8.1 of `Differentiable_Sellke_Agent_Based_Models.md`**, this vigne
   $$\lambda_{i,\mathrm{death}}(t) = w_i \exp\!\big(\alpha + \gamma_E E(t) + \eta_s s(t) - \eta_e e(t)\big),$$
   where $w_i = \exp(\beta z_i)$ represents a genetically associated stress-tolerance phenotype.
 - We contrast two regimes:
-  1. **Prescribed exogenous environment $E(t)$:** Conditional individual survival $S_i(T) = e^{-H_i(T)}$ and its exact parameter sensitivity $\partial_\theta S_i(T) = -e^{-H_i(T)} \partial_\theta H_i(T)$ are deterministic and exact—verified against `SellkeHybrid` stochastic trajectories and coupled heatwave `@interventions`.
+  1. **Prescribed exogenous environment $E(t)$:** Conditional individual survival $S_i(T) = e^{-H_i(T)}$ and its parameter sensitivity $\partial_\theta S_i(T) = -e^{-H_i(T)} \partial_\theta H_i(T)$ are deterministic—computed via high-accuracy midpoint integration of the physiology/hazard ODEs and verified against `SellkeHybrid` stochastic trajectories and coupled heatwave `@interventions`.
   2. **Endogenous shared resource feedback** ($\dot{R} = r R (1 - R/K) - c \cdot N_{\mathrm{alive}}(t) \cdot R$): Because resource depletion couples all living organisms through stochastic survival counts $N_{\mathrm{alive}}(t)$, a naive deterministic mean-field closure diverges from the true stochastic hybrid ABM (`ContinuousFlow` + `SellkeHybrid`).
 
 ---
@@ -65,9 +65,9 @@ println("  Peak physiological stress s(t): ", round(maximum(sol_hw[:s]); digits 
 
 ---
 
-## 2. Exact Conditional Survival & Analytic Parameter Sensitivity (Exogenous Case)
+## 2. Deterministic Conditional Survival & Parameter Sensitivity (Exogenous Case)
 
-When $E(t)$ is exogenous, every organism's cumulative mortality hazard $H_i(T) = \int_0^T \lambda_i(t)\,dt$ is deterministic, so expected survival $\mathbb{E}[N_{\mathrm{alive}}(T)] = \sum_i e^{-H_i(T)}$ and its exact gradient $\partial_{\eta_s} \mathbb{E}[N_{\mathrm{alive}}(T)] = -\sum_i e^{-H_i(T)} \partial_{\eta_s} H_i(T)$ can be evaluated by integrating the 3-ODE physiology + hazard system (and verified directly against `SellkeHybrid` Monte Carlo):
+When $E(t)$ is exogenous, every organism's cumulative mortality hazard $H_i(T) = \int_0^T \lambda_i(t)\,dt$ is deterministic, so expected survival $\mathbb{E}[N_{\mathrm{alive}}(T)] = \sum_i e^{-H_i(T)}$ and its gradient $\partial_{\eta_s} \mathbb{E}[N_{\mathrm{alive}}(T)] = -\sum_i e^{-H_i(T)} \partial_{\eta_s} H_i(T)$ can be evaluated by midpoint-integrating the 3-ODE physiology + hazard system (here with step `dt = 0.02`, verified directly against `SellkeHybrid` Monte Carlo):
 
 ```{julia}
 function integrate_exogenous_hazard(p_dict; T = 20.0, dt = 0.02, heatwave = true)
@@ -97,9 +97,10 @@ end
 
 p_dict = Dict(p_eco)
 exact_hw = integrate_exogenous_hazard(p_dict; heatwave = true)
-mc_alive = [solve(remake(prob_heat; noise = SellkeNoise(2602, r)), SellkeHybrid())[:Alive_T][end] +
-            solve(remake(prob_heat; noise = SellkeNoise(2602, r)), SellkeHybrid())[:Alive_V][end]
-            for r in 1:300]
+mc_alive = map(1:300) do r
+    sol = solve(remake(prob_heat; noise = SellkeNoise(2602, r)), SellkeHybrid())
+    sol[:Alive_T][end] + sol[:Alive_V][end]
+end
 
 println("Heatwave survival validation (exogenous E(t)):")
 println("  Exact analytical E[Alive(20)] : ", round(exact_hw.expected_alive; digits = 3))
@@ -138,39 +139,44 @@ for r in 1:M_res
 end
 
 # Naive deterministic mean-field closure: dN/dt = -μ0 exp(-ηR R) N, dR/dt = r R (1 - R/K) - c_cons N R
-N_mf, R_mf = 12.0, 1.0
-dt_mf = 0.01
-for _ in 1:2500
-    dN = -0.40 * exp(-3.5 * R_mf) * N_mf
-    dR = 0.35 * R_mf * (1.0 - R_mf / 1.0) - 0.08 * N_mf * R_mf
-    N_mid = N_mf + 0.5 * dt_mf * dN
-    R_mid = max(0.0, R_mf + 0.5 * dt_mf * dR)
-    N_mf += dt_mf * (-0.40 * exp(-3.5 * R_mid) * N_mid)
-    R_mf = max(0.0, R_mf + dt_mf * (0.35 * R_mid * (1.0 - R_mid) - 0.08 * N_mid * R_mid))
+function run_mean_field_resource(N0, R0; n_steps = 2500, dt_mf = 0.01)
+    N_mf, R_mf = Float64(N0), Float64(R0)
+    for _ in 1:n_steps
+        dN = -0.40 * exp(-3.5 * R_mf) * N_mf
+        dR = 0.35 * R_mf * (1.0 - R_mf / 1.0) - 0.08 * N_mf * R_mf
+        N_mid = N_mf + 0.5 * dt_mf * dN
+        R_mid = max(0.0, R_mf + 0.5 * dt_mf * dR)
+        N_mf += dt_mf * (-0.40 * exp(-3.5 * R_mid) * N_mid)
+        R_mf = max(0.0, R_mf + dt_mf * (0.35 * R_mid * (1.0 - R_mid) - 0.08 * N_mid * R_mid))
+    end
+    return (N_mf = N_mf, R_mf = R_mf)
 end
+mf_res = run_mean_field_resource(12.0, 1.0)
+N_mf, R_mf = mf_res.N_mf, mf_res.R_mf
 
+surv_R = [stoch_R[i] for i in eachindex(stoch_R) if stoch_alive[i] > 0.0]
 println("Shared-resource feedback ABM (N0 = 12, T = 25):")
 println("  Exact stochastic PDMP : E[Alive] = ", round(mean(stoch_alive); digits = 3),
         " ± ", round(std(stoch_alive) / sqrt(M_res); digits = 3),
-        ", E[R(25)] = ", round(mean(stoch_R); digits = 3))
+        ", E[R(25)] (all) = ", round(mean(stoch_R); digits = 3),
+        ", E[R(25) | Alive > 0] = ", isempty(surv_R) ? NaN : round(mean(surv_R); digits = 3))
 println("  Naive mean-field ODE  : N_mf     = ", round(N_mf; digits = 3),
         ", R_mf(25) = ", round(R_mf; digits = 3))
 println("  Fraction with total collapse (Alive == 0): ",
         round(100 * count(==(0.0), stoch_alive) / M_res; digits = 1), "%")
 ```
 
-Notice how in the exact stochastic hybrid model, random early mortality releases grazing pressure on $R(t)$, allowing surviving cohorts to persist at higher resource levels than the naive deterministic closure predicts—illustrating why conditional expectation / Rao–Blackwellization must never be confused with replacing random counts by expectations inside nonlinear feedback loops.
+Notice how the stochastic PDMP separates cleanly from the naive deterministic closure: across all replicates, frequent stochastic collapse (`Alive == 0`) releases grazing pressure so `E[R(25)]` exceeds `R_mf(25)`, whereas conditioned on persistence (`Alive >= 1 > N_mf`), surviving cohorts hold `R(25)` lower than `R_mf(25)`—illustrating why conditional expectation / Rao–Blackwellization must never be confused with replacing random counts by expectations inside nonlinear feedback loops.
 
 ---
 
 ## Scope & Caveats
 
 - **Exogenous vs. endogenous marginalization:** Analytic survival $e^{-H_i(T)}$ is exact when hazards depend solely on exogenous forcing $E(t)$ (Section 2), and fails as a deterministic closure once agents interact through a shared stochastic resource (Section 3).
-- **Coupled ecological counterfactuals:** Pairing baseline and heatwave scenarios on the same `SellkeNoise` tape yields a valid population-averaged contrast with strong variance reduction, but individual-level counterfactual survival depends on the structural invariance assumption that latent stress thresholds do not change under the intervention.
+- **Coupled ecological counterfactuals:** Pairing baseline and heatwave scenarios on the same `SellkeNoise` tape yields a valid population-averaged contrast (whose empirical VRF should be inspected directly, since order-statistic interleaving across two mortality classes can reduce correlation compared to single-class per-agent coupling), and individual-level counterfactual survival depends on the structural invariance assumption that latent stress thresholds do not change under the intervention.
 
 ## References
 
 - Sellke, T. (1983). On the asymptotic distribution of the size of a stochastic epidemic. *Journal of Applied Probability*, 20(2), 390–394. `https://doi.org/10.2307/3213811`
-- Anderson, D. F. (2007). A modified next reaction method for simulating chemical systems with time dependent propensities and delays. *Journal of Chemical Physics*, 127, 214107. `https://doi.org/10.1063/1.2799998`
-- Kong, N. J., Payne, J. J., Zhu, J., & Johnson, A. M. (2024). Saltation matrices: The essential tool for linearizing hybrid dynamical systems. *Proceedings of the IEEE*. `https://doi.org/10.1109/JPROC.2024.3440211`
+- Anderson, D. F. (2007). A modified next reaction method for simulating chemical systems with time dependent propensities and delays. *The Journal of Chemical Physics*, 127(21), 214107. `https://doi.org/10.1063/1.2799998`
 - Cook, A. R., Gibson, G. J., Gottwald, T. R., & Gilligan, C. A. (2008). Constructing the effect of alternative intervention strategies on historic epidemics. *Journal of the Royal Society Interface*, 5(27), 1203–1213. `https://doi.org/10.1098/rsif.2008.0030`

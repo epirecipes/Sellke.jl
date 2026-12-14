@@ -207,7 +207,7 @@ function simulate_lowrank(lr::LowRankContact,
     end
     ts_out = Float64[t0]
     S_out = Int[n_S]; I_out = Int[n_I]; R_out = Int[n_R]
-    save_idx = 2
+    save_idx = 1
     if save_grid !== nothing
         while save_idx <= length(save_grid) && save_grid[save_idx] <= t0
             save_idx += 1
@@ -299,13 +299,16 @@ function simulate_lowrank(lr::LowRankContact,
                 V[r] += lr.W_inf[next_node, r]
             end
         else
-            _, j = pop!(rec_heap)
-            if state[j] == Int8(1)
-                state[j] = Int8(2)
-                rec_t[j] = t
-                n_I -= 1; n_R += 1
-                @inbounds for r in 1:R
-                    V[r] = max(0.0, V[r] - lr.W_inf[j, r])
+            # Drain all simultaneous recoveries tied at timestamp `t` (e.g., Dirac dwells)
+            while !isempty(rec_heap) && first(rec_heap)[1] <= t + 1e-13
+                _, j = pop!(rec_heap)
+                if state[j] == Int8(1)
+                    state[j] = Int8(2)
+                    rec_t[j] = t
+                    n_I -= 1; n_R += 1
+                    @inbounds for r in 1:R
+                        V[r] = max(0.0, V[r] - lr.W_inf[j, r])
+                    end
                 end
             end
         end
@@ -313,10 +316,13 @@ function simulate_lowrank(lr::LowRankContact,
         if save_grid === nothing
             push!(ts_out, t); push!(S_out, n_S); push!(I_out, n_I); push!(R_out, n_R)
         else
-            while save_idx <= length(save_grid) && save_grid[save_idx] <= t + 1e-12
-                push!(ts_out, save_grid[save_idx])
-                push!(S_out, n_S); push!(I_out, n_I); push!(R_out, n_R)
-                save_idx += 1
+            # Only flush saveat point at `t` once no more simultaneous recoveries are tied at `t`
+            if isempty(rec_heap) || first(rec_heap)[1] > t + 1e-13
+                while save_idx <= length(save_grid) && save_grid[save_idx] <= t + 1e-12
+                    push!(ts_out, save_grid[save_idx])
+                    push!(S_out, n_S); push!(I_out, n_I); push!(R_out, n_R)
+                    save_idx += 1
+                end
             end
         end
     end
@@ -363,6 +369,8 @@ struct GaussianCopulaTraits{D1<:UnivariateDistribution, D2<:UnivariateDistributi
         rf = Float64(ρ)
         (isfinite(rf) && -1.0 <= rf <= 1.0) ||
             throw(ArgumentError("GaussianCopulaTraits requires ρ ∈ [-1, 1]; got $ρ."))
+        (Float64(Distributions.minimum(sus_dist)) >= 0.0 && Float64(Distributions.minimum(inf_dist)) >= 0.0) ||
+            throw(ArgumentError("GaussianCopulaTraits requires non-negative marginal distributions (minimum >= 0)."))
         return new{typeof(sus_dist), typeof(inf_dist)}(sus_dist, inf_dist, rf)
     end
 end
@@ -372,8 +380,9 @@ end
 
 Exact finite-`N` individual-level realization of `BivariateTraitLaplace(; sus_shape, inf_mean, corr)`:
 `A_i ~ Gamma(k, 1/k)` and `B_i = inf_mean * ((1 - corr) * U_i + corr * A_i)` where
-`U_i ~ Gamma(k, 1/k)` is independent of `A_i` (Wait: `E[B_i | A_i] = inf_mean * (1 - corr + corr * A_i)`,
-`B_i >= 0`, `E[A_i B_i] = inf_mean * (1 + corr / k)` — exact match to `BivariateTraitLaplace`!).
+`U_i ~ Gamma(k, 1/k)` is independent of `A_i`. Here `corr ∈ [0, 1]` is the convex mixing
+weight `ρ` (with exact conditional mean `E[B_i | A_i] = inf_mean * (1 - ρ + ρ * A_i)`,
+`E[A_i B_i] = inf_mean * (1 + ρ / k)`, and Pearson correlation `ρ / √(ρ² + (1 - ρ)²)`).
 """
 struct GammaLinearTraits <: AbstractCorrelatedTraits
     sus_shape::Float64
@@ -594,12 +603,28 @@ end
 
 function _build_csr_from_directed(N::Int, src::Vector{Int}, dst::Vector{Int},
                                   dwells::Vector{Float64})::EpidemicPercolationNetwork
-    m = length(src)
+    # Deduplicate parallel directed edges (e.g., local + global edges in Households EPN)
+    seen = Set{UInt64}()
+    sizehint!(seen, length(src))
+    u_src = Int[]
+    u_dst = Int[]
+    sizehint!(u_src, length(src))
+    sizehint!(u_dst, length(dst))
+    @inbounds for e in eachindex(src)
+        u = src[e]; v = dst[e]
+        key = (UInt64(u) << 32) | UInt64(v)
+        if !(key in seen)
+            push!(seen, key)
+            push!(u_src, u)
+            push!(u_dst, v)
+        end
+    end
+    m = length(u_src)
     out_cnt = zeros(Int, N)
     in_cnt = zeros(Int, N)
     @inbounds for e in 1:m
-        out_cnt[src[e]] += 1
-        in_cnt[dst[e]] += 1
+        out_cnt[u_src[e]] += 1
+        in_cnt[u_dst[e]] += 1
     end
     out_ptr = Vector{Int}(undef, N + 1)
     in_ptr = Vector{Int}(undef, N + 1)
@@ -614,7 +639,7 @@ function _build_csr_from_directed(N::Int, src::Vector{Int}, dst::Vector{Int},
     oc = copy(out_ptr)
     ic = copy(in_ptr)
     @inbounds for e in 1:m
-        u = src[e]; v = dst[e]
+        u = u_src[e]; v = u_dst[e]
         out_nbr[oc[u]] = v; oc[u] += 1
         in_nbr[ic[v]] = u; ic[v] += 1
     end
@@ -626,7 +651,7 @@ end
               β = 1.0, noise = SellkeNoise(1, 1)) -> EpidemicPercolationNetwork
 
     build_epn(contact::Households, dwell_dist::UnivariateDistribution;
-              β_local = 1.0, β_global = 0.0, noise = SellkeNoise(1, 1)) -> EpidemicPercolationNetwork
+              β_local = 1.0, β_global = 1.0, noise = SellkeNoise(1, 1)) -> EpidemicPercolationNetwork
 
     build_epn(contact::MultiLayer, dwell_dist::UnivariateDistribution;
               β = 1.0, noise = SellkeNoise(1, 1)) -> EpidemicPercolationNetwork
@@ -817,7 +842,8 @@ function epn_ensemble_stats(contact, dwell_dist::UnivariateDistribution;
     M >= 1 || throw(ArgumentError("n_replicates must be >= 1."))
     N = contact.N
     inv_probs = Vector{Float64}(undef, M)
-    maj_sizes = Float64[]
+    sum_major_weighted = 0.0
+    sum_inv_prob = 0.0
     node_risk = zeros(Float64, N)
     node_vuln = zeros(Float64, N)
     for rep in 1:M
@@ -825,7 +851,8 @@ function epn_ensemble_stats(contact, dwell_dist::UnivariateDistribution;
         sm = epn_component_summary(epn; major_threshold = major_threshold)
         inv_probs[rep] = sm.invasion_prob
         if sm.invasion_prob > 0.0
-            push!(maj_sizes, sm.mean_major_size)
+            sum_major_weighted += sm.invasion_prob * sm.mean_major_size
+            sum_inv_prob += sm.invasion_prob
         end
         @inbounds for i in 1:N
             node_risk[i] += sm.out_sizes[i] / N
@@ -836,7 +863,8 @@ function epn_ensemble_stats(contact, dwell_dist::UnivariateDistribution;
     node_vuln ./= M
     mean_inv = sum(inv_probs) / M
     se_inv = M > 1 ? sqrt(sum((x - mean_inv)^2 for x in inv_probs) / (M * (M - 1))) : 0.0
-    mean_maj = isempty(maj_sizes) ? 0.0 : sum(maj_sizes) / length(maj_sizes)
+    # Exact seed-weighted conditional major outbreak size E[p_g * m_g] / E[p_g]
+    mean_maj = sum_inv_prob > 0.0 ? (sum_major_weighted / sum_inv_prob) : 0.0
     return (invasion_prob = mean_inv, invasion_se = se_inv,
             mean_major_attack = mean_maj,
             node_outbreak_risk = node_risk,

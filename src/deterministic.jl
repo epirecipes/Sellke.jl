@@ -27,7 +27,7 @@ Truly deterministic Sellke trajectory algorithm (zero Monte Carlo noise):
   - `:mean` — replaces each sojourn draw with `mean(d)`.
   - `:median` — replaces each sojourn draw with `quantile(d, 0.5)`.
 - `engine`: `:auto` (uses `SellkeOrderStat` for homogeneous well-mixed models, else the
-  auto-selected Sellke engine), `:order_stat`, `:individual`, `:hybrid`, or `:discrete`.
+  auto-selected Sellke engine), `:order_stat`, `:individual`, or `:hybrid`.
 """
 struct DeterministicSellke <: AbstractSellkeAlgorithm
     threshold_mode::Symbol
@@ -52,12 +52,30 @@ end
     return get(meta.species_specs, ad.species_names[s], nothing)
 end
 
-function _infer_total_susceptibles(prob::SellkeProblem)::Int
+function _infer_class_susceptibles(prob::SellkeProblem)::Vector{Int}
+    plan = _get_cached_driven_plan(prob.report, prob.exit_grouping)
+    return isempty(plan.active_driven) ? Int[] : Int[Int(prob.u0[s]) for s in plan.active_driven]
+end
+
+function _infer_qmc_layout(prob::SellkeProblem)::Tuple{Int, Int, Int}
     sc = prob.report.structural
-    if !isempty(sc.driven)
-        return sum(prob.u0[s] for s in sc.driven)
+    plan = _get_cached_driven_plan(prob.report, prob.exit_grouping)
+    auto_specs = compile_autonomous_exits(prob.report)
+    n_founders = isempty(sc.driven) ? max(1, sum(Int, prob.u0)) :
+                 max(1, sum(Int(prob.u0[a]) for a in sc.autonomous; init = 0))
+    has_sub0 = any(a -> haskey(auto_specs, a) && !isempty(auto_specs[a].dists) &&
+                        auto_specs[a].policy in (:markov, :branching, :composite), sc.autonomous)
+    has_comp = any(a -> haskey(auto_specs, a) && !isempty(auto_specs[a].dists) &&
+                        auto_specs[a].policy === :competing, sc.autonomous)
+    dwell_sub = if has_sub0 && !has_comp
+        0
+    elseif has_comp && !has_sub0
+        1
+    else
+        -1
     end
-    return sum(prob.u0)
+    n_classes = max(1, length(plan.active_driven))
+    return (n_founders, dwell_sub, n_classes)
 end
 
 function _resolve_deterministic_engine(prob::SellkeProblem, alg::DeterministicSellke)
@@ -81,10 +99,7 @@ function _resolve_deterministic_engine(prob::SellkeProblem, alg::DeterministicSe
         sp = _species_spec(ad, s)
         sp !== nothing && sp.susceptibility !== nothing
     end, sc.driven)
-    has_thresh = any(s -> begin
-        sp = _species_spec(ad, s)
-        sp !== nothing && sp.threshold !== nothing
-    end, sc.driven)
+    has_thresh = !isempty(_compile_driven_thresholds(prob.report))
     if (report.level === :final_size || report.level === :trajectory) &&
        !has_het_sus && !has_thresh && prob.equivalence === :counts
         return SellkeOrderStat()
@@ -110,7 +125,10 @@ function SciMLBase.solve(prob::SellkeProblem, alg::DeterministicSellke;
     det_noise = noise isa DeterministicSellkeNoise ? noise :
                 DeterministicSellkeNoise(alg.threshold_mode,
                                          alg.dwell_mode,
-                                         _infer_total_susceptibles(prob))
+                                         isempty(prob.report.structural.driven) ? sum(Int, prob.u0) :
+                                             sum(Int(prob.u0[s]) for s in prob.report.structural.driven),
+                                         0,
+                                         _infer_class_susceptibles(prob))
     inner_alg = _resolve_deterministic_engine(prob, alg)
     sol = SciMLBase.solve(prob, inner_alg;
                           saveat = saveat,
@@ -152,6 +170,20 @@ function continuum_sellke(prob::SellkeProblem;
                           dt::Real = 0.05)
     sc = prob.report.structural
     ad = sc.adapted
+    if _has_problem_flow(prob) || _has_problem_interventions(prob) ||
+       !ad.is_autonomous || any(rx -> rx.time_dependent, ad.reactions)
+        throw(ArgumentError("`continuum_sellke(prob)` requires an autonomous closed SIR/renewal model without continuous flows or interventions."))
+    end
+    if any(r -> sc.reaction_kinds[r] === :entry, prob.report.active_reactions)
+        throw(ArgumentError("`continuum_sellke(prob)` requires a closed population without entry/birth reactions."))
+    end
+    if _has_susceptibility_kernels(ad)
+        throw(ArgumentError("`continuum_sellke(prob)` does not support `@susceptibility` waning immunity models; use `waning_flln`."))
+    end
+    sus_dists, inf_dists = _get_cached_het_dists(prob.report)
+    if any(!isnothing, sus_dists) || any(!isnothing, inf_dists)
+        throw(ArgumentError("`continuum_sellke(prob)` does not auto-extract heterogeneous trait distributions; pass `susceptibility = ...` explicitly on a homogeneous model."))
+    end
     length(sc.driven) == 1 ||
         throw(ArgumentError("`continuum_sellke(prob)` requires a single driven susceptible compartment; got $(length(sc.driven))."))
 
@@ -166,13 +198,17 @@ function continuum_sellke(prob::SellkeProblem;
     I0 = Float64(prob.u0[i_idx])
     N = Float64(sum(prob.u0))
     N > 0.0 || throw(ArgumentError("Total population N must be > 0."))
+    R0_init = max(0.0, N - S0 - I0)
 
     # Extract per-susceptible infection hazard per infectious individual β_eff = λ(u) / (S * I)
+    # and verify linearity in I (rejects saturating / nonlinear hazards)
     u_probe = zeros(Float64, length(ad.species))
     u_probe[s_idx] = 1.0
     u_probe[i_idx] = 1.0
-    # Preserve total population N in normalized mass-action denominators (β*S*I/N) using an absorbing species
-    abs_sp = findfirst(k -> k != s_idx && k != i_idx && (!haskey(auto_specs, k) || isempty(auto_specs[k].dists)),
+    # Preserve total population N in normalized mass-action denominators (β*S*I/N) using an absorbing non-counter species
+    counter_set = Set(sc.counter_indices)
+    abs_sp = findfirst(k -> k != s_idx && k != i_idx && !(k in counter_set) &&
+                            (!haskey(auto_specs, k) || isempty(auto_specs[k].dists)),
                        1:length(ad.species))
     if abs_sp !== nothing
         u_probe[abs_sp] = max(0.0, N - 2.0)
@@ -184,6 +220,18 @@ function continuum_sellke(prob::SellkeProblem;
     h_vals = zeros(Float64, length(plan.driven_rx_list))
     plan.driven_h_eval(h_vals, u_probe, prob.tspan[1])
     h_tot = sum(h_vals[p] for p in plan.grp_rx_pos[1])
+    # Verify linear dependence on I when N >= 3 and absorbing species exists
+    if N >= 3.0 && abs_sp !== nothing
+        u_probe2 = copy(u_probe)
+        u_probe2[i_idx] = 2.0
+        u_probe2[abs_sp] = max(0.0, N - 3.0)
+        h_vals2 = zeros(Float64, length(plan.driven_rx_list))
+        plan.driven_h_eval(h_vals2, u_probe2, prob.tspan[1])
+        h_tot2 = sum(h_vals2[p] for p in plan.grp_rx_pos[1])
+        if h_tot > 0.0 && !isapprox(h_tot2, 2.0 * h_tot; rtol = 1e-6, atol = 1e-12)
+            throw(ArgumentError("`continuum_sellke(prob)` requires infection hazard linear in `I`; detected nonlinear hazard (h(I=2)/h(I=1) = $(h_tot2 / h_tot))."))
+        end
+    end
     # h_tot is per-capita hazard per susceptible when I = 1 and population = N_probe
     β_macro = h_tot * N_probe
 
@@ -192,6 +240,10 @@ function continuum_sellke(prob::SellkeProblem;
     length(spec.dists) == 1 ||
         throw(ArgumentError("`continuum_sellke(prob)` requires a single autonomous exit distribution from the infectious compartment."))
     dwell_dist = spec.dists[1]
+    # Verify autonomous exit leads to absorbing compartment (no SIRS re-entry to S)
+    if !isempty(spec.dest_idxs) && spec.dest_idxs[1] == s_idx
+        throw(ArgumentError("`continuum_sellke(prob)` requires an SIR/renewal model without direct re-entry to susceptible class."))
+    end
 
     # Check for @infectivity kernel
     inf_fn = nothing
@@ -204,7 +256,7 @@ function continuum_sellke(prob::SellkeProblem;
     end
 
     res = laplace_renewal_trajectory(susceptibility, β_macro, dwell_dist, prob.tspan;
-                                     S0 = S0 / N, I0 = I0 / N, dt = dt,
+                                     S0 = S0 / N, I0 = I0 / N, R0 = R0_init / N, dt = dt,
                                      infectivity = inf_fn)
     return (t = res.t,
             S = N .* res.S,
@@ -227,7 +279,7 @@ end
 Result of [`qmc_ensemble`](@ref) Cranley–Patterson randomized Halton QMC estimation:
 - `mean`: unbiased QMC estimate of `E[summary_fn(sol)]`
 - `se`: standard error estimated across independent random shifts (`n_shifts`)
-- `ci95`: 95% normal confidence interval `(mean - 1.96*se, mean + 1.96*se)`
+- `ci95`: 95% Student-`t` confidence interval across `n_shifts` random shifts (`df = n_shifts - 1`)
 - `shift_means`: per-shift QMC means (length `n_shifts`)
 - `values`: all `M` individual simulation summary values
 - `n_samples`: total samples `M`
@@ -272,17 +324,18 @@ function qmc_ensemble(prob::SellkeProblem, summary_fn, M::Integer;
     m_per = Mf ÷ ns
     total = m_per * ns
     resolved_alg = (alg isa SellkeAuto) ? _select_auto_alg(prob) : alg
+    n_founders, dwell_sub, n_classes = _infer_qmc_layout(prob)
 
     shift_means = Vector{Float64}(undef, ns)
     all_vals = Vector{Float64}(undef, total)
     idx = 0
     for s in 1:ns
-        # Non-zero shift seed per shift
-        sh_seed = (UInt64(seed) * 0x9e3779b97f4a7c15) ⊻ UInt64(s) ⊻ 0x243f6a8885a308d3
+        # Non-zero shift seed per shift (supports arbitrary signed Integer seeds)
+        sh_seed = ((seed % UInt64) * 0x9e3779b97f4a7c15) ⊻ UInt64(s) ⊻ 0x243f6a8885a308d3
         sh_seed == UInt64(0) && (sh_seed = UInt64(s))
         acc = 0.0
         for r in 1:m_per
-            noise = QMCSellkeNoise(r, sh_seed, max_qmc_dim)
+            noise = QMCSellkeNoise(r, sh_seed, max_qmc_dim, n_founders, dwell_sub, n_classes)
             sol = SciMLBase.solve(prob, resolved_alg; noise = noise, kwargs...)
             v = Float64(summary_fn(sol))
             idx += 1
@@ -300,6 +353,7 @@ function qmc_ensemble(prob::SellkeProblem, summary_fn, M::Integer;
     var_all = sum((v - grand_mean)^2 for v in all_vals) / (total - 1)
     mc_se = sqrt(var_all / total)
     vrf = se > 0.0 ? (mc_se / se)^2 : (mc_se == 0.0 ? 1.0 : Inf)
-    return QMCEnsembleResult(est, se, (est - 1.96 * se, est + 1.96 * se),
+    t_crit = Float64(Distributions.quantile(Distributions.TDist(ns - 1), 0.975))
+    return QMCEnsembleResult(est, se, (est - t_crit * se, est + t_crit * se),
                              shift_means, all_vals, total, ns, mc_se, vrf)
 end

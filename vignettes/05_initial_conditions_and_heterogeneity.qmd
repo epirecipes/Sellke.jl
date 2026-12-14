@@ -1,5 +1,5 @@
 ---
-title: "4. Initial Conditions, Multi-Type Mixing & Heterogeneity"
+title: "5. Initial Conditions, Multi-Type Mixing & Heterogeneity"
 subtitle: "Non-fresh outbreak initialization, WAIFW age classes, and individual-level susceptibility/infectivity"
 engine: julia
 ---
@@ -8,7 +8,7 @@ engine: julia
 
 When simulating an **ongoing epidemic** with peaked or deterministic infectious periods (e.g., $\mathrm{Dirac}(\tau)$ or $\mathrm{Gamma}(5, \dots)$), starting a large cohort of $I_0$ initial infectives at age $0$ (`:fresh`) creates artificial cohort synchronization—all $I_0$ founders recover together.
 
-`Sellke.jl` supports five exact initial-condition policies (ADR-006), using tail-safe conditional residual sampling $\mathrm{invlogccdf}(D, \log \bar{F}_D(a) - E) - a$:
+`Sellke.jl` supports five exact initial-condition policies, using tail-safe conditional residual sampling $\mathrm{invlogccdf}(D, \log \bar{F}_D(a) - E) - a$:
 
 | Policy | Meaning |
 |---|---|
@@ -97,3 +97,10 @@ end
 ```
 
 Susceptibility heterogeneity lowers the herd-immunity threshold (shifting the endemic/final size down), while superspreading infectivity ($k_i = 0.2$) increases extinction probability—both captured exactly without discretization!
+
+## References
+
+- Wallinga, J., & Lipsitch, M. (2007). How generation intervals shape the relationship between growth rates and reproductive numbers. *Proceedings of the Royal Society B*, 274(1609), 599–604. `https://doi.org/10.1098/rspb.2006.3754`
+- Ball, F., & Clancy, D. (1993). The final size and severity of a generalised stochastic multitype epidemic model. *Advances in Applied Probability*, 25(4), 721–736. `https://doi.org/10.2307/1427788`
+- Lloyd-Smith, J. O., Schreiber, S. J., Kopp, P. E., & Getz, W. M. (2005). Superspreading and the effect of individual variation on disease emergence. *Nature*, 438(7066), 355–359. `https://doi.org/10.1038/nature04153`
+- Gomes, M. G. M., Ferreira, M. U., Corder, R. M., King, J. G., Souto-Maior, C., Penha-Gonçalves, C., Gonçalves, G., Chikina, M., Pegden, W., & Aguas, R. (2022). Individual variation in susceptibility or exposure to SARS-CoV-2 lowers the herd immunity threshold. *Journal of Theoretical Biology*, 540, 111063. `https://doi.org/10.1016/j.jtbi.2022.111063`

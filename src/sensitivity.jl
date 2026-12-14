@@ -114,7 +114,7 @@ function _select_coupled_alg(prob::SellkeProblem, alg)
         sc = prob.report.structural
         ad = sc.adapted
         has_het_sus = any(s -> (sp = _species_spec(ad, s); sp !== nothing && sp.susceptibility !== nothing), sc.driven)
-        has_thresh = any(s -> (sp = _species_spec(ad, s); sp !== nothing && sp.threshold !== nothing), sc.driven)
+        has_thresh = !isempty(_compile_driven_thresholds(prob.report))
         if !has_het_sus && !has_thresh
             return SellkeOrderStat()
         end
@@ -156,9 +156,15 @@ function sellke_sobol(prob::SellkeProblem,
     else
         Symbol[Symbol(l) for l in lanes]
     end
+    seen_mask = UInt32(0)
     for l in lane_list
         haskey(SELLKE_LANE_GROUPS, l) ||
             throw(ArgumentError("Unknown lane group `:$l` in sellke_sobol."))
+        ml = _lanes_to_mask(l)
+        if (seen_mask & ml) != UInt32(0)
+            throw(ArgumentError("sellke_sobol lane groups must be pairwise disjoint; `:$l` overlaps an earlier lane group in $lane_list."))
+        end
+        seen_mask |= ml
     end
 
     n_p = length(param_priors)
@@ -430,14 +436,17 @@ end
 """
     RetrospectiveResult
 
-Result of [`retrospective_counterfactual`](@ref):
+Result of [`retrospective_counterfactual`](@ref), a **history-conditioned prospective contrast**
+anchored at `t_intervene` on an observed outbreak trajectory:
 - `t_intervene`: intervention onset time on the observed outbreak
 - `u_at_intervention`: exact species count vector at `t_intervene`
 - `conditioned_ages`: reconstructed `InitialHistory` ages for active autonomous individuals
 - `residuals`: optional `SellkeResidualResult` auditing realized thresholds `Q̂_i = A_i(T_i)`
 - `observed_summary`: summary value of the actual observed trajectory
-- `counterfactual`: `CounterfactualResult` comparing post-`t_intervene` alternative policy
-  against the conditioned post-`t_intervene` baseline policy under shared `SellkeNoise`
+- `counterfactual`: `CounterfactualResult` comparing fresh Sellke-coupled post-`t_intervene`
+  continuations under the alternative vs. baseline policy given `(u_at_intervention, conditioned_ages)`
+  (i.e. expected interventional effect given the observed history up to `t_intervene`, rather than
+  full Pearlian abduction of post-`t_intervene` latent thresholds and dwells)
 """
 struct RetrospectiveResult
     t_intervene::Float64
@@ -453,29 +462,55 @@ function Base.show(io::IO, r::RetrospectiveResult)
     print(io, r.counterfactual)
 end
 
-function _reconstruct_ages_at(prob::SellkeProblem, sol::SellkeSolution, t_int::Float64)
+function _reconstruct_ages_at(prob::SellkeProblem, sol::SellkeSolution, t_int::Float64;
+                              allow_approximate_ages::Bool = false)
     sol.events === nothing && return nothing
     sc = prob.report.structural
     ad = sc.adapted
     u_int = sol(t_int)
-    # Track active entry times in each autonomous compartment (FIFO approximation when
-    # individual IDs aren't stored on EventLedger, matching exact active counts at t_int)
     t0 = prob.tspan[1]
-    queues = Dict{Int, Vector{Float64}}()
-    for a in sc.autonomous
-        # Initial founders entered at t0 (with age 0 unless InitialHistory was provided)
-        queues[a] = fill(t0, prob.u0[a])
-    end
-    ev = sol.events
-    has_eids = length(ev.entity_ids) == length(ev.times)
-    # Track exact active entity_id => enter_time when entity_ids are recorded, else FIFO
-    active_by_id = Dict{Int, Dict{UInt64, Float64}}()
-    for a in sc.autonomous
-        active_by_id[a] = Dict{UInt64, Float64}()
-        for j in 1:prob.u0[a]
-            active_by_id[a][pack_entity_id(0, j)] = t0
+    auto_specs = compile_autonomous_exits(prob.report)
+    has_nonexp = _get_cached_has_nonexp(prob.report)
+    plan = _get_cached_driven_plan(prob.report, prob.exit_grouping)
+
+    # Preserve non-fresh initial ages from prob.initial_condition if InitialHistory was provided
+    init_ages_map = Dict{Int, Vector{Float64}}()
+    if prob.initial_condition isa InitialHistory
+        for (sp_sym, age_vec) in prob.initial_condition.ages
+            idx = findfirst(==(sp_sym), ad.species_names)
+            if idx !== nothing
+                init_ages_map[idx] = Float64.(age_vec)
+            end
         end
     end
+
+    queues = Dict{Int, Vector{Float64}}()
+    active_by_id = Dict{Int, Dict{UInt64, Float64}}()
+    founder_seq = 0
+    # Match exact global founder_seq ordering used by SellkeIndividual / SellkeHybrid
+    for a in plan.active_auto
+        queues[a] = Float64[]
+        active_by_id[a] = Dict{UInt64, Float64}()
+        ages_a = get(init_ages_map, a, nothing)
+        for j in 1:prob.u0[a]
+            founder_seq += 1
+            t_ent = (ages_a !== nothing && j <= length(ages_a)) ? (t0 - ages_a[j]) : t0
+            push!(queues[a], t_ent)
+            active_by_id[a][pack_entity_id(0, founder_seq)] = t_ent
+        end
+    end
+    for a in sc.autonomous
+        haskey(queues, a) && continue
+        queues[a] = fill(t0, prob.u0[a])
+        active_by_id[a] = Dict{UInt64, Float64}()
+    end
+
+    ev = sol.events
+    has_eids = length(ev.entity_ids) == length(ev.times)
+    if has_nonexp && !has_eids && !allow_approximate_ages
+        throw(ArgumentError("`retrospective_counterfactual` on non-Markovian models requires entity-level event histories (`SellkeIndividual` / `SellkeHybrid` with `save_events = true`), or pass `allow_approximate_ages = true` for FIFO approximation."))
+    end
+
     for k in eachindex(ev.times)
         tk = ev.times[k]
         tk > t_int && break
@@ -509,6 +544,8 @@ function _reconstruct_ages_at(prob::SellkeProblem, sol::SellkeSolution, t_int::F
     for a in sc.autonomous
         cnt = u_int[a]
         cnt == 0 && continue
+        # Only active non-absorbing autonomous stages need age conditioning
+        (haskey(auto_specs, a) && !isempty(auto_specs[a].dists)) || continue
         d = active_by_id[a]
         q = queues[a]
         ages = Float64[]
@@ -517,13 +554,15 @@ function _reconstruct_ages_at(prob::SellkeProblem, sol::SellkeSolution, t_int::F
                 push!(ages, max(0.0, t_int - t_ent))
             end
             sort!(ages)
-        else
+        elseif allow_approximate_ages || !has_nonexp
             for i in 1:min(cnt, length(q))
                 push!(ages, max(0.0, t_int - q[end - i + 1]))
             end
             while length(ages) < cnt
                 push!(ages, 0.0)
             end
+        else
+            throw(ArgumentError("`retrospective_counterfactual` could not reconstruct exact active entity ages for `:$(ad.species_names[a])` (tracked $(length(d)) IDs vs count $cnt); ensure `observed_sol` was simulated with `SellkeIndividual`/`SellkeHybrid` and `save_events = true`, or pass `allow_approximate_ages = true`."))
         end
         ages_dict[ad.species_names[a]] = ages
     end
@@ -534,17 +573,14 @@ end
     retrospective_counterfactual(prob::SellkeProblem, observed_sol::SellkeSolution,
                                  t_intervene::Real, alt_interventions, summary_fn;
                                  alg = SellkeAuto(), n_replicates = 200, seed = 1,
-                                 kwargs...) -> RetrospectiveResult
+                                 allow_approximate_ages = false, kwargs...) -> RetrospectiveResult
 
-Condition on an actual observed outbreak trajectory `observed_sol` up to time `t_intervene`:
-1. Audits realized Sellke thresholds `Q̂_i = A_i(T_i)` via `sellke_residuals` (when
-   `observed_sol.events !== nothing`).
-2. Extracts the exact population state `u(t_intervene)` and reconstructs active autonomous
-   compartment ages into an [`InitialHistory`](@ref) so non-Markovian residual sojourns
-   are properly conditioned on having survived to `t_intervene`.
-3. Conditions surviving susceptibles on `Q_i > A_i(t_intervene)` (memoryless residual
-   `Exp(1)` thresholds) and runs coupled prospective counterfactual trajectories on
-   `(t_intervene, tspan[2])` comparing `alt_interventions` against the baseline policy.
+Evaluate a **history-conditioned prospective contrast** anchored at `t_intervene` on an
+observed outbreak trajectory `observed_sol`:
+1. Audits realized thresholds via `sellke_residuals(observed_sol)` (when full events were saved).
+2. Reconstructs exact state counts and active infective ages at `t_intervene` into an `InitialHistory`.
+3. Runs Sellke-coupled forward continuations from `t_intervene` to `prob.tspan[2]` comparing
+   `alt_interventions` against the conditioned baseline.
 """
 function retrospective_counterfactual(prob::SellkeProblem,
                                       observed_sol::SellkeSolution,
@@ -554,18 +590,31 @@ function retrospective_counterfactual(prob::SellkeProblem,
                                       alg = SellkeAuto(),
                                       n_replicates::Integer = 200,
                                       seed::Integer = 1,
+                                      allow_approximate_ages::Bool = false,
                                       kwargs...)::RetrospectiveResult
     t_int = Float64(t_intervene)
     t0, t1 = prob.tspan
     (t0 <= t_int < t1) ||
         throw(ArgumentError("t_intervene=$t_int must satisfy tspan[1] ($t0) <= t_intervene < tspan[2] ($t1)."))
 
+    sus_dists, inf_dists = _get_cached_het_dists(prob.report)
+    if any(!isnothing, sus_dists) || any(!isnothing, inf_dists)
+        throw(ArgumentError("`retrospective_counterfactual` requires homogeneous susceptibility and infectivity (memoryless Exp(1) residual thresholds)."))
+    end
+    if !isempty(_compile_driven_thresholds(prob.report))
+        throw(ArgumentError("`retrospective_counterfactual` requires standard Exp(1) driven Sellke thresholds (not custom `[threshold]` distributions)."))
+    end
+    if _get_cached_has_nonexp(prob.report) && observed_sol.events === nothing && !allow_approximate_ages
+        throw(ArgumentError("`retrospective_counterfactual` on non-Markovian models requires `observed_sol` simulated with `save_events = true` (or pass `allow_approximate_ages = true` to restart ages as `:fresh`)."))
+    end
+
     u_int = observed_sol(t_int)
-    ic_hist = _reconstruct_ages_at(prob, observed_sol, t_int)
-    res_audit = if observed_sol.observation_mode === :full_events
+    ic_hist = _reconstruct_ages_at(prob, observed_sol, t_int; allow_approximate_ages = allow_approximate_ages)
+    res_audit = if observed_sol.observation_mode === :full_events && observed_sol.events !== nothing
         try
             sellke_residuals(observed_sol)
-        catch
+        catch err
+            @warn "retrospective_counterfactual: sellke_residuals audit skipped" exception = err
             nothing
         end
     else
@@ -634,12 +683,20 @@ function simulate_split_coupled(prob_base::SellkeProblem, prob_alt::SellkeProble
     ad1 = prob_alt.report.structural.adapted
     (ad0.is_autonomous && ad1.is_autonomous &&
      _is_pure_markov(prob_base) && _is_pure_markov(prob_alt)) ||
-        throw(ArgumentError("`simulate_split_coupled` requires autonomous Markovian CTMC problems."))
+        throw(ArgumentError("`simulate_split_coupled` requires autonomous homogeneous Markovian CTMC problems without flows, interventions, or heterogeneity."))
+    prob_base.tspan == prob_alt.tspan ||
+        throw(ArgumentError("`simulate_split_coupled` requires identical `tspan` on both problems; got $(prob_base.tspan) vs $(prob_alt.tspan)."))
     (ad0.species_names == ad1.species_names && length(ad0.reactions) == length(ad1.reactions)) ||
-        throw(ArgumentError("`simulate_split_coupled` requires matching species and reactions."))
+        throw(ArgumentError("`simulate_split_coupled` requires matching species and reaction counts."))
 
-    rgf!, has_params = _get_param_propensity_rgf(ad0)
-    net_stoich = _dense_net_stoich(ad0)
+    net_stoich0 = _dense_net_stoich(ad0)
+    net_stoich1 = _dense_net_stoich(ad1)
+    net_stoich0 == net_stoich1 ||
+        throw(ArgumentError("`simulate_split_coupled` requires matching net reaction stoichiometries between `prob_base` and `prob_alt`."))
+    net_stoich = net_stoich0
+
+    rgf0!, has_params0 = _get_param_propensity_rgf(ad0)
+    rgf1!, has_params1 = _get_param_propensity_rgf(ad1)
     n_sp = length(ad0.species_names)
     n_rx = length(net_stoich)
     ua = Int.(copy(prob_base.u0))
@@ -669,8 +726,8 @@ function simulate_split_coupled(prob_base::SellkeProblem, prob_alt::SellkeProble
             fa[k] = Float64(ua[k])
             fb[k] = Float64(ub[k])
         end
-        _eval_prop_pvec!(rgf!, has_params, ra, fa, pa, t)
-        _eval_prop_pvec!(rgf!, has_params, rb, fb, pb, t)
+        _eval_prop_pvec!(rgf0!, has_params0, ra, fa, pa, t)
+        _eval_prop_pvec!(rgf1!, has_params1, rb, fb, pb, t)
 
         tot = 0.0
         @inbounds for r in 1:n_rx
@@ -811,7 +868,8 @@ function compare_couplings(prob_base::SellkeProblem, prob_alt::SellkeProblem,
                 ya[r] = Float64(f_state(sa.u[end]))
             end
         elseif cpl === :individual
-            alg = has_iv_or_flow ? SellkeHybrid() : SellkeIndividual()
+            alg = has_iv_or_flow ? SellkeHybrid(; force_per_agent = true) :
+                                   SellkeIndividual(; force_per_agent = true)
             for r in 1:M
                 n_r = SellkeNoise(seed, r)
                 sb = solve(remake(prob_base; noise = n_r), alg)

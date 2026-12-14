@@ -1,5 +1,5 @@
 ---
-title: "18. Epistemic–Aleatoric Global Sensitivity Analysis & Coupled Counterfactuals"
+title: "21. Epistemic–Aleatoric Global Sensitivity Analysis & Coupled Counterfactuals"
 subtitle: "Zero-allocation per-lane Philox mixing (SplitSellkeNoise), Pick-Freeze Janon/Jansen Sobol' decomposition across parameters and stochastic mechanisms, prospective intervention coupling, and residual-audited retrospective counterfactuals"
 ---
 
@@ -11,9 +11,9 @@ $$Y = f\big(\theta,\; \mathbf{U}_{\mathrm{thresholds}},\; \mathbf{U}_{\mathrm{dw
 
 This vignette demonstrates three capabilities unlocked by `SplitSellkeNoise` (`mix_noise`):
 
-1. **Per-Lane Epistemic–Aleatoric Sobol’ Decomposition (`sellke_sobol`):** Building on variance-based Sellke global sensitivity analysis (Kouye, Prieur & Vergu 2025), separates total output variance into epistemic parameter uncertainty ($\mathrm{Var}_\theta(\mathbb{E}[Y \mid \theta])$), total aleatoric stochasticity ($\mathbb{E}_\theta[\mathrm{Var}(Y \mid \theta)]$), and *individual stochastic mechanisms* (`:thresholds`, `:dwell`, `:branch`, `:het_sus`, `:het_inf`) with bootstrap 95% confidence intervals.
+1. **Per-Lane Epistemic–Aleatoric Sobol’ Decomposition (`sellke_sobol`):** Extending variance-based global sensitivity analysis for stochastic simulators (Sobol' 1993; Jansen 1999; Janon et al. 2014; Le Maître, Knio & Moraes 2015; Hart, Alexanderian & Gremaud 2017; Kouye et al. 2022) to Sellke noise lanes, separates total output variance into epistemic parameter uncertainty ($\mathrm{Var}_\theta(\mathbb{E}[Y \mid \theta])$), total aleatoric stochasticity ($\mathbb{E}_\theta[\mathrm{Var}(Y \mid \theta)]$), and *individual stochastic mechanisms* (`:thresholds`, `:dwell`, `:branch`, `:het_sus`, `:het_inf`) with bootstrap 95% confidence intervals.
 2. **Prospective Coupled Counterfactuals (`compare_interventions`):** Evaluates paired `@interventions` under shared `SellkeNoise` seeds (cf. Anderson 2012; Bootsma & van Boven 2026) and reports exact paired CIs, correlation, and empirical Variance Reduction Factor (VRF).
-3. **Retrospective Conditioned Counterfactuals (`retrospective_counterfactual`):** Motivated by historical latent-variable counterfactuals (Cook et al. 2008; Neri et al. 2014), audits realized Sellke thresholds via `sellke_residuals`, reconstructs active infective ages into an `InitialHistory`, and simulates conditioned post-intervention counterfactuals.
+3. **History-Conditioned Policy Contrasts (`retrospective_counterfactual`):** Motivated by historical outbreak intervention analyses (Cook et al. 2008; Neri et al. 2014), audits realized Sellke thresholds via `sellke_residuals`, reconstructs exact state counts and active infective ages at `t_intervene` into an `InitialHistory`, and runs Sellke-coupled post-`t_intervene` continuations comparing baseline vs. alternative policies.
 
 ---
 
@@ -52,7 +52,7 @@ prob_sir = SellkeProblem(sir, [:S => 190, :I => 10, :R => 0], (0.0, 80.0),
 sob_final = sellke_sobol(prob_sir,
                          [:β => Uniform(0.24, 0.48), :γ => Uniform(0.10, 0.18)],
                          sol -> 190 - sol[:S][end];
-                         n_samples = 128, lanes = [:thresholds, :dwell],
+                         n_samples = 256, lanes = [:thresholds, :dwell],
                          seed = 42, bootstrap = 100)
 println(sob_final)
 ```
@@ -91,18 +91,26 @@ iv_moderate = @interventions begin
     scale_param(:β, 0.80; during = TimeSpan(5.0, 80.0))
 end
 
-iv_pulse_vax = @interventions begin
-    transfer_pop(:S, :R, 30; at = TimeInstant(8.0))
-end
-
 cf_mod = compare_interventions(prob_sir, nothing, iv_moderate,
                                sol -> 190 - sol[:S][end];
                                n_replicates = 120, seed = 19)
 println("20% sustained transmission reduction:")
 println(cf_mod)
 
-cf_vax = compare_interventions(prob_sir, nothing, iv_pulse_vax,
-                               sol -> sol[:R][end] - (sol.t[end] >= 8.0 ? 30 : 0);
+# Use a dedicated vaccinated compartment V so R(T) counts ONLY natural infections (zero bias!)
+sir_vax = @reaction_network begin
+    β / (S + I + R + V), S + I --> 2I
+    γ, I --> R
+    0.0, V --> V
+end
+prob_sirv = SellkeProblem(sir_vax, [:S => 190, :I => 10, :R => 0, :V => 0], (0.0, 80.0),
+                          [:β => 0.35, :γ => 0.14])
+iv_pulse_vax = @interventions begin
+    transfer_pop(:S => :V, 30; at = 8.0)
+end
+
+cf_vax = compare_interventions(prob_sirv, nothing, iv_pulse_vax,
+                               sol -> Float64(sol[:R][end] + sol[:I][end] - 10);
                                n_replicates = 120, seed = 19)
 println("Day-8 pulse vaccination of 30 susceptibles (averted natural infections):")
 println(cf_vax)
@@ -112,13 +120,13 @@ Because `Sellke.jl` isolates random pulse selection onto dedicated `LANE_PULSE`,
 
 ---
 
-## 4. Retrospective Conditioned Counterfactuals
+## 4. History-Conditioned Counterfactual Contrasts
 
-To ask *"what would have happened in **this specific observed outbreak** if we had intervened on day 10?"*, `retrospective_counterfactual`:
+To ask *"given the exact outbreak state and infective ages observed up to day 10, what is the expected interventional effect of launching mitigation at day 10?"*, `retrospective_counterfactual`:
 
 1. Audits the realized Sellke thresholds $\hat{Q}_i = A_i(T_i; \theta)$ via `sellke_residuals(observed_sol)`.
 2. Reconstructs the exact ages $t_{\mathrm{int}} - T_i^{\mathrm{enter}}$ of all currently infected individuals into an `InitialHistory`, so non-Markovian residual sojourns are properly conditioned on having survived to $t_{\mathrm{int}}$.
-3. Runs coupled forward counterfactual trajectories from `t_intervene` to `tspan[2]` comparing the counterfactual `@interventions` against the conditioned baseline:
+3. Runs fresh Sellke-coupled forward continuations from `t_intervene` to `tspan[2]` comparing the alternative `@interventions` against the conditioned baseline (a history-conditioned prospective contrast; note that full Pearlian abduction of post-`t_intervene` latent thresholds and dwells from the already-realized future is a distinct operation):
 
 ```{julia}
 sir_gamma = @sellke_network begin
@@ -143,8 +151,8 @@ println("Exact state at t=10  : S = ", retro.u_at_intervention[1],
         ", I = ", retro.u_at_intervention[2], ", R = ", retro.u_at_intervention[3])
 println("Active I ages at t=10: n = ", length(retro.conditioned_ages.ages[:I]),
         ", mean age = ", round(mean(retro.conditioned_ages.ages[:I]); digits = 2))
-println("Sellke residual audit: ", length(retro.residuals.uncensored),
-        " uncensored, ", length(retro.residuals.censored), " censored")
+println("Sellke residual audit: ", retro.residuals.n_events,
+        " uncensored events, ", retro.residuals.n_censored, " right-censored susceptibles")
 println(retro)
 ```
 
@@ -153,7 +161,7 @@ println(retro)
 ## Coupling, Sensitivity & Causal Caveats
 
 - **Computational vs. causal coupling:** Common random numbers across `SellkeNoise` lanes preserve the exact marginal distribution of each intervention and typically reduce the variance of $\widehat{\Delta} = \mathbb{E}[Y_1 - Y_0]$, but variance reduction is not guaranteed in general feedback models (if $\mathrm{Cov}(Y_1, Y_0) < 0$, common randomness can increase variance). Always compare empirically against independent runs (and, for CTMC sensitivities, split-coupled Poisson processes; Anderson 2012). Moreover, observed marginal epidemic data do not uniquely identify the joint counterfactual distribution without explicit structural assumptions on which latent traits remain invariant under intervention.
-- **Full-state vs. partially observed retrospective counterfactuals:** `retrospective_counterfactual` conditions exactly on an observed event trajectory (state counts and active infective ages at `t_intervene`). For *partially observed* historical outbreaks (e.g., delayed case counts), retrospective counterfactuals require sampling posterior draws of $(\theta, \mathbf{U}) \mid Y_{\mathrm{obs}}$ (Cook et al. 2008; see Vignette 20) before replaying the alternative policy.
+- **Full-state vs. partially observed retrospective counterfactuals:** `retrospective_counterfactual` conditions exactly on an observed event trajectory (state counts and active infective ages at `t_intervene`). For *partially observed* historical outbreaks (e.g., delayed case counts), retrospective counterfactuals require sampling posterior draws of $(\theta, \mathbf{U}) \mid Y_{\mathrm{obs}}$ (Cook et al. 2008; see Vignette 25) before replaying the alternative policy.
 - **Discrete jumps vs. pathwise differentiation:** Because epidemic trajectories undergo discrete event-order switches as $\theta$ varies, naive pathwise automatic differentiation of discrete final sizes on a fixed tape returns zero almost everywhere; statistically valid gradient estimation requires score/likelihood-ratio, coupled finite-difference, auxiliary-path, or cavity-marginalized estimators (Anderson 2012; Gupta & Khammash 2013, 2014).
 
 ## References
@@ -164,5 +172,10 @@ println(retro)
 - Gupta, A., & Khammash, M. (2013). Unbiased estimation of parameter sensitivities for stochastic chemical reaction networks. *SIAM Journal on Scientific Computing*, 35(6), A2598–A2620. `https://doi.org/10.1137/120898747`
 - Gupta, A., & Khammash, M. (2014). An efficient and unbiased method for sensitivity analysis of stochastic reaction networks. *Journal of the Royal Society Interface*, 11, 20140979. `https://doi.org/10.1098/rsif.2014.0979`
 - Neri, F. M., Cook, A. R., Gibson, G. J., Gottwald, T. R., & Gilligan, C. A. (2014). Bayesian analysis for inference of an emerging epidemic: citrus canker in urban landscapes. *PLOS Computational Biology*, 10(4), e1003587. `https://doi.org/10.1371/journal.pcbi.1003587`
-- Kouye, H. M., Prieur, C., & Vergu, E. (2025). Global sensitivity analysis for stochastic epidemic models via the Sellke construction. *Mathematical Modelling of Natural Phenomena*.
+- Sobol', I. M. (1993). Sensitivity estimates for nonlinear mathematical models. *Mathematical Modelling and Computational Experiments*, 1(4), 407–414.
+- Jansen, M. J. W. (1999). Analysis of variance designs for model output. *Computer Physics Communications*, 117(1–2), 35–43. `https://doi.org/10.1016/S0010-4655(98)00154-4`
+- Janon, A., Klein, T., Lagnoux, A., Nodet, M., & Prieur, C. (2014). Asymptotic normality and efficiency of two Sobol index estimators. *ESAIM: Probability and Statistics*, 18, 342–364. `https://doi.org/10.1051/ps/2013040`
+- Le Maître, O. P., Knio, O. M., & Moraes, A. (2015). Variance decomposition in stochastic simulators. *Journal of Chemical Physics*, 142, 244115. `https://doi.org/10.1063/1.4922905`
+- Hart, J. L., Alexanderian, A., & Gremaud, P. A. (2017). Efficient computation of Sobol' indices for stochastic models. *SIAM Journal on Scientific Computing*, 39(4), A1514–A1530. `https://doi.org/10.1137/16M106193X`
+- Kouye, H. M., Mazo, G., Prieur, C., & Vergu, E. (2022). Performing global sensitivity analysis on simulations of a stochastic epidemic model with a large number of parameters. Preprint `https://arxiv.org/abs/2202.07277`
 - Bootsma, M. C. J., & van Boven, M. (2026). Efficient stochastic epidemic simulation via the Sellke construction. *medRxiv* preprint. `https://doi.org/10.64898/2026.07.16.26358219`

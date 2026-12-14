@@ -210,16 +210,42 @@ function _build_auto_volterra_kernel(sp_idx::Int, spec::CompiledAutonomousExit,
                                K_init, K_mid, has_ik)
 end
 
-function _validate_volterra_prob(prob::SellkeProblem)
+function _volterra_ineligible_reason(prob::SellkeProblem)::Union{Nothing, String}
     _has_problem_flow(prob) &&
-        throw(ArgumentError("Volterra FLLN/FCLT converters do not support `@flow` / `ContinuousFlow` models; use `SellkeHybrid`."))
+        return "Volterra FLLN/FCLT converters do not support `@flow` / `ContinuousFlow` models; use `SellkeHybrid`."
     _has_problem_interventions(prob) &&
-        throw(ArgumentError("Volterra FLLN/FCLT converters do not currently support time-scheduled `@interventions`; use `SellkeHybrid`."))
+        return "Volterra FLLN/FCLT converters do not currently support time-scheduled `@interventions`; use `SellkeHybrid`."
     prob.initial_condition === :fresh ||
-        throw(ArgumentError("Volterra FLLN/FCLT converters require `initial_condition = :fresh`; got `$(prob.initial_condition)`."))
+        return "Volterra FLLN/FCLT converters require `initial_condition = :fresh`; got `$(prob.initial_condition)`."
     report = prob.report
     (report.level === :final_size || report.level === :trajectory) ||
-        throw(ArgumentError("Volterra FLLN/FCLT converters require a Level-1 or Level-2 Sellke model; got level `:$(report.level)`."))
+        return "Volterra FLLN/FCLT converters require a Level-1 or Level-2 Sellke model; got level `:$(report.level)`."
+    sc = report.structural
+    ad = sc.adapted
+    any(r -> sc.reaction_kinds[r] === :entry, report.active_reactions) &&
+        return "Volterra FLLN/FCLT converters currently require a closed population without entry/birth reactions."
+    _has_susceptibility_kernels(ad) &&
+        return "Volterra FLLN/FCLT converters do not support `@susceptibility` waning immunity kernels; use `waning_flln`."
+    sus_dists, inf_dists = _get_cached_het_dists(report)
+    (any(!isnothing, sus_dists) || any(!isnothing, inf_dists)) &&
+        return "Volterra FLLN/FCLT converters do not support individual susceptibility/infectivity heterogeneity; use `laplace_renewal_trajectory`."
+    !isempty(_compile_driven_thresholds(report)) &&
+        return "Volterra FLLN/FCLT converters require standard Exp(1) driven Sellke thresholds (not custom `[threshold]` distributions)."
+    auto_specs = compile_autonomous_exits(report)
+    for (_, spec) in auto_specs
+        if spec.has_time_dep
+            return "Volterra FLLN/FCLT converters do not support enabling-time-dependent `~ Dist(t)` dwells."
+        end
+        if spec.policy === :composite && !isempty(spec.ext_dists)
+            return "Volterra FLLN/FCLT converters do not currently support `:composite` autonomous exits with external competing risks."
+        end
+    end
+    return nothing
+end
+
+function _validate_volterra_prob(prob::SellkeProblem)
+    reason = _volterra_ineligible_reason(prob)
+    reason === nothing || throw(ArgumentError(reason))
     return nothing
 end
 
@@ -230,10 +256,7 @@ Return `true` if `prob` can be lowered directly to an exact non-Markovian Volter
 FLLN / FCLT scaling limit via [`to_volterra_flln`](@ref) and [`to_volterra_fclt`](@ref).
 """
 function can_convert_volterra(prob::SellkeProblem)::Bool
-    _has_problem_flow(prob) && return false
-    _has_problem_interventions(prob) && return false
-    prob.initial_condition === :fresh || return false
-    return prob.report.level === :final_size || prob.report.level === :trajectory
+    return _volterra_ineligible_reason(prob) === nothing
 end
 
 function _extract_volterra_setup(prob::SellkeProblem, dt::Real)
@@ -324,7 +347,9 @@ function to_volterra_flln(prob::SellkeProblem; dt::Real = 0.05)::VolterraFLLNSol
     is_active_auto = st.is_active_auto
 
     n_drx = length(plan.driven_rx_list)
+    has_wd = any(!=(0), plan.het_rx_mode)
     h_buf = zeros(Float64, n_drx)
+    h_alt_buf = has_wd ? zeros(Float64, n_drx) : Float64[]
 
     u_out = Vector{Vector{Float64}}(undef, n_steps + 1)
     u_cur = Float64.(prob.u0)
@@ -339,6 +364,14 @@ function to_volterra_flln(prob::SellkeProblem; dt::Real = 0.05)::VolterraFLLNSol
         end
     end
 
+    # Detect whether autonomous graph has any cycle requiring fixed-point sweeps at step n
+    auto_pos = Dict{Int, Int}(a => idx for (idx, a) in enumerate(auto_list))
+    has_auto_cycle = any(a -> any(dest -> haskey(auto_pos, dest) && auto_pos[dest] <= auto_pos[a],
+                                  kernels[a].dests), auto_list)
+    driven_auto_in = zeros(Float64, n_sp)
+    nonauto_base = zeros(Float64, n_sp)
+    in_prev = zeros(Float64, n_sp)
+
     driven_flux = zeros(Float64, n_steps, n_drx)
     auto_influx = zeros(Float64, n_steps, n_sp)
     u0_f = Float64.(prob.u0)
@@ -347,14 +380,21 @@ function to_volterra_flln(prob::SellkeProblem; dt::Real = 0.05)::VolterraFLLNSol
         t_mid = ts[n] + 0.5 * h
 
         # 2-pass midpoint predictor-corrector for O(h^2) accuracy & exact machine-precision mass conservation
-        u_eval = u_eff
+        u_eval_raw = u_cur
+        u_eval_eff = u_eff
         u_next = copy(u_cur)
         u_eff_next = copy(u_cur)
         d_rx = zeros(Float64, n_drx)
 
         for pc in 1:2
             if n_drx > 0
-                plan.driven_h_eval(h_buf, u_eval, t_mid)
+                if has_wd
+                    _eval_driven_hazards_het!(h_buf, h_alt_buf, plan.driven_h_eval,
+                                              plan.driven_het_base_eval, plan.het_rx_mode,
+                                              u_eval_raw, u_eval_eff, t_mid)
+                else
+                    plan.driven_h_eval(h_buf, u_eval_raw, t_mid)
+                end
             end
 
             fill!(d_rx, 0.0)
@@ -379,10 +419,10 @@ function to_volterra_flln(prob::SellkeProblem; dt::Real = 0.05)::VolterraFLLNSol
                 end
             end
 
-            # Reset step-n influx and non-autonomous next state
+            # Accumulate driven-reaction contributions to step-n influx and non-autonomous states
             for sp in 1:n_sp
-                auto_influx[n, sp] = 0.0
-                u_next[sp] = u_cur[sp]
+                driven_auto_in[sp] = 0.0
+                nonauto_base[sp] = u_cur[sp]
             end
             for pos in 1:n_drx
                 flux = d_rx[pos]
@@ -391,30 +431,62 @@ function to_volterra_flln(prob::SellkeProblem; dt::Real = 0.05)::VolterraFLLNSol
                 for (sp, c) in rx.net
                     if is_active_auto[sp]
                         if c > 0
-                            auto_influx[n, sp] += c * flux
+                            driven_auto_in[sp] += c * flux
                         end
                     else
-                        u_next[sp] += c * flux
+                        nonauto_base[sp] += c * flux
                     end
                 end
             end
 
-            # Single topological pass: upstream autonomous stages feed downstream before downstream computes exits!
+            # Solve step-n autonomous influx: 1 topological pass for DAGs, fixed-point sweep for cycles
+            for sp in 1:n_sp
+                auto_influx[n, sp] = driven_auto_in[sp]
+            end
+            max_sweeps = has_auto_cycle ? 12 : 1
+            for sweep in 1:max_sweeps
+                if has_auto_cycle
+                    for a in auto_list
+                        in_prev[a] = auto_influx[n, a]
+                        auto_influx[n, a] = driven_auto_in[a]
+                    end
+                end
+                for a in auto_list
+                    k = kernels[a]
+                    u0a = u0_f[a]
+                    for (di, dest) in enumerate(k.dests)
+                        dest > 0 && is_active_auto[dest] || continue
+                        out_ad = u0a * k.p_init[n, di]
+                        @inbounds for j in 1:(n - 1)
+                            out_ad += auto_influx[j, a] * k.p_mid[n - j + 1, di]
+                        end
+                        a_in_n = has_auto_cycle ? in_prev[a] : auto_influx[n, a]
+                        out_ad += a_in_n * k.p_mid[1, di]
+                        auto_influx[n, dest] += out_ad
+                    end
+                end
+                if has_auto_cycle
+                    max_diff = 0.0
+                    for a in auto_list
+                        d_a = abs(auto_influx[n, a] - in_prev[a])
+                        d_a > max_diff && (max_diff = d_a)
+                    end
+                    max_diff <= 1e-13 && break
+                end
+            end
+
+            # Accumulate exits from converged step-n autonomous influx into non-autonomous species
+            copyto!(u_next, nonauto_base)
             for a in auto_list
                 k = kernels[a]
                 u0a = u0_f[a]
                 for (di, dest) in enumerate(k.dests)
+                    (dest > 0 && !is_active_auto[dest]) || continue
                     out_ad = u0a * k.p_init[n, di]
                     @inbounds for j in 1:n
                         out_ad += auto_influx[j, a] * k.p_mid[n - j + 1, di]
                     end
-                    if dest > 0
-                        if is_active_auto[dest]
-                            auto_influx[n, dest] += out_ad
-                        else
-                            u_next[dest] += out_ad
-                        end
-                    end
+                    u_next[dest] += out_ad
                 end
             end
 
@@ -441,7 +513,8 @@ function to_volterra_flln(prob::SellkeProblem; dt::Real = 0.05)::VolterraFLLNSol
             end
 
             if pc == 1
-                u_eval = 0.5 .* (u_eff .+ u_eff_next)
+                u_eval_raw = 0.5 .* (u_cur .+ u_next)
+                u_eval_eff = 0.5 .* (u_eff .+ u_eff_next)
             end
         end
 
@@ -485,11 +558,35 @@ function to_volterra_fclt(prob::SellkeProblem;
     is_active_auto = st.is_active_auto
     n_drx = length(plan.driven_rx_list)
 
-    # Precompute linearized Jacobian of driven reaction propensities along the FLLN trajectory:
-    # prop_r(u) = u[src_sp] * h_r(u, t), Jacobian J[n, r, k] = ∂prop_r / ∂u_k at u = flln.u[n]
-    J_mat = zeros(Float64, n_steps, n_drx, n_sp)
+    # Reconstruct effective infectivity-weighted FLLN trajectory u_eff_bar[n] for exact @infectivity linearization
+    u0_f = Float64.(prob.u0)
+    u_eff_bar = [copy(flln.u[n]) for n in 1:(n_steps + 1)]
+    for a in auto_list
+        k = kernels[a]
+        k.has_inf_kernel || continue
+        u0a = u0_f[a]
+        u_eff_bar[1][a] = u0a * (k.S_init[1] > 0.0 ? k.K_init[1] / k.S_init[1] : 0.0)
+        for n in 1:n_steps
+            ue = u0a * k.K_init[n + 1]
+            @inbounds for j in 1:n
+                inf_j = flln.auto_influx[j, a]
+                if inf_j != 0.0
+                    ue += inf_j * k.K_mid[n - j + 1]
+                end
+            end
+            u_eff_bar[n + 1][a] = max(0.0, ue)
+        end
+    end
+
+    # Precompute linearized Jacobians of driven reaction propensities along the FLLN trajectory:
+    # prop_r(u_raw, u_eff) = u_raw[src_sp] * h_r(u_raw, u_eff, t)
+    # Keeping u_raw in denominators and u_eff in @infectivity donor numerators matches SellkeHybrid!
+    has_wd = any(!=(0), plan.het_rx_mode)
+    J_raw = zeros(Float64, n_steps, n_drx, n_sp)
+    J_eff = has_wd ? zeros(Float64, n_steps, n_drx, n_sp) : zeros(Float64, 0, 0, 0)
     h_base = zeros(Float64, n_drx)
     h_pert = zeros(Float64, n_drx)
+    h_alt_fclt = has_wd ? zeros(Float64, n_drx) : Float64[]
     rx_src = Vector{Int}(undef, n_drx)
     for g in eachindex(plan.groups)
         for pos in plan.grp_rx_pos[g]
@@ -500,18 +597,45 @@ function to_volterra_fclt(prob::SellkeProblem;
     for n in 1:n_steps
         n_drx == 0 && break
         t_mid = ts[n] + 0.5 * h
-        u_bar = flln.u[n]
-        plan.driven_h_eval(h_base, u_bar, t_mid)
+        u_raw_bar = flln.u[n]
+        u_eff_b = u_eff_bar[n]
+        if has_wd
+            _eval_driven_hazards_het!(h_base, h_alt_fclt, plan.driven_h_eval,
+                                      plan.driven_het_base_eval, plan.het_rx_mode,
+                                      u_raw_bar, u_eff_b, t_mid)
+        else
+            plan.driven_h_eval(h_base, u_raw_bar, t_mid)
+        end
         for k in 1:n_sp
-            δ = max(1e-5, 1e-4 * max(1.0, u_bar[k]))
-            u_p = copy(u_bar)
-            u_p[k] += δ
-            plan.driven_h_eval(h_pert, u_p, t_mid)
+            δ_r = max(1e-5, 1e-4 * max(1.0, u_raw_bar[k]))
+            u_rp = copy(u_raw_bar)
+            u_rp[k] += δ_r
+            if has_wd
+                _eval_driven_hazards_het!(h_pert, h_alt_fclt, plan.driven_h_eval,
+                                          plan.driven_het_base_eval, plan.het_rx_mode,
+                                          u_rp, u_eff_b, t_mid)
+            else
+                plan.driven_h_eval(h_pert, u_rp, t_mid)
+            end
             for pos in 1:n_drx
                 sp_s = rx_src[pos]
-                p0 = u_bar[sp_s] * max(0.0, h_base[pos])
-                p1 = u_p[sp_s] * max(0.0, h_pert[pos])
-                J_mat[n, pos, k] = (p1 - p0) / δ
+                p0 = u_raw_bar[sp_s] * max(0.0, h_base[pos])
+                p1 = u_rp[sp_s] * max(0.0, h_pert[pos])
+                J_raw[n, pos, k] = (p1 - p0) / δ_r
+            end
+            if has_wd
+                δ_e = max(1e-5, 1e-4 * max(1.0, u_eff_b[k]))
+                u_ep = copy(u_eff_b)
+                u_ep[k] += δ_e
+                _eval_driven_hazards_het!(h_pert, h_alt_fclt, plan.driven_h_eval,
+                                          plan.driven_het_base_eval, plan.het_rx_mode,
+                                          u_raw_bar, u_ep, t_mid)
+                for pos in 1:n_drx
+                    sp_s = rx_src[pos]
+                    p0 = u_raw_bar[sp_s] * max(0.0, h_base[pos])
+                    p1 = u_raw_bar[sp_s] * max(0.0, h_pert[pos])
+                    J_eff[n, pos, k] = (p1 - p0) / δ_e
+                end
             end
         end
     end
@@ -562,11 +686,30 @@ function to_volterra_fclt(prob::SellkeProblem;
 
     paths = Array{Float64, 3}(undef, n_steps + 1, n_sp, M)
     rng = Random.Xoshiro(UInt64(seed) ⊻ 0x2545f4914f6cdd1d)
-    u0_f = Float64.(prob.u0)
+
+    # Helper to draw exact zero-sum centered multinomial Gaussian routing noise for a single cohort
+    @inline function _add_cohort_multinomial_noise!(tot_out::Vector{Float64}, nd::Int,
+                                                    bar_ex::Float64, p_row, rng_local)
+        bar_ex > 0.0 || return nothing
+        rem_p = 1.0
+        rem_δ = 0.0
+        @inbounds for di in 1:(nd - 1)
+            pi_d = Float64(p_row[di])
+            p_cond = rem_p > 1e-14 ? clamp(pi_d / rem_p, 0.0, 1.0) : 0.0
+            v_r = bar_ex * rem_p * p_cond * (1.0 - p_cond)
+            z_r = p_cond * rem_δ + (v_r > 0.0 ? sqrt(v_r) * randn(rng_local) : 0.0)
+            tot_out[di] += z_r
+            rem_δ -= z_r
+            rem_p = max(0.0, rem_p - pi_d)
+        end
+        @inbounds tot_out[nd] += rem_δ
+        return nothing
+    end
 
     # Simulate M independent exact linearized SVIE Gaussian fluctuation paths
     for m_idx in 1:M
         δu = zeros(Float64, n_sp)
+        δu_eff = zeros(Float64, n_sp)
         δ_in = zeros(Float64, n_steps, n_sp)
         # Per-cohort residual survival perturbation δS_cohort[j] for initial (j=0) and steps 1..n_steps
         δS_init = Dict{Int, Float64}(a => 0.0 for a in auto_list)
@@ -581,8 +724,14 @@ function to_volterra_fclt(prob::SellkeProblem;
             δ_rx = zeros(Float64, n_drx)
             for pos in 1:n_drx
                 lin = 0.0
-                @inbounds for k in 1:n_sp
-                    lin += J_mat[n, pos, k] * δu[k]
+                if has_wd
+                    @inbounds for k in 1:n_sp
+                        lin += J_raw[n, pos, k] * δu[k] + J_eff[n, pos, k] * δu_eff[k]
+                    end
+                else
+                    @inbounds for k in 1:n_sp
+                        lin += J_raw[n, pos, k] * δu[k]
+                    end
                 end
                 bar_flux = max(0.0, flln.driven_flux[n, pos])
                 δ_rx[pos] = lin * h + sqrt(bar_flux) * randn(rng)
@@ -604,7 +753,7 @@ function to_volterra_fclt(prob::SellkeProblem;
                 end
             end
 
-            # 2. Exact non-Markovian cohort survival & exit fluctuations
+            # 2. Exact non-Markovian cohort survival & per-cohort multinomial routing fluctuations
             for a in auto_list
                 k = kernels[a]
                 nd = length(k.dests)
@@ -619,9 +768,12 @@ function to_volterra_fclt(prob::SellkeProblem;
                 if nd == 1
                     tot_δ_out_dest[1] += δ_ex_i
                 else
+                    dsi_row = @view dest_share_init[a][n, :]
                     for di in 1:nd
-                        tot_δ_out_dest[di] += dest_share_init[a][n, di] * δ_ex_i
+                        tot_δ_out_dest[di] += dsi_row[di] * δ_ex_i
                     end
+                    bar_ex_i = u0_f[a] * sum(@view k.p_init[n, :])
+                    _add_cohort_multinomial_noise!(tot_δ_out_dest, nd, bar_ex_i, dsi_row, rng)
                 end
 
                 # Entering cohorts j = 1..n at lag d = n - j + 1
@@ -640,36 +792,12 @@ function to_volterra_fclt(prob::SellkeProblem;
                     if nd == 1
                         tot_δ_out_dest[1] += δ_ex_m
                     else
+                        dsm_row = @view dsm_mat[d, :]
                         for di in 1:nd
-                            tot_δ_out_dest[di] += dsm_mat[d, di] * δ_ex_m
+                            tot_δ_out_dest[di] += dsm_row[di] * δ_ex_m
                         end
-                    end
-                end
-
-                # Route destination perturbations (and add multinomial routing noise if nd > 1)
-                if nd > 1
-                    # Total deterministic exits from a in step n for routing variance
-                    tot_bar_out = u0_f[a] * sum(@view k.p_init[n, :])
-                    @inbounds for j in 1:n
-                        tot_bar_out += flln.auto_influx[j, a] * sum(@view k.p_mid[n - j + 1, :])
-                    end
-                    if tot_bar_out > 0.0
-                        # Zero-sum multinomial routing perturbation across nd destinations
-                        ps_r = Float64[sum(u0_f[a] * k.p_init[n, di] +
-                                           sum(flln.auto_influx[j, a] * k.p_mid[n - j + 1, di] for j in 1:n)
-                                           for _ in 1:1) / tot_bar_out for di in 1:nd]
-                        # Draw centered multinomial Gaussian noise via sequential binomial splitting
-                        rem_p = 1.0
-                        rem_δ = 0.0
-                        for di in 1:(nd - 1)
-                            p_cond = rem_p > 1e-14 ? clamp(ps_r[di] / rem_p, 0.0, 1.0) : 0.0
-                            v_r = tot_bar_out * rem_p * p_cond * (1.0 - p_cond)
-                            z_r = p_cond * rem_δ + (v_r > 0.0 ? sqrt(v_r) * randn(rng) : 0.0)
-                            tot_δ_out_dest[di] += z_r
-                            rem_δ -= z_r
-                            rem_p = max(0.0, rem_p - ps_r[di])
-                        end
-                        tot_δ_out_dest[nd] += rem_δ
+                        bar_ex_m = bar_in * sum(@view k.p_mid[d, :])
+                        _add_cohort_multinomial_noise!(tot_δ_out_dest, nd, bar_ex_m, dsm_row, rng)
                     end
                 end
 
@@ -684,17 +812,34 @@ function to_volterra_fclt(prob::SellkeProblem;
                 end
             end
 
-            # Total active perturbation for autonomous species a is exact sum of remaining cohort perturbations
+            # Total active perturbation and @infectivity effective perturbation for autonomous species a
+            δu_eff_next = copy(δu_next)
             for a in auto_list
-                acc = δS_init[a]
+                k = kernels[a]
                 coh_a = δS_coh[a]
-                @inbounds for j in 1:n
-                    acc += coh_a[j]
+                acc = δS_init[a]
+                if k.has_inf_kernel
+                    w0 = k.S_init[n + 1] > 0.0 ? (k.K_init[n + 1] / k.S_init[n + 1]) : 0.0
+                    acc_eff = w0 * δS_init[a]
+                    @inbounds for j in 1:n
+                        d = n - j + 1
+                        acc += coh_a[j]
+                        wd = k.S_mid[d] > 0.0 ? (k.K_mid[d] / k.S_mid[d]) : 0.0
+                        acc_eff += wd * coh_a[j]
+                    end
+                    δu_next[a] = acc
+                    δu_eff_next[a] = acc_eff
+                else
+                    @inbounds for j in 1:n
+                        acc += coh_a[j]
+                    end
+                    δu_next[a] = acc
+                    δu_eff_next[a] = acc
                 end
-                δu_next[a] = acc
             end
 
             δu = δu_next
+            δu_eff = δu_eff_next
             @inbounds for sp in 1:n_sp
                 paths[n + 1, sp, m_idx] = flln.u[n + 1][sp] + δu[sp]
             end

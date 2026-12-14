@@ -433,6 +433,14 @@ function observe(obs::AbstractObservationModel, sol::SellkeSolution;
                  rng::AbstractRNG = Random.default_rng())
     ts = Float64[Float64(t) for t in times]
     if obs isa PrevalenceSurvey
+        if species !== nothing
+            sp_chk = species isa Symbol ? species : _species_symbol(species)
+            sp_chk === obs.species ||
+                throw(ArgumentError("PrevalenceSurvey is configured for species `:$(obs.species)` but `species = :$sp_chk` was passed."))
+        end
+        if mode !== :prevalence && mode !== :incidence
+            throw(ArgumentError("Unsupported observation `mode = :$mode` for PrevalenceSurvey."))
+        end
         prev = _extract_prevalence_ratios(obs, sol, ts)
         if obs.n_tested isa Vector{Int}
             length(obs.n_tested) == length(ts) ||

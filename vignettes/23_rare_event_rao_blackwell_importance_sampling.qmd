@@ -1,5 +1,5 @@
 ---
-title: "17. Rao–Blackwellized Rare-Event Sellke Importance Sampling"
+title: "23. Rao–Blackwellized Rare-Event Sellke Importance Sampling"
 subtitle: "Exact nonnegative log-space order-statistic DP, joint Cramér–Chernoff saddlepoint Esscher dwell tilting, stopping-time Rényi IS, and parameter-space exceedance Rao–Blackwellization"
 ---
 
@@ -10,10 +10,10 @@ Estimating rare epidemic tail probabilities $p = \mathbb{P}(Z \ge k)$ — such a
 1. **Exact Analytic Threshold Rao–Blackwellization (`rb_order_stat_logprob` / `rb_order_stat_prob`):** Given cumulative hazards $H_1 \le \dots \le H_k$ determined solely by the first $I_0 + k - 1$ dwell times $\boldsymbol{\tau}$, Sellke's exact final-size theorem states
    $$\mathbb{P}(Z \ge k \mid \boldsymbol{\tau}) = \mathbb{P}\!\big(Q_{(1)} \le H_1, \dots, Q_{(k)} \le H_k\big).$$
    A strictly nonnegative log-space Binomial interval DP directly in hazard increments $\Delta H_j = H_j - H_{j-1}$ evaluates this probability **exactly without alternating-sign cancellation** down to $10^{-300}$ — eliminating 100% of Monte Carlo variance from all $S_0$ thresholds.
-2. **Joint Cramér–Chernoff Saddlepoint Dwell Tilting (`method = :rb_esscher`):** Because threshold RB already absorbs the threshold deviation, the optimal conditional dwell tilt is NOT $R_0(\theta) = 1$, but the joint Cramér–Chernoff saddlepoint:
+2. **Joint Cramér–Chernoff Saddlepoint Dwell Tilting (`method = :rb_esscher`):** Because threshold RB already absorbs the threshold deviation, the asymptotically efficient conditional dwell tilt is NOT $R_0(\theta) = 1$, but the joint Cramér–Chernoff saddlepoint (cf. Siegmund 1976; Bucklew 2004):
    $$\frac{\mu^*}{\mu_0} = \frac{\alpha_{\mathrm{eff}} + 1}{\alpha_{\mathrm{eff}} + R_{\mathrm{eff}}}, \qquad \alpha_{\mathrm{eff}} = \frac{\mu_0^2}{\mathrm{Var}(\tau)},$$
-   which is exact for `Exponential` ($\alpha = 1$) and `Gamma(α, θ)`, and naturally vanishes ($\mu^* = \mu_0$) for deterministic `Dirac` dwells (evaluated **exactly in 1 step with zero SE**!).
-3. **Stopping-Time Order-Statistic IS (`method = :stopping_is`):** Tilts Rényi spacings $D_m \sim \mathrm{Exp}(\lambda)$ up to stopping time $m = k$ and applies 1-step lookahead RB on the $k$-th crossing (zero tail weight variance).
+   which is an exact exponential Esscher tilt for `Exponential` ($\alpha = 1$) and `Gamma(α, θ)`, uses moment-matched scale/location importance tilting for `Weibull` and `LogNormal`, and naturally vanishes ($\mu^* = \mu_0$) for deterministic `Dirac` dwells (evaluated **exactly in 1 step with zero SE**!).
+3. **Stopping-Time Order-Statistic IS (`method = :stopping_is`):** Tilts Rényi spacings $D_m \sim \mathrm{Exp}(\lambda)$ up to stopping time $m = k$ and applies 1-step lookahead RB on the final $k$-th crossing (eliminating weight variance on that final crossing).
 4. **Parameter-Space RB (`rare_event_exceedance_posterior`):** Integrates out an uncertain transmission rate $\beta \sim \pi(\beta)$ analytically via $\bar{F}_\pi(\beta_{\mathrm{crit}})$.
 
 ---
@@ -36,7 +36,7 @@ p2_dp    = rb_order_stat_prob([h1, h2], 2)
 p2_exact = (1 - exp(-h1)) * (1 + exp(-h1) - 2 * exp(-h2))
 println("k = 2, n = 2  : DP = ", p2_dp, ", exact = ", p2_exact, ", |err| = ", abs(p2_dp - p2_exact))
 
-# Extreme tail stability: H = 1e-4 * (1:10), n = 50 -> log probability ~ -58 (p ~ 1e-25)
+# Extreme tail stability: H = 1e-4 * (1:10), n = 50 -> log probability ~ -47.5 (p ~ 2.4e-21)
 H_extreme = [1e-4 * j for j in 1:10]
 lp_extreme = rb_order_stat_logprob(H_extreme, 50)
 println("Extreme tail (k = 10, n = 50, H_j = 1e-4*j): log P = ", round(lp_extreme; digits = 3),
@@ -66,9 +66,9 @@ All four estimators agree within standard errors, while `:rb_esscher` achieves d
 
 ---
 
-## 3. Deep Non-Markovian Rare Events ($p \sim 10^{-11}\text{–}10^{-7}$)
+## 3. Deep Non-Markovian Rare Events ($p \sim 10^{-6}\text{–}10^{-4}$)
 
-Push into the deep rare-event regime ($R_0 = 0.40$, $S_0 = 100$, $I_0 = 1$, $k = 20$) where plain Monte Carlo would require $10^9+$ simulations to observe a single hit. Notice how sojourn dispersion dramatically increases tail outbreak risk even at identical $R_0 = 0.40$ and mean infectious period $1.0$:
+Push into the rare-event tail regime ($R_0 = 0.40$, $S_0 = 100$, $I_0 = 1$, $k = 20$) where plain Monte Carlo would require $10^5$–$10^7$ simulations for low relative error. Notice how sojourn dispersion dramatically increases tail outbreak risk even at identical $R_0 = 0.40$ and mean infectious period $1.0$:
 
 ```{julia}
 println("Deep rare-event exceedance P(Z >= 20) at R0 = 0.40 (S0 = 100, mean dwell = 1.0):")
@@ -92,7 +92,7 @@ for (name, d) in dwells
 end
 ```
 
-Look at the scientific takeaway: holding $R_0 = 0.40$ and $\mathbb{E}[\tau] = 1.0$ fixed, moving from constant infectious periods (`Dirac`) to exponentially distributed infectious periods (`Exponential`) increases the probability of a $\ge 20$-case stuttering chain by **several orders of magnitude** — and `:rb_esscher` resolves every single regime to a few percent relative error in under a second!
+Look at the scientific takeaway: holding $R_0 = 0.40$ and $\mathbb{E}[\tau] = 1.0$ fixed, moving from constant infectious periods (`Dirac`) to exponentially distributed infectious periods (`Exponential`) increases the probability of a $\ge 20$-case stuttering chain by roughly **an order of magnitude** (~$6\times$ in the branching-process tail limit, even sharper at deeper thresholds $k$) — and `:rb_esscher` resolves every single regime to a few percent relative error in under a second!
 
 ---
 
@@ -121,14 +121,18 @@ println("Uncertain β ~ Gamma(4, 0.15) [mean 0.6]: P(Z >= 10) = ",
 
 ## Relation to Exact Final-Size Oracles & Scope
 
-- **Classical threshold foundation:** The conditional order-statistic identity $\mathbb{P}(Z \ge k \mid \boldsymbol{\tau}) = \mathbb{P}(Q_{(1)} \le H_1, \dots, Q_{(k)} \le H_k)$ follows directly from Sellke (1983) and Ball (1986). For closed single-type epidemics with moderate $S_0$, exact final-size distributions can also be computed deterministically without Monte Carlo via Ball's (1986) triangular linear system, Ball & O'Neill's (1999) final-state recursions, or the numerical methods reviewed by House, Ross & Sirl (2013) (and extended to general infectivity profiles by Ball 2026).
-- **When RB importance sampling excels:** Naive triangular linear solves suffer severe alternating-sign cancellation for large $S_0$ in standard floating-point arithmetic, whereas the nonnegative log-space Binomial DP (`rb_order_stat_logprob`) stays strictly positive down to $10^{-300}$, combines directly with Esscher dwell tilting for arbitrary non-exponential dwell distributions, and requires only $k$ steps regardless of how large $S_0$ is.
+- **Classical threshold foundation:** The conditional order-statistic identity $\mathbb{P}(Z \ge k \mid \boldsymbol{\tau}) = \mathbb{P}(Q_{(1)} \le H_1, \dots, Q_{(k)} \le H_k)$ follows directly from Sellke (1983) and Ball (1986). For closed single-type epidemics with moderate $S_0$, exact final-size distributions can also be computed deterministically without Monte Carlo via Ball's (1986) triangular linear system, Lefèvre & Picard's (1990) Gontcharoff polynomials, Ball & O'Neill's (1999) final-state recursions, or the numerical methods reviewed by House, Ross & Sirl (2013).
+- **When RB importance sampling excels:** Naive triangular linear solves suffer severe alternating-sign cancellation for large $S_0$ in standard floating-point arithmetic, whereas the nonnegative log-space Binomial DP (`rb_order_stat_logprob`) stays strictly positive down to $10^{-300}$, combines directly with Esscher dwell tilting for arbitrary non-exponential dwell distributions, and runs in $k$ outer stages ($O(k^2)$–$O(k^3)$ total DP work) independent of how large $S_0$ is.
 - **Scope caveat:** The exact final-size reduction applies to closed-population epidemics with exchangeable susceptible thresholds and monotone cumulative pressure (no waning re-entry or competing non-infection exits).
 
 ## References
 
 - Sellke, T. (1983). On the asymptotic distribution of the size of a stochastic epidemic. *Journal of Applied Probability*, 20(2), 390–394. `https://doi.org/10.2307/3213811`
 - Ball, F. (1986). A unified approach to the distribution of total size and total area under the trajectory of infectives in epidemic models. *Advances in Applied Probability*, 18(2), 289–310. `https://doi.org/10.2307/1427301`
+- Lefèvre, C., & Picard, P. (1990). A non-standard family of polynomials and the final size distribution of Reed–Frost epidemic processes. *Advances in Applied Probability*, 22(1), 25–48. `https://doi.org/10.2307/1427595`
 - Ball, F., & O'Neill, P. (1999). The distribution of general final state random variables for stochastic epidemic models. *Journal of Applied Probability*, 36(2), 473–491. `https://doi.org/10.1239/jap/1032374466`
 - House, T., Ross, J. V., & Sirl, D. (2013). How big is an outbreak likely to be? Methods for epidemic final-size calculation. *Proceedings of the Royal Society A*, 469, 20120436. `https://doi.org/10.1098/rspa.2012.0436`
-- Ball, F. (2026). The final outcome of SIR epidemics with infectivity profiles. *Journal of Applied Probability*, 63(4), 1458–1480. `https://doi.org/10.1017/jpr.2026.10085`
+- Steck, G. P. (1971). Rectangle probabilities for uniform order statistics and the probability that the empirical distribution function lies between two distribution functions. *The Annals of Mathematical Statistics*, 42(1), 1–11. `https://doi.org/10.1214/aoms/1177693490`
+- Siegmund, D. (1976). Importance sampling in the Monte Carlo study of sequential tests. *The Annals of Statistics*, 4(4), 673–684. `https://doi.org/10.1214/aos/1176343541`
+- Bucklew, J. A. (2004). *Introduction to Rare Event Simulation*. Springer. `https://doi.org/10.1007/978-1-4757-4078-3`
+- Asmussen, S., & Glynn, P. W. (2007). *Stochastic Simulation: Algorithms and Analysis*. Springer. `https://doi.org/10.1007/978-0-387-69033-9`

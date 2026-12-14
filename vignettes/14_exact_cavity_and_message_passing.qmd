@@ -1,11 +1,11 @@
 ---
-title: "25. Exact Individual Cavity Marginalization & Network Message Passing"
+title: "14. Exact Individual Cavity Marginalization & Network Message Passing"
 subtitle: "Pathwise SIR cavity identity, Rao–Blackwellized randomized-index cavity gradients, Karrer–Newman / Wilkinson–Sharkey dynamic message passing on trees vs. loops, and clamping vs. node-removal caveats"
 ---
 
 ## Overview
 
-In a network SIR epidemic where infected node $j$ exerts transmission hazard $W_{ij}$ on susceptible node $i$ and recovers at rate $\gamma_j$, the trajectory of all *other* nodes before node $i$'s infection does not depend on node $i$ at all. Clamping node $i$ to remain susceptible forever defines the **cavity trajectory** $X^{(-i)}$ and yields an **exact pathwise identity** (Wilkinson & Sharkey 2014; `Differentiable_Sellke_Agent_Based_Models.md`):
+In a network SIR epidemic where infected node $j$ exerts transmission hazard $W_{ij}$ on susceptible node $i$ and recovers at rate $\gamma_j$, the trajectory of all *other* nodes before node $i$'s infection does not depend on node $i$ at all. Clamping node $i$ to remain susceptible forever defines the **cavity trajectory** $X^{(-i)}$ and yields an **exact pathwise identity** (Karrer & Newman 2010; Wilkinson & Sharkey 2014):
 
 $$\{T_i \le T\} = \big\{Q_i \le H_i^{(-i)}(T)\big\}, \qquad \mathbb{P}(T_i \le T) = \mathbb{E}\!\Big[1 - e^{-H_i^{(-i)}(T)}\Big].$$
 
@@ -64,7 +64,7 @@ println("  Pathwise identity 1{T_i<=T} == 1{Q_i<=H_i^(-i)}: ",
 
 ## 2. Trees vs. Loops: Exact Cavity Remains Exact While Message Passing Bounds Above
 
-On a graph with short loops (e.g., a 3-node triangle or 4-node cycle), messages arriving along different paths are positively correlated, so message passing strictly **overestimates** infection probabilities (Wilkinson & Sharkey 2014), whereas exact cavity marginalization remains **100% unbiased**:
+On a graph with short loops (e.g., a 3-node triangle or 4-node cycle), messages arriving along different paths are positively correlated, so message passing forms an **upper bound** on infection probabilities (equality holds on trees and at $t = 0$, strict overestimation on loopy graphs for $t > 0$; Wilkinson & Sharkey 2014), whereas exact cavity marginalization remains **100% unbiased**:
 
 ```{julia}
 W_tri = [0.0 0.6 0.6;
@@ -119,24 +119,28 @@ The cavity construction holds node $i$ **clamped susceptible** while leaving eve
 ```{julia}
 N_cg = 4
 β_cg = 1.2
-W_clamped = [i == j ? 0.0 : β_cg / N_cg for i in 1:N_cg, j in 1:N_cg]
-W_deleted = [i == j ? 0.0 : β_cg / (N_cg - 1) for i in 1:(N_cg - 1), j in 1:(N_cg - 1)]
+W_full      = [i == j ? 0.0 : β_cg / N_cg for i in 1:N_cg, j in 1:N_cg]
+# Node 4 clamped susceptible: 3 active nodes retaining the original β/N pairwise rates
+W_clamped_3 = [i == j ? 0.0 : β_cg / N_cg for i in 1:(N_cg - 1), j in 1:(N_cg - 1)]
+# Node 4 deleted from denominator: 3 active nodes with inflated β/(N-1) pairwise rates
+W_deleted_3 = [i == j ? 0.0 : β_cg / (N_cg - 1) for i in 1:(N_cg - 1), j in 1:(N_cg - 1)]
 
-orc_true = build_network_sir_ctmc_oracle(W_clamped, fill(0.4, N_cg), [1])
+orc_true    = build_network_sir_ctmc_oracle(W_full, fill(0.4, N_cg), [1])
 p_node4_exact = sum(ctmc_transient(orc_true, 4.0)[k] for (k, st) in enumerate(orc_true.states) if st[4] != 0)
-cav_clamped = network_sir_cavity_exact(W_clamped, fill(0.4, N_cg), [1], 4.0; n_replicates = 2000, seed = 2506)
+cav_clamped = network_sir_cavity_exact(W_full, fill(0.4, N_cg), [1], 4.0; n_replicates = 2000, seed = 2506)
 
-# If node 4 were deleted (rescaling 1/N -> 1/(N-1) among nodes 1..3), remaining nodes infect faster!
-orc_del = build_network_sir_ctmc_oracle(W_deleted, fill(0.4, N_cg - 1), [1])
-p_node3_true = sum(ctmc_transient(orc_true, 4.0)[k] for (k, st) in enumerate(orc_true.states) if st[3] != 0)
-p_node3_del  = sum(ctmc_transient(orc_del, 4.0)[k]  for (k, st) in enumerate(orc_del.states)  if st[3] != 0)
+orc_clamp3 = build_network_sir_ctmc_oracle(W_clamped_3, fill(0.4, N_cg - 1), [1])
+orc_del3   = build_network_sir_ctmc_oracle(W_deleted_3, fill(0.4, N_cg - 1), [1])
+p_node3_clamped = sum(ctmc_transient(orc_clamp3, 4.0)[k] for (k, st) in enumerate(orc_clamp3.states) if st[3] != 0)
+p_node3_deleted = sum(ctmc_transient(orc_del3, 4.0)[k]   for (k, st) in enumerate(orc_del3.states)   if st[3] != 0)
 
 println("Complete graph (N = 4, frequency-dependent β/N):")
-println("  Exact P(node 4 infected by t=4)          : ", round(p_node4_exact; digits = 4))
-println("  Cavity (clamped susceptible, 1/N kept)   : ", round(cav_clamped.node_probs_cavity[4]; digits = 4),
+println("  Exact P(node 4 infected by t=4)               : ", round(p_node4_exact; digits = 4))
+println("  Cavity (clamped susceptible, 1/N kept)        : ", round(cav_clamped.node_probs_cavity[4]; digits = 4),
         " ± ", round(cav_clamped.node_se_cavity[4]; digits = 4), "  (exact!)")
-println("  Node 3 prob: true 1/N vs deleted 1/(N-1) : ", round(p_node3_true; digits = 4),
-        " vs ", round(p_node3_del; digits = 4), "  (deleting alters remaining dynamics!)")
+println("  Node 3 prob in 3-node cavity (clamped 1/N)    : ", round(p_node3_clamped; digits = 4))
+println("  Node 3 prob if node 4 deleted (rescaled 1/N-1): ", round(p_node3_deleted; digits = 4),
+        "  (inflated by +", round(p_node3_deleted - p_node3_clamped; digits = 4), "!)")
 ```
 
 ---

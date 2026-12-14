@@ -189,13 +189,18 @@ struct SellkeHybrid{I <: AbstractHazardInversion, CF} <: AbstractSellkeAlgorithm
     inversion::I
     continuous_flow::CF
     interventions::Vector{ScheduledIntervention}
+    force_per_agent::Bool
 end
+
+SellkeHybrid(inv::I, cf::CF, ivs::Vector{ScheduledIntervention}) where {I<:AbstractHazardInversion, CF} =
+    SellkeHybrid{I, CF}(inv, cf, ivs, false)
 
 function SellkeHybrid(inversion::AbstractHazardInversion = CalendarTimeInversion();
                       continuous_flow = nothing,
-                      interventions::AbstractVector{ScheduledIntervention} = ScheduledIntervention[])
+                      interventions::AbstractVector{ScheduledIntervention} = ScheduledIntervention[],
+                      force_per_agent::Bool = false)
     ivs = sort(collect(interventions); by = iv -> iv.time)
-    return SellkeHybrid(inversion, continuous_flow, ivs)
+    return SellkeHybrid(inversion, continuous_flow, ivs, force_per_agent)
 end
 
 const SellkeRenewal = SellkeHybrid
@@ -3695,13 +3700,14 @@ function _simulate_hybrid(report::CompilationReport,
     for ts_idx in transfer_srcs
         track_absorbing[ts_idx] = true
     end
-    use_pools_outer = !is_aggregate_inverter || has_thresh
+    fpa_hybrid = alg.force_per_agent ? union(transfer_srcs, Set(active_driven)) : transfer_srcs
+    use_pools_outer = !is_aggregate_inverter || has_thresh || alg.force_per_agent
     pools = if !use_pools_outer
         _DrivenClassPool[]
     else
         _init_driven_pools(active_driven, groups, groups_by_class, u0, sus_dists, noise, report.equivalence;
                            track_active_for_thresh = is_aggregate_inverter && has_thresh,
-                           force_per_agent_species = transfer_srcs)
+                           force_per_agent_species = fpa_hybrid)
     end
 
     # Initialize autonomous founders (preserving sampled initial age for @infectivity kernels!)
