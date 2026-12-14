@@ -135,7 +135,16 @@ function _select_initial_infected_nodes(N::Int, u0::Vector{Int}, s_sp::Int,
         throw(ArgumentError("Sum of non-counter u0 ($total_pop) must equal contact structure population size N=$N."))
     node_comp = fill(s_sp, N)
     non_s = Int[]
+    seen_non_s = falses(length(u0))
     for u_idx in auto_list
+        (u_idx == s_sp || (counter_set !== nothing && u_idx in counter_set)) && continue
+        seen_non_s[u_idx] = true
+        for _ in 1:u0[u_idx]
+            push!(non_s, u_idx)
+        end
+    end
+    for u_idx in eachindex(u0)
+        (u_idx == s_sp || seen_non_s[u_idx] || (counter_set !== nothing && u_idx in counter_set)) && continue
         for _ in 1:u0[u_idx]
             push!(non_s, u_idx)
         end
@@ -720,6 +729,7 @@ function _simulate_network_graph(report::CompilationReport,
                 end
             elseif dest == s_sp
                 # Re-entry into S (SIRS on network!)
+                node_comp[j] = s_sp
                 if was_inf
                     _set_glob_inf!(j, 0.0)
                     update_neighbors!(j, -old_out, -1, t)
@@ -728,7 +738,6 @@ function _simulate_network_graph(report::CompilationReport,
                     t_rec_time[active_tree_nid[j]] = t
                     active_tree_nid[j] = 0
                 end
-                node_comp[j] = s_sp
                 reentry_count[j] += 1
                 α = d_sus === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_SUS, d_sus, 1, reentry_count[j], j)
                 e = draw_exp(noise, LANE_REENTRY, 1, reentry_count[j], j)

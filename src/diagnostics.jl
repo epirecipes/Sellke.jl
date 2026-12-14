@@ -62,19 +62,6 @@ function _kaplan_meier_exp1_calibration(residuals::Vector{Float64}, censored::Bi
     return (km_q, km_s, max_err)
 end
 
-"""
-    sellke_residuals(sol::SellkeSolution; class::Union{Nothing, Symbol} = nothing) -> SellkeResidualResult
-
-Compute right-censored implied Sellke thresholds `Q_i = Λ_a(T_i)` for driven class
-`class` (defaulting to the first driven compartment in `sol.report`) from a full
-step trajectory `sol` (must be saved without `saveat` coarsening so jump times
-are exact!).
-
-Under the true model, `(residuals, censored)` are i.i.d. `Exp(1)` right-censored at
-`Λ_a(t_end)`:
-- `martingale_score = n_events - sum(residuals)` has **exact mean 0** (counting-process martingale).
-- `km_survival` vs `exp(-km_grid)` gives properly censored Kaplan–Meier calibration.
-"""
 function _validate_wellmixed_continuous_solution(sol::SellkeSolution, fname::String)
     alg = sol.alg
     if alg isa SellkeNetwork || alg isa SellkeDiscrete || alg isa SellkeChainBinomial
@@ -92,6 +79,19 @@ function _validate_wellmixed_continuous_solution(sol::SellkeSolution, fname::Str
     return nothing
 end
 
+"""
+    sellke_residuals(sol::SellkeSolution; class::Union{Nothing, Symbol} = nothing) -> SellkeResidualResult
+
+Compute right-censored implied Sellke thresholds `Q_i = Λ_a(T_i)` for driven class
+`class` (defaulting to the first driven compartment in `sol.report`) from a full
+step trajectory `sol` (must be saved without `saveat` coarsening so jump times
+are exact!).
+
+Under the true model, `(residuals, censored)` are i.i.d. `Exp(1)` right-censored at
+`Λ_a(t_end)`:
+- `martingale_score = n_events - sum(residuals)` has **exact mean 0** (counting-process martingale).
+- `km_survival` vs `exp(-km_grid)` gives properly censored Kaplan–Meier calibration.
+"""
 function sellke_residuals(sol::SellkeSolution; class::Union{Nothing, Symbol} = nothing)
     _validate_wellmixed_continuous_solution(sol, "sellke_residuals")
     if sol.observation_mode !== :full_events
@@ -321,14 +321,30 @@ function loglikelihood_jump_path(sol::SellkeSolution, pmap = nothing; net_jump::
         sol.events === nothing &&
             throw(ArgumentError("`loglikelihood_jump_path` requires `save_events = true` (or pass `net_jump = true`)."))
         # For individual/order-stat engines that group driven reactions sharing identical
-        # net stoichiometry under a single representative rx_idx, score by the grouped sum.
+        # net stoichiometry under a single representative rx_idx, score by the grouped sum
+        # across ALL structural reactions (including ones zero-pruned in sol.report but
+        # activated under the evaluated `pmap`).
         grouped_map = Dict{Int, Vector{Int}}()
         if !(sol.alg isa SellkeRTC)
+            sc = sol.report.structural
             plan = _get_cached_driven_plan(sol.report, sol.prob.exit_grouping)
             for grp in plan.groups
-                for r_cands in grp.outcome_rx_groups
-                    if length(r_cands) > 1
-                        rxs_in_grp = Int[grp.rx_idxs[li] for li in r_cands]
+                d_sp = grp.src_sp
+                for (oi, r_cands) in enumerate(grp.outcome_rx_groups)
+                    net_o = grp.outcome_nets[oi]
+                    rxs_in_grp = Int[grp.rx_idxs[li] for li in r_cands]
+                    # Also include any zero-pruned structural driven reaction on the same source
+                    # with identical net stoichiometry and matching infection/non-infection kind
+                    for r_all in 1:n_rx
+                        r_all in rxs_in_grp && continue
+                        sc.reaction_sources[r_all] == d_sp || continue
+                        adapted.reactions[r_all].net == net_o || continue
+                        if sol.prob.exit_grouping === :combined ||
+                           (_is_driven_rx_infection(sc, adapted, r_all) == grp.is_infection_group)
+                            push!(rxs_in_grp, r_all)
+                        end
+                    end
+                    if length(rxs_in_grp) > 1
                         grouped_map[rxs_in_grp[1]] = rxs_in_grp
                     end
                 end

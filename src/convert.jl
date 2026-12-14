@@ -479,16 +479,16 @@ function _analyze_compartment_expansion(spec::CompiledAutonomousExit, u0_count::
                 )
             end
         elseif approximate === :markov_surrogate || approximate === :erlang
-            sr = surrogate_rates_branching(spec.branch_probs, spec.branch_dists)
-            s_dests = copy(spec.branch_dest_idxs)
-            s_rates = copy(sr.rates)
-            s_rxs = copy(spec.branch_rx_idxs)
             if spec.policy === :composite
-                for i in eachindex(spec.ext_dists)
-                    push!(s_dests, spec.ext_dest_idxs[i])
-                    push!(s_rates, 1.0 / Float64(mean(spec.ext_dists[i])))
-                    push!(s_rxs, spec.ext_rx_idxs[i])
-                end
+                sr_c = surrogate_rates_composite(spec.branch_probs, spec.branch_dists, spec.ext_dists)
+                s_dests = vcat(copy(spec.branch_dest_idxs), copy(spec.ext_dest_idxs))
+                s_rates = vcat(sr_c.branch_rates, sr_c.ext_rates)
+                s_rxs = vcat(copy(spec.branch_rx_idxs), copy(spec.ext_rx_idxs))
+            else
+                sr = surrogate_rates_branching(spec.branch_probs, spec.branch_dists)
+                s_dests = copy(spec.branch_dest_idxs)
+                s_rates = copy(sr.rates)
+                s_rxs = copy(spec.branch_rx_idxs)
             end
             return _CompartmentExpansionPlan(
                 spec.species_idx, :markov_surrogate, 1, 0.0,
@@ -2228,7 +2228,7 @@ function SciMLBase.DiscreteProblem(prob::SellkeProblem;
         use_rng,
     )
 
-    return SciMLBase.DiscreteProblem(_chain_binomial_step!, u0_vec, prob.tspan, cb; kwargs...)
+    return SciMLBase.DiscreteProblem(_chain_binomial_step!, u0_vec, prob.tspan, cb; dt = dtf, kwargs...)
 end
 
 """

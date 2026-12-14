@@ -184,19 +184,23 @@ function continuum_sellke(prob::SellkeProblem;
     if any(!isnothing, sus_dists) || any(!isnothing, inf_dists)
         throw(ArgumentError("`continuum_sellke(prob)` does not auto-extract heterogeneous trait distributions; pass `susceptibility = ...` explicitly on a homogeneous model."))
     end
+    if !isempty(_compile_driven_thresholds(prob.report))
+        throw(ArgumentError("`continuum_sellke(prob)` requires standard Exp(1) driven Sellke thresholds (not custom `[threshold]` distributions)."))
+    end
     length(sc.driven) == 1 ||
         throw(ArgumentError("`continuum_sellke(prob)` requires a single driven susceptible compartment; got $(length(sc.driven))."))
 
     s_idx = sc.driven[1]
     auto_specs = compile_autonomous_exits(prob.report)
-    non_abs_auto = [a for a in sc.autonomous if haskey(auto_specs, a) && !isempty(auto_specs[a].dists)]
+    non_abs_auto = [a for a in sc.autonomous if haskey(auto_specs, a) && _is_active_auto_spec(auto_specs[a])]
     length(non_abs_auto) == 1 ||
         throw(ArgumentError("`continuum_sellke(prob)` requires a single non-absorbing autonomous infectious compartment (SIR/renewal); got $(length(non_abs_auto)). For multi-stage models use `deterministic_sellke(prob)` or `laplace_renewal_trajectory`."))
 
     i_idx = non_abs_auto[1]
+    counter_set = Set(sc.counter_indices)
     S0 = Float64(prob.u0[s_idx])
     I0 = Float64(prob.u0[i_idx])
-    N = Float64(sum(prob.u0))
+    N = Float64(sum(prob.u0[j] for j in eachindex(prob.u0) if !(j in counter_set); init = 0))
     N > 0.0 || throw(ArgumentError("Total population N must be > 0."))
     R0_init = max(0.0, N - S0 - I0)
 
@@ -210,7 +214,6 @@ function continuum_sellke(prob::SellkeProblem;
         throw(ArgumentError("`continuum_sellke(prob)` requires a single deterministic driven infection outcome."))
     drv_dest = grp.outcome_dests[1]
     drv_net = grp.outcome_nets[1]
-    counter_set = Set(sc.counter_indices)
     drv_dest == i_idx ||
         throw(ArgumentError("`continuum_sellke(prob)` requires the driven infection reaction to move `:$(ad.species_names[s_idx])` into `:$(ad.species_names[i_idx])` (got `:$(drv_dest === nothing ? :∅ : ad.species_names[drv_dest])`)."))
     for (sp, dn) in drv_net
@@ -223,7 +226,7 @@ function continuum_sellke(prob::SellkeProblem;
     u_probe = zeros(Float64, length(ad.species))
     # Preserve total population N in normalized mass-action denominators (β*S*I/N) using an absorbing non-counter species
     abs_sp = findfirst(k -> k != s_idx && k != i_idx && !(k in counter_set) &&
-                            (!haskey(auto_specs, k) || isempty(auto_specs[k].dists)),
+                            (!haskey(auto_specs, k) || !_is_active_auto_spec(auto_specs[k])),
                        1:length(ad.species))
     if abs_sp !== nothing
         u_probe[s_idx] = 1.0
@@ -236,34 +239,10 @@ function continuum_sellke(prob::SellkeProblem;
     h_vals = zeros(Float64, length(plan.driven_rx_list))
     plan.driven_h_eval(h_vals, u_probe, prob.tspan[1])
     h_tot = sum(h_vals[p] for p in plan.grp_rx_pos[1])
-    # Verify linear dependence on I and independence from S at constant N
-    if N >= 3.0
-        u_probe2 = copy(u_probe)
-        if abs_sp !== nothing
-            u_probe2[i_idx] = 2.0
-            u_probe2[abs_sp] = max(0.0, N - 3.0)
-        else
-            u_probe2[i_idx] = 2.0
-            u_probe2[s_idx] = max(1.0, N - 2.0)
-        end
-        h_vals2 = zeros(Float64, length(plan.driven_rx_list))
-        plan.driven_h_eval(h_vals2, u_probe2, prob.tspan[1])
-        h_tot2 = sum(h_vals2[p] for p in plan.grp_rx_pos[1])
-        if h_tot > 0.0 && !isapprox(h_tot2, 2.0 * h_tot; rtol = 1e-6, atol = 1e-12)
-            throw(ArgumentError("`continuum_sellke(prob)` requires infection hazard linear in `I` at constant N; detected nonlinear/non-conserved hazard (h(I=2)/h(I=1) = $(h_tot2 / h_tot))."))
-        end
-        u_probe_s = copy(u_probe)
-        if abs_sp !== nothing
-            u_probe_s[s_idx] = 2.0
-            u_probe_s[abs_sp] = max(0.0, N - 3.0)
-        else
-            u_probe_s[s_idx] = 1.0
-        end
-        plan.driven_h_eval(h_vals2, u_probe_s, prob.tspan[1])
-        h_tot_s = sum(h_vals2[p] for p in plan.grp_rx_pos[1])
-        if h_tot > 0.0 && !isapprox(h_tot_s, h_tot; rtol = 1e-6, atol = 1e-12)
-            throw(ArgumentError("`continuum_sellke(prob)` requires per-susceptible infection hazard independent of S at constant N (rejected non-conserved denominator such as β/(S+I))."))
-        end
+    if h_tot > 0.0
+        _verify_linear_sir_hazard(plan, s_idx, i_idx, abs_sp, N,
+                                  Float64(prob.tspan[1]), h_tot, prob.u0,
+                                  "continuum_sellke")
     end
     # h_tot is per-capita hazard per susceptible when I = 1 and total population = N
     β_macro = h_tot * N
@@ -357,6 +336,9 @@ function qmc_ensemble(prob::SellkeProblem, summary_fn, M::Integer;
     m_per = Mf ÷ ns
     total = m_per * ns
     resolved_alg = (alg isa SellkeAuto) ? _select_auto_alg(prob) : alg
+    if resolved_alg isa DeterministicSellke || resolved_alg isa SellkeChainBinomial
+        throw(ArgumentError("`qmc_ensemble` requires a stochastic Sellke solver that consumes `QMCSellkeNoise`; got `$(typeof(resolved_alg))`, which ignores the randomized QMC tape."))
+    end
     n_founders, dwell_sub, n_classes = _infer_qmc_layout(prob)
 
     shift_means = Vector{Float64}(undef, ns)

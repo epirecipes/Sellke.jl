@@ -695,17 +695,47 @@ function _solve_laplace_fixed_point(m::AbstractSusceptibilityMap, scale_β::Floa
             sort!(grid)
 
             h_scan = h_max
-            prev_x = 0.0
-            prev_v = g(0.0)
-            for x in grid
-                x <= prev_x && continue
-                v = g(x)
-                if prev_v > 0.0 && v <= 0.0
-                    h_scan = Roots.find_zero(g, (prev_x, x), Roots.Brent(); xatol = 1e-14, xrtol = 1e-13)
+            g_vals = Float64[g(x) for x in grid]
+            for idx_g in 2:length(grid)
+                grid[idx_g] <= grid[idx_g - 1] && continue
+                if g_vals[idx_g - 1] > 0.0 && g_vals[idx_g] <= 0.0
+                    h_scan = Roots.find_zero(g, (grid[idx_g - 1], grid[idx_g]), Roots.Brent(); xatol = 1e-14, xrtol = 1e-13)
                     break
                 end
-                prev_x = x
-                prev_v = v
+                # Refine any 3-point local valley on [grid[idx_g - 2], grid[idx_g]] via golden-section
+                # minimization to catch narrow sub-grid negative dips near saddle-node folds
+                if idx_g >= 3 && g_vals[idx_g - 2] >= g_vals[idx_g - 1] && g_vals[idx_g - 1] <= g_vals[idx_g] && g_vals[idx_g - 1] > 0.0
+                    a_m = grid[idx_g - 2]
+                    b_m = grid[idx_g]
+                    if b_m > a_m
+                        φ_inv = 0.6180339887498949
+                        c_m = b_m - φ_inv * (b_m - a_m)
+                        d_m = a_m + φ_inv * (b_m - a_m)
+                        fc = g(c_m)
+                        fd = g(d_m)
+                        for _ in 1:64
+                            if fc <= fd
+                                b_m = d_m
+                                d_m = c_m
+                                fd = fc
+                                c_m = b_m - φ_inv * (b_m - a_m)
+                                fc = g(c_m)
+                            else
+                                a_m = c_m
+                                c_m = d_m
+                                fc = fd
+                                d_m = a_m + φ_inv * (b_m - a_m)
+                                fd = g(d_m)
+                            end
+                            (b_m - a_m) <= 1e-14 * (1.0 + b_m) && break
+                        end
+                        x_min = 0.5 * (a_m + b_m)
+                        if g(x_min) <= 0.0
+                            h_scan = Roots.find_zero(g, (grid[idx_g - 2], x_min), Roots.Brent(); xatol = 1e-14, xrtol = 1e-13)
+                            break
+                        end
+                    end
+                end
             end
 
             F_iter(x) = scale_β * (s0f * delta_phi(x) + i0f * eb)
@@ -1091,64 +1121,97 @@ function dwell_laplace(d::UnivariateDistribution, s::Real)::Float64
         elseif sf < 0.0 && α < 1.0
             return Inf
         end
-        gl_x = (-0.8611363115940526, -0.3399810435848563, 0.3399810435848563, 0.8611363115940526)
-        gl_w = ( 0.3478548451374538,  0.6521451548625461, 0.6521451548625461, 0.3478548451374538)
-        if α > 1.0
-            # Smooth change of variable u = (T / θ) => E[exp(-s T)] = ∫_0^∞ α u^(α-1) exp(-s θ u - u^α) du
-            # Zero endpoint singularity at u = 0 for all α > 1!
-            u_peak = sf < 0.0 ? ((-sf * θ) / α)^(1.0 / (α - 1.0)) : 0.0
-            if sf < 0.0 && (!isfinite(u_peak) || (-sf * θ * u_peak - u_peak^α) > 705.0)
+        # Smooth, singularity-free Gumbel log-Weibull change of variable z = α * log(T / θ):
+        # E[exp(-s T)] = ∫_{-∞}^{∞} exp(z - exp(z) - s θ exp(z / α)) dz
+        # C^∞ analytic on (-∞, ∞) with uniform O(1) peak scale across all α > 0 (even α = 1000).
+        sθ = sf * θ
+        inv_α = 1.0 / α
+        ϕ(z::Float64) = z - exp(z) - sθ * exp(z * inv_α)
+        dϕ(z::Float64) = 1.0 - exp(z) - (sθ * inv_α) * exp(z * inv_α)
+        d2ϕ(z::Float64) = -exp(z) - (sθ * inv_α * inv_α) * exp(z * inv_α)
+
+        # Locate the unique maximum z_star where ϕ'(z_star) = 0
+        z_star = 0.0
+        if sf >= 0.0
+            # ϕ' strictly decreasing: ϕ'(0) <= 0, ϕ'(-∞) = 1
+            z_hi = 0.0
+            z_lo = -1.0
+            while dϕ(z_lo) <= 0.0 && z_lo > -1e4
+                z_lo *= 2.0
+            end
+            z_star = 0.5 * (z_lo + z_hi)
+            for _ in 1:60
+                f_val = dϕ(z_star)
+                abs(f_val) <= 1e-14 && break
+                if f_val > 0.0
+                    z_lo = z_star
+                else
+                    z_hi = z_star
+                end
+                df_val = d2ϕ(z_star)
+                z_new = (isfinite(df_val) && df_val < -1e-30) ? (z_star - f_val / df_val) : 0.5 * (z_lo + z_hi)
+                if !(z_lo < z_new < z_hi)
+                    z_new = 0.5 * (z_lo + z_hi)
+                end
+                z_star = z_new
+            end
+        else
+            # sf < 0 and α > 1: unique root of 1 - w^α + (-sθ/α) w = 0 for w = exp(z/α) > w0
+            c = -sθ
+            w0 = (c * inv_α * inv_α)^(1.0 / (α - 1.0))
+            z_lo = α * log(max(w0, 1e-300))
+            z_hi = max(z_lo + 1.0, 1.0)
+            while dϕ(z_hi) >= 0.0 && z_hi < 700.0
+                z_hi = z_hi > 0.0 ? z_hi * 2.0 : 1.0
+            end
+            if !isfinite(z_hi) || dϕ(z_hi) >= 0.0
                 return Inf
             end
-            acc = 0.0
-            # Integrate from 0 past u_peak with fine panels until tail < 1e-14 * acc
-            u_cur = 0.0
-            du_base = max(0.05, min(0.25, u_peak > 0.0 ? u_peak / 8.0 : 0.15))
-            du_step = du_base
-            for _ in 1:8000
-                mid = u_cur + 0.5 * du_step
-                half = 0.5 * du_step
-                panel = 0.0
-                @inbounds for q in 1:4
-                    u = mid + half * gl_x[q]
-                    val = α * (u^(α - 1.0)) * exp(-sf * θ * u - u^α)
-                    isfinite(val) || return Inf
-                    panel += half * gl_w[q] * val
+            z_star = 0.5 * (z_lo + z_hi)
+            for _ in 1:60
+                f_val = dϕ(z_star)
+                abs(f_val) <= 1e-14 && break
+                if f_val > 0.0
+                    z_lo = z_star
+                else
+                    z_hi = z_star
                 end
-                acc += panel
-                u_cur += du_step
-                if u_cur > max(u_peak + 2.0, 4.0) && panel <= 1e-14 * max(acc, 1e-300)
-                    return acc
+                df_val = d2ϕ(z_star)
+                z_new = (isfinite(df_val) && df_val < -1e-30) ? (z_star - f_val / df_val) : 0.5 * (z_lo + z_hi)
+                if !(z_lo < z_new < z_hi)
+                    z_new = 0.5 * (z_lo + z_hi)
                 end
-                if u_cur > u_peak + 3.0
-                    du_step = min(du_step * 1.15, 2.0)
-                end
+                z_star = z_new
             end
-            return acc
-        else
-            # 0 < α < 1 and sf > 0: integrate in t = u^α ∈ [0, ∞), where exp(-s θ t^(1/α) - t) decays super-exponentially
-            inv_α = 1.0 / α
-            acc = 0.0
-            t_cur = 0.0
-            dt_step = 0.1
-            for _ in 1:4000
-                mid = t_cur + 0.5 * dt_step
-                half = 0.5 * dt_step
-                panel = 0.0
-                @inbounds for q in 1:4
-                    t = mid + half * gl_x[q]
-                    val = exp(-sf * θ * (t^inv_α) - t)
-                    panel += half * gl_w[q] * val
-                end
-                acc += panel
-                t_cur += dt_step
-                if t_cur > 10.0 && panel <= 1e-14 * max(acc, 1e-300)
-                    return acc
-                end
-                dt_step = min(dt_step * 1.15, 4.0)
-            end
-            return acc
         end
+
+        M = ϕ(z_star)
+        if !isfinite(M) || M > 705.0
+            return Inf
+        end
+        curv = -d2ϕ(z_star)
+        σ_z = (isfinite(curv) && curv > 1e-12) ? (1.0 / sqrt(curv)) : 1.0
+        # Exponentially convergent composite trapezoidal rule on (-∞, ∞)
+        h_z = clamp(0.2 * σ_z, 1e-3, 0.2)
+        acc = 1.0  # exp(ϕ(z_star) - M)
+        # Sweep right until ϕ(z) - M < -42
+        z_cur = z_star
+        for _ in 1:20000
+            z_cur += h_z
+            pv = ϕ(z_cur) - M
+            (!isfinite(pv) || pv < -42.0) && break
+            acc += exp(pv)
+        end
+        # Sweep left until ϕ(z) - M < -42
+        z_cur = z_star
+        for _ in 1:20000
+            z_cur -= h_z
+            pv = ϕ(z_cur) - M
+            (!isfinite(pv) || pv < -42.0) && break
+            acc += exp(pv)
+        end
+        res = exp(M) * acc * h_z
+        return sf >= 0.0 ? min(1.0, res) : res
     else
         # Check known MGF divergence for s < 0 (heavy-tailed distributions)
         if sf < 0.0
@@ -1341,19 +1404,28 @@ function diagnose_frailty_vs_multihit(H_grid::AbstractVector{<:Real},
     den = sum((H_mid[i] - hm)^2 for i in eachindex(heff))
     slope = den > 0.0 ? num / den : 0.0
 
-    n_inc = count(i -> heff[i + 1] > heff[i] + Float64(tol) * max(1.0, abs(heff[i])),
-                  1:(length(heff) - 1))
-    n_dec = count(i -> heff[i + 1] < heff[i] - Float64(tol) * max(1.0, abs(heff[i])),
-                  1:(length(heff) - 1))
-    frac_inc = n_inc / (length(heff) - 1)
-    frac_dec = n_dec / (length(heff) - 1)
-
     scale_h = max(1.0, abs(ym)) / max(1e-12, H_mid[end] - H_mid[1])
+    slope_tol = Float64(tol) * scale_h
+    n_inc = 0
+    n_dec = 0
+    n_seg = length(heff) - 1
+    @inbounds for i in 1:n_seg
+        dH_m = H_mid[i + 1] - H_mid[i]
+        loc_slope = dH_m > 0.0 ? ((heff[i + 1] - heff[i]) / dH_m) : 0.0
+        if loc_slope > slope_tol
+            n_inc += 1
+        elseif loc_slope < -slope_tol
+            n_dec += 1
+        end
+    end
+    frac_inc = n_inc / n_seg
+    frac_dec = n_dec / n_seg
+
     cls = if frac_inc >= 0.25 && frac_dec >= 0.25
         :nonmonotone
-    elseif slope > Float64(tol) * scale_h && frac_inc > 0.5
+    elseif slope > slope_tol && frac_inc > 0.5
         :multihit_violation
-    elseif slope < -Float64(tol) * scale_h && frac_inc < 0.5
+    elseif slope < -slope_tol && frac_inc < 0.5
         :frailty_consistent
     elseif n_inc > 0 && n_dec > 0
         :nonmonotone

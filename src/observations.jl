@@ -154,6 +154,61 @@ end
 # Signal Extraction from SellkeSolution
 # ---------------------------------------------------------------------------
 
+function _eval_solution_states_exact(sol::SellkeSolution, ts::Vector{Float64})::Vector{Vector{Int}}
+    if sol.observation_mode === :full_events
+        return Vector{Int}[sol(tk) for tk in ts]
+    end
+    # On :sampled (saveat) trajectories, check whether every requested time lies on sol.t
+    t_saved = sol.t
+    all_on_grid = true
+    for tk in ts
+        idx = searchsortedlast(t_saved, tk)
+        on_l = idx >= 1 && abs(t_saved[idx] - tk) <= 1e-12 * max(1.0, abs(tk))
+        on_r = (idx + 1) <= length(t_saved) && abs(t_saved[idx + 1] - tk) <= 1e-12 * max(1.0, abs(tk))
+        if !(on_l || on_r)
+            all_on_grid = false
+            break
+        end
+    end
+    if all_on_grid
+        return Vector{Int}[let idx = searchsortedlast(t_saved, tk)
+            if (idx + 1) <= length(t_saved) && abs(t_saved[idx + 1] - tk) <= 1e-12 * max(1.0, abs(tk))
+                copy(sol.u[idx + 1])
+            else
+                copy(sol.u[max(1, idx)])
+            end
+        end for tk in ts]
+    end
+    # Off-grid query on a :sampled trajectory: replay exact event ledger when available and pulse-free
+    if sol.events !== nothing && !_has_state_pulse_interventions(sol.prob)
+        ad = sol.report.structural.adapted
+        evs = sol.events
+        u_cur = copy(sol.prob.u0)
+        n_ev = length(evs.times)
+        ev_k = 1
+        out = Vector{Vector{Int}}(undef, length(ts))
+        for (i, tk) in enumerate(ts)
+            t_start = sol.prob.tspan[1]
+            t_end = sol.prob.tspan[2]
+            if tk < t_start - 1e-12
+                throw(DomainError(tk, "Query time $tk precedes simulation start $t_start."))
+            end
+            if isfinite(t_end) && tk > t_end + 1e-12
+                throw(DomainError(tk, "Query time $tk exceeds simulation horizon $t_end."))
+            end
+            while ev_k <= n_ev && evs.times[ev_k] <= tk
+                for (si, dn) in ad.reactions[evs.reaction_ids[ev_k]].net
+                    u_cur[si] += dn
+                end
+                ev_k += 1
+            end
+            out[i] = copy(u_cur)
+        end
+        return out
+    end
+    throw(ArgumentError("Cannot evaluate species counts at off-grid observation time(s) on a `saveat`-coarsened `SellkeSolution` without an event ledger; simulate with `saveat = nothing`, include all observation `times` in `saveat`, or pass `save_events = true`."))
+end
+
 function _extract_signal_from_solution(sol::SellkeSolution,
                                        times::AbstractVector{<:Real};
                                        species = nothing,
@@ -222,7 +277,8 @@ function _extract_signal_from_solution(sol::SellkeSolution,
     sp_idx = findfirst(==(sp_sym), sol.species_names)
     sp_idx === nothing && throw(ArgumentError("Species `:$sp_sym` not found in SellkeSolution (available: $(sol.species_names))."))
 
-    vals = Float64[Float64(sol(tk)[sp_idx]) for tk in ts]
+    states = _eval_solution_states_exact(sol, ts)
+    vals = Float64[Float64(st[sp_idx]) for st in states]
     if mode === :prevalence
         return vals
     end
@@ -261,9 +317,11 @@ function _extract_prevalence_ratios(obs::PrevalenceSurvey, sol::SellkeSolution,
             end for s in obs.total_species
         ]
     end
-    prev = Vector{Float64}(undef, length(times))
-    for (k, tk) in enumerate(times)
-        st = sol(Float64(tk))
+    ts = Float64[Float64(tk) for tk in times]
+    states = _eval_solution_states_exact(sol, ts)
+    prev = Vector{Float64}(undef, length(ts))
+    for k in eachindex(ts)
+        st = states[k]
         denom = sum(st[i] for i in tot_idxs; init = 0)
         prev[k] = denom > 0 ? clamp(Float64(st[sp_idx]) / Float64(denom), 0.0, 1.0) : 0.0
     end

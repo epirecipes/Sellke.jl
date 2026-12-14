@@ -158,7 +158,16 @@ function discrete_oracle_propagate(oracle::ExactDiscreteOracle, K::Int;
     if f === nothing
         return (pmf = μ, dpmf = dμ, expectation = nothing, gradient = nothing)
     end
-    fv = f isa AbstractVector ? Float64.(f) : Float64[Float64(f(st)) for st in oracle.states]
+    fv = if f isa AbstractVector
+        Float64.(f)
+    else
+        st1 = oracle.states[1]
+        if applicable(f, st1)
+            Float64[Float64(f(st)) for st in oracle.states]
+        else
+            Float64[Float64(f(st...)) for st in oracle.states]
+        end
+    end
     length(fv) == n || throw(ArgumentError("f length mismatch."))
     exp_val = LinearAlgebra.dot(μ, fv)
     grad_val = dμ === nothing ? nothing : LinearAlgebra.dot(dμ, fv)
@@ -564,6 +573,9 @@ function discrete_episode_mcmc(prob::SellkeProblem,
         pr = SciMLBase.remake(prob; p = p_pairs)
         gn = GaussianSellkeNoise(z, dims; fallback = fb_noise, strict = !allow_frozen_fallback)
         sol = SciMLBase.solve(pr, alg; noise = gn, kwargs...)
+        if sol.retcode !== SciMLBase.ReturnCode.Success
+            throw(ErrorException("discrete_episode_mcmc: simulation terminated early with retcode $(sol.retcode); increase `maxevents` or check parameter priors."))
+        end
         ll = Float64(loglik_fn(sol))
         return isfinite(ll) ? ll : -Inf
     end

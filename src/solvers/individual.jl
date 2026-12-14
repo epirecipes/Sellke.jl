@@ -848,8 +848,8 @@ function _analyze_donor_linearity(report::CompilationReport, groups::Vector{_Dri
     rx_donor_sp = Dict{Int, Int}()  # r_idx => donor_sp (0 = external import)
     Base.@lock _SYMBOLICS_LOCK begin
         for grp in groups
-            grp.is_infection_group || continue
             for r_idx in grp.rx_idxs
+                (grp.is_infection_group || _is_driven_rx_infection(sc, adapted, r_idx)) || continue
                 h_sub = Symbolics.substitute(sc.per_capita_hazards[r_idx], subs_map)
                 h_chk = _is_symbolically_zero(h_sub) ? sc.per_capita_hazards[r_idx] : h_sub
                 vars = Symbolics.get_variables(h_chk)
@@ -914,8 +914,8 @@ function _compute_infectious_subsystem(sc::StructuralClassification,
     if isempty(queue)
         auto_set = Set(sc.autonomous)
         for grp in groups
-            grp.is_infection_group || continue
-            for d in grp.outcome_dests
+            for (oi, d) in enumerate(grp.outcome_dests)
+                (grp.is_infection_group || any(li -> haskey(rx_donor_sp, grp.rx_idxs[li]), grp.outcome_rx_groups[oi])) || continue
                 if d !== nothing && (d in auto_set) && !in_sub[d]
                     in_sub[d] = true
                     push!(queue, d)
@@ -1328,41 +1328,47 @@ function _individual_inner_loop!(
             # Cause-conditioned donor attribution BEFORE mutating u/fenwick_pools (LANE_DONOR only!)
             donor_nid = 0
             donor_sp = 0
-            if track_tree && grp.is_infection_group && dest !== nothing && is_auto[dest] && tree.in_inf_subsystem[dest]
-                if use_l1_B && has_driven_rxs
-                    if !has_het_inf
-                        driven_h_eval.eval!(h_buf, u_counts, t)
-                    else
-                        _eval_driven_hazards_het!(h_buf, h_alt_buf, driven_h_eval,
-                                                  driven_het_base_eval, het_rx_mode,
-                                                  u_counts, u_eff, t)
-                    end
-                end
+            is_inf_out = false
+            if track_tree && dest !== nothing && is_auto[dest] && tree.in_inf_subsystem[dest]
                 rx_cands = grp.outcome_rx_groups[out_idx]
-                rpos = grp_rx_pos[g_star]
-                chosen_r = if length(rx_cands) == 1
-                    grp.rx_idxs[rx_cands[1]]
-                else
-                    tot_w = 0.0
-                    for local_ri in rx_cands
-                        tot_w += max(0.0, h_buf[rpos[local_ri]])
-                    end
-                    u_r = draw_uniform(noise, LANE_DONOR, n_events + 1, 0, 1) * tot_w
-                    acc_w = 0.0
-                    picked = grp.rx_idxs[rx_cands[end]]
-                    for local_ri in rx_cands
-                        acc_w += max(0.0, h_buf[rpos[local_ri]])
-                        if u_r <= acc_w
-                            picked = grp.rx_idxs[local_ri]
-                            break
+                if grp.is_infection_group || any(li -> haskey(tree.rx_donor_sp, grp.rx_idxs[li]), rx_cands)
+                    if use_l1_B && has_driven_rxs
+                        if !has_het_inf
+                            driven_h_eval.eval!(h_buf, u_counts, t)
+                        else
+                            _eval_driven_hazards_het!(h_buf, h_alt_buf, driven_h_eval,
+                                                      driven_het_base_eval, het_rx_mode,
+                                                      u_counts, u_eff, t)
                         end
                     end
-                    picked
-                end
-                donor_sp = get(tree.rx_donor_sp, chosen_r, 0)
-                if donor_sp > 0 && haskey(tree.fenwick_pools, donor_sp)
-                    u_d = draw_uniform(noise, LANE_DONOR, n_events + 1, 1, 1)
-                    donor_nid = _fenwick_sample(tree.fenwick_pools[donor_sp], u_d)
+                    rpos = grp_rx_pos[g_star]
+                    chosen_r = if length(rx_cands) == 1
+                        grp.rx_idxs[rx_cands[1]]
+                    else
+                        tot_w = 0.0
+                        for local_ri in rx_cands
+                            tot_w += max(0.0, h_buf[rpos[local_ri]])
+                        end
+                        u_r = draw_uniform(noise, LANE_DONOR, n_events + 1, 0, 1) * tot_w
+                        acc_w = 0.0
+                        picked = grp.rx_idxs[rx_cands[end]]
+                        for local_ri in rx_cands
+                            acc_w += max(0.0, h_buf[rpos[local_ri]])
+                            if u_r <= acc_w
+                                picked = grp.rx_idxs[local_ri]
+                                break
+                            end
+                        end
+                        picked
+                    end
+                    if grp.is_infection_group || haskey(tree.rx_donor_sp, chosen_r)
+                        is_inf_out = true
+                        donor_sp = get(tree.rx_donor_sp, chosen_r, 0)
+                        if donor_sp > 0 && haskey(tree.fenwick_pools, donor_sp)
+                            u_d = draw_uniform(noise, LANE_DONOR, n_events + 1, 1, 1)
+                            donor_nid = _fenwick_sample(tree.fenwick_pools[donor_sp], u_d)
+                        end
+                    end
                 end
             end
 
@@ -1385,7 +1391,7 @@ function _individual_inner_loop!(
                             u_eff[dest] += ι
                         end
                     end
-                    if track_tree && grp.is_infection_group && tree.in_inf_subsystem[dest]
+                    if track_tree && is_inf_out && tree.in_inf_subsystem[dest]
                         nid = length(tree.t_node_ids) + 1
                         push!(tree.t_node_ids, nid)
                         push!(tree.t_infector, donor_nid)

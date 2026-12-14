@@ -585,44 +585,107 @@ end
     return x ⊻ (x >> 31)
 end
 
+@inline function _det_cp_shift(tag1::UInt64, tag2::UInt64, tag3::UInt64, seed_offset::UInt64)::Float64
+    if tag1 == UInt64(0) && tag2 == UInt64(0) && tag3 == UInt64(0) && seed_offset == UInt64(0)
+        return 0.0
+    end
+    x = (tag1 * 0x9e3779b97f4a7c15) ⊻ (tag2 * 0xbf58476d1ce4e5b9) ⊻
+        (tag3 * 0x94d049bb133111eb) ⊻ (seed_offset * 0x517cc1b727220a95) ⊻ 0x243f6a8885a308d3
+    x = (x ⊻ (x >> 30)) * 0xbf58476d1ce4e5b9
+    x = (x ⊻ (x >> 27)) * 0x94d049bb133111eb
+    x = x ⊻ (x >> 31)
+    return Float64(x >> 11) * 1.1102230246251565e-16
+end
+
 @inline function draw_uniform(noise::DeterministicSellkeNoise, lane::UInt64,
                               entity_id::Integer, sub_id::Integer, step::Integer)::Float64
-    idx = _det_draw_index(entity_id, sub_id, step) + Int(noise.seed_offset & 0xffff)
-    # Assign strictly distinct prime bases per semantic lane (no lane collisions)
-    dim = if lane == LANE_DWELL
-        1   # base 2 (van der Corput)
+    u_eid = UInt64(entity_id)
+    lo = Int(u_eid & 0x0000_ffff_ffff_ffff)
+    cls = Int(u_eid >> 48)
+    s = Int(step)
+    sub = Int(sub_id)
+    sub_slot = sub >= 1000 ? (17 + (sub - 1000)) : max(0, sub)
+    stage_idx = max(0, s - 1)
+    n_p = length(_QMC_PRIMES)
+
+    # Separate sequence index (unbounded Int >= 1) from Halton prime dimension so:
+    # (1) single-dwell SIR keeps exact 1D van der Corput (prime 2) across agents 1..N;
+    # (2) competing clocks (sub_id) and sequential stages (step) receive distinct primes
+    #     (true multidimensional Halton independence without precision collapse);
+    # (3) step-indexed lanes (het_sus, q_ind, perm, channel, reentry, pulse) support
+    #     arbitrary counts > 256 with zero overflow.
+    seq_idx = 1
+    dim = 1
+    shift = 0.0
+    if lane == LANE_DWELL
+        seq_idx = lo >= 1 ? lo : max(1, s)
+        dim = 1 + ((sub_slot + 5 * stage_idx) % 32)
+        shift = _det_cp_shift(UInt64(cls), UInt64(sub_slot), UInt64(stage_idx), noise.seed_offset)
     elseif lane == LANE_BRANCH
-        2   # base 3
-    elseif lane == LANE_HET_SUS
-        3   # base 5
+        seq_idx = lo >= 1 ? lo : max(1, s)
+        dim = 33 + ((sub_slot + 3 * stage_idx) % 8)
+        shift = _det_cp_shift(UInt64(cls), UInt64(sub_slot), UInt64(stage_idx), noise.seed_offset ⊻ UInt64(1))
     elseif lane == LANE_HET_INF
-        4   # base 7
-    elseif lane == LANE_DONOR
-        5   # base 11
+        seq_idx = lo >= 1 ? lo : max(1, s)
+        dim = 41 + ((sub_slot + stage_idx) % 4)
+        shift = _det_cp_shift(UInt64(cls), UInt64(sub_slot), UInt64(stage_idx), noise.seed_offset ⊻ UInt64(2))
     elseif lane == LANE_INIT
-        6   # base 13
+        seq_idx = lo >= 1 ? lo : max(1, s)
+        dim = 45 + ((sub_slot + stage_idx) % 4)
+        shift = _det_cp_shift(UInt64(cls), UInt64(sub_slot), UInt64(stage_idx), noise.seed_offset ⊻ UInt64(3))
     elseif lane == LANE_THRESH
-        7   # base 17
-    elseif lane == LANE_Q_ORD
-        8   # base 19
+        seq_idx = lo >= 1 ? lo : max(1, s)
+        dim = 49 + ((sub_slot + stage_idx) % 4)
+        shift = _det_cp_shift(UInt64(cls), UInt64(sub_slot), UInt64(stage_idx), noise.seed_offset ⊻ UInt64(4))
+    elseif lane == LANE_DONOR
+        seq_idx = lo >= 1 ? lo : max(1, s)
+        dim = 53 + ((sub_slot + stage_idx) % 4)
+        shift = _det_cp_shift(UInt64(cls), UInt64(sub_slot), UInt64(stage_idx), noise.seed_offset ⊻ UInt64(5))
     elseif lane == LANE_Q_IND
-        9   # base 23
+        seq_idx = (s == 1 && lo > 1) ? lo : max(1, s)
+        dim = 1 + ((8 + sub_slot) % n_p)
+        shift = _det_cp_shift(u_eid, UInt64(sub_slot), lane, noise.seed_offset)
+    elseif lane == LANE_Q_ORD
+        seq_idx = max(1, s)
+        dim = 1 + ((16 + sub_slot) % n_p)
+        shift = _det_cp_shift(u_eid, UInt64(sub_slot), lane, noise.seed_offset)
+    elseif lane == LANE_HET_SUS
+        seq_idx = max(1, s)
+        dim = 57 + (sub_slot % 2)
+        shift = _det_cp_shift(u_eid, UInt64(sub_slot), lane, noise.seed_offset)
     elseif lane == LANE_PERM
-        10  # base 29
+        seq_idx = max(1, s)
+        dim = 59
+        shift = _det_cp_shift(u_eid, UInt64(sub_slot), lane, noise.seed_offset)
     elseif lane == LANE_REENTRY
-        11  # base 31
+        seq_idx = max(1, s)
+        dim = 60
+        shift = _det_cp_shift(u_eid, UInt64(sub_slot), lane, noise.seed_offset)
     elseif lane == LANE_CHANNEL
-        12  # base 37
+        seq_idx = max(1, s)
+        dim = 61
+        shift = _det_cp_shift(u_eid, UInt64(sub_slot), lane, noise.seed_offset)
     elseif lane == LANE_CARRY
-        13  # base 41
+        seq_idx = max(1, s)
+        dim = 62
+        shift = _det_cp_shift(u_eid, UInt64(sub_slot), lane, noise.seed_offset)
     elseif lane == LANE_PULSE
-        14  # base 43
-    elseif lane == LANE_NULL
-        15  # base 47
+        seq_idx = max(1, s)
+        dim = 63
+        shift = _det_cp_shift(u_eid, UInt64(sub_slot), lane, noise.seed_offset)
     else
-        clamp(16 + Int(lane & UInt64(31)), 16, length(_QMC_PRIMES))
+        seq_idx = max(1, s)
+        dim = 64
+        shift = _det_cp_shift(u_eid, UInt64(sub_slot), lane, noise.seed_offset)
     end
-    return halton_point(idx, dim)
+    u = halton_point(seq_idx, dim)
+    if shift != 0.0
+        u = u + shift
+        if u >= 1.0
+            u -= 1.0
+        end
+    end
+    return clamp(u, 2.220446049250313e-16, 1.0 - 2.220446049250313e-16)
 end
 
 @inline function draw_exp(noise::DeterministicSellkeNoise, lane::UInt64,
@@ -649,33 +712,38 @@ end
             return -log1p(-u)
         end
     elseif lane == LANE_Q_IND
-        lo = Int(UInt64(entity_id) & 0x0000_ffff_ffff_ffff)
-        s = Int(step)
-        has_cls_vec = !isempty(noise.class_n_sus)
-        if has_cls_vec && 1 <= lo <= length(noise.class_n_sus) && s >= 1
-            k = s
-            S0 = @inbounds noise.class_n_sus[lo]
-        elseif !has_cls_vec && lo == 1 && s >= 1
-            k = s
-            S0 = noise.n_sus
-        elseif !has_cls_vec && s == 1 && lo >= 1
-            k = lo
-            S0 = noise.n_sus
-        else
-            k = 0
-            S0 = 0
-        end
-        if S0 >= 1 && 1 <= k <= S0
-            if noise.threshold_mode === :harmonic
-                return _harmonic_threshold(k, S0)
-            elseif noise.threshold_mode === :median
-                return 0.6931471805599453 * _harmonic_threshold(k, S0)
-            else # :midpoint
-                u = (Float64(k) - 0.5) / Float64(S0)
-                return -log1p(-u)
+        # Use closed-form expected/midpoint thresholds only for the primary exit group (sub_id == 0);
+        # secondary competing driven exit groups (sub_id > 0, e.g. vaccination/death) use
+        # independent Halton-stratified Exp(1) draws so clocks never collapse onto identical thresholds.
+        if Int(sub_id) == 0
+            lo = Int(UInt64(entity_id) & 0x0000_ffff_ffff_ffff)
+            s = Int(step)
+            has_cls_vec = !isempty(noise.class_n_sus)
+            if has_cls_vec && 1 <= lo <= length(noise.class_n_sus) && s >= 1
+                k = s
+                S0 = @inbounds noise.class_n_sus[lo]
+            elseif !has_cls_vec && lo == 1 && s >= 1
+                k = s
+                S0 = noise.n_sus
+            elseif !has_cls_vec && s == 1 && lo >= 1
+                k = lo
+                S0 = noise.n_sus
+            else
+                k = 0
+                S0 = 0
+            end
+            if S0 >= 1 && 1 <= k <= S0
+                if noise.threshold_mode === :harmonic
+                    return _harmonic_threshold(k, S0)
+                elseif noise.threshold_mode === :median
+                    return 0.6931471805599453 * _harmonic_threshold(k, S0)
+                else # :midpoint
+                    u = (Float64(k) - 0.5) / Float64(S0)
+                    return -log1p(-u)
+                end
             end
         end
-        # Injective stratified fallback (never aliases across classes)
+        # Injective stratified fallback (distinct Halton prime per sub_id)
         u = draw_uniform(noise, LANE_Q_IND, entity_id, sub_id, step)
         return -log1p(-u)
     elseif lane == LANE_DWELL
@@ -730,7 +798,7 @@ struct QMCSellkeNoise <: AbstractSellkeNoise
     n_founders::Int
     dwell_sub::Int
     n_classes::Int
-    function QMCSellkeNoise(replicate::Integer, shift_seed::Integer = 0,
+    function QMCSellkeNoise(replicate::Integer, shift_seed::Integer,
                             max_qmc_dim::Integer = 32,
                             n_founders::Integer = 0,
                             dwell_sub::Integer = -1,
@@ -744,6 +812,11 @@ struct QMCSellkeNoise <: AbstractSellkeNoise
         return new(UInt64(rep), shift_seed % UInt64, md, nf, Int(dwell_sub), nc)
     end
 end
+
+QMCSellkeNoise(replicate::Integer; shift_seed::Integer = 0,
+               max_qmc_dim::Integer = 32, n_founders::Integer = 0,
+               dwell_sub::Integer = -1, n_classes::Integer = 1) =
+    QMCSellkeNoise(replicate, shift_seed, max_qmc_dim, n_founders, dwell_sub, n_classes)
 
 QMCSellkeNoise(; replicate::Integer = 1, shift_seed::Integer = 0,
                  max_qmc_dim::Integer = 32, n_founders::Integer = 0,

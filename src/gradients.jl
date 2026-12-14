@@ -121,8 +121,8 @@ function hybrid_saltation_sensitivity(a::Real, b::Real, β::Real, η::Real,
 
     # Exact cumulative hazard H(t) = ∫_0^t β exp(η (y0 + a s)) ds
     k = ηf * af
+    rate0 = βf * exp(ηf * y0f)
     if abs(k) < 1e-12
-        rate0 = βf * exp(ηf * y0f)
         t_star = Qf / rate0
         crossed = t_star < Tf
         y_minus = y0f + af * t_star
@@ -131,22 +131,28 @@ function hybrid_saltation_sensitivity(a::Real, b::Real, β::Real, η::Real,
         dH_dβ = Qf / βf
         dH_dη = y0f * Qf + 0.5 * af * rate0 * t_star^2
     else
-        # H(t) = (β * exp(η*y0) / k) * (exp(k*t) - 1) = Q
-        arg = 1.0 + (k * Qf) / (βf * exp(ηf * y0f))
-        if arg <= 0.0
+        # H(t) = (rate0 / k) * (exp(k*t) - 1) = Q  =>  exp(k*t) - 1 = k*Q/rate0
+        x = (k * Qf) / rate0
+        if 1.0 + x <= 0.0
             return (crossed = false, t_star = Inf, y_minus = NaN, y_plus = NaN, y_T = y0f + af * Tf,
                     dt_star_dβ = 0.0, dt_star_dη = 0.0,
                     dyT_dβ = 0.0, dyT_dη = 0.0, dyT_dc = 0.0, dyT_dd = 0.0,
                     saltation_matrix = [1.0 0.0; 0.0 1.0])
         end
-        t_star = log(arg) / k
+        t_star = log1p(x) / k
         crossed = t_star < Tf
         y_minus = y0f + af * t_star
         h_dot = βf * exp(ηf * y_minus)
         dH_dβ = Qf / βf
-        # ∂H/∂η = (β exp(η y0) / k) * [y0 (exp(k t) - 1) + a t exp(k t) - (a / k)(exp(k t) - 1)]
-        ek = exp(k * t_star)
-        dH_dη = (y0f - af / k) * Qf + (βf * exp(ηf * y0f) / k) * (af * t_star * ek)
+        # ∂H/∂η = y0 * Q + a * rate0 * t^2 * ψ(k * t), where ψ(u) = (u * exp(u) - expm1(u)) / u^2
+        # Taylor series for |u| < 1e-3 eliminates catastrophic cancellation for small η.
+        u = k * t_star
+        ψ = if abs(u) < 1e-3
+            0.5 + u * (1.0 / 3.0 + u * (0.125 + u * (1.0 / 30.0 + u / 144.0)))
+        else
+            (u * exp(u) - expm1(u)) / (u * u)
+        end
+        dH_dη = y0f * Qf + af * rate0 * (t_star * t_star) * ψ
     end
 
     if !crossed
@@ -530,12 +536,6 @@ function coupled_fd_gradient(prob::SellkeProblem, param::Symbol, f;
                              alg = SellkeAuto())::GradientEstimate
     t0 = time()
     ad = prob.report.structural.adapted
-    if _has_problem_flow(prob) || _has_problem_interventions(prob) ||
-       _has_infectivity_kernels(ad) || _has_susceptibility_kernels(ad)
-        throw(ArgumentError("`score_function_gradient` does not support `@flow`, `@interventions`, `@infectivity`, or `@susceptibility` models; use `coupled_fd_gradient`."))
-    end
-    isfinite(Float64(prob.tspan[2])) ||
-        throw(ArgumentError("`score_function_gradient` requires a finite horizon `tspan[2]`; got $(prob.tspan[2])."))
     pvec = _prob_pvec(prob)
     pidx = findfirst(==(param), ad.parameter_names)
     pidx === nothing && throw(ArgumentError("Parameter :$param not found in $(ad.parameter_names)."))
@@ -551,6 +551,8 @@ function coupled_fd_gradient(prob::SellkeProblem, param::Symbol, f;
     if coupling === :split
         (ad.is_autonomous && _is_pure_markov(prob)) ||
             throw(ArgumentError("`coupling = :split` requires an autonomous Markovian CTMC model."))
+        isfinite(Float64(prob.tspan[2])) ||
+            throw(ArgumentError("`coupled_fd_gradient` with `coupling = :split` requires a finite horizon `tspan[2]`; got $(prob.tspan[2])."))
         rgf!, has_params = _get_param_propensity_rgf(ad)
         net_stoich = _dense_net_stoich(ad)
         p_hi = copy(pvec); p_hi[pidx] = pval + h
@@ -625,6 +627,8 @@ function auxiliary_path_gradient(prob::SellkeProblem, param::Symbol, f_state;
     p_base = copy(pvec)
     u0 = Int.(prob.u0)
     t_start, t_end = Float64(prob.tspan[1]), Float64(prob.tspan[2])
+    isfinite(t_end) ||
+        throw(ArgumentError("`auxiliary_path_gradient` requires a finite horizon `tspan[2]`; got $(prob.tspan[2])."))
 
     vals = Vector{Float64}(undef, n_replicates)
     grads = Vector{Float64}(undef, n_replicates)
@@ -660,7 +664,8 @@ function auxiliary_path_gradient(prob::SellkeProblem, param::Symbol, f_state;
                 tot_rate += rj
                 daj = if rj > 0.0
                     dra[j]
-                elseif dra[j] > 0.0 && all(k -> u[k] + net_stoich[j][k] >= 0, 1:n_sp)
+                elseif dra[j] != 0.0 && _is_rx_substrate_feasible(u, ad.reactions[j]) &&
+                       all(k -> u[k] + net_stoich[j][k] >= 0, 1:n_sp)
                     dra[j]
                 else
                     0.0
@@ -1000,6 +1005,10 @@ function randomized_cavity_gradient(W::AbstractMatrix{<:Real},
     init_set = Set(init_vec)
     sus_nodes = [i for i in 1:N if !(i in init_set)]
     n_sus = length(sus_nodes)
+    if n_sus == 0
+        zeros_v = zeros(Float64, n_replicates)
+        return _make_gradient_estimate(param, :randomized_cavity, zeros_v, zeros_v, t0)
+    end
     k_use = min(max(1, k_cavity), n_sus)
     scale_k = n_sus / k_use
 

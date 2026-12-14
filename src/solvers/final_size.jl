@@ -241,7 +241,7 @@ Compute exact Level-1 stochastic epidemic final size and cumulative severities v
 time-free Sellke least-closure fixed point (`SellkeFinalSize()`).
 """
 function final_size(rn::ReactionSystem, u0map, pmap;
-                    noise::Union{Nothing, SellkeNoise} = nothing,
+                    noise::Union{Nothing, AbstractSellkeNoise} = nothing,
                     seed::Integer = 1,
                     replicate::Integer = 1,
                     equivalence::Symbol = :counts,
@@ -256,13 +256,16 @@ function final_size(rn::ReactionSystem, u0map, pmap;
 end
 
 function final_size(report::CompilationReport, u0map;
-                    noise::Union{Nothing, SellkeNoise} = nothing,
+                    noise::Union{Nothing, AbstractSellkeNoise} = nothing,
                     seed::Integer = 1,
                     replicate::Integer = 1,
                     initial_condition = :fresh)
     validate_initial_condition(initial_condition)
     if _has_infectivity_kernels(report.structural.adapted)
         throw(ArgumentError("`final_size` does not support age-of-infection `@infectivity` kernels; simulate with `SellkeHybrid()` or `SellkeDiscrete()`."))
+    end
+    if _has_susceptibility_kernels(report.structural.adapted)
+        throw(ArgumentError("`final_size` does not support `@susceptibility` continuous waning immunity kernels; simulate with `SellkeWaning()`."))
     end
     if report.level !== :final_size || report.level1 === nothing
         throw(ArgumentError("SellkeFinalSize requires a model classified at `:final_size` (L1.0–L1.7); got `:$(report.level)`. Reasons: $(join(report.reasons, "; "))"))

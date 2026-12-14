@@ -221,19 +221,6 @@ function secondary_cases(tree::TransmissionTree)::Vector{Int}
     return counts
 end
 
-"""
-    to_newick(tree::TransmissionTree; t_end::Union{Nothing, Real} = nothing,
-              prefix::String = "case_") -> String
-
-Convert a `TransmissionTree` into a dated Newick phylogeny string (binary internal
-splits at exact transmission times `infection_time[child]`, tips at each case's
-recovery/censoring time `min(recovery_time[i], t_end)`).
-
-Assumptions documented for downstream phylodynamic interop (e.g., `Phylodynamics.jl`):
-- Complete case sampling at recovery/exit time (or censoring horizon `t_end` for active cases).
-- Within-host coalescence is instantaneous at transmission (zero within-host branch lag).
-- Multiple founders are joined under a zero-branch-length root polytomy at `t_root`.
-"""
 function _escape_newick_label(label::String)::String
     needs_quote = any(c -> c in (' ', '\t', '\n', ':', ',', ';', '(', ')', '[', ']', '\''), label)
     needs_quote || return label
@@ -285,6 +272,19 @@ function _write_newick_host!(io::IO, u0::Int, t_start0::Float64, child_idx0::Int
     end
 end
 
+"""
+    to_newick(tree::TransmissionTree; t_end::Union{Nothing, Real} = nothing,
+              prefix::String = "case_") -> String
+
+Convert a `TransmissionTree` into a dated Newick phylogeny string (binary internal
+splits at exact transmission times `infection_time[child]`, tips at each case's
+recovery/censoring time `min(recovery_time[i], t_end)`).
+
+Assumptions documented for downstream phylodynamic interop (e.g., `Phylodynamics.jl`):
+- Complete case sampling at recovery/exit time (or censoring horizon `t_end` for active cases).
+- Within-host coalescence is instantaneous at transmission (zero within-host branch lag).
+- Multiple founders are joined under a zero-branch-length root polytomy at `t_root`.
+"""
 function to_newick(tree::TransmissionTree;
                    t_end::Union{Nothing, Real} = nothing,
                    prefix::String = "case_",

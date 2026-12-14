@@ -122,7 +122,7 @@ function _species_symbol(s)
     str = string(s)
     # Strip trailing `(t)` or `(...)` independent variable suffix while keeping namespaces (e.g., `sub₊S`)
     idx = findlast('(', str)
-    base = idx === nothing ? str : str[1:(idx - 1)]
+    base = idx === nothing ? str : str[1:prevind(str, idx)]
     return Symbol(base)
 end
 

@@ -198,13 +198,7 @@ function simulate_lowrank(lr::LowRankContact,
         Q_single = [draw_exp(noise, LANE_Q_IND, 1, 0, i) for i in 1:N]
     end
 
-    save_grid = if saveat === nothing
-        nothing
-    elseif saveat isa Real
-        collect(t0:Float64(saveat):t1)
-    else
-        sort(Float64.(collect(saveat)))
-    end
+    save_grid = _build_save_grid(saveat, t0, t1)
     ts_out = Float64[t0]
     S_out = Int[n_S]; I_out = Int[n_I]; R_out = Int[n_R]
     save_idx = 1
@@ -732,7 +726,9 @@ function build_epn(contact::Households, dwell_dist::UnivariateDistribution;
                 while true
                     u = draw_uniform(noise, LANE_Q_IND, pack_entity_id(2, j), step_k, 1)
                     step_k += 1
-                    skip = floor(Int, log(u) / log1mp)
+                    skip_f = log(u) / log1mp
+                    (!isfinite(skip_f) || skip_f >= Float64(N - i)) && break
+                    skip = floor(Int, skip_f)
                     i += skip + 1
                     i > N && break
                     i == j && continue

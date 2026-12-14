@@ -115,7 +115,7 @@ function gaussian_noise_dim(prob::SellkeProblem; extra::Integer = 0)
                  max(1, sum(Int(prob.u0[a]) for a in sc.autonomous; init = 0))
     max_cls = max(n_classes, length(plan.groups))
     n_agents = n_founders + max_cls * class_stride
-    n_stages = max(1, count(a -> haskey(auto_specs, a) && !isempty(auto_specs[a].dists), sc.autonomous))
+    n_stages = max(1, count(a -> haskey(auto_specs, a) && _is_active_auto_spec(auto_specs[a]), sc.autonomous))
     n_sub_comp = maximum((haskey(auto_specs, a) && auto_specs[a].policy === :competing) ?
                          length(auto_specs[a].dists) : 0 for a in sc.autonomous; init = 0)
     n_sub_ext = maximum((haskey(auto_specs, a) && auto_specs[a].policy === :composite) ?
@@ -336,14 +336,26 @@ end
     return draw_exp(w.inner.fallback, lane, entity_id, sub_id, step)
 end
 
+function _validate_no_noise_override_kwargs(kwargs, fname::String)
+    for bad in (:noise, :seed, :replicate)
+        if haskey(kwargs, bad)
+            throw(ArgumentError("`$fname` manages the latent noise tape internally and does not accept forwarded keyword `:$bad` in `kwargs...`."))
+        end
+    end
+    return nothing
+end
+
 function _validate_gaussian_lane_census!(prob::SellkeProblem, resolved_alg, dims::NamedTuple,
                                          seed::Integer;
                                          allow_frozen_fallback::Bool = false,
                                          kwargs...)
-    # Always require a noise-tape-consuming Sellke solver (reject SellkeChainBinomial, DeterministicSellke, etc.)
-    if !(resolved_alg isa Union{SellkeOrderStat, SellkeIndividual, SellkeHybrid,
-                                SellkeDiscrete, SellkeRTC, SellkeNetwork})
-        throw(ArgumentError("GaussianSellkeNoise inference requires a noise-tape Sellke solver (`SellkeOrderStat`, `SellkeIndividual`, `SellkeHybrid`, `SellkeDiscrete`, `SellkeRTC`, or `SellkeNetwork`); got `$(typeof(resolved_alg))`, which ignores the Gaussian latent tape `z`."))
+    _validate_no_noise_override_kwargs(kwargs, "GaussianSellkeNoise inference")
+    # Always require a well-mixed noise-tape-consuming Sellke solver compatible with GaussianSellkeNoise layout
+    if !(resolved_alg isa Union{SellkeOrderStat, SellkeIndividual, SellkeHybrid, SellkeDiscrete})
+        throw(ArgumentError("GaussianSellkeNoise inference requires a well-mixed noise-tape Sellke solver (`SellkeOrderStat`, `SellkeIndividual`, `SellkeHybrid`, or well-mixed `SellkeDiscrete`); got `$(typeof(resolved_alg))`, which is incompatible with the Gaussian latent tape layout."))
+    end
+    if resolved_alg isa SellkeDiscrete && !(resolved_alg.contact === nothing || resolved_alg.contact isa WellMixed)
+        throw(ArgumentError("GaussianSellkeNoise inference does not support structured-contact `SellkeDiscrete(contact = ...)` (node-indexed 1..N thresholds and donor lanes are incompatible with well-mixed Gaussian coordinates)."))
     end
     allow_frozen_fallback && return nothing
     sc = prob.report.structural
@@ -441,6 +453,11 @@ end
         throw(ArgumentError("GaussianSellkeNoise (strict=true) encountered unmapped/out-of-range exponential draw on lane `:$lname` (entity=$entity_id, sub=$sub_id, step=$step, D=$(length(noise.z))). Increase `latent_dim` or pass `allow_frozen_fallback = true`."))
     end
     return draw_exp(noise.fallback, lane, entity_id, sub_id, step)
+end
+
+@inline function draw_dwell(noise::GaussianSellkeNoise, d::Exponential,
+                            entity_id::Integer, sub_id::Integer, step::Integer)::Float64
+    return Float64(Distributions.scale(d)) * draw_exp(noise, LANE_DWELL, entity_id, sub_id, step)
 end
 
 # ---------------------------------------------------------------------------
@@ -558,6 +575,9 @@ struct _PriorBijection
 end
 
 function _make_bijection(d::UnivariateDistribution)::_PriorBijection
+    if !(d isa ContinuousUnivariateDistribution)
+        throw(ArgumentError("Sellke NCP/SMC/ASIS inference requires continuous univariate parameter priors (`ContinuousUnivariateDistribution`); got `$(typeof(d))`."))
+    end
     return _PriorBijection(Float64(Distributions.minimum(d)), Float64(Distributions.maximum(d)))
 end
 
@@ -710,6 +730,9 @@ function ncp_elliptical_slice(prob::SellkeProblem,
         pr = SciMLBase.remake(prob; p = p_pairs)
         gn = GaussianSellkeNoise(z, dims; fallback = fb_noise, strict = !allow_frozen_fallback)
         sol = SciMLBase.solve(pr, resolved_alg; noise = gn, kwargs...)
+        if sol.retcode !== SciMLBase.ReturnCode.Success
+            throw(ErrorException("ncp_elliptical_slice: simulation terminated early with retcode $(sol.retcode); increase `maxevents` or check parameter priors."))
+        end
         ll = Float64(loglik_fn(sol))
         return isfinite(ll) ? ll : -Inf
     end
@@ -897,8 +920,8 @@ function ncp_smc(prob::SellkeProblem,
                  kwargs...)::NCPInferenceResult
     P = Int(n_particles)
     np = length(priors)
-    (P >= 16 && np >= 1 && 0.1 <= Float64(ess_target) <= 0.95) ||
-        throw(ArgumentError("ncp_smc requires n_particles >= 16, >= 1 prior, and ess_target ∈ [0.1, 0.95]."))
+    (P >= 16 && np >= 1 && 0.1 <= Float64(ess_target) <= 0.95 && Int(max_temps) >= 1) ||
+        throw(ArgumentError("ncp_smc requires n_particles >= 16, >= 1 prior, ess_target ∈ [0.1, 0.95], and max_temps >= 1."))
 
     p_names = Symbol[first(pr) for pr in priors]
     p_dists = UnivariateDistribution[last(pr) for pr in priors]
@@ -927,6 +950,9 @@ function ncp_smc(prob::SellkeProblem,
         pr = SciMLBase.remake(prob; p = p_pairs)
         gn = GaussianSellkeNoise(z, dims; fallback = fb_noise, strict = !allow_frozen_fallback)
         sol = SciMLBase.solve(pr, resolved_alg; noise = gn, kwargs...)
+        if sol.retcode !== SciMLBase.ReturnCode.Success
+            throw(ErrorException("ncp_smc: simulation terminated early with retcode $(sol.retcode); increase `maxevents` or check parameter priors."))
+        end
         ll = Float64(loglik_fn(sol))
         return isfinite(ll) ? ll : -Inf
     end
@@ -1271,6 +1297,9 @@ function _centered_or_asis_mcmc(prob::SellkeProblem,
     plan_chk = _get_cached_driven_plan(prob.report, prob.exit_grouping)
     length(plan_chk.groups_by_class[1]) == 1 ||
         throw(ArgumentError("`$mode_alg` requires a single driven exit group on the susceptible class."))
+    grp_chk = plan_chk.groups[plan_chk.groups_by_class[1][1]]
+    length(grp_chk.outcome_nets) == 1 ||
+        throw(ArgumentError("`$mode_alg` requires a single deterministic driven exit outcome (no multi-outcome driven branching on the susceptible class); use `ncp_elliptical_slice` or `ncp_smc`."))
     pvec_base = _prob_pvec(prob)
 
     p_names = Symbol[first(pr) for pr in priors]
@@ -1330,6 +1359,9 @@ function _centered_or_asis_mcmc(prob::SellkeProblem,
         pr = SciMLBase.remake(prob; p = pmap)
         gn = GaussianSellkeNoise(z, dims; fallback = fb_noise, strict = !allow_frozen_fallback)
         sol = SciMLBase.solve(pr, SellkeOrderStat(); noise = gn, save_events = true, kwargs...)
+        if sol.retcode !== SciMLBase.ReturnCode.Success
+            throw(ErrorException("$mode_alg: simulation terminated early with retcode $(sol.retcode); increase `maxevents` or check parameter priors."))
+        end
         ll = Float64(loglik_fn(sol))
         return (sol, isfinite(ll) ? ll : -Inf)
     end

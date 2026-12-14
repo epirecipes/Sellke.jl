@@ -327,6 +327,75 @@ function _summarize_rare_estimates(log_est::Vector{Float64}, method::Symbol,
     return RareEventResult(prob, se, ci, rel_err, ess, M, method, tilt_param, vrf, k)
 end
 
+function _verify_linear_sir_hazard(plan, s_idx::Int, i_idx::Int, abs_sp::Union{Nothing, Int},
+                                   N::Float64, t0::Float64, h_at_I1::Float64, u0_vec, fname::String)
+    n_sp = length(u0_vec)
+    h_buf = zeros(Float64, length(plan.driven_rx_list))
+    @inline function eval_h(u_p::Vector{Float64})::Float64
+        plan.driven_h_eval(h_buf, u_p, t0)
+        return sum(h_buf[p] for p in plan.grp_rx_pos[1])
+    end
+    # 1. Zero-infectiousness check (rejects spontaneous / constant background hazards)
+    u_zero = zeros(Float64, n_sp)
+    if abs_sp !== nothing && abs_sp != i_idx
+        u_zero[s_idx] = 1.0
+        u_zero[abs_sp] = max(0.0, N - 1.0)
+    else
+        u_zero[s_idx] = max(1.0, N)
+    end
+    h0 = eval_h(u_zero)
+    if abs(h0) > 1e-10 * max(1.0, h_at_I1)
+        throw(ArgumentError("`$fname` requires per-susceptible infection hazard proportional to I (detected nonzero hazard $h0 at I = 0)."))
+    end
+
+    # 2. Multi-point linearity in I at constant N (including non-integer points and actual u0[i_idx]
+    #    to defeat polynomial/Hill probes like 1 + (I-1)*(I-2)!)
+    i_probes = Float64[0.37, 1.63, 2.0, 2.71, 3.0]
+    u0_i = Float64(u0_vec[i_idx])
+    if u0_i > 0.0 && u0_i <= N
+        push!(i_probes, u0_i)
+    end
+    for iv in i_probes
+        if abs_sp !== nothing && abs_sp != i_idx
+            (1.0 + iv <= N + 1e-9) || continue
+            u_p = zeros(Float64, n_sp)
+            u_p[s_idx] = 1.0
+            u_p[i_idx] = iv
+            u_p[abs_sp] = max(0.0, N - 1.0 - iv)
+        else
+            (iv < N - 1e-6) || continue
+            u_p = zeros(Float64, n_sp)
+            u_p[s_idx] = N - iv
+            u_p[i_idx] = iv
+        end
+        hv = eval_h(u_p)
+        if !isapprox(hv, iv * h_at_I1; rtol = 1e-6, atol = 1e-12)
+            throw(ArgumentError("`$fname` requires per-susceptible infection hazard linear in the infectious count at constant N; detected nonlinear/non-conserved hazard at I=$iv."))
+        end
+    end
+
+    # 3. Independence from S at constant N (rejects β/(S+I) and S-dependent hazards)
+    for sv in (0.5, 1.37, 2.0)
+        if abs_sp !== nothing && abs_sp != i_idx
+            (sv + 1.0 <= N + 1e-9) || continue
+            u_ps = zeros(Float64, n_sp)
+            u_ps[s_idx] = sv
+            u_ps[i_idx] = 1.0
+            u_ps[abs_sp] = max(0.0, N - 1.0 - sv)
+        else
+            (sv < N && sv > 0.0) || continue
+            u_ps = zeros(Float64, n_sp)
+            u_ps[s_idx] = sv
+            u_ps[i_idx] = 1.0
+        end
+        hvs = eval_h(u_ps)
+        if !isapprox(hvs, h_at_I1; rtol = 1e-6, atol = 1e-12)
+            throw(ArgumentError("`$fname` requires per-susceptible infection hazard independent of S at constant N (rejected non-conserved denominator such as β/(S+I))."))
+        end
+    end
+    return nothing
+end
+
 function _extract_single_sir_params(prob::SellkeProblem;
                                     allow_susceptibility_kernel::Bool = false,
                                     allow_infectivity_kernel::Bool = false,
@@ -359,7 +428,8 @@ function _extract_single_sir_params(prob::SellkeProblem;
         throw(ArgumentError("Requires a single-susceptible Level-1 SIR/SEIR SellkeProblem."))
     s_idx = sc.driven[1]
     S0 = prob.u0[s_idx]
-    N = sum(prob.u0)
+    counter_set = Set(sc.counter_indices)
+    N = sum(prob.u0[j] for j in eachindex(prob.u0) if !(j in counter_set); init = 0)
 
     auto_specs = compile_autonomous_exits(prob.report)
     plan = _get_cached_driven_plan(prob.report, prob.exit_grouping)
@@ -370,7 +440,6 @@ function _extract_single_sir_params(prob::SellkeProblem;
         throw(ArgumentError("Requires a single deterministic driven infection outcome (no branching on the susceptible exit)."))
     drv_dest = grp.outcome_dests[1]
     drv_net = grp.outcome_nets[1]
-    counter_set = Set(sc.counter_indices)
     (drv_dest !== nothing && drv_dest != s_idx) ||
         throw(ArgumentError("Driven susceptible transition must move hosts into a distinct destination compartment."))
     for (sp, dn) in drv_net
@@ -387,10 +456,10 @@ function _extract_single_sir_params(prob::SellkeProblem;
     β_unit = 0.0
     h_at_I1 = 0.0
     abs_sp = findfirst(j -> j != s_idx && !(j in counter_set) &&
-                            (!haskey(auto_specs, j) || isempty(auto_specs[j].dists)),
+                            (!haskey(auto_specs, j) || !_is_active_auto_spec(auto_specs[j])),
                        1:length(ad.species))
     for a_idx in sc.autonomous
-        (haskey(auto_specs, a_idx) && !isempty(auto_specs[a_idx].dists)) || continue
+        (haskey(auto_specs, a_idx) && _is_active_auto_spec(auto_specs[a_idx])) || continue
         u_probe = zeros(Float64, length(ad.species))
         if abs_sp !== nothing && abs_sp != a_idx
             u_probe[s_idx] = 1.0
@@ -407,35 +476,9 @@ function _extract_single_sir_params(prob::SellkeProblem;
             push!(inf_species, a_idx)
             h_at_I1 = h_tot
             β_unit = h_tot * Float64(N)
-            # Check linearity in I and independence from S (rejects saturating hazards and non-conserved β/(S+I))
-            if N >= 3
-                u_probe2 = copy(u_probe)
-                if abs_sp !== nothing && abs_sp != a_idx
-                    u_probe2[a_idx] = 2.0
-                    u_probe2[abs_sp] = max(0.0, Float64(N - 3))
-                else
-                    u_probe2[a_idx] = 2.0
-                    u_probe2[s_idx] = max(1.0, Float64(N - 2))
-                end
-                h_buf2 = zeros(Float64, length(plan.driven_rx_list))
-                plan.driven_h_eval(h_buf2, u_probe2, prob.tspan[1])
-                h_tot2 = sum(h_buf2[p] for p in plan.grp_rx_pos[1])
-                if !isapprox(h_tot2, 2.0 * h_tot; rtol = 1e-6, atol = 1e-12)
-                    throw(ArgumentError("Requires per-susceptible infection hazard linear in the infectious count at constant N; detected nonlinear/non-conserved hazard."))
-                end
-                u_probe_s = copy(u_probe)
-                if abs_sp !== nothing && abs_sp != a_idx
-                    u_probe_s[s_idx] = 2.0
-                    u_probe_s[abs_sp] = max(0.0, Float64(N - 3))
-                else
-                    u_probe_s[s_idx] = 1.0
-                end
-                plan.driven_h_eval(h_buf2, u_probe_s, prob.tspan[1])
-                h_tot_s = sum(h_buf2[p] for p in plan.grp_rx_pos[1])
-                if !isapprox(h_tot_s, h_tot; rtol = 1e-6, atol = 1e-12)
-                    throw(ArgumentError("Requires per-susceptible infection hazard independent of S at constant N (rejected non-conserved denominator such as β/(S+I))."))
-                end
-            end
+            _verify_linear_sir_hazard(plan, s_idx, a_idx, abs_sp, Float64(N),
+                                      Float64(prob.tspan[1]), h_tot, prob.u0,
+                                      "_extract_single_sir_params")
         end
     end
     length(inf_species) == 1 ||
@@ -448,7 +491,7 @@ function _extract_single_sir_params(prob::SellkeProblem;
     precursor_set = Set{Int}()
     for a_idx in sc.autonomous
         a_idx == i_idx && continue
-        (haskey(auto_specs, a_idx) && !isempty(auto_specs[a_idx].dists)) || continue
+        (haskey(auto_specs, a_idx) && _is_active_auto_spec(auto_specs[a_idx])) || continue
         if !allow_latent_stages
             throw(ArgumentError("Latent/precursor autonomous compartment `:$(ad.species_names[a_idx])` is not supported here; expected a direct SIR model without latent stages."))
         end
@@ -469,8 +512,8 @@ function _extract_single_sir_params(prob::SellkeProblem;
     length(spec.dists) == 1 ||
         throw(ArgumentError("Requires a single exit distribution from the infectious compartment."))
     r_dest = isempty(spec.dest_idxs) ? nothing : spec.dest_idxs[1]
-    if r_dest !== nothing && r_dest == s_idx
-        throw(ArgumentError("Requires an SIR/SEIR model without direct re-entry from infectious to susceptible."))
+    if r_dest !== nothing && (r_dest == s_idx || r_dest == i_idx || (r_dest in precursor_set))
+        throw(ArgumentError("Requires an SIR/SEIR model without re-entry or autonomous cycles back into susceptible/infectious compartments."))
     end
     return (S0 = S0, I0 = I0, N = N, β = β_unit, h_at_I1 = h_at_I1,
             dwell_dist = spec.dists[1], i_idx = i_idx, r_idx = r_dest)

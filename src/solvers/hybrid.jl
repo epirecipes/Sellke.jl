@@ -193,7 +193,7 @@ struct SellkeHybrid{I <: AbstractHazardInversion, CF} <: AbstractSellkeAlgorithm
 end
 
 SellkeHybrid(inv::I, cf::CF, ivs::Vector{ScheduledIntervention}) where {I<:AbstractHazardInversion, CF} =
-    SellkeHybrid{I, CF}(inv, cf, ivs, false)
+    SellkeHybrid{I, CF}(inv, cf, sort(ivs; by = iv -> iv.time), false)
 
 function SellkeHybrid(inversion::AbstractHazardInversion = CalendarTimeInversion();
                       continuous_flow = nothing,
@@ -1982,7 +1982,8 @@ function _step_chv!(
                     if isfinite(rq)
                         v = y_end[1 + n_xc + gk] - rq
                         scale_q = max(1.0, abs(rq))
-                        if v >= -1e-9 * scale_q && (v / scale_q) > best_ratio
+                        tol_g = max(1e-9 * scale_q, inv_alg.abstol + inv_alg.reltol * scale_q)
+                        if v >= -tol_g && (v / scale_q) > best_ratio
                             best_ratio = v / scale_q
                             hit_g = gk
                         end
@@ -2084,7 +2085,8 @@ end
 
 @inline function (qi::_QuadGroupIntegrand{FH, FB, CF, K, AM})(s::Float64)::Float64 where {FH, FB, CF, K, AM}
     if K !== Nothing && qi.active_inf_pool !== nothing
-        _eval_kernel_ueff!(qi.u_eff, qi.kernel_vec, qi.active_inf_pool, s)
+        _update_kernel_u_eff!(qi.u_counts, qi.u_eff, qi.u, qi.inf_dists, qi.has_het_inf,
+                              qi.kernel_vec, qi.active_inf_pool, s)
     end
     if !qi.has_het_inf && K === Nothing
         qi.driven_h_eval.eval!(qi.h_buf, qi.u_counts, s)
@@ -2692,7 +2694,7 @@ function _hybrid_inner_loop!(
                     else
                         rk = agg_rank[g_star]
                         agg_rank[g_star] += 1
-                        pack_entity_id(g_star, rk)
+                        pack_entity_id(length(pools) + g_star, rk)
                     end
                 else
                     rk = agg_rank[g_star]
@@ -2953,6 +2955,33 @@ function _hybrid_inner_loop!(
                 push!(us, copy(u))
             end
             if st.n_events >= maxevents && (t < t_end || (!isempty(event_heap) && first(event_heap).time <= t_end))
+                # Check if the system is already absorbed before flagging MaxIters
+                absorbed_now = false
+                if isempty(event_heap) && st.iv_cursor > length(ivs) && n_xc == 0 && adapted.is_autonomous && !has_kernels
+                    _eval_hybrid_hazards!(gh_tmp, er_tmp, h_buf, h_alt_buf, u_counts, u_eff, u, xc, t,
+                                          driven_h_eval, driven_het_base_eval, het_rx_mode, entry_eval,
+                                          cflow, groups, grp_rx_pos, has_driven_rxs, has_entries,
+                                          inf_dists, has_het_inf, kernel_vec, active_inf_pool)
+                    drv_zero = true
+                    @inbounds for g in 1:nG
+                        if u[groups[g].src_sp] > 0 && gh_tmp[g] > 0.0
+                            drv_zero = false
+                            break
+                        end
+                    end
+                    ent_zero = !has_entries || all(e -> er_tmp[e] <= 0.0, 1:length(entry_rxs))
+                    absorbed_now = drv_zero && ent_zero
+                end
+                if absorbed_now
+                    if save_grid !== nothing
+                        while st.save_cursor <= length(save_grid)
+                            push!(ts, save_grid[st.save_cursor])
+                            push!(us, copy(u))
+                            st.save_cursor += 1
+                        end
+                    end
+                    return false
+                end
                 if save_grid !== nothing
                     while st.save_cursor <= length(save_grid) && save_grid[st.save_cursor] <= t
                         push!(ts, save_grid[st.save_cursor])

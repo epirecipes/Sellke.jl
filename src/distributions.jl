@@ -831,6 +831,51 @@ function surrogate_rates_competing(dists::AbstractVector{<:UnivariateDistributio
     return (rates = rates, probs = probs, mean_min = mean_min)
 end
 
+function surrogate_rates_composite(branch_probs::AbstractVector{<:Real},
+                                   branch_dists::AbstractVector{<:UnivariateDistribution},
+                                   ext_dists::AbstractVector{<:UnivariateDistribution})
+    nb = length(branch_dists)
+    ne = length(ext_dists)
+    nb == length(branch_probs) && nb >= 1 ||
+        throw(ArgumentError("branch_probs and branch_dists must have equal non-empty length."))
+    if ne == 0
+        sr = surrogate_rates_branching(branch_probs, branch_dists)
+        return (branch_rates = sr.rates, ext_rates = Float64[],
+                branch_probs = sr.probs, ext_probs = Float64[],
+                mean_sojourn = sr.mean_sojourn)
+    end
+    w = Float64.(branch_probs)
+    w_sum = sum(w)
+    w_sum > 0.0 || throw(ArgumentError("Branch probabilities must sum to > 0."))
+    p_br = w ./ w_sum
+    q_br = zeros(Float64, nb)
+    q_ext = zeros(Float64, ne)
+    mean_soj = 0.0
+    for i in 1:nb
+        pi = p_br[i]
+        pi <= 0.0 && continue
+        comp_dists = UnivariateDistribution[branch_dists[i]; ext_dists...]
+        sr_i = surrogate_rates_competing(comp_dists)
+        mean_soj += pi * sr_i.mean_min
+        q_br[i] += pi * sr_i.probs[1]
+        for j in 1:ne
+            q_ext[j] += pi * sr_i.probs[1 + j]
+        end
+    end
+    ps = sum(q_br) + sum(q_ext)
+    if ps > 0.0
+        q_br ./= ps
+        q_ext ./= ps
+    end
+    br_rates = mean_soj == 0.0 ? Float64[q > 0.0 ? Inf : 0.0 for q in q_br] :
+               (isinf(mean_soj) ? zeros(Float64, nb) : q_br ./ mean_soj)
+    ex_rates = mean_soj == 0.0 ? Float64[q > 0.0 ? Inf : 0.0 for q in q_ext] :
+               (isinf(mean_soj) ? zeros(Float64, ne) : q_ext ./ mean_soj)
+    return (branch_rates = br_rates, ext_rates = ex_rates,
+            branch_probs = q_br, ext_probs = q_ext,
+            mean_sojourn = mean_soj)
+end
+
 # ---------------------------------------------------------------------------
 # Compiled Autonomous Compartment Exit Spec & Shared Hop Sampler
 # ---------------------------------------------------------------------------
@@ -875,6 +920,8 @@ struct CompiledAutonomousExit
     ext_time_dep::Vector{Bool}
     p_sym::Dict{Symbol, Float64}
 end
+
+@inline _is_active_auto_spec(spec::CompiledAutonomousExit)::Bool = spec.policy !== :absorbing
 
 CompiledAutonomousExit(species_idx::Int, policy::Symbol,
                        rx_idxs::Vector{Int}, dest_idxs::Vector{Union{Int, Nothing}},

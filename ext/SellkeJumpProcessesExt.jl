@@ -209,7 +209,7 @@ function SciMLBase.solve(prob::Sellke.SellkeProblem,
     if stepper isa JumpProcesses.SSAStepper && (tr.time_dependent || tr.has_continuous_flow)
         throw(ArgumentError("`SSAStepper()` cannot integrate time-varying `VariableRateJump`s or `ContinuousFlow`. Pass an ODE solver via `stepper = Tsit5()`, convert with `JumpProblem(prob, alg)`, or solve with `SellkeHybrid(...)`."))
     end
-    use_rng = rng === nothing ? Random.Xoshiro(prob.noise.seed ⊻ (prob.noise.replicate * 0x9e3779b97f4a7c15)) : rng
+    use_rng = rng === nothing ? Random.Xoshiro(Sellke._noise_seed(prob.noise) ⊻ (Sellke._noise_replicate(prob.noise) * 0x9e3779b97f4a7c15)) : rng
     jprob = JumpProcesses.JumpProblem(prob, alg;
                                       expand_erlang = expand_erlang,
                                       approximate = approximate,

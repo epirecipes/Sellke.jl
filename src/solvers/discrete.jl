@@ -961,14 +961,20 @@ function _discrete_wellmixed_inner_loop!(
 
                     donor_nid = 0
                     donor_sp = 0
-                    if tree !== nothing && grp.is_infection_group && dest !== nothing && is_auto[dest] && tree.in_inf_subsystem[dest]
+                    is_inf_out = false
+                    if tree !== nothing && dest !== nothing && is_auto[dest] && tree.in_inf_subsystem[dest]
                         rx_cands = grp.outcome_rx_groups[out_idx]
-                        rpos = grp_rx_pos[g_id]
-                        chosen_r = _pick_donor_rx_from_cands(noise, grp, rx_cands, rpos, h_buf, st.n_events + 1)
-                        donor_sp = get(tree.rx_donor_sp, chosen_r, 0)
-                        if donor_sp > 0 && haskey(tree.fenwick_pools, donor_sp)
-                            u_d = draw_uniform(noise, LANE_DONOR, st.n_events + 1, 1, 1)
-                            donor_nid = _fenwick_sample(tree.fenwick_pools[donor_sp], u_d)
+                        if grp.is_infection_group || any(li -> haskey(tree.rx_donor_sp, grp.rx_idxs[li]), rx_cands)
+                            rpos = grp_rx_pos[g_id]
+                            chosen_r = _pick_donor_rx_from_cands(noise, grp, rx_cands, rpos, h_buf, st.n_events + 1)
+                            if grp.is_infection_group || haskey(tree.rx_donor_sp, chosen_r)
+                                is_inf_out = true
+                                donor_sp = get(tree.rx_donor_sp, chosen_r, 0)
+                                if donor_sp > 0 && haskey(tree.fenwick_pools, donor_sp)
+                                    u_d = draw_uniform(noise, LANE_DONOR, st.n_events + 1, 1, 1)
+                                    donor_nid = _fenwick_sample(tree.fenwick_pools[donor_sp], u_d)
+                                end
+                            end
                         end
                     end
 
@@ -994,7 +1000,7 @@ function _discrete_wellmixed_inner_loop!(
                             if has_k_dest && AM !== Nothing
                                 _add_active_infective!(active_inf_pool, eid, dest, t_next, 0.0, ι)
                             end
-                            if tree !== nothing && grp.is_infection_group && tree.in_inf_subsystem[dest]
+                            if tree !== nothing && is_inf_out && tree.in_inf_subsystem[dest]
                                 nid = length(tree.t_node_ids) + 1
                                 push!(tree.t_node_ids, nid)
                                 push!(tree.t_infector, donor_nid)
@@ -1085,14 +1091,20 @@ function _discrete_wellmixed_inner_loop!(
 
                         donor_nid = 0
                         donor_sp = 0
-                        if tree !== nothing && grp.is_infection_group && dest !== nothing && is_auto[dest] && tree.in_inf_subsystem[dest]
+                        is_inf_out2 = false
+                        if tree !== nothing && dest !== nothing && is_auto[dest] && tree.in_inf_subsystem[dest]
                             rx_cands = grp.outcome_rx_groups[out_idx]
-                            rpos = grp_rx_pos[g_id]
-                            chosen_r = _pick_donor_rx_from_cands(noise, grp, rx_cands, rpos, h_buf, st.n_events + 1)
-                            donor_sp = get(tree.rx_donor_sp, chosen_r, 0)
-                            if donor_sp > 0 && haskey(tree.fenwick_pools, donor_sp)
-                                u_d = draw_uniform(noise, LANE_DONOR, st.n_events + 1, 1, 1)
-                                donor_nid = _fenwick_sample(tree.fenwick_pools[donor_sp], u_d)
+                            if grp.is_infection_group || any(li -> haskey(tree.rx_donor_sp, grp.rx_idxs[li]), rx_cands)
+                                rpos = grp_rx_pos[g_id]
+                                chosen_r = _pick_donor_rx_from_cands(noise, grp, rx_cands, rpos, h_buf, st.n_events + 1)
+                                if grp.is_infection_group || haskey(tree.rx_donor_sp, chosen_r)
+                                    is_inf_out2 = true
+                                    donor_sp = get(tree.rx_donor_sp, chosen_r, 0)
+                                    if donor_sp > 0 && haskey(tree.fenwick_pools, donor_sp)
+                                        u_d = draw_uniform(noise, LANE_DONOR, st.n_events + 1, 1, 1)
+                                        donor_nid = _fenwick_sample(tree.fenwick_pools[donor_sp], u_d)
+                                    end
+                                end
                             end
                         end
 
@@ -1118,7 +1130,7 @@ function _discrete_wellmixed_inner_loop!(
                                 if has_k_dest && AM !== Nothing
                                     _add_active_infective!(active_inf_pool, eid, dest, t_next, 0.0, ι)
                                 end
-                                if tree !== nothing && grp.is_infection_group && tree.in_inf_subsystem[dest]
+                                if tree !== nothing && is_inf_out2 && tree.in_inf_subsystem[dest]
                                     nid = length(tree.t_node_ids) + 1
                                     push!(tree.t_node_ids, nid)
                                     push!(tree.t_infector, donor_nid)
@@ -1154,7 +1166,8 @@ function _discrete_wellmixed_inner_loop!(
         end
 
         # 3. Autonomous exits scheduled to complete on or before t_next
-        while !isempty(event_heap) && first(event_heap).time <= t_next + 1e-12
+        tol_t_step = max(1e-12, 16.0 * eps(max(abs(t_next), abs(t0), 1.0)))
+        while !isempty(event_heap) && first(event_heap).time <= t_next + tol_t_step
             ev = pop!(event_heap)
             fired_rx = ev.rx_idx
             rx = reactions[fired_rx]
@@ -2091,7 +2104,7 @@ function _simulate_discrete_network_graph(report::CompilationReport,
                 # Pop all susceptibles whose total exposure A_glob + A[i] >= Q[i] (i.e. Q[i] - A[i] <= A_glob)
                 while !isempty(gh)
                     q_top, i_top = top_with_handle(gh)
-                    (isfinite(q_top) && q_top <= A_glob) || break
+                    (q_top < Inf && q_top <= A_glob) || break
                     update!(gh, i_top, Inf)
                     if node_comp[i_top] == s_sp && isfinite(Q[i_top])
                         push!(newly_infected, i_top)
@@ -2259,7 +2272,8 @@ function _simulate_discrete_network_graph(report::CompilationReport,
         end
 
         # 3. Process autonomous exits due on or before t_next
-        while !isempty(event_heap) && first(event_heap).time <= t_next + 1e-12
+        tol_t_net = max(1e-12, 16.0 * eps(max(abs(t_next), abs(t0), 1.0)))
+        while !isempty(event_heap) && first(event_heap).time <= t_next + tol_t_net
             ev = pop!(event_heap)
             j = ev.node
             fired_rx = ev.rx_idx
@@ -2847,7 +2861,8 @@ function _simulate_discrete_households(report::CompilationReport,
         end
 
         # 4. Process autonomous exits scheduled on or before t_next
-        while !isempty(event_heap) && first(event_heap).time <= t_next + 1e-12
+        tol_t_hh = max(1e-12, 16.0 * eps(max(abs(t_next), abs(t0), 1.0)))
+        while !isempty(event_heap) && first(event_heap).time <= t_next + tol_t_hh
             ev = pop!(event_heap)
             j = ev.node
             h = hh.household_of[j]

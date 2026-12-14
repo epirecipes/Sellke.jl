@@ -89,13 +89,14 @@ end
 # Precompute per-autonomous-compartment survival & per-destination exit probability kernels
 struct _AutoVolterraKernel
     sp_idx::Int
-    dests::Vector{Int}              # unique destination species indices (0 for death/removal)
-    S_init::Vector{Float64}         # length n_steps + 1: F̄(d * h) for initial cohort
-    S_mid::Vector{Float64}          # length n_steps:     F̄((d - 0.5) * h) for cohort entering in step j
-    p_init::Matrix{Float64}         # (n_steps × n_dests): exit prob to dest k in step d for initial cohort
-    p_mid::Matrix{Float64}          # (n_steps × n_dests): exit prob to dest k at lag d for cohort entering in step j
-    K_init::Vector{Float64}         # infectivity-weighted survival k(d * h) * S_init[d+1]
-    K_mid::Vector{Float64}          # infectivity-weighted survival k((d - 0.5) * h) * S_mid[d]
+    dests::Vector{Int}                          # destination species index per outcome (0 for death/removal)
+    dest_counters::Vector{Vector{Pair{Int, Int}}}  # counter increments per outcome (e.g. I --> R + C)
+    S_init::Vector{Float64}                     # length n_steps + 1: F̄(d * h) for initial cohort
+    S_mid::Vector{Float64}                      # length n_steps:     F̄((d - 0.5) * h) for cohort entering in step j
+    p_init::Matrix{Float64}                     # (n_steps × n_dests): exit prob to outcome k in step d for initial cohort
+    p_mid::Matrix{Float64}                      # (n_steps × n_dests): exit prob to outcome k at lag d for cohort entering in step j
+    K_init::Vector{Float64}                     # infectivity-weighted survival k(d * h) * S_init[d+1]
+    K_mid::Vector{Float64}                      # infectivity-weighted survival k((d - 0.5) * h) * S_mid[d]
     has_inf_kernel::Bool
 end
 
@@ -107,21 +108,107 @@ end
     return Float64(Distributions.ccdf(d, a))
 end
 
+function _competing_interval_weights!(w::Vector{Float64},
+                                      dists::Vector{UnivariateDistribution},
+                                      a0::Float64, a1::Float64)
+    n_routes = length(dists)
+    fill!(w, 0.0)
+    a1 <= a0 && return nothing
+    # Check if any Dirac atom already fired on or before a0, or fires inside (a0, a1]
+    r_dirac = 0
+    v_min = Inf
+    for r in 1:n_routes
+        dr = dists[r]
+        if dr isa Dirac
+            v = Float64(dr.value)
+            if v <= a0
+                return nothing  # compartment already empty before a0
+            elseif v <= a1 && v < v_min
+                v_min = v
+                r_dirac = r
+            end
+        end
+    end
+    if r_dirac > 0
+        # Continuous routes exit on [a0, v_min); earliest Dirac route r_dirac claims all remaining mass at v_min
+        surv_vmin_cont = 1.0
+        for r in 1:n_routes
+            dr = dists[r]
+            dr isa Dirac && continue
+            s0 = _dist_surv_at(dr, a0)
+            sv = _dist_surv_at(dr, v_min)
+            surv_vmin_cont *= sv
+            other = 1.0
+            for l in 1:n_routes
+                l == r && continue
+                dl = dists[l]
+                dl isa Dirac && continue
+                other *= 0.5 * (_dist_surv_at(dl, a0) + _dist_surv_at(dl, v_min))
+            end
+            w[r] = max(0.0, s0 - sv) * other
+        end
+        w[r_dirac] = surv_vmin_cont
+    else
+        for r in 1:n_routes
+            dr = dists[r]
+            dr isa Dirac && continue
+            s0 = _dist_surv_at(dr, a0)
+            s1 = _dist_surv_at(dr, a1)
+            other = 1.0
+            for l in 1:n_routes
+                l == r && continue
+                dl = dists[l]
+                dl isa Dirac && continue
+                other *= 0.5 * (_dist_surv_at(dl, a0) + _dist_surv_at(dl, a1))
+            end
+            w[r] = max(0.0, s0 - s1) * other
+        end
+    end
+    return nothing
+end
+
 function _build_auto_volterra_kernel(sp_idx::Int, spec::CompiledAutonomousExit,
                                      n_steps::Int, h::Float64,
-                                     inf_fn)::Union{Nothing, _AutoVolterraKernel}
-    # Determine effective routes (dists, weights, dests)
+                                     inf_fn, ad::AdaptedSystem,
+                                     counter_set::Set{Int})::Union{Nothing, _AutoVolterraKernel}
+    # Determine effective routes (dists, weights, dests, rx_idxs)
     is_branch = (spec.policy === :branching) || !isempty(spec.branch_probs)
     dists = is_branch ? spec.branch_dists : spec.dists
     dest_raw = is_branch ? spec.branch_dest_idxs : spec.dest_idxs
+    rx_raw = is_branch ? spec.branch_rx_idxs : spec.rx_idxs
     probs = is_branch ? spec.branch_probs : ones(Float64, length(dists))
     isempty(dists) && return nothing
 
     n_routes = length(dists)
     dests_clean = Int[d === nothing ? 0 : Int(d) for d in dest_raw]
-    uniq_dests = unique(dests_clean)
+    route_counters = Vector{Vector{Pair{Int, Int}}}(undef, n_routes)
+    for r in 1:n_routes
+        cs = Pair{Int, Int}[]
+        if r <= length(rx_raw) && !isempty(counter_set)
+            for (si, dn) in ad.reactions[rx_raw[r]].net
+                if si in counter_set && dn != 0
+                    push!(cs, si => dn)
+                end
+            end
+            sort!(cs; by = first)
+        end
+        route_counters[r] = cs
+    end
+    uniq_outcomes = Tuple{Int, Vector{Pair{Int, Int}}}[]
+    route_to_dest = Vector{Int}(undef, n_routes)
+    for r in 1:n_routes
+        key = (dests_clean[r], route_counters[r])
+        found = findfirst(==(key), uniq_outcomes)
+        if found === nothing
+            push!(uniq_outcomes, key)
+            route_to_dest[r] = length(uniq_outcomes)
+        else
+            route_to_dest[r] = found
+        end
+    end
+    uniq_dests = Int[o[1] for o in uniq_outcomes]
+    uniq_counters = Vector{Pair{Int, Int}}[o[2] for o in uniq_outcomes]
     n_dest = length(uniq_dests)
-    route_to_dest = [findfirst(==(d), uniq_dests) for d in dests_clean]
 
     S_init = Vector{Float64}(undef, n_steps + 1)
     S_mid  = Vector{Float64}(undef, n_steps)
@@ -149,35 +236,23 @@ function _build_auto_volterra_kernel(sp_idx::Int, spec::CompiledAutonomousExit,
             end
         end
     else
-        # Competing risks: S(a) = ∏_r F̄_r(a); per-route exit mass on [a0, a1] via product rule
+        # Competing risks: S(a) = ∏_r F̄_r(a); exact Dirac ordering + midpoint continuous product rule
         si_mat = [_dist_surv_at(dists[r], d * h) for d in 0:n_steps, r in 1:n_routes]
         sm_mat = [_dist_surv_at(dists[r], (d - 0.5) * h) for d in 1:n_steps, r in 1:n_routes]
         for d in 0:n_steps
             S_init[d + 1] = prod(@view si_mat[d + 1, :])
         end
+        w_i = zeros(Float64, n_routes)
+        w_m = zeros(Float64, n_routes)
         for d in 1:n_steps
             S_mid[d] = prod(@view sm_mat[d, :])
-            # Exact total exit mass in interval d, split across routes by midpoint hazard share
             tot_i = max(0.0, S_init[d] - S_init[d + 1])
             s_prev_m = d == 1 ? 1.0 : S_mid[d - 1]
             tot_m = max(0.0, s_prev_m - S_mid[d])
 
-            # Route weights on init interval [(d-1)h, d h]
-            w_i = zeros(Float64, n_routes)
-            w_m = zeros(Float64, n_routes)
-            for r in 1:n_routes
-                other_i = 1.0
-                other_m = 1.0
-                for l in 1:n_routes
-                    l == r && continue
-                    other_i *= 0.5 * (si_mat[d, l] + si_mat[d + 1, l])
-                    sl_prev = d == 1 ? 1.0 : sm_mat[d - 1, l]
-                    other_m *= 0.5 * (sl_prev + sm_mat[d, l])
-                end
-                w_i[r] = max(0.0, si_mat[d, r] - si_mat[d + 1, r]) * other_i
-                sr_prev = d == 1 ? 1.0 : sm_mat[d - 1, r]
-                w_m[r] = max(0.0, sr_prev - sm_mat[d, r]) * other_m
-            end
+            _competing_interval_weights!(w_i, dists, (d - 1) * h, d * h)
+            a0_m = d == 1 ? 0.0 : (d - 1.5) * h
+            _competing_interval_weights!(w_m, dists, a0_m, (d - 0.5) * h)
             sw_i = sum(w_i); sw_m = sum(w_m)
             for r in 1:n_routes
                 dk = route_to_dest[r]
@@ -206,7 +281,7 @@ function _build_auto_volterra_kernel(sp_idx::Int, spec::CompiledAutonomousExit,
         copyto!(K_mid, S_mid)
     end
 
-    return _AutoVolterraKernel(sp_idx, uniq_dests, S_init, S_mid, p_init, p_mid,
+    return _AutoVolterraKernel(sp_idx, uniq_dests, uniq_counters, S_init, S_mid, p_init, p_mid,
                                K_init, K_mid, has_ik)
 end
 
@@ -284,11 +359,12 @@ function _extract_volterra_setup(prob::SellkeProblem, dt::Real)
     inf_kernels = _get_cached_infectivity_kernels(prob.report)
 
     # Build kernels for all non-absorbing autonomous compartments
+    counter_set = Set(sc.counter_indices)
     kernels = Dict{Int, _AutoVolterraKernel}()
     for a in sc.autonomous
         haskey(auto_specs, a) || continue
         inf_fn = (inf_kernels !== nothing && haskey(inf_kernels, a)) ? inf_kernels[a] : nothing
-        k = _build_auto_volterra_kernel(a, auto_specs[a], n_steps, h, inf_fn)
+        k = _build_auto_volterra_kernel(a, auto_specs[a], n_steps, h, inf_fn, ad, counter_set)
         k !== nothing && (kernels[a] = k)
     end
     # Topological sort of autonomous compartments so upstream stages (e.g. E) precede downstream (e.g. Ia, Is)
@@ -504,18 +580,25 @@ function to_volterra_flln(prob::SellkeProblem; dt::Real = 0.05)::VolterraFLLNSol
                 end
             end
 
-            # Accumulate exits from converged step-n autonomous influx into non-autonomous species
+            # Accumulate exits from converged step-n autonomous influx into non-autonomous species & counters
             copyto!(u_next, nonauto_base)
             for a in auto_list
                 k = kernels[a]
                 u0a = u0_f[a]
                 for (di, dest) in enumerate(k.dests)
-                    (dest > 0 && !is_active_auto[dest]) || continue
+                    cnts = k.dest_counters[di]
+                    add_dest = (dest > 0 && !is_active_auto[dest])
+                    (add_dest || !isempty(cnts)) || continue
                     out_ad = u0a * k.p_init[n, di]
                     @inbounds for j in 1:n
                         out_ad += auto_influx[j, a] * k.p_mid[n - j + 1, di]
                     end
-                    u_next[dest] += out_ad
+                    if add_dest
+                        u_next[dest] += out_ad
+                    end
+                    for (c_sp, dn) in cnts
+                        u_next[c_sp] += Float64(dn) * out_ad
+                    end
                 end
             end
 
@@ -838,12 +921,16 @@ function to_volterra_fclt(prob::SellkeProblem;
                 end
 
                 for (di, dest) in enumerate(k.dests)
-                    dest <= 0 && continue
-                    if is_active_auto[dest]
-                        δ_in[n, dest] += tot_δ_out_dest[di]
-                        δS_coh[dest][n] += tot_δ_out_dest[di]
-                    else
-                        δu_next[dest] += tot_δ_out_dest[di]
+                    if dest > 0
+                        if is_active_auto[dest]
+                            δ_in[n, dest] += tot_δ_out_dest[di]
+                            δS_coh[dest][n] += tot_δ_out_dest[di]
+                        else
+                            δu_next[dest] += tot_δ_out_dest[di]
+                        end
+                    end
+                    for (c_sp, dn) in k.dest_counters[di]
+                        δu_next[c_sp] += Float64(dn) * tot_δ_out_dest[di]
                     end
                 end
             end

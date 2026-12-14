@@ -76,6 +76,29 @@ function _validate_u0_vec(u0_raw, adapted::AdaptedSystem)::Vector{Int}
     return u0
 end
 
+function _merge_remake_u0(prob::SellkeProblem, u0_update)::Vector{Int}
+    adapted = prob.report.structural.adapted
+    if u0_update isa Pair
+        u0_update = [u0_update]
+    end
+    if u0_update isa AbstractVector{<:Pair} || u0_update isa AbstractDict || u0_update isa Tuple{Vararg{Pair}}
+        vmap = Base.@lock _SYMBOLICS_LOCK Catalyst.symmap_to_varmap(adapted.system, u0_update)
+        merged = copy(prob.u0)
+        for (k, v) in vmap
+            if !(v isa Real) || !isfinite(Float64(v)) || !isinteger(v) || v < 0
+                throw(AdapterError(["Initial count for `$k` must be a non-negative integer; got `$v`."]))
+            end
+            si = _find_species_index(Symbolics.unwrap(k), adapted.species)
+            if si === nothing
+                throw(AdapterError(["Unknown species `$k` supplied in `remake`."]))
+            end
+            merged[si] = Int(v)
+        end
+        return merged
+    end
+    return _validate_u0_vec(u0_update, adapted)
+end
+
 function _merge_remake_params(prob::SellkeProblem, p_update)
     adapted = prob.report.structural.adapted
     if p_update isa Pair
@@ -243,8 +266,9 @@ function SciMLBase.remake(prob::SellkeProblem;
     else
         new_p_resolved
     end
-    new_u0map = u0 === nothing ? prob.u0map : u0
-    new_u0 = u0 === nothing ? copy(prob.u0) : _validate_u0_vec(u0, adapted)
+    new_u0 = u0 === nothing ? copy(prob.u0) : _merge_remake_u0(prob, u0)
+    new_u0map = u0 === nothing ? prob.u0map :
+                Pair{Symbol, Int}[adapted.species_names[i] => new_u0[i] for i in eachindex(adapted.species_names)]
     validate_initial_history(new_ic, adapted, new_u0)
     new_tspan = tspan === nothing ? prob.tspan : (Float64(tspan[1]), Float64(tspan[2]))
     (isfinite(new_tspan[1]) && new_tspan[2] >= new_tspan[1]) ||

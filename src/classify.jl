@@ -958,6 +958,10 @@ function _classify_params_impl(sc::StructuralClassification, pmap;
                 break
             end
         end
+        if _has_susceptibility_kernels(adapted)
+            l1_ok = false
+            push!(reasons, "L1: model uses continuous waning `@susceptibility` kernel (requires `SellkeWaning()`).")
+        end
         active_tags = Set{Symbol}()
         active_untagged_pairs = Set{Tuple{Symbol, Union{Symbol, Nothing}}}()
         for r in active

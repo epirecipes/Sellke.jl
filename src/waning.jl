@@ -154,7 +154,9 @@ end
 end
 
 @inline function _waning_asymptotic_sus(w::AbstractWaningCurve)::Float64
-    if w isa ExponentialWaning || w isa HillWaning || w isa DelayedExponentialWaning
+    if w isa ExponentialWaning || w isa DelayedExponentialWaning
+        return w.ω == 0.0 ? 0.0 : w.max_sus
+    elseif w isa HillWaning
         return w.max_sus
     end
     return Float64(w(1e6))
@@ -375,14 +377,8 @@ function simulate_waning(S0::Integer, I0::Integer, β::Real,
         end
     end
 
-    # Setup save grid
-    save_grid = if saveat === nothing
-        nothing
-    elseif saveat isa Real
-        collect(t0:Float64(saveat):t1)
-    else
-        sort(Float64.(collect(saveat)))
-    end
+    # Setup validated save grid filtered to [t0, t1]
+    save_grid = _build_save_grid(saveat, t0, t1)
 
     ts_out = Float64[t0]
     S_out = Int[n_S]
@@ -569,7 +565,7 @@ function SciMLBase.solve(prob::SellkeProblem, alg::SellkeWaning;
     r_idx = findfirst(==(sus_kernel.species), ad.species_names)
     r_idx !== nothing ||
         throw(ArgumentError("`@susceptibility` declared on unknown species `:$(sus_kernel.species)`; model species are $(ad.species_names)."))
-    if r_idx in sc.driven || (haskey(auto_specs, r_idx) && !isempty(auto_specs[r_idx].dists))
+    if r_idx in sc.driven || (haskey(auto_specs, r_idx) && _is_active_auto_spec(auto_specs[r_idx]))
         throw(ArgumentError("`@susceptibility` species `:$(sus_kernel.species)` must be the recovered (absorbing) compartment, not a driven or active infectious stage."))
     end
     if p.r_idx !== r_idx
@@ -587,6 +583,8 @@ function SciMLBase.solve(prob::SellkeProblem, alg::SellkeWaning;
 
     tape = if noise !== nothing
         noise
+    elseif seed === nothing && replicate !== nothing
+        next_replicate(prob.noise, replicate)
     elseif seed !== nothing || replicate !== nothing
         SellkeNoise(seed === nothing ? _noise_seed(prob.noise) : (seed % UInt64),
                     replicate === nothing ? _noise_replicate(prob.noise) : (replicate % UInt64))
@@ -594,7 +592,11 @@ function SciMLBase.solve(prob::SellkeProblem, alg::SellkeWaning;
         prob.noise
     end
 
-    return simulate_waning(p.S0, p.I0, p.β, p.dwell_dist, w_curve, prob.tspan;
+    # Scale β to the active SIR population N_sim = S0 + I0 + R0_init so FOI = β_sim * n_I / N_sim = h_at_I1 * n_I
+    # remains exact even when extra absorbing compartments (e.g. vaccinated V) or counters are present.
+    N_sim = p.S0 + p.I0 + R0_init
+    β_sim = p.h_at_I1 * Float64(max(1, N_sim))
+    return simulate_waning(p.S0, p.I0, β_sim, p.dwell_dist, w_curve, prob.tspan;
                            R0_init = R0_init, dt_max = alg.dt_max, saveat = saveat,
                            boost_factor = alg.boost_factor,
                            waning_rate_dist = alg.waning_rate_dist,
@@ -712,8 +714,15 @@ function waning_flln(β::Real, dwell_dist::UnivariateDistribution,
     t0, t1 = Float64(tspan[1]), Float64(tspan[2])
     dtf = Float64(dt)
     s0f, i0f, r0f = Float64(S0), Float64(I0), Float64(R0_init)
-    (isfinite(βf) && βf >= 0.0 && t1 >= t0 && dtf > 0.0) ||
+    (isfinite(βf) && βf >= 0.0 && isfinite(t0) && isfinite(t1) && t1 >= t0 && dtf > 0.0) ||
         throw(ArgumentError("Invalid β, tspan, or dt."))
+
+    if t1 == t0
+        seff0 = s0f + r0f * waning_curve(0.0)
+        return (t = Float64[t0], S_naive = Float64[s0f], I = Float64[i0f],
+                R_waning = Float64[r0f], S_eff = Float64[seff0],
+                incidence = Float64[0.0], foi = Float64[βf * i0f])
+    end
 
     n_steps = max(1, ceil(Int, (t1 - t0) / dtf))
     h = (t1 - t0) / n_steps

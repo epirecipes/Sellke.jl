@@ -94,16 +94,16 @@ function _assemble_ctmc_generator(states::Vector{Vector{Int}},
     return Q
 end
 
-"""
-    build_ctmc_oracle(prob::SellkeProblem; max_states::Int = 5000,
-                      params = nothing, fd_eps::Float64 = 1e-6) -> ExactCTMCOracle
+@inline function _is_rx_substrate_feasible(u::Vector{Int}, rx::AdaptedReaction)::Bool
+    @inbounds for (si, c) in rx.substrates
+        u[si] < c && return false
+    end
+    @inbounds for (si, c) in rx.catalysts
+        u[si] < c && return false
+    end
+    return true
+end
 
-Independently enumerate the finite reachable state space of a small autonomous
-Markovian `SellkeProblem` via BFS directly from its stoichiometry and stochastic
-propensities (never invoking any Sellke solver backend), build the dense CTMC
-generator `Q`, and compute generator parameter derivatives `dQ[param]` for all
-(or selected `params`) parameters.
-"""
 function _prob_pvec(prob::SellkeProblem)::Vector{Float64}
     ad = prob.report.structural.adapted
     pdict = resolve_parameters(ad, prob.p)
@@ -126,6 +126,16 @@ function _is_pure_markov(prob::SellkeProblem)::Bool
            isempty(_compile_driven_thresholds(prob.report))
 end
 
+"""
+    build_ctmc_oracle(prob::SellkeProblem; max_states::Int = 5000,
+                      params = nothing, fd_eps::Float64 = 1e-6) -> ExactCTMCOracle
+
+Independently enumerate the finite reachable state space of a small autonomous
+Markovian `SellkeProblem` via BFS directly from its stoichiometry and stochastic
+propensities (never invoking any Sellke solver backend), build the dense CTMC
+generator `Q`, and compute generator parameter derivatives `dQ[param]` for all
+(or selected `params`) parameters.
+"""
 function build_ctmc_oracle(prob::SellkeProblem;
                            max_states::Int = 5000,
                            params = nothing,
@@ -157,16 +167,10 @@ function build_ctmc_oracle(prob::SellkeProblem;
         push!(target_pidxs, pidx)
     end
 
-    # Enumerate union support across pvec and positive parameter perturbations
-    # so boundary sensitivities (e.g., β = 0+) include states reachable as θ increases
-    p_union = copy(pvec)
-    has_zero_target = false
-    for pidx in target_pidxs
-        if pvec[pidx] == 0.0
-            p_union[pidx] = max(1e-3, fd_eps)
-            has_zero_target = true
-        end
-    end
+    # Compile symbolic parameter propensity derivatives upfront so BFS enumerates
+    # boundary-reachable states for both positive (e.g. β = 0+) and negative (e.g. 1 - θ at θ = 1-)
+    # boundary derivatives.
+    deriv_rgfs = [_compile_param_propensity_deriv_rgf(ad, pidx) for pidx in target_pidxs]
 
     u0 = Int.(prob.u0)
     states = Vector{Vector{Int}}([copy(u0)])
@@ -174,7 +178,8 @@ function build_ctmc_oracle(prob::SellkeProblem;
     queue = Vector{Int}([1])
     head = 1
     rates = zeros(Float64, n_rx)
-    rates_u = zeros(Float64, n_rx)
+    drates = zeros(Float64, n_rx)
+    active_edge = falses(n_rx)
     u_float = zeros(Float64, n_sp)
 
     while head <= length(queue)
@@ -185,11 +190,19 @@ function build_ctmc_oracle(prob::SellkeProblem;
             u_float[k] = Float64(st[k])
         end
         _eval_prop_pvec!(rgf!, has_params, rates, u_float, pvec, 0.0)
-        if has_zero_target
-            _eval_prop_pvec!(rgf!, has_params, rates_u, u_float, p_union, 0.0)
+        @inbounds for r in 1:n_rx
+            active_edge[r] = rates[r] > 0.0
+        end
+        for df! in deriv_rgfs
+            df!(drates, u_float, pvec, 0.0)
+            @inbounds for r in 1:n_rx
+                if !active_edge[r] && drates[r] != 0.0 && _is_rx_substrate_feasible(st, ad.reactions[r])
+                    active_edge[r] = true
+                end
+            end
         end
         for r in 1:n_rx
-            (rates[r] > 0.0 || (has_zero_target && rates_u[r] > 0.0)) || continue
+            active_edge[r] || continue
             ns = net_stoich[r]
             u_next = Vector{Int}(undef, n_sp)
             feasible = true
@@ -215,14 +228,12 @@ function build_ctmc_oracle(prob::SellkeProblem;
 
     Q = _assemble_ctmc_generator(states, state_index, net_stoich, rgf!, has_params, pvec)
 
-    # Exact symbolic generator derivative matrices ∂Q / ∂θ_k (boundary-exact at θ = 0+)
+    # Exact symbolic generator derivative matrices ∂Q / ∂θ_k (boundary-exact at both θ = 0+ and upper boundaries)
     n_st = length(states)
     dQ = Dict{Symbol, Matrix{Float64}}()
-    drates = zeros(Float64, n_rx)
     u_next = similar(u0)
     for (ti, psym) in enumerate(target_params)
-        pidx = target_pidxs[ti]
-        deriv_rgf! = _compile_param_propensity_deriv_rgf(ad, pidx)
+        deriv_rgf! = deriv_rgfs[ti]
         dQ_mat = zeros(Float64, n_st, n_st)
         for i in 1:n_st
             st = states[i]
@@ -234,7 +245,7 @@ function build_ctmc_oracle(prob::SellkeProblem;
             row_sum = 0.0
             for r in 1:n_rx
                 dr = drates[r]
-                (dr != 0.0 && (rates[r] > 0.0 || dr > 0.0)) || continue
+                (dr != 0.0 && (rates[r] > 0.0 || _is_rx_substrate_feasible(st, ad.reactions[r]))) || continue
                 ns = net_stoich[r]
                 feasible = true
                 @inbounds for k in 1:n_sp
@@ -416,13 +427,21 @@ function ctmc_transient(oracle::ExactCTMCOracle, t::Real;
         log_w = -qt
         sum_w = 0.0
         k = 0
-        while (1.0 - sum_w) > tol || k < ceil(Int, qt)
+        k_mode = ceil(Int, qt)
+        while (1.0 - sum_w) > tol || k < k_mode
             w = exp(log_w)
             if w > 0.0
                 @inbounds for i in 1:n
                     acc[i] += w * v[i]
                 end
                 sum_w += w
+            end
+            # Certified geometric tail bound for k > qt: Σ_{j>=k+1} w_j <= w * (qt/(k+1)) / (1 - qt/(k+1))
+            if k > k_mode
+                ratio = qt / (k + 1)
+                if w == 0.0 || (ratio < 1.0 && (w * ratio / (1.0 - ratio)) <= tol)
+                    break
+                end
             end
             k += 1
             log_w += log(qt) - log(k)

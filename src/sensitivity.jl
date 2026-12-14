@@ -90,7 +90,9 @@ function _auto_sobol_lanes(prob::SellkeProblem)::Vector{Symbol}
     ad = sc.adapted
     lanes = Symbol[:thresholds, :dwell]
     auto_specs = compile_autonomous_exits(prob.report)
-    if any(sp -> length(sp.dists) > 1 || sp.policy === :branching || !isempty(sp.branch_probs), values(auto_specs))
+    plan = _get_cached_driven_plan(prob.report, prob.exit_grouping)
+    if any(sp -> length(sp.dists) > 1 || sp.policy === :branching || !isempty(sp.branch_probs), values(auto_specs)) ||
+       any(g -> length(g.outcome_nets) > 1, plan.groups)
         push!(lanes, :branch)
     end
     if any(s -> (sp = _species_spec(ad, s); sp !== nothing && sp.susceptibility !== nothing), sc.driven)
@@ -418,10 +420,10 @@ function compare_interventions(prob_base::SellkeProblem, prob_alt::SellkeProblem
                 alg_alt = SellkeHybrid(alg_base.inversion; force_per_agent = has_pulse || alg_base.force_per_agent)
             end
         end
-        if has_pulse
-            alg_base isa SellkeHybrid && (alg_base = _with_force_per_agent(alg_base))
-            alg_alt isa SellkeHybrid && (alg_alt = _with_force_per_agent(alg_alt))
-        end
+    end
+    if has_pulse
+        alg_base isa SellkeHybrid && (alg_base = _with_force_per_agent(alg_base))
+        alg_alt isa SellkeHybrid && (alg_alt = _with_force_per_agent(alg_alt))
     end
 
     base_vals = Vector{Float64}(undef, M)
@@ -564,7 +566,7 @@ function _reconstruct_ages_at(prob::SellkeProblem, sol::SellkeSolution, t_int::F
         cnt = u_int[a]
         cnt == 0 && continue
         # Only active non-absorbing autonomous stages need age conditioning
-        (haskey(auto_specs, a) && !isempty(auto_specs[a].dists)) || continue
+        (haskey(auto_specs, a) && _is_active_auto_spec(auto_specs[a])) || continue
         d = active_by_id[a]
         q = queues[a]
         ages = Float64[]
@@ -652,8 +654,22 @@ function retrospective_counterfactual(prob::SellkeProblem,
     obs_val = Float64(summary_fn(observed_sol))
     ic_eff = ic_hist === nothing ? :fresh : ic_hist
 
+    # Strip already-applied state pulses at t <= t_int from baseline continuation (since u_int = observed_sol(t_int)
+    # is right-continuous and already includes any pulse at t_int), while retaining active parameter shifts at t <= t_int.
+    base_ivs_compiled = _resolve_problem_interventions(prob, ScheduledIntervention[])
+    base_post_ivs = ScheduledIntervention[]
+    for iv in base_ivs_compiled
+        if iv.time > t_int
+            push!(base_post_ivs, iv)
+        elseif !isempty(iv.updates)
+            push!(base_post_ivs, ScheduledIntervention(iv.time, iv.updates;
+                                                       state_pulses = StatePulse[],
+                                                       carry_autonomous = false))
+        end
+    end
     prob_post_base = SciMLBase.remake(prob; u0 = u_int, tspan = (t_int, t1),
-                                      initial_condition = ic_eff)
+                                      initial_condition = ic_eff,
+                                      interventions = isempty(base_post_ivs) ? nothing : base_post_ivs)
     prob_post_alt = SciMLBase.remake(prob; u0 = u_int, tspan = (t_int, t1),
                                      initial_condition = ic_eff,
                                      interventions = alt_interventions)
@@ -872,8 +888,17 @@ function compare_couplings(prob_base::SellkeProblem, prob_alt::SellkeProblem,
 
     has_iv_or_flow = _has_problem_interventions(prob_base) || _has_problem_interventions(prob_alt) ||
                      _has_problem_flow(prob_base) || _has_problem_flow(prob_alt) ||
+                     _has_infectivity_kernels(prob_base.report.structural.adapted) ||
+                     _has_infectivity_kernels(prob_alt.report.structural.adapted) ||
                      !prob_base.report.structural.adapted.is_autonomous ||
                      !prob_alt.report.structural.adapted.is_autonomous
+    sus_b, inf_b = _get_cached_het_dists(prob_base.report)
+    sus_a, inf_a = _get_cached_het_dists(prob_alt.report)
+    needs_individual = any(!isnothing, sus_b) || any(!isnothing, inf_b) ||
+                       any(!isnothing, sus_a) || any(!isnothing, inf_a) ||
+                       !isempty(_compile_driven_thresholds(prob_base.report)) ||
+                       !isempty(_compile_driven_thresholds(prob_alt.report)) ||
+                       prob_base.equivalence !== :counts || prob_alt.equivalence !== :counts
 
     for cpl in couplings
         t0 = time()
@@ -887,7 +912,7 @@ function compare_couplings(prob_base::SellkeProblem, prob_alt::SellkeProblem,
                 ya[r] = Float64(f_state(sr.u_alt))
             end
         elseif cpl === :order_stat
-            alg = has_iv_or_flow ? SellkeHybrid() : SellkeOrderStat()
+            alg = has_iv_or_flow ? SellkeHybrid() : (needs_individual ? SellkeIndividual() : SellkeOrderStat())
             for r in 1:M
                 n_r = SellkeNoise(seed, r)
                 sb = solve(remake(prob_base; noise = n_r), alg)
@@ -906,7 +931,7 @@ function compare_couplings(prob_base::SellkeProblem, prob_alt::SellkeProblem,
                 ya[r] = Float64(f_state(sa.u[end]))
             end
         elseif cpl === :independent
-            alg = has_iv_or_flow ? SellkeHybrid() : SellkeOrderStat()
+            alg = has_iv_or_flow ? SellkeHybrid() : (needs_individual ? SellkeIndividual() : SellkeOrderStat())
             seed_alt = (seed % UInt64) ⊻ 0x517cc1b727220a95
             for r in 1:M
                 sb = solve(remake(prob_base; noise = SellkeNoise(seed, r)), alg)

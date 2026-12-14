@@ -106,7 +106,7 @@ for (label, prog) in policies
 end
 ```
 
-Compare the averted cases across the four regimes: consistent with mass-testing surveillance theory (Larremore et al. 2021; Paltiel et al. 2020), **testing frequency and rapid turnaround** dominate raw assay sensitivity—twice-weekly rapid screening with moderate sensitivity (65%, 0.5-day turnaround) rivals or outperforms weekly higher-sensitivity screening (85%) with longer turnaround lag!
+Compare the averted cases across the five regimes: consistent with mass-testing surveillance theory (Larremore et al. 2021; Paltiel et al. 2020), **testing frequency and rapid turnaround** dominate raw assay sensitivity—twice-weekly rapid screening with moderate sensitivity (65%, 0.5-day turnaround) rivals or outperforms weekly higher-sensitivity screening (85%) with longer turnaround lag!
 
 ---
 
