@@ -156,3 +156,19 @@ println("  Randomized QMC (8 shifts) : ", round(qres.mean; digits = 2), " ± ", 
         round(qres.vrf_vs_mc; digits = 2), "x)")
 println("  Plain Sellke Monte Carlo  : ", round(mc_mean; digits = 2), " ± ", round(mc_se; digits = 2))
 ```
+
+---
+
+## Scope & Caveats
+
+- **What deterministic trajectories represent (and what they miss):** Replacing stochastic Sellke primitives with harmonic order statistics (Rényi 1953) and van der Corput stratified sojourns yields a deterministic, integer-valued surrogate that closely tracks the Kurtz (1970) / Reinert (1995) major-outbreak continuum limit while preserving non-exponential sojourn dispersion. However, a single deterministic path cannot represent **bimodal outbreak distributions** (specifically, early stochastic extinction when $I_0$ is small); for unbiased finite-$N$ expectations or extinction probabilities, use `qmc_ensemble` (Cranley & Patterson 1976) or standard Monte Carlo.
+- **High effective dimension in QMC:** Low-discrepancy sequences provide their largest variance reduction when the output is dominated by a modest number of leading coordinates (`max_qmc_dim`), such as early infection thresholds and early founders' dwell times. In large-population supercritical waves with weak sensitivity to early events, QMC variance reduction naturally approaches $1\times$ while remaining strictly unbiased via random shifting.
+
+## References
+
+- Sellke, T. (1983). On the asymptotic distribution of the size of a stochastic epidemic. *Journal of Applied Probability*, 20(2), 390–394. `https://doi.org/10.2307/3213811`
+- Rényi, A. (1953). On the theory of order statistics. *Acta Mathematica Academiae Scientiarum Hungaricae*, 4, 191–231. `https://doi.org/10.1007/BF02127580`
+- Kurtz, T. G. (1970). Solutions of ordinary differential equations as limits of pure jump Markov processes. *Journal of Applied Probability*, 7(1), 49–58. `https://doi.org/10.1017/S0021900200026929`
+- Reinert, G. (1995). The asymptotic evolution of the general stochastic epidemic. *Annals of Applied Probability*, 5(4), 1061–1086.
+- Cranley, R., & Patterson, T. N. L. (1976). Randomization of number theoretic methods for multiple integration. *SIAM Journal on Numerical Analysis*, 13(6), 904–914. `https://doi.org/10.1137/0713071`
+- Ball, F. (1986). A unified approach to the distribution of total size and total area under the trajectory of infectives in epidemic models. *Advances in Applied Probability*, 18(2), 289–310. `https://doi.org/10.2307/1427301`

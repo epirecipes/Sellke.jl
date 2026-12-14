@@ -2,6 +2,17 @@
 
 Chronological log of planning, literature synthesis, architecture decisions, and implementation progress for **Sellke.jl** (newest first).
 
+## 2026-12-13 (Prior-Art Literature Audit, Vignette Citations/Caveats & Novelty Re-Scoping)
+
+- Completed full review of three companion literature and specification documents in `lab/reviews/`:
+  - `Sellke_Construction_Literature_Review.md` (658 lines, bibliography `[R1]`–`[R41]`)
+  - `Sellke_Catalyst_Implementation_Specification.md` (680 lines, bibliography `[R1]`–`[R19]`, `[S1]`–`[S8]`)
+  - `Differentiable_Sellke_Agent_Based_Models.md` (768 lines, bibliography `[R01]`–`[R27]`)
+- Audited all existing vignettes (`06`, `09`, `10`, and `15`–`22`) to add exact prior-literature citations (authors, years, journals, DOIs/arXiv IDs) and honest scope/mathematical caveats:
+  - Added citations & caveats to `vignettes/06_coupling_and_inference.qmd`, `vignettes/09_networks_and_households.qmd`, `vignettes/10_experimental_extensions.qmd`, `vignettes/15_deterministic_and_qmc_sellke.qmd`, `vignettes/16_laplace_transform_frailty_and_renewal.qmd`, `vignettes/17_rare_event_rao_blackwell_importance_sampling.qmd`, `vignettes/18_global_sensitivity_and_coupled_counterfactuals.qmd`, `vignettes/19_continuous_waning_immunity.qmd`, `vignettes/20_noncentered_sellke_inference.qmd`, `vignettes/21_lowrank_correlated_traits_and_epn.qmd`, and `vignettes/22_volterra_flln_fclt_limits.qmd`.
+  - Key prior art properly attributed: Bootsma & van Boven (*medRxiv* 2026), Izyumtseva et al. (`arXiv:2608.22122`, 2026), Streftaris & Gibson (*Biostatistics* 2012), Rippler (*Statistics and Computing* 2026 / `arXiv:2504.11836`), Steele & Warne (*PLOS Comput. Biol.* 2026), Ball (*JAP* 2026), Ball & Critcher (*J. Math. Biol.* 2026), Forien et al. (*AAP* 2025) & Forien & Pardoux (`arXiv:2606.11845`, 2026), Cook et al. (2008), Anderson (2007, 2012), Gupta & Khammash (2013, 2014), House (2014), House, Ross & Sirl (2013), Kouye, Prieur & Vergu (2025), Kenah & Robins (2007), Kenah & Miller (2011), Pang & Pardoux (2022), Pang, Pardoux & Velleret (2025), Di Lauro et al. (2022).
+- Updated [`lab/wiki/research/future-theory.md`](research/future-theory.md) with an explicit **Prior-Art Audit vs. Genuine Manuscript Candidates** table for `epirecipes/EpiPapers.jl`, distinguishing published constructions (vignettes) from genuinely open paper tracks (structure-aware symbolic compilation with 3-level equivalence contracts, differentiable Sellke ABMs & exact randomized cavity gradients, boundary-corrected threshold gradients, dynamic low-rank geometric search + coupling divergence bounds, and Bernstein reverse-compilation + identifiability limits).
+
 ## 2026-12-13 (Four Additional Theoretical Modules & Vignettes 19–22: Continuous Waning `@susceptibility`, Non-Centered Sellke Inference, Dynamic Low-Rank/Correlated Traits/EPNs & Volterra FLLN/FCLT)
 
 - Implemented and verified all four next-tier theoretical modules in `Sellke.jl`, each with its own dedicated test file and executable Quarto vignette (`19`–`22`):

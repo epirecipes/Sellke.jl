@@ -11,9 +11,9 @@ $$Y = f\big(\theta,\; \mathbf{U}_{\mathrm{thresholds}},\; \mathbf{U}_{\mathrm{dw
 
 This vignette demonstrates three capabilities unlocked by `SplitSellkeNoise` (`mix_noise`):
 
-1. **Per-Lane Epistemic–Aleatoric Sobol’ Decomposition (`sellke_sobol`):** Separates total output variance into epistemic parameter uncertainty ($\mathrm{Var}_\theta(\mathbb{E}[Y \mid \theta])$), total aleatoric stochasticity ($\mathbb{E}_\theta[\mathrm{Var}(Y \mid \theta)]$), and *individual stochastic mechanisms* (`:thresholds`, `:dwell`, `:branch`, `:het_sus`, `:het_inf`) with bootstrap 95% confidence intervals.
-2. **Prospective Coupled Counterfactuals (`compare_interventions`):** Evaluates paired `@interventions` under shared `SellkeNoise` seeds and reports exact paired CIs, correlation, and empirical Variance Reduction Factor (VRF).
-3. **Retrospective Conditioned Counterfactuals (`retrospective_counterfactual`):** Given an observed non-Markovian outbreak, audits realized Sellke thresholds via `sellke_residuals`, reconstructs active infective ages into an `InitialHistory`, and simulates conditioned post-intervention counterfactuals.
+1. **Per-Lane Epistemic–Aleatoric Sobol’ Decomposition (`sellke_sobol`):** Building on variance-based Sellke global sensitivity analysis (Kouye, Prieur & Vergu 2025), separates total output variance into epistemic parameter uncertainty ($\mathrm{Var}_\theta(\mathbb{E}[Y \mid \theta])$), total aleatoric stochasticity ($\mathbb{E}_\theta[\mathrm{Var}(Y \mid \theta)]$), and *individual stochastic mechanisms* (`:thresholds`, `:dwell`, `:branch`, `:het_sus`, `:het_inf`) with bootstrap 95% confidence intervals.
+2. **Prospective Coupled Counterfactuals (`compare_interventions`):** Evaluates paired `@interventions` under shared `SellkeNoise` seeds (cf. Anderson 2012; Bootsma & van Boven 2026) and reports exact paired CIs, correlation, and empirical Variance Reduction Factor (VRF).
+3. **Retrospective Conditioned Counterfactuals (`retrospective_counterfactual`):** Motivated by historical latent-variable counterfactuals (Cook et al. 2008; Neri et al. 2014), audits realized Sellke thresholds via `sellke_residuals`, reconstructs active infective ages into an `InitialHistory`, and simulates conditioned post-intervention counterfactuals.
 
 ---
 
@@ -147,3 +147,22 @@ println("Sellke residual audit: ", length(retro.residuals.uncensored),
         " uncensored, ", length(retro.residuals.censored), " censored")
 println(retro)
 ```
+
+---
+
+## Coupling, Sensitivity & Causal Caveats
+
+- **Computational vs. causal coupling:** Common random numbers across `SellkeNoise` lanes preserve the exact marginal distribution of each intervention and typically reduce the variance of $\widehat{\Delta} = \mathbb{E}[Y_1 - Y_0]$, but variance reduction is not guaranteed in general feedback models (if $\mathrm{Cov}(Y_1, Y_0) < 0$, common randomness can increase variance). Always compare empirically against independent runs (and, for CTMC sensitivities, split-coupled Poisson processes; Anderson 2012). Moreover, observed marginal epidemic data do not uniquely identify the joint counterfactual distribution without explicit structural assumptions on which latent traits remain invariant under intervention.
+- **Full-state vs. partially observed retrospective counterfactuals:** `retrospective_counterfactual` conditions exactly on an observed event trajectory (state counts and active infective ages at `t_intervene`). For *partially observed* historical outbreaks (e.g., delayed case counts), retrospective counterfactuals require sampling posterior draws of $(\theta, \mathbf{U}) \mid Y_{\mathrm{obs}}$ (Cook et al. 2008; see Vignette 20) before replaying the alternative policy.
+- **Discrete jumps vs. pathwise differentiation:** Because epidemic trajectories undergo discrete event-order switches as $\theta$ varies, naive pathwise automatic differentiation of discrete final sizes on a fixed tape returns zero almost everywhere; statistically valid gradient estimation requires score/likelihood-ratio, coupled finite-difference, auxiliary-path, or cavity-marginalized estimators (Anderson 2012; Gupta & Khammash 2013, 2014).
+
+## References
+
+- Sellke, T. (1983). On the asymptotic distribution of the size of a stochastic epidemic. *Journal of Applied Probability*, 20(2), 390–394. `https://doi.org/10.2307/3213811`
+- Cook, A. R., Gibson, G. J., Gottwald, T. R., & Gilligan, C. A. (2008). Constructing the effect of alternative intervention strategies on historic epidemics. *Journal of the Royal Society Interface*, 5(27), 1203–1213. `https://doi.org/10.1098/rsif.2008.0030`
+- Anderson, D. F. (2012). An efficient finite difference method for parameter sensitivities of continuous time Markov chains. *SIAM Journal on Numerical Analysis*, 50(5), 2237–2258. `https://doi.org/10.1137/110849079`
+- Gupta, A., & Khammash, M. (2013). Unbiased estimation of parameter sensitivities for stochastic chemical reaction networks. *SIAM Journal on Scientific Computing*, 35(6), A2598–A2620. `https://doi.org/10.1137/120898747`
+- Gupta, A., & Khammash, M. (2014). An efficient and unbiased method for sensitivity analysis of stochastic reaction networks. *Journal of the Royal Society Interface*, 11, 20140979. `https://doi.org/10.1098/rsif.2014.0979`
+- Neri, F. M., Cook, A. R., Gibson, G. J., Gottwald, T. R., & Gilligan, C. A. (2014). Bayesian analysis for inference of an emerging epidemic: citrus canker in urban landscapes. *PLOS Computational Biology*, 10(4), e1003587. `https://doi.org/10.1371/journal.pcbi.1003587`
+- Kouye, H. M., Prieur, C., & Vergu, E. (2025). Global sensitivity analysis for stochastic epidemic models via the Sellke construction. *Mathematical Modelling of Natural Phenomena*.
+- Bootsma, M. C. J., & van Boven, M. (2026). Efficient stochastic epidemic simulation via the Sellke construction. *medRxiv* preprint. `https://doi.org/10.64898/2026.07.16.26358219`

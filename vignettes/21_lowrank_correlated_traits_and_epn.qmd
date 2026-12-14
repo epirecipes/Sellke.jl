@@ -103,3 +103,20 @@ println("\nHouseholds EPN (25 × 4, Gamma dwell): invasion = ",
         round(100 * ens_hh.invasion_prob; digits = 1), "%, mean major attack = ",
         round(100 * ens_hh.mean_major_attack; digits = 1), "%")
 ```
+
+---
+
+## Algorithmic & Coupling Caveats
+
+- **Exact vs. approximate low-rank factorization:** The $O(R N \log N)$ competing-channel solver (`mode = :channel_exact`) is distributionally exact whenever the contact matrix admits an **exact nonnegative** factorization $W = A B^\top$ ($A, B \ge 0$), such as stochastic block models, proportionate mixing, or activity-driven networks. When approximating a general dense full-rank contact matrix via nonnegative matrix factorization (NMF), the approximation alters the underlying stochastic process and requires explicit hazard-discrepancy / coupling divergence checks rather than assuming a small matrix norm guarantees small final-size error.
+- **Competing channels vs. single-threshold coupling:** Splitting $H_i(t) = \sum_{r=1}^R w_{ir} H_r(t)$ into $R$ independent exponential competing channels preserves the exact marginal law of trajectories (and gives $O(1)$ per-channel next-crossing lookup), but differs at the individual **coupling** level from a single scalar threshold $Q_i \le A_i^\top Z(t)$. Conversely, tracking a single combined hyperplane threshold $A_i^\top Z(t) \ge Q_i$ preserves single-threshold coupling, but changing hazard directions after each event can reorder all candidates so low-dimensional hazard integration alone does not guarantee $O(R \log N)$ next-event search.
+
+## References
+
+- Kenah, E., & Robins, J. M. (2007a). Second look at the spread of epidemics on networks. *Physical Review E*, 76, 036113. `https://doi.org/10.1103/PhysRevE.76.036113`
+- Kenah, E., & Robins, J. M. (2007b). Network-based analysis of stochastic SIR epidemic models with random and proportionate mixing. *Journal of Theoretical Biology*, 249(4), 706–722. `https://doi.org/10.1016/j.jtbi.2007.09.011`
+- Kenah, E., & Miller, J. C. (2011). Epidemic percolation networks, epidemic outcomes, and interventions. *Interdisciplinary Perspectives on Infectious Diseases*, 2011, 543520. `https://doi.org/10.1155/2011/543520`
+- House, T. (2014). Non-Markovian stochastic epidemics in extremely heterogeneous populations. *Mathematical Modelling of Natural Phenomena*, 9(2), 153–160. `https://doi.org/10.1051/mmnp/20149210`
+- Ball, F., & Clancy, D. (1993). The final size and severity of a generalised stochastic multitype epidemic model. *Advances in Applied Probability*, 25(4), 721–736. `https://doi.org/10.2307/1427788`
+- Ball, F., & Critcher, C. (2026). Multitype SIR epidemics among a population partitioned into households with proportionate global mixing. *Journal of Mathematical Biology*. `https://doi.org/10.1007/s00285-026-02359-5`
+- Pang, G., Pardoux, E., & Velleret, A. (2025). Graphon-valued epidemic models and scaling limits. Preprint `https://arxiv.org/abs/2502.04225`

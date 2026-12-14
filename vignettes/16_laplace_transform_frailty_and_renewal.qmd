@@ -5,16 +5,16 @@ subtitle: "Replacing exp(-H) with L_A(H): exact closures for heterogeneous frail
 
 ## Overview
 
-In the homogeneous Sellke construction, an individual escapes cumulative hazard $H(t)$ with probability $e^{-H(t)}$. When individuals carry heterogeneous nonnegative susceptibility frailty $A_i \sim \mu_A$, the marginal survival probability is the **Laplace–Stieltjes transform** of $\mu_A$:
+In the homogeneous Sellke (1983) construction, an individual escapes cumulative hazard $H(t)$ with probability $e^{-H(t)}$. When individuals carry heterogeneous nonnegative susceptibility frailty $A_i \sim \mu_A$ (House 2014; Izyumtseva et al. 2026), the marginal survival probability is the **Laplace–Stieltjes transform** of $\mu_A$:
 
 $$\frac{S(t)}{S_0} = \mathbb{E}\big[e^{-A H(t)}\big] = \mathcal{L}_A\!\big(H(t)\big), \qquad h_{\mathrm{eff}}(H) = -\frac{d}{dH}\ln \mathcal{L}_A(H) = \mathbb{E}[A \mid T > t].$$
 
-Because $-h_{\mathrm{eff}}'(H) = \mathrm{Var}(A \mid T > t) \ge 0$, high-susceptibility individuals are infected and depleted first. Replacing $e^{-H}$ with $\mathcal{L}_A(H)$ (and its bivariate generalization $\Phi(H) = \mathbb{E}[B e^{-A H}]$) unlocks:
+Because $-h_{\mathrm{eff}}'(H) = \mathrm{Var}(A \mid T > t) \ge 0$, high-susceptibility individuals are infected and depleted first—recovering classical power-law and heterogeneous SIR reductions (Novozhilov 2008; Britton, Ball & Trapman 2020; Izyumtseva et al. 2026). Conversely, relaxing the exponential threshold itself to a general tolerance distribution $Q_i \sim F_Q$ (Streftaris & Gibson 2012) allows **increasing** effective hazard (multi-hit or cumulative-damage infection) that cannot be represented as any static frailty mixture. Replacing $e^{-H}$ with $\mathcal{L}_A(H)$ (and its bivariate generalization $\Phi(H) = \mathbb{E}[B e^{-A H}]$) brings five established results under one unified API:
 
-1. **Exact low-dimensional closures** for infinite-dimensional susceptibility heterogeneity (`GammaFrailty`, `InverseGaussianFrailty`, `TweedieFrailty`) and vaccination models (`AllOrNothingVaccine`, `LeakyVaccine`) without discretizing into $K$ risk strata.
-2. **Unification with configuration-model networks (`DegreePGF`):** a degree probability generating function $G_D(\theta) = \mathbb{E}[\theta^D]$ evaluated at $\theta = e^{-H}$ is literally $\mathcal{L}_D(H)$, with excess-degree PGF $G_1(e^{-H}) = e^H (-\mathcal{L}_D'(H))/\mathbb{E}[D]$.
-3. **Correlated susceptibility–infectivity traits (`BivariateTraitLaplace`):** quantifying $R_0$ amplification via $\mathbb{E}[AB] = \mathbb{E}[A]\mathbb{E}[B] + \mathrm{Cov}(A, B)$ and exact final-size / ODE closures.
-4. **Bernstein’s theorem (`is_completely_monotone`, `diagnose_frailty_vs_multihit`):** distinguishing static frailty (completely monotone $\bar{F}$, decreasing $h_{\mathrm{eff}}$) from cumulative dose-response / multi-hit infection (`MultiHitThreshold`, increasing $h_{\mathrm{eff}}$).
+1. **Exact low-dimensional closures** for infinite-dimensional susceptibility heterogeneity (`GammaFrailty`, `InverseGaussianFrailty`, `TweedieFrailty`; Novozhilov 2008; Izyumtseva et al. 2026) and vaccination models (`AllOrNothingVaccine`, `LeakyVaccine`) without discretizing into $K$ risk strata.
+2. **Unification with configuration-model networks (`DegreePGF`):** a degree probability generating function $G_D(\theta) = \mathbb{E}[\theta^D]$ evaluated at $\theta = e^{-H}$ is literally $\mathcal{L}_D(H)$, with excess-degree PGF $G_1(e^{-H}) = e^H (-\mathcal{L}_D'(H))/\mathbb{E}[D]$ (Kenah & Robins 2007; Miller 2011).
+3. **Correlated susceptibility–infectivity traits (`BivariateTraitLaplace`):** quantifying $R_0$ amplification via $\mathbb{E}[AB] = \mathbb{E}[A]\mathbb{E}[B] + \mathrm{Cov}(A, B)$ and exact final-size / ODE closures (House 2014; Ball 2026).
+4. **Bernstein’s theorem (`is_completely_monotone`, `diagnose_frailty_vs_multihit`):** distinguishing static frailty (completely monotone $\bar{F}$, decreasing $h_{\mathrm{eff}}$) from cumulative dose-response / multi-hit non-exponential tolerance (`MultiHitThreshold`, increasing $h_{\mathrm{eff}}$; Streftaris & Gibson 2012).
 5. **Non-Markovian Laplace–Sellke renewal (`laplace_renewal_trajectory`) & dual dwell Laplace transforms (`dwell_laplace`, `branching_extinction_prob`, `euler_lotka_r`).**
 
 ---
@@ -159,3 +159,22 @@ for (name, d) in [("Exponential(5)", Exponential(5.0)),
             ", Euler–Lotka r = ", round(r; digits = 4))
 end
 ```
+
+---
+
+## Identifiability & Scope Caveats
+
+- **Frailty depletion vs. time-varying interventions:** From aggregate incidence curves alone, static susceptibility heterogeneity (depletion of high-frailty hosts) can be nearly indistinguishable from time-varying behavioral changes or control interventions (`arXiv:2510.22791`). Consequently, `diagnose_frailty_vs_multihit` requires an externally measured or controlled cumulative hazard $H(t)$—not uncalibrated aggregate case counts alone.
+- **Large-$N$ scaling vs. finite-$N$ stochasticity:** The Laplace–Stieltjes survival closures (`laplace_sellke_ode`, `laplace_renewal_trajectory`) are exact in the deterministic large-population limit (Izyumtseva et al. 2026) and for exogenous hazards; in small finite populations with endogenous transmission feedback, use individual-based `SellkeIndividual` / `SellkeNetwork` simulations with explicit heterogeneous susceptibility draws.
+
+## References
+
+- Sellke, T. (1983). On the asymptotic distribution of the size of a stochastic epidemic. *Journal of Applied Probability*, 20(2), 390–394. `https://doi.org/10.2307/3213811`
+- Novozhilov, A. S. (2008). On the spread of epidemics in a closed heterogeneous population. *Mathematical Biosciences*, 215(2), 177–185. `https://doi.org/10.1016/j.mbs.2008.07.010`
+- Streftaris, G., & Gibson, G. J. (2012). Non-exponential tolerance to infection in epidemic systems—modeling, inference, and assessment. *Biostatistics*, 13(4), 580–593. `https://doi.org/10.1093/biostatistics/kxs011`
+- House, T. (2014). Non-Markovian stochastic epidemics in extremely heterogeneous populations. *Mathematical Modelling of Natural Phenomena*, 9(2), 153–160. `https://doi.org/10.1051/mmnp/20149210`
+- Britton, T., Ball, F., & Trapman, P. (2020). A mathematical model reveals the influence of population heterogeneity on herd immunity to SARS-CoV-2. *Science*, 369(6505), 846–849. `https://doi.org/10.1126/science.abc6810`
+- Kenah, E., & Robins, J. M. (2007). Second look at the spread of epidemics on networks. *Physical Review E*, 76, 036113. `https://doi.org/10.1103/PhysRevE.76.036113`
+- Miller, J. C. (2011). A note on a paper by Erik Volz: SIR dynamics in random networks. *Journal of Mathematical Biology*, 62, 349–358. `https://doi.org/10.1007/s00285-010-0337-9`
+- Ball, F. (2026). The final outcome of SIR epidemics with infectivity profiles. *Journal of Applied Probability*, 63(4), 1458–1480. `https://doi.org/10.1017/jpr.2026.10085`
+- Izyumtseva, O., KhudaBukhsh, W. R., Gomes, M. G. M., & Rempała, G. A. (2026). From individual-based stochastic epidemics to heterogeneous SIR equations. Preprint `https://arxiv.org/abs/2608.22122` (`https://doi.org/10.48550/arXiv.2608.22122`)

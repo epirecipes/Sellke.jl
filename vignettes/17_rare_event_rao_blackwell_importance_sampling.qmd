@@ -116,3 +116,19 @@ println("Uncertain β ~ Gamma(4, 0.15) [mean 0.6]: P(Z >= 10) = ",
         round(r_post.prob; sigdigits = 4), " ± ", round(r_post.se; sigdigits = 2),
         " (rel err = ", round(100 * r_post.rel_error; digits = 1), "%)")
 ```
+
+---
+
+## Relation to Exact Final-Size Oracles & Scope
+
+- **Classical threshold foundation:** The conditional order-statistic identity $\mathbb{P}(Z \ge k \mid \boldsymbol{\tau}) = \mathbb{P}(Q_{(1)} \le H_1, \dots, Q_{(k)} \le H_k)$ follows directly from Sellke (1983) and Ball (1986). For closed single-type epidemics with moderate $S_0$, exact final-size distributions can also be computed deterministically without Monte Carlo via Ball's (1986) triangular linear system, Ball & O'Neill's (1999) final-state recursions, or the numerical methods reviewed by House, Ross & Sirl (2013) (and extended to general infectivity profiles by Ball 2026).
+- **When RB importance sampling excels:** Naive triangular linear solves suffer severe alternating-sign cancellation for large $S_0$ in standard floating-point arithmetic, whereas the nonnegative log-space Binomial DP (`rb_order_stat_logprob`) stays strictly positive down to $10^{-300}$, combines directly with Esscher dwell tilting for arbitrary non-exponential dwell distributions, and requires only $k$ steps regardless of how large $S_0$ is.
+- **Scope caveat:** The exact final-size reduction applies to closed-population epidemics with exchangeable susceptible thresholds and monotone cumulative pressure (no waning re-entry or competing non-infection exits).
+
+## References
+
+- Sellke, T. (1983). On the asymptotic distribution of the size of a stochastic epidemic. *Journal of Applied Probability*, 20(2), 390–394. `https://doi.org/10.2307/3213811`
+- Ball, F. (1986). A unified approach to the distribution of total size and total area under the trajectory of infectives in epidemic models. *Advances in Applied Probability*, 18(2), 289–310. `https://doi.org/10.2307/1427301`
+- Ball, F., & O'Neill, P. (1999). The distribution of general final state random variables for stochastic epidemic models. *Journal of Applied Probability*, 36(2), 473–491. `https://doi.org/10.1239/jap/1032374466`
+- House, T., Ross, J. V., & Sirl, D. (2013). How big is an outbreak likely to be? Methods for epidemic final-size calculation. *Proceedings of the Royal Society A*, 469, 20120436. `https://doi.org/10.1098/rspa.2012.0436`
+- Ball, F. (2026). The final outcome of SIR epidemics with infectivity profiles. *Journal of Applied Probability*, 63(4), 1458–1480. `https://doi.org/10.1017/jpr.2026.10085`

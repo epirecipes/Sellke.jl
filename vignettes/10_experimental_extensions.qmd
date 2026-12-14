@@ -83,3 +83,14 @@ for (b, ll) in zip(β_grid, lls)
 end
 println("True β = $β_true | DSA grid MLE = $(β_grid[best_idx])")
 ```
+
+## Finite-Population & Structural Caveats
+
+- **Large-$N$ survival limit vs. finite-population endogenous hazard:** In Dynamic Survival Analysis (Di Lauro et al. 2022), $S(t) = e^{-\Lambda(t)}$ is derived in the deterministic large-population limit. On a realized finite-population stochastic trajectory with endogenous transmission feedback, evaluating $e^{-\Lambda(t)}$ along a single path is not automatically a tagged individual's marginal survival probability; exact finite-$N$ individual survival requires an exogenous hazard or a cavity construction (holding the tagged individual susceptible).
+- **Cohort survival vs. compartment occupancy:** For irreversible exit from `S` in a closed SIR epidemic, $S(t)/S(0)$ equals cohort survival. In open or recurrent models (births, migration, SIRS waning), compartment occupancy mixes new entrants with surviving cohorts and cannot be equated to a single survival curve without tracking tagged cohorts explicitly.
+
+## References
+
+- Di Lauro, F., KhudaBukhsh, W. R., Kiss, I. Z., Kenah, E., Jensen, M., & Rempała, G. A. (2022). Dynamic survival analysis for non-Markovian epidemic models. *Journal of the Royal Society Interface*, 19(191), 20220124. `https://doi.org/10.1098/rsif.2022.0124`
+- Ball, F., & Clancy, D. (1993). The final size and severity of a generalised stochastic multitype epidemic model. *Advances in Applied Probability*, 25(4), 721–736. `https://doi.org/10.2307/1427788`
+- House, T. (2014). Non-Markovian stochastic epidemics in extremely heterogeneous populations. *Mathematical Modelling of Natural Phenomena*, 9(2), 153–160. `https://doi.org/10.1051/mmnp/20149210`

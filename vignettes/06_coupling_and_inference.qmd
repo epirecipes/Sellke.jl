@@ -100,3 +100,15 @@ post_sd   = sqrt(sum(w_norm[i] * (rb.samples[i] - post_mean)^2 for i in valid))
 println("Marginal evidence P(Z=$z_obs) = $(round(rb.evidence_mean; digits=5)) ± $(round(rb.evidence_se; digits=5))")
 println("Posterior E[β | Z=$z_obs]     = $(round(post_mean; digits=3)) ± $(round(post_sd; digits=3)) (ESS = $(round(rb.ess; digits=1)))")
 ```
+
+## Coupling Scope & Caveats
+
+- **Computational vs. causal coupling:** Sharing a `SellkeNoise` tape preserves the exact marginal law of each scenario while defining a specific joint coupling across interventions. In monotone single-strain SIR/SEIR comparisons (such as reducing $\beta$ globally), this guarantees pathwise monotonicity and strong variance reduction; in non-monotone or feedback-driven models (e.g., competing strains or reactive policies), common random numbers are not guaranteed to be monotone or variance-reducing and should always be benchmarked empirically against independent runs (and, where appropriate, split-coupled Poisson processes; Anderson 2012).
+- **Retrospective counterfactuals:** Unconditional forward runs with shared seeds estimate *prospective* population-averaged intervention contrasts. Answering *retrospective* counterfactual questions about a specific historical outbreak requires conditioning the latent thresholds and sojourn draws on the observed data (Cook et al. 2008), and the resulting individual-level counterfactuals depend on the assumed structural coupling rather than marginal observables alone.
+
+## References
+
+- Sellke, T. (1983). On the asymptotic distribution of the size of a stochastic epidemic. *Journal of Applied Probability*, 20(2), 390–394. `https://doi.org/10.2307/3213811`
+- Cook, A. R., Gibson, G. J., Gottwald, T. R., & Gilligan, C. A. (2008). Constructing the effect of alternative intervention strategies on historic epidemics. *Journal of the Royal Society Interface*, 5(27), 1203–1213. `https://doi.org/10.1098/rsif.2008.0030`
+- Anderson, D. F. (2012). An efficient finite difference method for parameter sensitivities of continuous time Markov chains. *SIAM Journal on Numerical Analysis*, 50(5), 2237–2258. `https://doi.org/10.1137/110849079`
+- Bootsma, M. C. J., & van Boven, M. (2026). Efficient stochastic epidemic simulation via the Sellke construction. *medRxiv* preprint. `https://doi.org/10.64898/2026.07.16.26358219`

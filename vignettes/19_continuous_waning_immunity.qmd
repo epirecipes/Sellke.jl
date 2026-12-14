@@ -107,3 +107,17 @@ println("  Baseline (no boosting)          : total inf = ", s_base.total_infecti
 println("  Immune boosting (b = 0.5)       : total inf = ", s_boost.total_infections, ", reinfections = ", s_boost.total_reinfections)
 println("  Stochastic waning + age kernel  : total inf = ", s_het.total_infections,   ", reinfections = ", s_het.total_reinfections)
 ```
+
+---
+
+## Numerical & Model Caveats
+
+- **Step-size convergence (`dt_max`):** Because each recovered individual's susceptibility $\sigma_i(t)$ varies continuously with time since recovery, `SellkeWaning` advances cumulative reinfection hazards over sub-intervals bounded by `dt_max`. When $\sigma(a)$ has steep transitions (such as a high-order `HillWaning` curve or abrupt refractory cutoff), verify numerical stability by halving `dt_max`.
+- **Large-$N$ limits vs. finite-$N$ fadeout:** Both `waning_flln` and `waning_endemic_equilibrium` are large-population deterministic limits (Forien et al. 2025). In small populations, stochastic fadeout can extinguish the pathogen even when the deterministic threshold $R_{0,\mathrm{reinf}} > 1$ predicts an endemic equilibrium.
+
+## References
+
+- Forien, R., Pang, G., Pardoux, E., & Zotsa-Ngoufack, A.-B. (2025). Stochastic epidemic models with varying infectivity and waning immunity. *Annals of Applied Probability*, 35(3), 2175–2216. `https://doi.org/10.1214/25-AAP2170`
+- Forien, R., & Pardoux, E. (2026). Stochastic epidemic model with varying infectivity and waning immunity: the law of large numbers with unbounded infectivity. Preprint `https://arxiv.org/abs/2606.11845`
+- Sellke, T. (1983). On the asymptotic distribution of the size of a stochastic epidemic. *Journal of Applied Probability*, 20(2), 390–394. `https://doi.org/10.2307/3213811`
+- Ball, F. (2026). The final outcome of SIR epidemics with infectivity profiles. *Journal of Applied Probability*, 63(4), 1458–1480. `https://doi.org/10.1017/jpr.2026.10085`
