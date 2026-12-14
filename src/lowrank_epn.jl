@@ -292,6 +292,34 @@ function simulate_lowrank(lr::LowRankContact,
             @inbounds for r in 1:R
                 V[r] += lr.W_inf[next_node, r]
             end
+            if save_grid === nothing
+                push!(ts_out, t); push!(S_out, n_S); push!(I_out, n_I); push!(R_out, n_R)
+            end
+            # Drain any simultaneous recoveries tied at `t` (e.g., Dirac dwells or recovery at t == t1)
+            rec_fired_tie = false
+            while !isempty(rec_heap) && first(rec_heap)[1] <= t + 1e-13
+                _, j = pop!(rec_heap)
+                if state[j] == Int8(1)
+                    state[j] = Int8(2)
+                    rec_t[j] = t
+                    n_I -= 1; n_R += 1
+                    rec_fired_tie = true
+                    @inbounds for r in 1:R
+                        V[r] = max(0.0, V[r] - lr.W_inf[j, r])
+                    end
+                end
+            end
+            if save_grid === nothing
+                if rec_fired_tie
+                    push!(ts_out, t); push!(S_out, n_S); push!(I_out, n_I); push!(R_out, n_R)
+                end
+            else
+                while save_idx <= length(save_grid) && save_grid[save_idx] <= t + 1e-12
+                    push!(ts_out, save_grid[save_idx])
+                    push!(S_out, n_S); push!(I_out, n_I); push!(R_out, n_R)
+                    save_idx += 1
+                end
+            end
         else
             # Drain all simultaneous recoveries tied at timestamp `t` (e.g., Dirac dwells)
             while !isempty(rec_heap) && first(rec_heap)[1] <= t + 1e-13
@@ -305,13 +333,9 @@ function simulate_lowrank(lr::LowRankContact,
                     end
                 end
             end
-        end
-
-        if save_grid === nothing
-            push!(ts_out, t); push!(S_out, n_S); push!(I_out, n_I); push!(R_out, n_R)
-        else
-            # Only flush saveat point at `t` once no more simultaneous recoveries are tied at `t`
-            if isempty(rec_heap) || first(rec_heap)[1] > t + 1e-13
+            if save_grid === nothing
+                push!(ts_out, t); push!(S_out, n_S); push!(I_out, n_I); push!(R_out, n_R)
+            else
                 while save_idx <= length(save_grid) && save_grid[save_idx] <= t + 1e-12
                     push!(ts_out, save_grid[save_idx])
                     push!(S_out, n_S); push!(I_out, n_I); push!(R_out, n_R)

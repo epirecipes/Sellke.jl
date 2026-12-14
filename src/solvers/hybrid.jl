@@ -1970,11 +1970,13 @@ function _step_chv!(
             chv_budget_seq += 1
             chv_budget_new = draw_exp(noise, LANE_CHANNEL, 900_001, 0, chv_budget_seq)
         end
-        # Check whether a generalized threshold group hit strictly before t_limit
+        # Check whether a generalized threshold group hit on [t, t_limit]
+        # Scale time tolerance by segment span (t_limit - t), NEVER by absolute calendar origin abs(t_limit).
         hit_g = 0
         if n_th > 0
-            tol_t = max(inv_alg.abstol, inv_alg.reltol * max(1.0, abs(t_limit)))
-            if y_end[1] < t_limit - tol_t
+            span_seg = max(0.0, t_limit - t)
+            tol_t = min(0.01 * span_seg, max(inv_alg.abstol, inv_alg.reltol * span_seg, 16.0 * eps(max(abs(t_limit), abs(t), 1.0))))
+            if y_end[1] <= t_limit - tol_t || res_chv.status === :hit
                 best_ratio = -Inf
                 @inbounds for k in 1:n_th
                     gk = thresh_gids[k]
@@ -2572,8 +2574,9 @@ function _hybrid_inner_loop!(
                         acc_hi = tot_inc
                         atol_t = inv_alg.abstol
                         rtol_t = inv_alg.reltol
+                        span_q = max(0.0, best_t - t)
                         for _ in 1:80
-                            if hi - lo <= max(atol_t, rtol_t * max(abs(lo), abs(hi)))
+                            if hi - lo <= max(atol_t, rtol_t * span_q, 16.0 * eps(max(abs(lo), abs(hi), 1.0)))
                                 break
                             end
                             mid = 0.5 * (lo + hi)

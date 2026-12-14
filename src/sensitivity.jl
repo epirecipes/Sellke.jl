@@ -110,6 +110,7 @@ function _select_coupled_alg(prob::SellkeProblem, alg)
     # SellkeOrderStat gives exact Fréchet–Hoeffding monotone coupling!
     if !_has_problem_flow(prob) && !_has_problem_interventions(prob) &&
        !_has_infectivity_kernels(prob.report.structural.adapted) &&
+       !_has_susceptibility_kernels(prob.report.structural.adapted) &&
        prob.report.structural.adapted.is_autonomous &&
        prob.equivalence === :counts &&
        (prob.report.level === :final_size || prob.report.level === :trajectory)
@@ -658,6 +659,7 @@ function retrospective_counterfactual(prob::SellkeProblem,
     # is right-continuous and already includes any pulse at t_int), while retaining active parameter shifts at t <= t_int.
     base_ivs_compiled = _resolve_problem_interventions(prob, ScheduledIntervention[])
     base_post_ivs = ScheduledIntervention[]
+    pre_param_updates = Dict{Symbol, Float64}()
     for iv in base_ivs_compiled
         if iv.time > t_int
             push!(base_post_ivs, iv)
@@ -665,14 +667,60 @@ function retrospective_counterfactual(prob::SellkeProblem,
             push!(base_post_ivs, ScheduledIntervention(iv.time, iv.updates;
                                                        state_pulses = StatePulse[],
                                                        carry_autonomous = false))
+            for (k, v) in iv.updates
+                pre_param_updates[k] = v
+            end
         end
     end
     prob_post_base = SciMLBase.remake(prob; u0 = u_int, tspan = (t_int, t1),
                                       initial_condition = ic_eff,
                                       interventions = isempty(base_post_ivs) ? nothing : base_post_ivs)
+    # Propagate active pre-t_int parameter shifts from `prob` onto `prob_post_alt` unless
+    # explicitly overridden by `alt_interventions` at t <= t_int.
+    alt_post_ivs = if isempty(pre_param_updates)
+        alt_interventions
+    else
+        alt_compiled = if alt_interventions === nothing
+            ScheduledIntervention[]
+        elseif alt_interventions isa InterventionProgram
+            if isempty(alt_interventions.atoms)
+                ScheduledIntervention[]
+            else
+                p_sym_int = _param_symbol_dict(prob.report.structural.adapted, prob.report.param_values)
+                for (k, v) in pre_param_updates
+                    p_sym_int[k] = v
+                end
+                compile_interventions(alt_interventions, p_sym_int)
+            end
+        else
+            prob_alt_tmp = SciMLBase.remake(prob; u0 = u_int, tspan = (t_int, t1),
+                                            initial_condition = ic_eff,
+                                            interventions = alt_interventions)
+            _resolve_problem_interventions(prob_alt_tmp, ScheduledIntervention[])
+        end
+        alt_pre_keys = Set{Symbol}()
+        for iv in alt_compiled
+            if iv.time <= t_int
+                for (k, _) in iv.updates
+                    push!(alt_pre_keys, k)
+                end
+            end
+        end
+        inherited = Pair{Symbol, Float64}[k => v for (k, v) in pre_param_updates if !(k in alt_pre_keys)]
+        if isempty(inherited)
+            alt_interventions
+        else
+            combined = vcat([ScheduledIntervention(t_int, inherited;
+                                                   state_pulses = StatePulse[],
+                                                   carry_autonomous = false)],
+                            alt_compiled)
+            sort!(combined; by = iv -> iv.time)
+            combined
+        end
+    end
     prob_post_alt = SciMLBase.remake(prob; u0 = u_int, tspan = (t_int, t1),
                                      initial_condition = ic_eff,
-                                     interventions = alt_interventions)
+                                     interventions = alt_post_ivs)
 
     cf = compare_interventions(prob_post_base, prob_post_alt, summary_fn;
                                alg = alg, n_replicates = n_replicates,
@@ -885,6 +933,11 @@ function compare_couplings(prob_base::SellkeProblem, prob_alt::SellkeProblem,
                            seed::Integer = 1)::Vector{CouplingComparisonRow}
     M = Int(n_replicates)
     rows = CouplingComparisonRow[]
+
+    if _has_susceptibility_kernels(prob_base.report.structural.adapted) ||
+       _has_susceptibility_kernels(prob_alt.report.structural.adapted)
+        throw(ArgumentError("`compare_couplings` does not support continuous `@susceptibility` waning models; use `compare_interventions(..., alg = SellkeWaning())` for coupled waning counterfactuals."))
+    end
 
     has_iv_or_flow = _has_problem_interventions(prob_base) || _has_problem_interventions(prob_alt) ||
                      _has_problem_flow(prob_base) || _has_problem_flow(prob_alt) ||

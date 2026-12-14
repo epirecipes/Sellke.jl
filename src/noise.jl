@@ -491,7 +491,7 @@ Zero-variance deterministic Sellke noise tape:
   - `:midpoint` — exact midpoint quantiles `q_k = -log(1 - (k - 0.5) / S_0)` (requires `n_sus > 0` for finite-population grid, falling back to van der Corput for `k > n_sus`).
   - `:median` — exact median Rényi spacings (`E_k = log(2)`).
 - `dwell_mode`:
-  - `:stratified` — van der Corput base-2 radical inverse `ϕ_2(idx)` preserving full sojourn dispersion across every active cohort (avoiding Jensen-inequality collapse).
+  - `:stratified` — base-2 van der Corput quantiles `ϕ_2(i)` for primary single-stage dwells paired with independent Farey-safe `√p` Kronecker/Weyl low-discrepancy sequences across competing risks, multi-stage hops, and auxiliary lanes (preserving full dispersion without monotone-arc collapse).
   - `:mean` — replaces each dwell draw with `mean(d)`.
   - `:median` — replaces each dwell draw with `quantile(d, 0.5)`.
 """
@@ -585,6 +585,35 @@ end
     return x ⊻ (x >> 31)
 end
 
+# 64 distinct prime square-root Weyl multipliers α_k = frac(√p_k) filtered away from
+# 0, 1/3, 1/2, 2/3, 1: linearly independent over ℚ (Besicovitch's theorem) and uniformly
+# stratified on (0, 1) even for tiny prefixes N = 5..100 (zero high-prime arc collapse).
+const _DET_WEYL_ALPHAS = let
+    alphas = Float64[]
+    p = 2
+    while length(alphas) < 64
+        is_p = true
+        d = 2
+        while d * d <= p
+            if p % d == 0
+                is_p = false
+                break
+            end
+            d += 1
+        end
+        if is_p
+            α = sqrt(Float64(p))
+            α -= floor(α)
+            if 0.23 <= α <= 0.77 && abs(α - 0.5) >= 0.05 &&
+               abs(α - 1.0 / 3.0) >= 0.03 && abs(α - 2.0 / 3.0) >= 0.03
+                push!(alphas, α)
+            end
+        end
+        p += 1
+    end
+    Tuple(alphas)
+end
+
 @inline function _det_cp_shift(tag1::UInt64, tag2::UInt64, tag3::UInt64, seed_offset::UInt64)::Float64
     if tag1 == UInt64(0) && tag2 == UInt64(0) && tag3 == UInt64(0) && seed_offset == UInt64(0)
         return 0.0
@@ -606,20 +635,21 @@ end
     sub = Int(sub_id)
     sub_slot = sub >= 1000 ? (17 + (sub - 1000)) : max(0, sub)
     stage_idx = max(0, s - 1)
-    n_p = length(_QMC_PRIMES)
+    n_a = length(_DET_WEYL_ALPHAS)
 
-    # Separate sequence index (unbounded Int >= 1) from Halton prime dimension so:
-    # (1) single-dwell SIR keeps exact 1D van der Corput (prime 2) across agents 1..N;
-    # (2) competing clocks (sub_id) and sequential stages (step) receive distinct primes
-    #     (true multidimensional Halton independence without precision collapse);
-    # (3) step-indexed lanes (het_sus, q_ind, perm, channel, reentry, pulse) support
-    #     arbitrary counts > 256 with zero overflow.
+    # Separate sequence index (unbounded Int >= 1) from low-discrepancy coordinate so:
+    # (1) primary single-dwell SIR (LANE_DWELL, sub=0, stage=0) keeps exact base-2 van der Corput;
+    # (2) all other coordinates (competing clocks, multi-stage hops, branching, frailty, secondary
+    #     exit groups) use Besicovitch-independent Farey-safe √p Weyl sequences — stratified even
+    #     for small N and provably independent across coordinates with zero >256-step cap.
     seq_idx = 1
     dim = 1
     shift = 0.0
+    use_vdc2 = false
     if lane == LANE_DWELL
         seq_idx = lo >= 1 ? lo : max(1, s)
         dim = 1 + ((sub_slot + 5 * stage_idx) % 32)
+        use_vdc2 = (dim == 1)
         shift = _det_cp_shift(UInt64(cls), UInt64(sub_slot), UInt64(stage_idx), noise.seed_offset)
     elseif lane == LANE_BRANCH
         seq_idx = lo >= 1 ? lo : max(1, s)
@@ -642,25 +672,33 @@ end
         dim = 53 + ((sub_slot + stage_idx) % 4)
         shift = _det_cp_shift(UInt64(cls), UInt64(sub_slot), UInt64(stage_idx), noise.seed_offset ⊻ UInt64(5))
     elseif lane == LANE_Q_IND
-        seq_idx = (s == 1 && lo > 1) ? lo : max(1, s)
-        dim = 1 + ((8 + sub_slot) % n_p)
-        shift = _det_cp_shift(u_eid, UInt64(sub_slot), lane, noise.seed_offset)
+        # Legacy single-class callers (waning/lowrank) pass agent index in `lo` with `s == 1, sub == 0`
+        # and empty `class_n_sus`; per-agent multi-class pools always pass `entity_id = c_idx, step = ag`.
+        is_legacy_lo = isempty(noise.class_n_sus) && sub == 0 && s == 1 && lo > 1
+        seq_idx = is_legacy_lo ? lo : max(1, s)
+        dim = 1 + ((8 + sub_slot) % n_a)
+        shift_tag = is_legacy_lo ? UInt64(cls) : u_eid
+        shift = _det_cp_shift(shift_tag, UInt64(sub_slot), lane, noise.seed_offset)
     elseif lane == LANE_Q_ORD
         seq_idx = max(1, s)
-        dim = 1 + ((16 + sub_slot) % n_p)
+        dim = 1 + ((16 + sub_slot) % n_a)
         shift = _det_cp_shift(u_eid, UInt64(sub_slot), lane, noise.seed_offset)
     elseif lane == LANE_HET_SUS
-        seq_idx = max(1, s)
+        is_legacy_lo = isempty(noise.class_n_sus) && sub == 0 && s == 1 && lo > 1
+        seq_idx = is_legacy_lo ? lo : max(1, s)
         dim = 57 + (sub_slot % 2)
-        shift = _det_cp_shift(u_eid, UInt64(sub_slot), lane, noise.seed_offset)
+        shift_tag = is_legacy_lo ? UInt64(cls) : u_eid
+        shift = _det_cp_shift(shift_tag, UInt64(sub_slot), lane, noise.seed_offset)
     elseif lane == LANE_PERM
         seq_idx = max(1, s)
         dim = 59
         shift = _det_cp_shift(u_eid, UInt64(sub_slot), lane, noise.seed_offset)
     elseif lane == LANE_REENTRY
-        seq_idx = max(1, s)
+        is_legacy_lo = isempty(noise.class_n_sus) && s == 1 && lo > 1
+        seq_idx = is_legacy_lo ? lo : max(1, s)
         dim = 60
-        shift = _det_cp_shift(u_eid, UInt64(sub_slot), lane, noise.seed_offset)
+        shift_tag = is_legacy_lo ? UInt64(cls) : u_eid
+        shift = _det_cp_shift(shift_tag, UInt64(sub_slot), lane, noise.seed_offset)
     elseif lane == LANE_CHANNEL
         seq_idx = max(1, s)
         dim = 61
@@ -678,7 +716,13 @@ end
         dim = 64
         shift = _det_cp_shift(u_eid, UInt64(sub_slot), lane, noise.seed_offset)
     end
-    u = halton_point(seq_idx, dim)
+    u = if use_vdc2
+        van_der_corput(seq_idx, 2)
+    else
+        α = @inbounds _DET_WEYL_ALPHAS[dim]
+        x = Float64(seq_idx) * α
+        x - floor(x)
+    end
     if shift != 0.0
         u = u + shift
         if u >= 1.0

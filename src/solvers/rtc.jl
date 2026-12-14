@@ -353,6 +353,9 @@ function simulate_rtc(report::CompilationReport, u0map, tspan::Tuple{<:Real, <:R
     if _has_infectivity_kernels(adapted)
         throw(ArgumentError("SellkeRTC does not support age-of-infection `@infectivity` kernels; use `SellkeHybrid()` or `SellkeDiscrete()`."))
     end
+    if _has_susceptibility_kernels(adapted)
+        throw(ArgumentError("SellkeRTC does not support continuous `@susceptibility` waning kernels; use `SellkeWaning()`."))
+    end
     sus_dists, inf_dists = _get_cached_het_dists(report)
     if any(!isnothing, sus_dists) || any(!isnothing, inf_dists)
         throw(ArgumentError("SellkeRTC does not support individual `[susceptibility]` or `[infectivity]` heterogeneity; use `SellkeIndividual()`, `SellkeHybrid()`, or `SellkeDiscrete()`."))

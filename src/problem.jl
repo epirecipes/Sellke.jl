@@ -393,6 +393,12 @@ function _resolve_sol_species_index(sol::SellkeSolution, sym)
     throw(KeyError(sym))
 end
 
+function _solution_interventions(sol::SellkeSolution)::Vector{ScheduledIntervention}
+    alg_ivs = (sol.alg isa SellkeHybrid || sol.alg isa SellkeDiscrete) ?
+              sol.alg.interventions : ScheduledIntervention[]
+    return !isempty(alg_ivs) ? alg_ivs : _resolve_problem_interventions(sol.prob, ScheduledIntervention[])
+end
+
 function _eval_observed_series(sol::SellkeSolution, name::Symbol)
     adapted = sol.report.structural.adapted
     # 1. Check Catalyst @observables on adapted.system (supporting chained observables + cached evaluator + epochs)
@@ -403,7 +409,7 @@ function _eval_observed_series(sol::SellkeSolution, name::Symbol)
     end
     for (eq_idx, eq) in enumerate(obs_eqs)
         if _species_symbol(eq.lhs) === name
-            ivs = (sol.alg isa SellkeHybrid || sol.alg isa SellkeDiscrete) ? sol.alg.interventions : ScheduledIntervention[]
+            ivs = _solution_interventions(sol)
             has_param_ivs = any(iv -> !isempty(iv.updates), ivs)
 
             out = Vector{Float64}(undef, length(sol.t))

@@ -381,11 +381,17 @@ function loglikelihood_jump_path(sol::SellkeSolution, pmap = nothing; net_jump::
             cp(rates, u_cur, t_cur)
             ll -= sum(max(0.0, r) for r in rates) * (t_end - t_cur)
         end
+        if sol.retcode === SciMLBase.ReturnCode.Success && isinf(sol.prob.tspan[2])
+            cp(rates, u_cur, isfinite(t_end) ? t_end : t_cur)
+            if sum(max(0.0, r) for r in rates) > 0.0
+                return -Inf
+            end
+        end
     else
         if sol.observation_mode !== :full_events
             throw(ArgumentError("`loglikelihood_jump_path(sol; net_jump = true)` requires an uncoarsened full-event trajectory (`saveat = nothing`); got `observation_mode = :$(sol.observation_mode)`."))
         end
-        length(ts) >= 2 || return 0.0
+        isempty(ts) && return 0.0
         # Net-jump mode: sum propensities of all reactions matching observed Δu = u[k+1] - u[k]
         for k in 1:(length(ts) - 1)
             dt = ts[k + 1] - ts[k]
@@ -406,6 +412,12 @@ function loglikelihood_jump_path(sol::SellkeSolution, pmap = nothing; net_jump::
                 end
                 a_match > 0.0 || return -Inf
                 ll += log(a_match)
+            end
+        end
+        if sol.retcode === SciMLBase.ReturnCode.Success && isinf(sol.prob.tspan[2])
+            cp(rates, us[end], ts[end])
+            if sum(max(0.0, r) for r in rates) > 0.0
+                return -Inf
             end
         end
     end

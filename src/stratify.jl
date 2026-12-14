@@ -139,6 +139,9 @@ function stratify(rn::ReactionSystem, strata::Pair{Symbol, <:AbstractVector};
     if meta !== nothing && meta.flow_spec !== nothing
         throw(ArgumentError("`stratify` does not automatically lift declarative `@flow` continuous ODEs; define multi-stratum flows explicitly with `@for` + `@flow`."))
     end
+    if _has_susceptibility_kernels(adapted)
+        throw(ArgumentError("`stratify` does not support continuous `@susceptibility` waning kernels; use single-population `SellkeWaning()` or explicit waning compartments."))
+    end
 
     iv = adapted.iv
     n_sp = length(adapted.species)

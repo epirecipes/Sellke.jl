@@ -441,7 +441,7 @@ function _build_driven_plan(report::CompilationReport, exit_grouping::Symbol)::_
         for r_idx in grp.rx_idxs
             if !haskey(driven_rx_pos, r_idx)
                 push!(driven_rx_list, r_idx)
-                push!(driven_rx_is_inf, grp.is_infection_group)
+                push!(driven_rx_is_inf, grp.is_infection_group || _is_driven_rx_infection(sc, adapted, r_idx))
                 driven_rx_pos[r_idx] = length(driven_rx_list)
             end
         end

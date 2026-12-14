@@ -393,6 +393,30 @@ function _verify_linear_sir_hazard(plan, s_idx::Int, i_idx::Int, abs_sp::Union{N
             throw(ArgumentError("`$fname` requires per-susceptible infection hazard independent of S at constant N (rejected non-conserved denominator such as β/(S+I))."))
         end
     end
+
+    # 4. Joint (S, I) interaction probes at constant N (defeats terms like (S - 1)*(I - 1) that vanish on S=1 or I=1)
+    joint_probes = Tuple{Float64, Float64}[(1.37, 1.63), (0.61, 2.29), (2.0, 2.0)]
+    u0_s = Float64(u0_vec[s_idx])
+    if u0_s > 0.0 && u0_i > 0.0 && u0_s + u0_i <= N + 1e-9
+        push!(joint_probes, (u0_s, u0_i))
+    end
+    for (sv, iv) in joint_probes
+        u_pj = zeros(Float64, n_sp)
+        if abs_sp !== nothing && abs_sp != i_idx
+            (sv + iv <= N + 1e-9) || continue
+            u_pj[s_idx] = sv
+            u_pj[i_idx] = iv
+            u_pj[abs_sp] = max(0.0, N - sv - iv)
+        else
+            abs(sv + iv - N) <= 1e-9 || continue
+            u_pj[s_idx] = sv
+            u_pj[i_idx] = iv
+        end
+        hvj = eval_h(u_pj)
+        if !isapprox(hvj, iv * h_at_I1; rtol = 1e-6, atol = 1e-12)
+            throw(ArgumentError("`$fname` requires per-susceptible infection hazard linear in I and independent of S at constant N; detected interaction/nonlinearity at (S=$sv, I=$iv)."))
+        end
+    end
     return nothing
 end
 
@@ -432,6 +456,9 @@ function _extract_single_sir_params(prob::SellkeProblem;
     N = sum(prob.u0[j] for j in eachindex(prob.u0) if !(j in counter_set); init = 0)
 
     auto_specs = compile_autonomous_exits(prob.report)
+    if any(sp -> sp.has_time_dep, values(auto_specs))
+        throw(ArgumentError("Does not support enabling-time-dependent `~ Dist(t)` passage times."))
+    end
     plan = _get_cached_driven_plan(prob.report, prob.exit_grouping)
     length(plan.groups) == 1 ||
         throw(ArgumentError("Requires a single driven infection group."))

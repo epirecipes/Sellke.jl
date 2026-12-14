@@ -778,6 +778,10 @@ function _apply_discrete_state_pulses!(
     return event_heap
 end
 
+@inline function _discrete_time_tol(t_ref::Float64, dt::Float64)::Float64
+    return min(0.25 * dt, max(1e-12, 4.0 * eps(max(abs(t_ref), 1.0))))
+end
+
 function _discrete_wellmixed_inner_loop!(
     driven_h_eval::_CompiledHazards{FH},
     driven_het_base_eval::_CompiledHazards{FB},
@@ -847,7 +851,7 @@ function _discrete_wellmixed_inner_loop!(
     has_entries = !isempty(entry_rxs)
     use_l1_B = L1 !== Nothing
 
-    while st.t < t_end - 1e-12
+    while st.t < t_end - _discrete_time_tol(max(abs(st.t), abs(t0)), dt)
         t = st.t
         st.step_idx += 1
         step_idx = st.step_idx
@@ -1166,7 +1170,7 @@ function _discrete_wellmixed_inner_loop!(
         end
 
         # 3. Autonomous exits scheduled to complete on or before t_next
-        tol_t_step = max(1e-12, 16.0 * eps(max(abs(t_next), abs(t0), 1.0)))
+        tol_t_step = _discrete_time_tol(max(abs(t_next), abs(t0)), dt)
         while !isempty(event_heap) && first(event_heap).time <= t_next + tol_t_step
             ev = pop!(event_heap)
             fired_rx = ev.rx_idx
@@ -1329,7 +1333,7 @@ function _discrete_wellmixed_inner_loop!(
         st.t = t_next
 
         # Pause for any ScheduledIntervention occurring on (t_prev, t_next]
-        if st.iv_cursor <= length(ivs) && ivs[st.iv_cursor].time <= t_next + 1e-12
+        if st.iv_cursor <= length(ivs) && ivs[st.iv_cursor].time <= t_next + tol_t_step
             return true
         end
 
@@ -1338,7 +1342,7 @@ function _discrete_wellmixed_inner_loop!(
             push!(ts, t_next)
             push!(us, copy(u))
         else
-            while st.save_cursor <= length(save_grid) && save_grid[st.save_cursor] <= t_next + 1e-12
+            while st.save_cursor <= length(save_grid) && save_grid[st.save_cursor] <= t_next + tol_t_step
                 push!(ts, save_grid[st.save_cursor])
                 push!(us, copy(u))
                 st.save_cursor += 1
@@ -1351,7 +1355,7 @@ function _discrete_wellmixed_inner_loop!(
             st.rebase_count = div(st.n_events, rebase_every)
         end
 
-        if st.n_events >= maxevents && t_next < t_end - 1e-12
+        if st.n_events >= maxevents && t_next < t_end - tol_t_step
             st.retcode = SciMLBase.ReturnCode.MaxIters
             return false
         end
@@ -1635,7 +1639,8 @@ function _simulate_discrete_wellmixed(report::CompilationReport,
 
         t_cur = st.t
         # Apply any ScheduledIntervention occurring on (t_prev, t_cur]
-        while st.iv_cursor <= length(ivs) && ivs[st.iv_cursor].time <= t_cur + 1e-12
+        tol_t_cur = _discrete_time_tol(max(abs(t_cur), abs(t0)), dt)
+        while st.iv_cursor <= length(ivs) && ivs[st.iv_cursor].time <= t_cur + tol_t_cur
             iv = ivs[st.iv_cursor]
             st.iv_cursor += 1
             if !isempty(iv.updates)
@@ -1736,14 +1741,14 @@ function _simulate_discrete_wellmixed(report::CompilationReport,
             push!(ts, t_cur)
             push!(us, copy(u))
         else
-            while st.save_cursor <= length(save_grid) && save_grid[st.save_cursor] <= t_cur + 1e-12
+            while st.save_cursor <= length(save_grid) && save_grid[st.save_cursor] <= t_cur + tol_t_cur
                 push!(ts, save_grid[st.save_cursor])
                 push!(us, copy(u))
                 st.save_cursor += 1
             end
         end
 
-        if st.n_events >= maxevents && t_cur < t_end - 1e-12
+        if st.n_events >= maxevents && t_cur < t_end - tol_t_cur
             st.retcode = SciMLBase.ReturnCode.MaxIters
             break
         end
@@ -2036,7 +2041,7 @@ function _simulate_discrete_network_graph(report::CompilationReport,
     n_events = 0
     retcode = SciMLBase.ReturnCode.Success
 
-    while t < t_end - 1e-12
+    while t < t_end - _discrete_time_tol(max(abs(t), abs(t0)), dt)
         if !isfinite(t_end)
             if isempty(event_heap) && isempty(exposed_nodes) && inf_glob_count_ref[] == 0
                 break
@@ -2272,7 +2277,7 @@ function _simulate_discrete_network_graph(report::CompilationReport,
         end
 
         # 3. Process autonomous exits due on or before t_next
-        tol_t_net = max(1e-12, 16.0 * eps(max(abs(t_next), abs(t0), 1.0)))
+        tol_t_net = _discrete_time_tol(max(abs(t_next), abs(t0)), dt)
         while !isempty(event_heap) && first(event_heap).time <= t_next + tol_t_net
             ev = pop!(event_heap)
             j = ev.node
@@ -2452,14 +2457,14 @@ function _simulate_discrete_network_graph(report::CompilationReport,
             push!(ts, t)
             push!(us, copy(u))
         else
-            while save_cursor <= length(save_grid) && save_grid[save_cursor] <= t + 1e-12
+            while save_cursor <= length(save_grid) && save_grid[save_cursor] <= t + _discrete_time_tol(max(abs(t), abs(t0)), dt)
                 push!(ts, save_grid[save_cursor])
                 push!(us, copy(u))
                 save_cursor += 1
             end
         end
 
-        if n_events >= maxevents && t < t_end - 1e-12
+        if n_events >= maxevents && t < t_end - _discrete_time_tol(max(abs(t), abs(t0)), dt)
             retcode = SciMLBase.ReturnCode.MaxIters
             break
         end
@@ -2754,7 +2759,7 @@ function _simulate_discrete_households(report::CompilationReport,
     n_events = 0
     retcode = SciMLBase.ReturnCode.Success
 
-    while t < t_end - 1e-12
+    while t < t_end - _discrete_time_tol(max(abs(t), abs(t0)), dt)
         if !isfinite(t_end)
             if isempty(event_heap) && I_eff_tot <= 0.0
                 break
@@ -2861,7 +2866,7 @@ function _simulate_discrete_households(report::CompilationReport,
         end
 
         # 4. Process autonomous exits scheduled on or before t_next
-        tol_t_hh = max(1e-12, 16.0 * eps(max(abs(t_next), abs(t0), 1.0)))
+        tol_t_hh = _discrete_time_tol(max(abs(t_next), abs(t0)), dt)
         while !isempty(event_heap) && first(event_heap).time <= t_next + tol_t_hh
             ev = pop!(event_heap)
             j = ev.node
@@ -2998,13 +3003,13 @@ function _simulate_discrete_households(report::CompilationReport,
             push!(ts, t)
             push!(us, copy(u))
         else
-            while save_cursor <= length(save_grid) && save_grid[save_cursor] <= t + 1e-12
+            while save_cursor <= length(save_grid) && save_grid[save_cursor] <= t + _discrete_time_tol(max(abs(t), abs(t0)), dt)
                 push!(ts, save_grid[save_cursor])
                 push!(us, copy(u))
                 save_cursor += 1
             end
         end
-        if n_events >= maxevents && t < t_end - 1e-12
+        if n_events >= maxevents && t < t_end - _discrete_time_tol(max(abs(t), abs(t0)), dt)
             retcode = SciMLBase.ReturnCode.MaxIters
             break
         end

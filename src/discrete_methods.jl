@@ -99,9 +99,9 @@ function build_discrete_sir_oracle(S0::Int, I0::Int, β::Real, γ::Real;
     dpR_dγ = dtf * exp(-γf * dtf)
 
     for (idx, (s, i, r)) in enumerate(states)
-        hI = βf * i * dtf / N
+        hI = N > 0 ? (βf * i * dtf / N) : 0.0
         pI = -expm1(-hI)
-        dpI_dβ = (i * dtf / N) * exp(-hI)
+        dpI_dβ = N > 0 ? ((i * dtf / N) * exp(-hI)) : 0.0
         for c in 0:s
             pc, dpc_dpI = _binom_pmf_and_dp(s, c, pI)
             dpc_dβ = dpc_dpI * dpI_dβ
@@ -253,7 +253,7 @@ function discrete_score_gradient(S0::Int, I0::Int, β::Real, γ::Real, K::Int;
     t0 = time()
     (param === :β || param === :γ) || throw(ArgumentError("param must be :β or :γ."))
     βf, γf, dtf = Float64(β), Float64(γ), Float64(dt)
-    (βf >= 0.0 && γf >= 0.0 && dtf > 0.0 && N >= S0 + I0 && n_replicates >= 1) ||
+    (S0 >= 0 && I0 >= 0 && K >= 0 && βf >= 0.0 && γf >= 0.0 && dtf > 0.0 && N >= 1 && N >= S0 + I0 && n_replicates >= 1) ||
         throw(ArgumentError("Invalid arguments for discrete_score_gradient."))
     if param === :β && (βf <= 0.0)
         throw(DomainError(βf, "discrete_score_gradient is singular at the support-changing boundary β = 0 (p_I = 0); use discrete_weak_derivative_gradient or discrete_boundary_gradient."))
@@ -786,8 +786,9 @@ Returns `(steps, s, i, r, H, cov)` where `cov[k+1]` is the exact `3×3` matrix `
 function discrete_fluctuation_covariance(s0::Real, i0::Real, β::Real, γ::Real, K::Int;
                                          dt::Real = 1.0)
     sf, i_f, βf, γf, dtf = Float64(s0), Float64(i0), Float64(β), Float64(γ), Float64(dt)
-    (0.0 <= sf <= 1.0 && 0.0 <= i_f <= 1.0 && sf + i_f <= 1.0 + 1e-12 && K >= 0 && dtf > 0.0) ||
-        throw(ArgumentError("Invalid initial proportions or K/dt."))
+    (0.0 <= sf <= 1.0 && 0.0 <= i_f <= 1.0 && sf + i_f <= 1.0 + 1e-12 &&
+     isfinite(βf) && βf >= 0.0 && isfinite(γf) && γf >= 0.0 && K >= 0 && dtf > 0.0) ||
+        throw(ArgumentError("Invalid initial proportions, rates, or K/dt."))
     rf = max(0.0, 1.0 - sf - i_f)
 
     s_vec = Vector{Float64}(undef, K + 1)

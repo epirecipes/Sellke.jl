@@ -114,54 +114,79 @@ function _competing_interval_weights!(w::Vector{Float64},
     n_routes = length(dists)
     fill!(w, 0.0)
     a1 <= a0 && return nothing
-    # Check if any Dirac atom already fired on or before a0, or fires inside (a0, a1]
-    r_dirac = 0
-    v_min = Inf
-    for r in 1:n_routes
-        dr = dists[r]
-        if dr isa Dirac
-            v = Float64(dr.value)
-            if v <= a0
-                return nothing  # compartment already empty before a0
-            elseif v <= a1 && v < v_min
-                v_min = v
-                r_dirac = r
-            end
-        end
-    end
-    if r_dirac > 0
-        # Continuous routes exit on [a0, v_min); earliest Dirac route r_dirac claims all remaining mass at v_min
-        surv_vmin_cont = 1.0
+    has_disc = any(d -> d isa DiscreteUnivariateDistribution, dists)
+    if !has_disc
         for r in 1:n_routes
             dr = dists[r]
-            dr isa Dirac && continue
-            s0 = _dist_surv_at(dr, a0)
-            sv = _dist_surv_at(dr, v_min)
-            surv_vmin_cont *= sv
-            other = 1.0
-            for l in 1:n_routes
-                l == r && continue
-                dl = dists[l]
-                dl isa Dirac && continue
-                other *= 0.5 * (_dist_surv_at(dl, a0) + _dist_surv_at(dl, v_min))
-            end
-            w[r] = max(0.0, s0 - sv) * other
-        end
-        w[r_dirac] = surv_vmin_cont
-    else
-        for r in 1:n_routes
-            dr = dists[r]
-            dr isa Dirac && continue
             s0 = _dist_surv_at(dr, a0)
             s1 = _dist_surv_at(dr, a1)
             other = 1.0
             for l in 1:n_routes
                 l == r && continue
                 dl = dists[l]
-                dl isa Dirac && continue
                 other *= 0.5 * (_dist_surv_at(dl, a0) + _dist_surv_at(dl, a1))
             end
             w[r] = max(0.0, s0 - s1) * other
+        end
+        return nothing
+    end
+
+    # Collect all discrete atoms in [a0, a1] (include a0 only when a0 == 0.0; for a0 > 0, atoms at a0 fired in the previous step)
+    raw_atoms = Float64[]
+    _collect_discrete_atoms!(raw_atoms, dists, a1)
+    atoms = Float64[]
+    for ta in raw_atoms
+        if (a0 == 0.0 ? (ta >= 0.0) : (ta > a0)) && ta <= a1
+            push!(atoms, ta)
+        end
+    end
+    sort!(atoms)
+    unique!(atoms)
+
+    # 1. Exact discrete/Dirac atom winning probabilities with first-index tie-breaking matching runtime `<`
+    for ta in atoms
+        for k in 1:n_routes
+            dists[k] isa DiscreteUnivariateDistribution || continue
+            pk = _atom_prob_comp(dists[k], ta)
+            pk <= 0.0 && continue
+            for j in 1:n_routes
+                j == k && continue
+                pk *= (j < k) ? _surv_strict_comp(dists[j], ta) : _surv_inclusive_comp(dists[j], ta)
+                pk == 0.0 && break
+            end
+            w[k] += pk
+        end
+    end
+
+    # 2. Continuous-route exit mass on each open subinterval between discrete atoms
+    knots = Float64[a0]
+    for ta in atoms
+        ta > knots[end] && push!(knots, ta)
+    end
+    a1 > knots[end] && push!(knots, a1)
+    for ki in 1:(length(knots) - 1)
+        lo_k = knots[ki]
+        hi_k = knots[ki + 1]
+        hi_k <= lo_k && continue
+        mid_k = 0.5 * (lo_k + hi_k)
+        # Discrete survival is constant on (lo_k, hi_k)
+        disc_surv = 1.0
+        for j in 1:n_routes
+            dists[j] isa DiscreteUnivariateDistribution || continue
+            disc_surv *= _surv_strict_comp(dists[j], mid_k)
+            disc_surv == 0.0 && break
+        end
+        disc_surv == 0.0 && continue
+        for r in 1:n_routes
+            dists[r] isa DiscreteUnivariateDistribution && continue
+            s0 = _dist_surv_at(dists[r], lo_k)
+            s1 = _dist_surv_at(dists[r], hi_k)
+            other = disc_surv
+            for l in 1:n_routes
+                (l == r || dists[l] isa DiscreteUnivariateDistribution) && continue
+                other *= 0.5 * (_dist_surv_at(dists[l], lo_k) + _dist_surv_at(dists[l], hi_k))
+            end
+            w[r] += max(0.0, s0 - s1) * other
         end
     end
     return nothing

@@ -583,12 +583,12 @@ end
 
 @inline function _to_unconstrained(b::_PriorBijection, x::Float64)::Float64
     if isfinite(b.lo) && isfinite(b.hi)
-        u = clamp((x - b.lo) / (b.hi - b.lo), 1e-12, 1.0 - 1e-12)
+        u = clamp((x - b.lo) / (b.hi - b.lo), 1e-15, 1.0 - 1e-15)
         return log(u / (1.0 - u))
     elseif isfinite(b.lo)
-        return log(max(1e-12, x - b.lo))
+        return log(max(1e-300, x - b.lo))
     elseif isfinite(b.hi)
-        return log(max(1e-12, b.hi - x))
+        return log(max(1e-300, b.hi - x))
     else
         return x
     end
@@ -1277,6 +1277,10 @@ function _centered_or_asis_mcmc(prob::SellkeProblem,
     if (haskey(kwargs, :save_everystep) && kwargs[:save_everystep] == false) ||
        (haskey(prob.kwargs, :save_everystep) && prob.kwargs[:save_everystep] == false)
         throw(ArgumentError("`$(mode_alg)` requires `save_everystep = true` for exact inverse-Sellke threshold reconstruction."))
+    end
+    if (haskey(kwargs, :save_events) && kwargs[:save_events] == false) ||
+       (haskey(prob.kwargs, :save_events) && prob.kwargs[:save_events] == false)
+        throw(ArgumentError("`$(mode_alg)` requires `save_events = true` for exact inverse-Sellke threshold reconstruction."))
     end
     ns = Int(n_samples)
     nb = Int(burnin)

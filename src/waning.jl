@@ -480,6 +480,35 @@ function simulate_waning(S0::Integer, I0::Integer, β::Real,
                 push!(ts_out, t); push!(S_out, n_S); push!(I_out, n_I); push!(R_out, n_R)
                 push!(Seff_out, total_s_eff(t))
             end
+            # Drain any simultaneous recoveries tied at `t` (e.g., Dirac dwells or recovery coinciding at t == t1)
+            rec_fired_tie = false
+            while !isempty(rec_heap) && first(rec_heap)[1] <= t + 1e-13
+                _, j = pop!(rec_heap)
+                state[j] == Int8(1) || continue
+                state[j] = Int8(2)
+                rec_t[j] = t
+                n_I -= 1
+                n_R += 1
+                n_events += 1
+                rec_fired_tie = true
+                pos = findfirst(==(j), active_inf)
+                if pos !== nothing
+                    active_inf[pos] = active_inf[end]
+                    pop!(active_inf)
+                end
+                q_rem[j] = draw_exp(noise, LANE_REENTRY, j, inf_count[j], 1)
+            end
+            if save_grid !== nothing
+                while save_idx <= length(save_grid) && save_grid[save_idx] <= t + 1e-12
+                    tg = save_grid[save_idx]
+                    push!(ts_out, tg); push!(S_out, n_S); push!(I_out, n_I); push!(R_out, n_R)
+                    push!(Seff_out, total_s_eff(tg))
+                    save_idx += 1
+                end
+            elseif rec_fired_tie
+                push!(ts_out, t); push!(S_out, n_S); push!(I_out, n_I); push!(R_out, n_R)
+                push!(Seff_out, total_s_eff(t))
+            end
         else
             # No infection in [t, t_step_end]: advance all q_rem to t_step_end
             @inbounds for i in 1:N
@@ -716,12 +745,16 @@ function waning_flln(β::Real, dwell_dist::UnivariateDistribution,
     s0f, i0f, r0f = Float64(S0), Float64(I0), Float64(R0_init)
     (isfinite(βf) && βf >= 0.0 && isfinite(t0) && isfinite(t1) && t1 >= t0 && dtf > 0.0) ||
         throw(ArgumentError("Invalid β, tspan, or dt."))
+    (isfinite(s0f) && isfinite(i0f) && isfinite(r0f) && s0f >= 0.0 && i0f >= 0.0 && r0f >= 0.0) ||
+        throw(ArgumentError("Initial compartments S0, I0, R0_init must be finite and >= 0."))
+    N_tot = s0f + i0f + r0f
+    N_tot > 0.0 || throw(ArgumentError("Total population S0 + I0 + R0_init must be > 0."))
 
     if t1 == t0
         seff0 = s0f + r0f * waning_curve(0.0)
         return (t = Float64[t0], S_naive = Float64[s0f], I = Float64[i0f],
                 R_waning = Float64[r0f], S_eff = Float64[seff0],
-                incidence = Float64[0.0], foi = Float64[βf * i0f])
+                incidence = Float64[0.0], foi = Float64[βf * (i0f / N_tot)])
     end
 
     n_steps = max(1, ceil(Int, (t1 - t0) / dtf))

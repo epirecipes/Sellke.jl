@@ -477,7 +477,15 @@ function ctmc_absorption(oracle::ExactCTMCOracle; param::Union{Nothing, Symbol} 
     if init_in_A !== nothing
         probs = zeros(Float64, length(A))
         probs[init_in_A] = 1.0
-        dprobs = param === nothing ? nothing : zeros(Float64, length(A))
+        dprobs = nothing
+        if param !== nothing
+            haskey(oracle.dQ, param) || throw(ArgumentError("No generator derivative stored for :$param."))
+            dQ = oracle.dQ[param]
+            if any(!iszero, @view dQ[oracle.initial_index, :])
+                throw(DomainError(param, "Initial state is absorbing at the evaluation point while ∂Q/∂$param has nonzero exit rate; absorption probabilities are non-differentiable at this parameter boundary."))
+            end
+            dprobs = zeros(Float64, length(A))
+        end
         return (absorbing_indices = A, absorbing_states = abs_states, probs = probs, dprobs = dprobs)
     end
 

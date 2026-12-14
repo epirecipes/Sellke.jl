@@ -154,42 +154,82 @@ end
 # Signal Extraction from SellkeSolution
 # ---------------------------------------------------------------------------
 
+function _has_solution_state_pulses(sol::SellkeSolution)::Bool
+    return any(iv -> !isempty(iv.state_pulses), _solution_interventions(sol))
+end
+
 function _eval_solution_states_exact(sol::SellkeSolution, ts::Vector{Float64})::Vector{Vector{Int}}
+    if sol.retcode !== SciMLBase.ReturnCode.Success
+        throw(ArgumentError("Cannot extract observations from an incomplete `SellkeSolution` (retcode = $(sol.retcode)); increase `maxevents` or fix the trajectory."))
+    end
     if sol.observation_mode === :full_events
         return Vector{Int}[sol(tk) for tk in ts]
     end
-    # On :sampled (saveat) trajectories, check whether every requested time lies on sol.t
+    # On :sampled (saveat) trajectories, check whether every requested time lies on sol.t.
+    # Bound match tolerance by 0.25 of the adjacent grid gap so large calendar origins
+    # (e.g. t = 1e12, dt = 1.0) never snap across grid spacing.
     t_saved = sol.t
+    n_saved = length(t_saved)
+    matched_idx = Vector{Int}(undef, length(ts))
     all_on_grid = true
-    for tk in ts
+    for (qi, tk) in enumerate(ts)
         idx = searchsortedlast(t_saved, tk)
-        on_l = idx >= 1 && abs(t_saved[idx] - tk) <= 1e-12 * max(1.0, abs(tk))
-        on_r = (idx + 1) <= length(t_saved) && abs(t_saved[idx + 1] - tk) <= 1e-12 * max(1.0, abs(tk))
-        if !(on_l || on_r)
+        d_l = idx >= 1 ? abs(t_saved[idx] - tk) : Inf
+        d_r = (idx + 1) <= n_saved ? abs(t_saved[idx + 1] - tk) : Inf
+        tol_base = 1e-12 * max(1.0, abs(tk))
+        tol_l = if idx >= 1
+            gap = Inf
+            if idx + 1 <= n_saved
+                gap = min(gap, t_saved[idx + 1] - t_saved[idx])
+            end
+            if idx - 1 >= 1
+                gap = min(gap, t_saved[idx] - t_saved[idx - 1])
+            end
+            isfinite(gap) ? min(tol_base, 0.25 * gap) : tol_base
+        else
+            0.0
+        end
+        tol_r = if (idx + 1) <= n_saved
+            gap = Inf
+            if idx >= 1
+                gap = min(gap, t_saved[idx + 1] - t_saved[idx])
+            end
+            if idx + 2 <= n_saved
+                gap = min(gap, t_saved[idx + 2] - t_saved[idx + 1])
+            end
+            isfinite(gap) ? min(tol_base, 0.25 * gap) : tol_base
+        else
+            0.0
+        end
+        on_l = idx >= 1 && d_l <= tol_l
+        on_r = (idx + 1) <= n_saved && d_r <= tol_r
+        if on_l && on_r
+            matched_idx[qi] = d_r < d_l ? (idx + 1) : idx
+        elseif on_l
+            matched_idx[qi] = idx
+        elseif on_r
+            matched_idx[qi] = idx + 1
+        else
             all_on_grid = false
             break
         end
     end
     if all_on_grid
-        return Vector{Int}[let idx = searchsortedlast(t_saved, tk)
-            if (idx + 1) <= length(t_saved) && abs(t_saved[idx + 1] - tk) <= 1e-12 * max(1.0, abs(tk))
-                copy(sol.u[idx + 1])
-            else
-                copy(sol.u[max(1, idx)])
-            end
-        end for tk in ts]
+        return Vector{Int}[copy(sol.u[i]) for i in matched_idx]
     end
     # Off-grid query on a :sampled trajectory: replay exact event ledger when available and pulse-free
-    if sol.events !== nothing && !_has_state_pulse_interventions(sol.prob)
+    if sol.events !== nothing && !_has_solution_state_pulses(sol)
         ad = sol.report.structural.adapted
         evs = sol.events
         u_cur = copy(sol.prob.u0)
         n_ev = length(evs.times)
         ev_k = 1
         out = Vector{Vector{Int}}(undef, length(ts))
-        for (i, tk) in enumerate(ts)
-            t_start = sol.prob.tspan[1]
-            t_end = sol.prob.tspan[2]
+        perm = sortperm(ts)
+        t_start = sol.prob.tspan[1]
+        t_end = sol.prob.tspan[2]
+        for idx_q in perm
+            tk = ts[idx_q]
             if tk < t_start - 1e-12
                 throw(DomainError(tk, "Query time $tk precedes simulation start $t_start."))
             end
@@ -202,11 +242,11 @@ function _eval_solution_states_exact(sol::SellkeSolution, ts::Vector{Float64})::
                 end
                 ev_k += 1
             end
-            out[i] = copy(u_cur)
+            out[idx_q] = copy(u_cur)
         end
         return out
     end
-    throw(ArgumentError("Cannot evaluate species counts at off-grid observation time(s) on a `saveat`-coarsened `SellkeSolution` without an event ledger; simulate with `saveat = nothing`, include all observation `times` in `saveat`, or pass `save_events = true`."))
+    throw(ArgumentError("Cannot evaluate species counts at off-grid observation time(s) on a `saveat`-coarsened `SellkeSolution` without a pulse-free event ledger; simulate with `saveat = nothing`, include all observation `times` in `saveat`, or pass `save_events = true`."))
 end
 
 function _extract_signal_from_solution(sol::SellkeSolution,
@@ -227,6 +267,9 @@ function _extract_signal_from_solution(sol::SellkeSolution,
 
     # Reaction-pair event counting when `species = (:S => :I)` and `sol.events !== nothing`
     if species isa Pair
+        if sol.retcode !== SciMLBase.ReturnCode.Success
+            throw(ArgumentError("Cannot extract observations from an incomplete `SellkeSolution` (retcode = $(sol.retcode)); increase `maxevents` or fix the trajectory."))
+        end
         mode === :incidence || throw(ArgumentError("Reaction-pair `species = $species` requires `mode = :incidence`."))
         length(ts) >= 2 || throw(ArgumentError("Incidence mode requires at least 2 time points (bin edges)."))
         sol.events === nothing &&

@@ -577,6 +577,21 @@ end
 effective_hazard(::HomogeneousSusceptibility, H::Real) = one(float(H))
 effective_hazard(m::GammaFrailty, H::Real) = m.mean_a / (one(H) + m.mean_a * H / m.k)
 effective_hazard(m::InverseGaussianFrailty, H::Real) = m.mean_a / sqrt(one(H) + 2 * m.σ2 * H / m.mean_a)
+function effective_hazard(m::MultiHitThreshold, H::Real)
+    d = m.dist
+    Hf = Float64(H)
+    if d isa Exponential
+        return 1.0 / Float64(Distributions.scale(d))
+    elseif d isa Weibull
+        α, θ = Float64(Distributions.shape(d)), Float64(Distributions.scale(d))
+        if Hf <= 0.0
+            return α == 1.0 ? 1.0 / θ : (α > 1.0 ? 0.0 : Inf)
+        end
+        return (α / θ) * (Hf / θ)^(α - 1.0)
+    end
+    L = survival_laplace(m, Hf)
+    return L > 0.0 ? -survival_laplace_deriv(m, Hf) / L : 0.0
+end
 
 """
     remaining_susceptibility_var(m::AbstractSusceptibilityMap, H::Real)
@@ -604,8 +619,13 @@ function remaining_susceptibility_var(m::MultiHitThreshold, H::Real)
     if d isa Exponential
         return 0.0
     elseif d isa Weibull
-        α, θ = Distributions.params(d)
-        Hf <= 0.0 && return α > 1.0 ? -Inf : (α < 1.0 ? Inf : 0.0)
+        α, θ = Float64(Distributions.shape(d)), Float64(Distributions.scale(d))
+        if Hf <= 0.0
+            α == 1.0 && return 0.0
+            α == 2.0 && return -2.0 / (θ * θ)
+            α > 2.0 && return 0.0
+            return α > 1.0 ? -Inf : Inf
+        end
         # h(H) = (α / θ) * (H / θ)^(α - 1) => -h'(H) = -(α (α - 1) / θ^2) * (H / θ)^(α - 2)
         return -(α * (α - 1.0) / (θ * θ)) * (Hf / θ)^(α - 2.0)
     end
@@ -770,23 +790,64 @@ function _solve_laplace_fixed_point(m::AbstractSusceptibilityMap, scale_β::Floa
         end
     else
         # Non-monotone / multi-hit map at i0 = 0: h = 0 is a trivial equilibrium;
-        # scan from upper bound to return the supercritical upper-branch positive root if one exists
-        # (for the physical equilibrium reached from a small finite seed, pass `i0 > 0`).
-        n_scan = 256
-        prev_x = h_max
-        prev_v = g(prev_x)
+        # scan a combined linear + logarithmic grid downward from h_max and refine any
+        # 3-point local maxima via golden-section search so narrow supercritical peaks
+        # (near saddle-node bifurcations) are never missed.
+        n_lin = 128
+        n_log = 256
+        grid_x = Vector{Float64}(undef, n_lin + n_log + 1)
+        grid_x[1] = h_max
+        @inbounds for k in 1:n_lin
+            grid_x[1 + k] = h_max * (1.0 - k / (n_lin + 1))
+        end
+        @inbounds for k in 1:n_log
+            grid_x[1 + n_lin + k] = h_max * exp(-36.0 * (k / n_log))
+        end
+        sort!(grid_x; rev = true)
+        unique!(grid_x)
+        grid_v = Float64[g(x) for x in grid_x]
+
         bracketed = false
-        for k in 1:n_scan
-            u = k / n_scan
-            x = h_max * exp(-30.0 * u)
-            v = g(x)
-            if v >= 0.0 && prev_v <= 0.0
-                h = Roots.find_zero(g, (x, prev_x), Roots.Brent(); xatol = 1e-14, xrtol = 1e-13)
+        φ_inv = 0.5 * (sqrt(5.0) - 1.0)
+        n_g = length(grid_x)
+        for k in 1:(n_g - 1)
+            if grid_v[k + 1] >= 0.0 && grid_v[k] <= 0.0
+                h = Roots.find_zero(g, (grid_x[k + 1], grid_x[k]), Roots.Brent(); xatol = 1e-14, xrtol = 1e-13)
                 bracketed = true
                 break
             end
-            prev_x = x
-            prev_v = v
+            # Refine 3-point local maximum at grid_x[k] (descending order: grid_x[k+1] < grid_x[k] < grid_x[k-1])
+            if k >= 2 && grid_v[k] < 0.0 && grid_v[k] >= grid_v[k - 1] && grid_v[k] >= grid_v[k + 1]
+                a = grid_x[k + 1]
+                b = grid_x[k - 1]
+                c = b - φ_inv * (b - a)
+                d = a + φ_inv * (b - a)
+                fc = g(c)
+                fd = g(d)
+                for _ in 1:48
+                    if fc < fd
+                        a = c
+                        c = d
+                        fc = fd
+                        d = a + φ_inv * (b - a)
+                        fd = g(d)
+                    else
+                        b = d
+                        d = c
+                        fd = fc
+                        c = b - φ_inv * (b - a)
+                        fc = g(c)
+                    end
+                end
+                x_peak = fc >= fd ? c : d
+                v_peak = max(fc, fd)
+                if v_peak >= 0.0
+                    h = v_peak == 0.0 ? x_peak :
+                        Roots.find_zero(g, (x_peak, grid_x[k - 1]), Roots.Brent(); xatol = 1e-14, xrtol = 1e-13)
+                    bracketed = true
+                    break
+                end
+            end
         end
         if !bracketed && g(1e-12) > 0.0
             h = Roots.find_zero(g, (1e-12, h_max), Roots.Brent(); xatol = 1e-14, xrtol = 1e-13)
@@ -1094,18 +1155,18 @@ function dwell_laplace(d::UnivariateDistribution, s::Real)::Float64
     elseif d isa Gamma
         α, θ = Float64(Distributions.shape(d)), Float64(Distributions.scale(d))
         (1.0 + sf * θ) > 0.0 || return Inf
-        return (1.0 + sf * θ)^(-α)
+        return exp(-α * log1p(sf * θ))
     elseif d isa Erlang
         α, θ = Float64(Distributions.shape(d)), Float64(Distributions.scale(d))
         (1.0 + sf * θ) > 0.0 || return Inf
-        return (1.0 + sf * θ)^(-α)
+        return exp(-α * log1p(sf * θ))
     elseif d isa Dirac
         return exp(-sf * Float64(d.value))
     elseif d isa InverseGaussian
         μ, λ = Float64(Distributions.mean(d)), Float64(Distributions.shape(d))
-        arg = 1.0 + 2.0 * μ * μ * sf / λ
-        arg >= 0.0 || return Inf
-        return exp((λ / μ) * (1.0 - sqrt(arg)))
+        u = 2.0 * μ * μ * sf / λ
+        (1.0 + u) >= 0.0 || return Inf
+        return exp(-2.0 * μ * sf / (1.0 + sqrt(1.0 + u)))
     elseif d isa DiscreteNonParametric
         xs = Distributions.support(d)
         ps = Distributions.probs(d)
@@ -1121,23 +1182,62 @@ function dwell_laplace(d::UnivariateDistribution, s::Real)::Float64
         elseif sf < 0.0 && α < 1.0
             return Inf
         end
-        # Smooth, singularity-free Gumbel log-Weibull change of variable z = α * log(T / θ):
-        # E[exp(-s T)] = ∫_{-∞}^{∞} exp(z - exp(z) - s θ exp(z / α)) dz
-        # C^∞ analytic on (-∞, ∞) with uniform O(1) peak scale across all α > 0 (even α = 1000).
         sθ = sf * θ
         inv_α = 1.0 / α
-        ϕ(z::Float64) = z - exp(z) - sθ * exp(z * inv_α)
-        dϕ(z::Float64) = 1.0 - exp(z) - (sθ * inv_α) * exp(z * inv_α)
-        d2ϕ(z::Float64) = -exp(z) - (sθ * inv_α * inv_α) * exp(z * inv_α)
+        if sf > 0.0 && α < 0.5
+            # Stretched-exponential regime (0 < α < 0.5, s > 0):
+            # Substitute t = (T / θ)^α ~ Exp(1) => E[exp(-s T)] = ∫_0^∞ exp(-t - sθ * t^(1/α)) dt.
+            # Split at crossover t_c = (sθ)^(-α) so both [0, t_c] and [t_c, ∞) are smooth and overflow-free.
+            log_tc = -α * log(sθ)
+            if log_tc < -705.0
+                return 0.0
+            end
+            t_c = exp(log_tc)
+            if t_c >= 50.0
+                val = _adapt_gl_quad(t -> exp(-t - exp(log(sθ) + inv_α * log(max(t, 1e-300)))),
+                                     0.0, 50.0; rtol = 1e-13, atol = 1e-15, maxdepth = 14)
+                return clamp(val, 0.0, 1.0)
+            end
+            # Part 1: ∫_0^{t_c} exp(-t - (t / t_c)^(1/α)) dt
+            f_bulk(t::Float64) = begin
+                t <= 0.0 && return 1.0
+                u = t / t_c
+                p = inv_α * log(u)
+                return p < -700.0 ? exp(-t) : exp(-t - exp(p))
+            end
+            t_mid = α < 0.05 ? t_c * max(0.0, 1.0 - 10.0 * α) : 0.0
+            val_bulk = if t_mid > 0.0 && t_mid < t_c
+                _adapt_gl_quad(f_bulk, 0.0, t_mid; rtol = 1e-13, atol = 1e-15, maxdepth = 14) +
+                _adapt_gl_quad(f_bulk, t_mid, t_c; rtol = 1e-13, atol = 1e-15, maxdepth = 14)
+            else
+                _adapt_gl_quad(f_bulk, 0.0, t_c; rtol = 1e-13, atol = 1e-15, maxdepth = 14)
+            end
+            # Part 2: x = sθ * t^(1/α) ∈ [1, ∞) => ∫_1^∞ α * t_c * x^(α - 1) * exp(-t_c * x^α - x) dx
+            f_tail(x::Float64) = α * t_c * (x^(α - 1.0)) * exp(-t_c * (x^α) - x)
+            val_tail = _adapt_gl_quad(f_tail, 1.0, 5.0; rtol = 1e-13, atol = 1e-15, maxdepth = 14) +
+                       _adapt_gl_quad(f_tail, 5.0, 45.0; rtol = 1e-13, atol = 1e-15, maxdepth = 14)
+            return clamp(val_bulk + val_tail, 0.0, 1.0)
+        end
 
-        # Locate the unique maximum z_star where ϕ'(z_star) = 0
+        # Smooth, singularity-free Gumbel log-Weibull change of variable z = α * log(T / θ):
+        # E[exp(-s T)] = ∫_{-∞}^{∞} exp(z - exp(z) - s θ exp(z / α)) dz
+        # Use log-domain exponents so s = 1e100..1e300 never suffers 0 * Inf = NaN!
         z_star = 0.0
-        if sf >= 0.0
-            # ϕ' strictly decreasing: ϕ'(0) <= 0, ϕ'(-∞) = 1
-            z_hi = 0.0
-            z_lo = -1.0
-            while dϕ(z_lo) <= 0.0 && z_lo > -1e4
-                z_lo *= 2.0
+        local ϕ, dϕ, d2ϕ
+        if sf > 0.0
+            log_sθ = log(sθ)
+            log_sθ_α = log_sθ - log(α)
+            ϕ = z -> z - exp(z) - exp(log_sθ + z * inv_α)
+            dϕ = z -> 1.0 - exp(z) - exp(log_sθ_α + z * inv_α)
+            d2ϕ = z -> -exp(z) - inv_α * exp(log_sθ_α + z * inv_α)
+            # Exact asymptotic upper bracket: at z_guess = min(0, -α * max(0, log_sθ_α)), dϕ(z_guess) <= 0
+            z_guess = min(0.0, -α * max(0.0, log_sθ_α))
+            z_hi = z_guess
+            step_lo = max(1.0, α)
+            z_lo = z_guess - step_lo
+            while dϕ(z_lo) <= 0.0 && step_lo < 1e6
+                step_lo *= 2.0
+                z_lo = z_guess - step_lo
             end
             z_star = 0.5 * (z_lo + z_hi)
             for _ in 1:60
@@ -1156,10 +1256,13 @@ function dwell_laplace(d::UnivariateDistribution, s::Real)::Float64
                 z_star = z_new
             end
         else
-            # sf < 0 and α > 1: unique root of 1 - w^α + (-sθ/α) w = 0 for w = exp(z/α) > w0
-            c = -sθ
-            w0 = (c * inv_α * inv_α)^(1.0 / (α - 1.0))
-            z_lo = α * log(max(w0, 1e-300))
+            # sf < 0 and α > 1: unique root of 1 - exp(z) + exp(log_c_α + z / α) = 0 on [z_lo, ∞)
+            log_c = log(-sθ)
+            log_c_α = log_c - log(α)
+            ϕ = z -> z - exp(z) + exp(log_c + z * inv_α)
+            dϕ = z -> 1.0 - exp(z) + exp(log_c_α + z * inv_α)
+            d2ϕ = z -> -exp(z) + inv_α * exp(log_c_α + z * inv_α)
+            z_lo = α * (log_c_α - log(α)) / (α - 1.0)
             z_hi = max(z_lo + 1.0, 1.0)
             while dϕ(z_hi) >= 0.0 && z_hi < 700.0
                 z_hi = z_hi > 0.0 ? z_hi * 2.0 : 1.0
@@ -1186,13 +1289,13 @@ function dwell_laplace(d::UnivariateDistribution, s::Real)::Float64
         end
 
         M = ϕ(z_star)
-        if !isfinite(M) || M > 705.0
+        if !isfinite(M) || M > 715.0
             return Inf
         end
         curv = -d2ϕ(z_star)
         σ_z = (isfinite(curv) && curv > 1e-12) ? (1.0 / sqrt(curv)) : 1.0
         # Exponentially convergent composite trapezoidal rule on (-∞, ∞)
-        h_z = clamp(0.2 * σ_z, 1e-3, 0.2)
+        h_z = clamp(min(0.2 * σ_z, 0.2 * α), 1e-4, 0.2)
         acc = 1.0  # exp(ϕ(z_star) - M)
         # Sweep right until ϕ(z) - M < -42
         z_cur = z_star
@@ -1210,7 +1313,8 @@ function dwell_laplace(d::UnivariateDistribution, s::Real)::Float64
             (!isfinite(pv) || pv < -42.0) && break
             acc += exp(pv)
         end
-        res = exp(M) * acc * h_z
+        log_res = M + log(acc * h_z)
+        res = log_res > 709.782712893384 ? Inf : exp(log_res)
         return sf >= 0.0 ? min(1.0, res) : res
     else
         # Check known MGF divergence for s < 0 (heavy-tailed distributions)
@@ -1309,29 +1413,31 @@ function euler_lotka_r(dwell_dist::UnivariateDistribution, R0::Real)::Float64
     abs(r0 - 1.0) <= 1e-14 && return 0.0
     μ = Float64(Distributions.mean(dwell_dist))
     μ > 0.0 || throw(DomainError(μ, "dwell_dist must have positive mean."))
-    # L_g(r) = (1 - L_τ(r)) / (r * μ) for r != 0
-    @inline function Lg(r::Float64)::Float64
-        abs(r) < 1e-10 && return 1.0
-        return (1.0 - dwell_laplace(dwell_dist, r)) / (r * μ)
+    # Solve in dimensionless variable x = r * μ so brackets, thresholds, and tolerances
+    # are completely invariant under rescaling time units.
+    # L_g(x / μ) = (1 - L_τ(x / μ)) / x for x != 0
+    @inline function Lg_x(x::Float64)::Float64
+        abs(x) < 1e-10 && return 1.0
+        return (1.0 - dwell_laplace(dwell_dist, x / μ)) / x
     end
-    f(r) = r0 * Lg(r) - 1.0
+    fx(x) = r0 * Lg_x(x) - 1.0
     if r0 > 1.0
-        hi = (r0 - 1.0) / μ * 2.0 + 1.0
-        while f(hi) > 0.0 && hi < 1e8
+        hi = (r0 - 1.0) * 2.0 + 1.0
+        while fx(hi) > 0.0 && hi < 1e12
             hi *= 2.0
         end
-        return Roots.find_zero(f, (0.0, hi), Roots.Brent())
+        return Roots.find_zero(fx, (0.0, hi), Roots.Brent()) / μ
     else
-        # r < 0; lower bound limited by MGF domain of dwell_dist
-        lo = -0.5 / μ
-        while lo > -1e6
+        # x < 0; lower bound limited by MGF domain of dwell_dist
+        lo = -0.5
+        while lo > -1e10
             val = try
-                f(lo)
+                fx(lo)
             catch
                 NaN
             end
             if isfinite(val) && val > 0.0
-                return Roots.find_zero(f, (lo, 0.0), Roots.Brent())
+                return Roots.find_zero(fx, (lo, 0.0), Roots.Brent()) / μ
             end
             if !isfinite(val)
                 # Shrink back into finite domain
@@ -1339,14 +1445,14 @@ function euler_lotka_r(dwell_dist::UnivariateDistribution, R0::Real)::Float64
                 for _ in 1:60
                     mid = 0.5 * (lo + lo_ok)
                     vm = try
-                        f(mid)
+                        fx(mid)
                     catch
                         NaN
                     end
                     if isfinite(vm)
                         lo_ok = mid
                         if vm > 0.0
-                            return Roots.find_zero(f, (lo_ok, 0.0), Roots.Brent())
+                            return Roots.find_zero(fx, (lo_ok, 0.0), Roots.Brent()) / μ
                         end
                     else
                         lo = mid
@@ -1423,9 +1529,9 @@ function diagnose_frailty_vs_multihit(H_grid::AbstractVector{<:Real},
 
     cls = if frac_inc >= 0.25 && frac_dec >= 0.25
         :nonmonotone
-    elseif slope > slope_tol && frac_inc > 0.5
+    elseif slope > slope_tol && (frac_inc > 0.5 || (n_inc > 0 && n_dec == 0))
         :multihit_violation
-    elseif slope < -slope_tol && frac_inc < 0.5
+    elseif slope < -slope_tol && (frac_dec > 0.5 || (n_dec > 0 && n_inc == 0))
         :frailty_consistent
     elseif n_inc > 0 && n_dec > 0
         :nonmonotone

@@ -180,6 +180,8 @@ function continuum_sellke(prob::SellkeProblem;
     if _has_susceptibility_kernels(ad)
         throw(ArgumentError("`continuum_sellke(prob)` does not support `@susceptibility` waning immunity models; use `waning_flln`."))
     end
+    prob.initial_condition === :fresh ||
+        throw(ArgumentError("`continuum_sellke(prob)` requires `initial_condition = :fresh`; got `$(prob.initial_condition)`."))
     sus_dists, inf_dists = _get_cached_het_dists(prob.report)
     if any(!isnothing, sus_dists) || any(!isnothing, inf_dists)
         throw(ArgumentError("`continuum_sellke(prob)` does not auto-extract heterogeneous trait distributions; pass `susceptibility = ...` explicitly on a homogeneous model."))
@@ -192,6 +194,9 @@ function continuum_sellke(prob::SellkeProblem;
 
     s_idx = sc.driven[1]
     auto_specs = compile_autonomous_exits(prob.report)
+    if any(sp -> sp.has_time_dep, values(auto_specs))
+        throw(ArgumentError("`continuum_sellke(prob)` does not support enabling-time-dependent `~ Dist(t)` passage times."))
+    end
     non_abs_auto = [a for a in sc.autonomous if haskey(auto_specs, a) && _is_active_auto_spec(auto_specs[a])]
     length(non_abs_auto) == 1 ||
         throw(ArgumentError("`continuum_sellke(prob)` requires a single non-absorbing autonomous infectious compartment (SIR/renewal); got $(length(non_abs_auto)). For multi-stage models use `deterministic_sellke(prob)` or `laplace_renewal_trajectory`."))
@@ -239,11 +244,9 @@ function continuum_sellke(prob::SellkeProblem;
     h_vals = zeros(Float64, length(plan.driven_rx_list))
     plan.driven_h_eval(h_vals, u_probe, prob.tspan[1])
     h_tot = sum(h_vals[p] for p in plan.grp_rx_pos[1])
-    if h_tot > 0.0
-        _verify_linear_sir_hazard(plan, s_idx, i_idx, abs_sp, N,
-                                  Float64(prob.tspan[1]), h_tot, prob.u0,
-                                  "continuum_sellke")
-    end
+    _verify_linear_sir_hazard(plan, s_idx, i_idx, abs_sp, N,
+                              Float64(prob.tspan[1]), h_tot, prob.u0,
+                              "continuum_sellke")
     # h_tot is per-capita hazard per susceptible when I = 1 and total population = N
     β_macro = h_tot * N
 
@@ -335,6 +338,11 @@ function qmc_ensemble(prob::SellkeProblem, summary_fn, M::Integer;
         throw(ArgumentError("qmc_ensemble requires n_shifts >= 2 and M >= 2 * n_shifts; got M=$Mf, n_shifts=$ns."))
     m_per = Mf ÷ ns
     total = m_per * ns
+    for bad in (:noise, :seed, :replicate)
+        if haskey(kwargs, bad)
+            throw(ArgumentError("`qmc_ensemble` manages the randomized QMC noise tape internally and does not accept forwarded keyword `:$bad` in `kwargs...`."))
+        end
+    end
     resolved_alg = (alg isa SellkeAuto) ? _select_auto_alg(prob) : alg
     if resolved_alg isa DeterministicSellke || resolved_alg isa SellkeChainBinomial
         throw(ArgumentError("`qmc_ensemble` requires a stochastic Sellke solver that consumes `QMCSellkeNoise`; got `$(typeof(resolved_alg))`, which ignores the randomized QMC tape."))
@@ -352,6 +360,9 @@ function qmc_ensemble(prob::SellkeProblem, summary_fn, M::Integer;
         for r in 1:m_per
             noise = QMCSellkeNoise(r, sh_seed, max_qmc_dim, n_founders, dwell_sub, n_classes)
             sol = SciMLBase.solve(prob, resolved_alg; noise = noise, kwargs...)
+            if sol.retcode !== SciMLBase.ReturnCode.Success
+                throw(ErrorException("qmc_ensemble: simulation terminated early with retcode $(sol.retcode); increase `maxevents`."))
+            end
             v = Float64(summary_fn(sol))
             idx += 1
             all_vals[idx] = v

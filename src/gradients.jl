@@ -122,7 +122,8 @@ function hybrid_saltation_sensitivity(a::Real, b::Real, β::Real, η::Real,
     # Exact cumulative hazard H(t) = ∫_0^t β exp(η (y0 + a s)) ds
     k = ηf * af
     rate0 = βf * exp(ηf * y0f)
-    if abs(k) < 1e-12
+    x = (k * Qf) / rate0
+    if abs(x) < 1e-12
         t_star = Qf / rate0
         crossed = t_star < Tf
         y_minus = y0f + af * t_star
@@ -132,7 +133,6 @@ function hybrid_saltation_sensitivity(a::Real, b::Real, β::Real, η::Real,
         dH_dη = y0f * Qf + 0.5 * af * rate0 * t_star^2
     else
         # H(t) = (rate0 / k) * (exp(k*t) - 1) = Q  =>  exp(k*t) - 1 = k*Q/rate0
-        x = (k * Qf) / rate0
         if 1.0 + x <= 0.0
             return (crossed = false, t_star = Inf, y_minus = NaN, y_plus = NaN, y_T = y0f + af * Tf,
                     dt_star_dβ = 0.0, dt_star_dη = 0.0,
@@ -287,8 +287,19 @@ function score_function_gradient(prob::SellkeProblem, param::Symbol, f;
                           values(compile_autonomous_exits(prob.report))) &&
                       isempty(_compile_driven_thresholds(prob.report))
     use_alg = if alg isa SellkeAuto
-        is_markov ? SellkeOrderStat() : (is_markov_inhom ? SellkeHybrid() : SellkeIndividual())
+        if is_markov && prob.equivalence === :counts && prob.report.level !== :rtc
+            SellkeOrderStat()
+        elseif is_markov_inhom
+            SellkeHybrid()
+        else
+            _select_auto_alg(prob)
+        end
     else
+        if alg isa SellkeDiscrete || alg isa SellkeNetwork ||
+           alg isa SellkeChainBinomial || alg isa DeterministicSellke ||
+           alg isa SellkeWaning || alg isa SellkeFinalSize
+            throw(ArgumentError("`score_function_gradient` computes continuous-time well-mixed path likelihood-ratio scores and does not support `$(typeof(alg))`; use `SellkeAuto()`, `SellkeOrderStat()`, `SellkeIndividual()`, `SellkeHybrid()`, or `SellkeRTC()` (or `discrete_score_gradient` for discrete-time SIR)."))
+        end
         alg
     end
 
