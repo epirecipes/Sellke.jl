@@ -24,7 +24,7 @@ When `rn` declares a `@flow` block or an embedded `@interventions` block via
 `@sellke_network`, `SellkeProblem` picks them up automatically unless overridden by
 `continuous_flow` or `interventions`.
 """
-struct SellkeProblem{RS, U, P, T, R} <: SciMLBase.AbstractDEProblem
+struct SellkeProblem{RS, U, P, T, R, N<:AbstractSellkeNoise} <: SciMLBase.AbstractDEProblem
     system::RS
     u0::Vector{Int}
     u0map::U
@@ -33,7 +33,7 @@ struct SellkeProblem{RS, U, P, T, R} <: SciMLBase.AbstractDEProblem
     report::R
     equivalence::Symbol
     initial_condition::Any
-    noise::SellkeNoise
+    noise::N
     exit_grouping::Symbol
     counter_species::Vector{Symbol}
     declared_normalizers::Vector{Vector{Int}}
@@ -233,8 +233,12 @@ function SciMLBase.remake(prob::SellkeProblem;
     new_noise = if noise !== nothing
         noise
     elseif seed !== nothing || replicate !== nothing
-        SellkeNoise(seed === nothing ? prob.noise.seed : (seed % UInt64),
-                    replicate === nothing ? prob.noise.replicate : (replicate % UInt64))
+        if seed === nothing && replicate !== nothing
+            next_replicate(prob.noise, replicate)
+        else
+            SellkeNoise(seed === nothing ? _noise_seed(prob.noise) : (seed % UInt64),
+                        replicate === nothing ? _noise_replicate(prob.noise) : (replicate % UInt64))
+        end
     else
         prob.noise
     end
@@ -271,7 +275,7 @@ struct SellkeSolution{P, A}
     min_margin::Float64
     severity::Dict{Symbol, Float64}
     final_pressure::Dict{Symbol, Float64}
-    noise::SellkeNoise
+    noise::AbstractSellkeNoise
     report::CompilationReport
     transmission_tree::Union{Nothing, TransmissionTree}
     hybrid_metadata::Union{Nothing, HybridMetadata}
@@ -624,7 +628,7 @@ function SciMLBase.solve(prob::SellkeProblem, alg = SellkeAuto();
                          save_events = nothing,
                          save_transmission_tree = nothing,
                          maxevents = nothing,
-                         noise::Union{Nothing, SellkeNoise} = nothing,
+                         noise::Union{Nothing, AbstractSellkeNoise} = nothing,
                          seed::Union{Nothing, Integer} = nothing,
                          replicate::Union{Nothing, Integer} = nothing,
                          kwargs...)
@@ -640,8 +644,12 @@ function SciMLBase.solve(prob::SellkeProblem, alg = SellkeAuto();
     tape = if noise !== nothing
         noise
     elseif seed !== nothing || replicate !== nothing
-        SellkeNoise(seed === nothing ? prob.noise.seed : (seed % UInt64),
-                    replicate === nothing ? prob.noise.replicate : (replicate % UInt64))
+        if seed === nothing && replicate !== nothing
+            next_replicate(prob.noise, replicate)
+        else
+            SellkeNoise(seed === nothing ? _noise_seed(prob.noise) : (seed % UInt64),
+                        replicate === nothing ? _noise_replicate(prob.noise) : (replicate % UInt64))
+        end
     else
         prob.noise
     end
@@ -764,7 +772,7 @@ function SciMLBase.solve(prob::SellkeProblem, alg = SellkeAuto();
                                           approximate = resolved_alg.approximate,
                                           max_stages = resolved_alg.max_stages,
                                           force_counts = resolved_alg.force_counts)
-        cb_rng = get(kwargs, :rng, Random.Xoshiro(tape.seed ⊻ (tape.replicate * 0x9e3779b97f4a7c15)))
+        cb_rng = get(kwargs, :rng, Random.Xoshiro(_noise_seed(tape) ⊻ (_noise_replicate(tape) * 0x9e3779b97f4a7c15)))
         kw_filtered = Base.structdiff(NamedTuple(kwargs), (rng = nothing,))
         return SciMLBase.solve(dprob, resolved_alg; saveat = saveat_eff, rng = cb_rng, kw_filtered...)
     elseif resolved_alg isa SellkeFinalSize
@@ -776,7 +784,7 @@ end
 
 # Allow `final_size(prob::SellkeProblem; noise=..., seed=..., replicate=...)` directly!
 function final_size(prob::SellkeProblem;
-                    noise::Union{Nothing, SellkeNoise} = nothing,
+                    noise::Union{Nothing, AbstractSellkeNoise} = nothing,
                     seed::Union{Nothing, Integer} = nothing,
                     replicate::Union{Nothing, Integer} = nothing)
     _has_problem_flow(prob) &&
@@ -788,8 +796,12 @@ function final_size(prob::SellkeProblem;
     tape = if noise !== nothing
         noise
     elseif seed !== nothing || replicate !== nothing
-        SellkeNoise(seed === nothing ? prob.noise.seed : (seed % UInt64),
-                    replicate === nothing ? prob.noise.replicate : (replicate % UInt64))
+        if seed === nothing && replicate !== nothing
+            next_replicate(prob.noise, replicate)
+        else
+            SellkeNoise(seed === nothing ? _noise_seed(prob.noise) : (seed % UInt64),
+                        replicate === nothing ? _noise_replicate(prob.noise) : (replicate % UInt64))
+        end
     else
         prob.noise
     end

@@ -59,13 +59,22 @@ Returns `(v0, v1, v2, v3)` matching the official Random123 `philox4x64` KATs bit
 end
 
 """
+    AbstractSellkeNoise
+
+Abstract supertype for all Sellke noise tapes (`SellkeNoise`, `SplitSellkeNoise`,
+`DeterministicSellkeNoise`, `QMCSellkeNoise`). Solvers specialize on the concrete
+subtype for zero dispatch overhead on the `SellkeNoise` hot path.
+"""
+abstract type AbstractSellkeNoise end
+
+"""
     SellkeNoise(seed::Integer = 1, replicate::Integer = 1)
 
 Counter-based Philox4x64 quantile noise tape (ADR-004).
 Produces deterministic, thread-invariant, `saveat`-invariant, zero-allocation random
 draws keyed semantically by `(lane, entity_id, sub_id, step)` under `(seed, replicate)`.
 """
-struct SellkeNoise
+struct SellkeNoise <: AbstractSellkeNoise
     seed::UInt64
     replicate::UInt64
 end
@@ -74,11 +83,14 @@ SellkeNoise(seed::Integer = 1, replicate::Integer = 1) =
     SellkeNoise(seed % UInt64, replicate % UInt64)
 
 """
-    next_replicate(noise::SellkeNoise, rep::Integer) -> SellkeNoise
+    next_replicate(noise::AbstractSellkeNoise, rep::Integer) -> AbstractSellkeNoise
 
-Return a new `SellkeNoise` sharing `noise.seed` with replicate index `rep`.
+Return a new noise tape sharing `noise`'s seed/configuration with replicate index `rep`.
 """
 next_replicate(noise::SellkeNoise, rep::Integer) = SellkeNoise(noise.seed, rep % UInt64)
+
+@inline _noise_seed(noise::SellkeNoise)::UInt64 = noise.seed
+@inline _noise_replicate(noise::SellkeNoise)::UInt64 = noise.replicate
 
 """
     philox_word(noise::SellkeNoise, lane::UInt64, entity_id::UInt64,
@@ -110,45 +122,44 @@ and strictly inside `(0, 1)`.
 end
 
 """
-    draw_uniform(noise::SellkeNoise, lane::UInt64, entity_id::Integer,
+    draw_uniform(noise::AbstractSellkeNoise, lane::UInt64, entity_id::Integer,
                  sub_id::Integer, step::Integer) -> Float64
 
 Draw a deterministic 53-bit open-interval uniform `U ∈ (0, 1)`.
 """
-@inline function draw_uniform(noise::SellkeNoise, lane::UInt64,
+@inline function draw_uniform(noise::AbstractSellkeNoise, lane::UInt64,
                               entity_id::Integer, sub_id::Integer, step::Integer)::Float64
     w = philox_word(noise, lane, UInt64(entity_id), UInt64(sub_id), step)
     return uniform53(w)
 end
 
 """
-    draw_exp(noise::SellkeNoise, lane::UInt64, entity_id::Integer,
+    draw_exp(noise::AbstractSellkeNoise, lane::UInt64, entity_id::Integer,
              sub_id::Integer, step::Integer) -> Float64
 
-Draw a deterministic standard unit-exponential `E = -log(1 - U) > 0` from Philox4x64.
+Draw a deterministic standard unit-exponential `E = -log(1 - U) > 0` from the noise tape.
 Strictly positive and monotone in the underlying uniform `U`.
 """
-@inline function draw_exp(noise::SellkeNoise, lane::UInt64,
+@inline function draw_exp(noise::AbstractSellkeNoise, lane::UInt64,
                           entity_id::Integer, sub_id::Integer, step::Integer)::Float64
     u = draw_uniform(noise, lane, entity_id, sub_id, step)
     return -log1p(-u)
 end
 
 """
-    draw_dwell(noise::SellkeNoise, d::UnivariateDistribution,
+    draw_dwell(noise::AbstractSellkeNoise, d::UnivariateDistribution,
                entity_id::Integer, sub_id::Integer, step::Integer) -> Float64
 
 Map a deterministic unit-exponential draw `E` to distribution `d` via
 `Distributions.invlogccdf(d, -E)` where supported (avoiding upper-tail cancellation
 near `U -> 1`), falling back cleanly to `quantile(d, U)` when needed (ADR-004).
 """
-@inline function draw_dwell(noise::SellkeNoise, d::UnivariateDistribution,
+@inline function draw_dwell(noise::AbstractSellkeNoise, d::UnivariateDistribution,
                             entity_id::Integer, sub_id::Integer, step::Integer)::Float64
     if d isa Dirac
         return _validate_nonneg_dwell(Float64(d.value), d)
     end
-    w = philox_word(noise, LANE_DWELL, UInt64(entity_id), UInt64(sub_id), step)
-    u = uniform53(w)
+    u = draw_uniform(noise, LANE_DWELL, entity_id, sub_id, step)
     e = -log1p(-u)
     if d isa Exponential
         return Float64(scale(d)) * e
@@ -156,13 +167,12 @@ near `U -> 1`), falling back cleanly to `quantile(d, U)` when needed (ADR-004).
     return _inv_dwell(d, e, u)
 end
 
-@inline function draw_from_dist(noise::SellkeNoise, lane::UInt64, d::UnivariateDistribution,
+@inline function draw_from_dist(noise::AbstractSellkeNoise, lane::UInt64, d::UnivariateDistribution,
                                 entity_id::Integer, sub_id::Integer, step::Integer)::Float64
     if d isa Dirac
         return _validate_nonneg_dwell(Float64(d.value), d)
     end
-    w = philox_word(noise, lane, UInt64(entity_id), UInt64(sub_id), step)
-    u = uniform53(w)
+    u = draw_uniform(noise, lane, entity_id, sub_id, step)
     e = -log1p(-u)
     if d isa Exponential
         return Float64(scale(d)) * e
@@ -235,7 +245,7 @@ function _inv_dwell(d::UnivariateDistribution, e::Float64, u::Float64)::Float64
 end
 
 # Zero-allocation concrete fast-path dispatcher for abstract UnivariateDistribution elements
-@inline function _draw_dwell_fast(noise::SellkeNoise, d::UnivariateDistribution,
+@inline function _draw_dwell_fast(noise::AbstractSellkeNoise, d::UnivariateDistribution,
                                   entity_id::UInt64, sub_id::Integer, step::Integer)::Float64
     if d isa Exponential{Float64}
         return draw_dwell(noise, d, entity_id, sub_id, step)
@@ -259,14 +269,14 @@ end
 end
 
 """
-    draw_categorical(noise::SellkeNoise, probs::AbstractVector{<:Real},
+    draw_categorical(noise::AbstractSellkeNoise, probs::AbstractVector{<:Real},
                      entity_id::Integer, sub_id::Integer, step::Integer) -> Int
 
 Draw a categorical index `1..length(probs)` from `LANE_BRANCH` via inverse-CDF
 coupling (monotone in `U`). `probs` need not be pre-normalized if all non-negative
 with positive sum.
 """
-function draw_categorical(noise::SellkeNoise, probs::AbstractVector{<:Real},
+function draw_categorical(noise::AbstractSellkeNoise, probs::AbstractVector{<:Real},
                           entity_id::Integer, sub_id::Integer, step::Integer)::Int
     n = length(probs)
     n == 1 && return 1
@@ -292,12 +302,12 @@ function draw_categorical(noise::SellkeNoise, probs::AbstractVector{<:Real},
 end
 
 """
-    draw_permutation(noise::SellkeNoise, class_id::Integer, n::Integer) -> Vector{Int}
+    draw_permutation(noise::AbstractSellkeNoise, class_id::Integer, n::Integer) -> Vector{Int}
 
 Generate a deterministic Fisher–Yates permutation of `1:n` from `LANE_PERM` for
 labelled individual assignment in homogeneous Level-1/Level-2 replay (ADR-004).
 """
-function draw_permutation(noise::SellkeNoise, class_id::Integer, n::Integer)::Vector{Int}
+function draw_permutation(noise::AbstractSellkeNoise, class_id::Integer, n::Integer)::Vector{Int}
     perm = collect(1:Int(n))
     for i in Int(n):-1:2
         w = philox_word(noise, LANE_PERM, UInt64(class_id), UInt64(0), Int(n) - i + 1)
@@ -320,4 +330,389 @@ Deterministically pack `(class_id, rank_or_agent)` into a collision-free 64-bit
     (0 <= rank_or_agent <= 0x0000_ffff_ffff_ffff) ||
         throw(ArgumentError("pack_entity_id: rank_or_agent must lie in 0:(2^48 - 1); got $rank_or_agent."))
     return (UInt64(class_id) << 48) | UInt64(rank_or_agent)
+end
+
+# ===========================================================================
+# SplitSellkeNoise (Per-Lane Mixing for Sobol' GSA & Selective Coupling)
+# ===========================================================================
+
+"""
+    SELLKE_LANE_GROUPS
+
+Mapping from human-readable lane group symbols to tuples of Philox lane IDs,
+used by `mix_noise` and `sellke_sobol`.
+"""
+const SELLKE_LANE_GROUPS = Dict{Symbol, Tuple{Vararg{UInt64}}}(
+    :thresholds => (LANE_Q_ORD, LANE_Q_IND, LANE_THRESH, LANE_REENTRY, LANE_PERM),
+    :q_ord      => (LANE_Q_ORD,),
+    :q_ind      => (LANE_Q_IND,),
+    :dwell      => (LANE_DWELL,),
+    :branch     => (LANE_BRANCH,),
+    :init       => (LANE_INIT,),
+    :reentry    => (LANE_REENTRY,),
+    :channel    => (LANE_CHANNEL,),
+    :donor      => (LANE_DONOR,),
+    :null       => (LANE_NULL,),
+    :het_sus    => (LANE_HET_SUS,),
+    :het_inf    => (LANE_HET_INF,),
+    :carry      => (LANE_CARRY,),
+    :pulse      => (LANE_PULSE,),
+    :all        => (LANE_Q_ORD, LANE_PERM, LANE_Q_IND, LANE_DWELL, LANE_BRANCH,
+                    LANE_INIT, LANE_REENTRY, LANE_CHANNEL, LANE_DONOR, LANE_NULL,
+                    LANE_HET_SUS, LANE_HET_INF, LANE_THRESH, LANE_CARRY, LANE_PULSE),
+)
+
+function _lanes_to_mask(lanes)::UInt32
+    mask = UInt32(0)
+    items = (lanes isa Symbol || lanes isa Integer) ? (lanes,) : lanes
+    for item in items
+        if item isa Symbol
+            haskey(SELLKE_LANE_GROUPS, item) ||
+                throw(ArgumentError("Unknown Sellke lane group `:$item`. Valid groups: $(sort(collect(keys(SELLKE_LANE_GROUPS))))."))
+            for lid in SELLKE_LANE_GROUPS[item]
+                mask |= (UInt32(1) << Int(lid))
+            end
+        elseif item isa Integer
+            (1 <= item <= 31) ||
+                throw(ArgumentError("Lane ID must lie in 1:31; got $item."))
+            mask |= (UInt32(1) << Int(item))
+        else
+            throw(ArgumentError("Unsupported lane specifier `$item` of type $(typeof(item))."))
+        end
+    end
+    return mask
+end
+
+"""
+    SplitSellkeNoise(seed_a, rep_a, seed_b, rep_b, lane_mask::UInt32)
+
+Zero-allocation `isbits` noise tape that draws lanes whose bit is `0` in `lane_mask`
+from `(seed_a, rep_a)` and lanes whose bit is `1` from `(seed_b, rep_b)`.
+Construct ergonomically via [`mix_noise`](@ref).
+"""
+struct SplitSellkeNoise <: AbstractSellkeNoise
+    seed_a::UInt64
+    rep_a::UInt64
+    seed_b::UInt64
+    rep_b::UInt64
+    lane_mask::UInt32
+end
+
+"""
+    mix_noise(a::SellkeNoise, b::SellkeNoise; lanes) -> SplitSellkeNoise
+
+Create a `SplitSellkeNoise` taking `lanes` from `b` and all other lanes from `a`.
+`lanes` may be a `Symbol` (e.g. `:dwell`, `:thresholds`, `:branch`, `:het_sus`, `:het_inf`),
+a lane constant (`LANE_DWELL`), or a collection of symbols/constants.
+"""
+function mix_noise(a::SellkeNoise, b::SellkeNoise; lanes)::SplitSellkeNoise
+    return SplitSellkeNoise(a.seed, a.replicate, b.seed, b.replicate, _lanes_to_mask(lanes))
+end
+
+next_replicate(noise::SplitSellkeNoise, rep::Integer) =
+    SplitSellkeNoise(noise.seed_a, rep % UInt64, noise.seed_b, rep % UInt64, noise.lane_mask)
+
+@inline _noise_seed(noise::SplitSellkeNoise)::UInt64 = noise.seed_a
+@inline _noise_replicate(noise::SplitSellkeNoise)::UInt64 = noise.rep_a
+
+@inline function philox_word(noise::SplitSellkeNoise, lane::UInt64,
+                             entity_id::UInt64, sub_id::UInt64, step::Integer)::UInt64
+    use_b = (lane <= UInt64(31)) && (((noise.lane_mask >> Int(lane)) & UInt32(1)) != UInt32(0))
+    k0 = use_b ? noise.seed_b : noise.seed_a
+    k1 = use_b ? noise.rep_b  : noise.rep_a
+    s0 = UInt64(step - 1)
+    block = s0 >> 2
+    word_idx = Int(s0 & UInt64(3)) + 1
+    w = philox4x64_10(lane, entity_id, sub_id, block, k0, k1)
+    return @inbounds w[word_idx]
+end
+
+# ===========================================================================
+# Low-Discrepancy Primitives (van der Corput & Halton) + Deterministic / QMC
+# ===========================================================================
+
+const _QMC_PRIMES = (
+      2,   3,   5,   7,  11,  13,  17,  19,  23,  29,  31,  37,  41,  43,  47,  53,
+     59,  61,  67,  71,  73,  79,  83,  89,  97, 101, 103, 107, 109, 113, 127, 131,
+    137, 139, 149, 151, 157, 163, 167, 173, 179, 181, 191, 193, 197, 199, 211, 223,
+    227, 229, 233, 239, 241, 251, 257, 263, 269, 271, 277, 281, 283, 293, 307, 311,
+)
+
+"""
+    van_der_corput(n::Integer, base::Integer = 2) -> Float64
+
+Compute the radical-inverse van der Corput value `ϕ_base(n) ∈ (0, 1)` for `n >= 1`
+and integer `base >= 2`. Every prefix `n = 1:k` is stratified over `(0, 1)` with
+`O(log(k) / k)` star discrepancy.
+"""
+@inline function van_der_corput(n::Integer, base::Integer = 2)::Float64
+    (n >= 1 && base >= 2) ||
+        throw(ArgumentError("van_der_corput requires n >= 1 and base >= 2; got n=$n, base=$base."))
+    b = Int(base)
+    k = Int(n)
+    f = 1.0
+    r = 0.0
+    while k > 0
+        f /= b
+        r += f * (k % b)
+        k ÷= b
+    end
+    return clamp(r, 2.220446049250313e-16, 1.0 - 2.220446049250313e-16)
+end
+
+"""
+    halton_point(n::Integer, dim::Integer) -> Float64
+
+Return the `dim`-th coordinate (`1 <= dim <= 64`) of the `n`-th Halton low-discrepancy
+point (`van_der_corput(n, prime(dim))`).
+"""
+@inline function halton_point(n::Integer, dim::Integer)::Float64
+    (1 <= dim <= length(_QMC_PRIMES)) ||
+        throw(ArgumentError("halton_point supports dim in 1:$(length(_QMC_PRIMES)); got $dim."))
+    return van_der_corput(n, @inbounds _QMC_PRIMES[dim])
+end
+
+"""
+    DeterministicSellkeNoise(; threshold_mode = :harmonic, dwell_mode = :stratified,
+                             n_sus = 0, seed_offset = 0)
+
+Zero-variance deterministic Sellke noise tape:
+- `threshold_mode`:
+  - `:harmonic` — exact expected Rényi order statistics `Q_(k) = H_{S_0} - H_{S_0 - k}` (`E_k = 1`).
+  - `:midpoint` — exact midpoint quantiles `q_k = -log(1 - (k - 0.5) / S_0)` (requires `n_sus > 0` for finite-population grid, falling back to van der Corput for `k > n_sus`).
+  - `:median` — exact median Rényi spacings (`E_k = log(2)`).
+- `dwell_mode`:
+  - `:stratified` — van der Corput base-2 radical inverse `ϕ_2(idx)` preserving full sojourn dispersion across every active cohort (avoiding Jensen-inequality collapse).
+  - `:mean` — replaces each dwell draw with `mean(d)`.
+  - `:median` — replaces each dwell draw with `quantile(d, 0.5)`.
+"""
+struct DeterministicSellkeNoise <: AbstractSellkeNoise
+    threshold_mode::Symbol
+    dwell_mode::Symbol
+    n_sus::Int
+    seed_offset::UInt64
+    function DeterministicSellkeNoise(threshold_mode::Symbol, dwell_mode::Symbol,
+                                      n_sus::Integer, seed_offset::Integer = 0)
+        threshold_mode in (:harmonic, :midpoint, :median) ||
+            throw(ArgumentError("threshold_mode must be :harmonic, :midpoint, or :median; got :$threshold_mode."))
+        dwell_mode in (:stratified, :mean, :median) ||
+            throw(ArgumentError("dwell_mode must be :stratified, :mean, or :median; got :$dwell_mode."))
+        ns = Int(n_sus)
+        ns >= 0 || throw(ArgumentError("n_sus must be >= 0; got $ns."))
+        return new(threshold_mode, dwell_mode, ns, seed_offset % UInt64)
+    end
+end
+
+DeterministicSellkeNoise(; threshold_mode::Symbol = :harmonic,
+                           dwell_mode::Symbol = :stratified,
+                           n_sus::Integer = 0,
+                           seed_offset::Integer = 0) =
+    DeterministicSellkeNoise(threshold_mode, dwell_mode, n_sus, seed_offset)
+
+next_replicate(noise::DeterministicSellkeNoise, rep::Integer) =
+    DeterministicSellkeNoise(noise.threshold_mode, noise.dwell_mode, noise.n_sus, (rep - 1) % UInt64)
+
+@inline _noise_seed(noise::DeterministicSellkeNoise)::UInt64 = noise.seed_offset
+@inline _noise_replicate(::DeterministicSellkeNoise)::UInt64 = UInt64(1)
+
+# Deterministic harmonic number difference H_N - H_{N - k} for 1 <= k <= N
+@inline function _harmonic_threshold(k::Int, N::Int)::Float64
+    acc = 0.0
+    @inbounds for j in 1:k
+        acc += 1.0 / Float64(N - j + 1)
+    end
+    return acc
+end
+
+@inline function _det_draw_index(entity_id::Integer, sub_id::Integer, step::Integer)::Int
+    lo = Int(UInt64(entity_id) & 0x0000_ffff_ffff_ffff)
+    cls = Int(UInt64(entity_id) >> 48)
+    s = Int(step)
+    sub = Int(sub_id)
+    # Most solvers emit consecutive 1-based entity_id (with step=1) OR consecutive 1-based step (with fixed entity_id)
+    idx = if lo == 0
+        s + 31 * sub + 131 * cls
+    elseif s == 1 && sub == 0 && cls == 0
+        lo
+    elseif s == 1 && sub == 0
+        lo + 97 * cls
+    else
+        lo + 1009 * (s - 1) + 31 * sub + 97 * cls
+    end
+    return idx >= 1 ? idx : 1
+end
+
+@inline function philox_word(noise::DeterministicSellkeNoise, lane::UInt64,
+                             entity_id::UInt64, sub_id::UInt64, step::Integer)::UInt64
+    # Deterministic word used by draw_permutation and fallbacks
+    u = draw_uniform(noise, lane, entity_id, sub_id, step)
+    return UInt64(floor(clamp(u, 0.0, 1.0 - 2.220446049250313e-16) * 4503599627370496.0)) << 12
+end
+
+@inline function draw_uniform(noise::DeterministicSellkeNoise, lane::UInt64,
+                              entity_id::Integer, sub_id::Integer, step::Integer)::Float64
+    idx = _det_draw_index(entity_id, sub_id, step) + Int(noise.seed_offset & 0xffff)
+    # Assign distinct orthogonal prime bases per semantic lane
+    dim = if lane == LANE_DWELL
+        1   # base 2 (van der Corput)
+    elseif lane == LANE_BRANCH
+        2   # base 3
+    elseif lane == LANE_HET_SUS
+        3   # base 5
+    elseif lane == LANE_HET_INF
+        4   # base 7
+    elseif lane == LANE_DONOR
+        5   # base 11
+    elseif lane == LANE_INIT
+        6   # base 13
+    elseif lane == LANE_THRESH || lane == LANE_REENTRY
+        7   # base 17
+    elseif lane == LANE_Q_ORD || lane == LANE_Q_IND
+        8   # base 19
+    else
+        clamp(Int(lane), 1, length(_QMC_PRIMES))
+    end
+    return halton_point(idx, dim)
+end
+
+@inline function draw_exp(noise::DeterministicSellkeNoise, lane::UInt64,
+                          entity_id::Integer, sub_id::Integer, step::Integer)::Float64
+    if lane == LANE_Q_ORD
+        if noise.threshold_mode === :harmonic
+            return 1.0
+        elseif noise.threshold_mode === :median
+            return 0.6931471805599453  # log(2)
+        else # :midpoint
+            k = Int(step)
+            S0 = max(noise.n_sus, k)
+            if k <= 1
+                dq = -log1p(-0.5 / Float64(S0))
+            else
+                dq = log((Float64(S0 - k) + 1.5) / (Float64(S0 - k) + 0.5))
+            end
+            return Float64(S0 - k + 1) * dq
+        end
+    elseif lane == LANE_Q_IND
+        lo = Int(UInt64(entity_id) & 0x0000_ffff_ffff_ffff)
+        k = (Int(step) > 1 && lo <= 16) ? Int(step) : (lo >= 1 ? lo : Int(step))
+        S0 = noise.n_sus
+        if S0 >= 1 && 1 <= k <= S0
+            if noise.threshold_mode === :harmonic
+                return _harmonic_threshold(k, S0)
+            elseif noise.threshold_mode === :median
+                return 0.6931471805599453 * _harmonic_threshold(k, S0)
+            else # :midpoint
+                u = (Float64(k) - 0.5) / Float64(S0)
+                return -log1p(-u)
+            end
+        end
+        # Fallback for open populations / unknown n_sus: stratified van der Corput quantiles
+        u = halton_point(max(k, 1), 8)
+        return -log1p(-u)
+    else
+        u = draw_uniform(noise, lane, entity_id, sub_id, step)
+        return -log1p(-u)
+    end
+end
+
+@inline function draw_dwell(noise::DeterministicSellkeNoise, d::UnivariateDistribution,
+                            entity_id::Integer, sub_id::Integer, step::Integer)::Float64
+    if d isa Dirac
+        return _validate_nonneg_dwell(Float64(d.value), d)
+    end
+    if noise.dwell_mode === :mean
+        m = Float64(Distributions.mean(d))
+        isfinite(m) || throw(DomainError(m, "Distribution `$d` does not have a finite mean for dwell_mode = :mean."))
+        return _validate_nonneg_dwell(m, d)
+    elseif noise.dwell_mode === :median
+        return _validate_nonneg_dwell(Float64(Distributions.quantile(d, 0.5)), d)
+    else # :stratified (van der Corput base 2)
+        u = draw_uniform(noise, LANE_DWELL, entity_id, sub_id, step)
+        e = -log1p(-u)
+        if d isa Exponential
+            return Float64(scale(d)) * e
+        end
+        return _inv_dwell(d, e, u)
+    end
+end
+
+"""
+    QMCSellkeNoise(replicate::Integer; shift_seed::Integer = 0, max_qmc_dim::Integer = 32)
+
+Quasi-Monte Carlo (QMC) Sellke noise tape driving the leading `max_qmc_dim` high-impact
+coordinates (early threshold spacings and early infectious durations) with Halton
+low-discrepancy points, optionally randomized via a Cranley–Patterson shift (`shift_seed != 0`)
+for exact unbiasedness and shift-based confidence intervals. Deep tail coordinates beyond
+`max_qmc_dim` seamlessly fall back to Philox4x64.
+"""
+struct QMCSellkeNoise <: AbstractSellkeNoise
+    replicate::UInt64
+    shift_seed::UInt64
+    max_qmc_dim::Int
+    function QMCSellkeNoise(replicate::Integer, shift_seed::Integer = 0, max_qmc_dim::Integer = 32)
+        rep = Int(replicate)
+        rep >= 1 || throw(ArgumentError("QMCSellkeNoise replicate must be >= 1; got $rep."))
+        md = clamp(Int(max_qmc_dim), 1, length(_QMC_PRIMES))
+        return new(UInt64(rep), shift_seed % UInt64, md)
+    end
+end
+
+QMCSellkeNoise(; replicate::Integer = 1, shift_seed::Integer = 0, max_qmc_dim::Integer = 32) =
+    QMCSellkeNoise(replicate, shift_seed, max_qmc_dim)
+
+next_replicate(noise::QMCSellkeNoise, rep::Integer) =
+    QMCSellkeNoise(rep, noise.shift_seed, noise.max_qmc_dim)
+
+@inline _noise_seed(noise::QMCSellkeNoise)::UInt64 = noise.shift_seed
+@inline _noise_replicate(noise::QMCSellkeNoise)::UInt64 = noise.replicate
+
+@inline function _qmc_coord(lane::UInt64, entity_id::Integer, sub_id::Integer,
+                            step::Integer, max_dim::Int)::Int
+    lo = Int(UInt64(entity_id) & 0x0000_ffff_ffff_ffff)
+    cls = Int(UInt64(entity_id) >> 48)
+    s = Int(step)
+    sub = Int(sub_id)
+    if lane == LANE_Q_ORD && sub == 0 && lo <= 1 && s >= 1
+        d = 2 * s - 1
+        return d <= max_dim ? d : 0
+    elseif lane == LANE_Q_IND && sub == 0 && cls == 0
+        k = (s > 1 && lo <= 1) ? s : lo
+        if k >= 1
+            d = 2 * k - 1
+            return d <= max_dim ? d : 0
+        end
+    elseif lane == LANE_DWELL && sub == 0 && s == 1 && lo >= 1
+        d = 2 * lo
+        return d <= max_dim ? d : 0
+    end
+    return 0
+end
+
+@inline function philox_word(noise::QMCSellkeNoise, lane::UInt64,
+                             entity_id::UInt64, sub_id::UInt64, step::Integer)::UInt64
+    k0 = noise.shift_seed == UInt64(0) ? 0x517cc1b727220a95 : noise.shift_seed
+    s0 = UInt64(step - 1)
+    block = s0 >> 2
+    word_idx = Int(s0 & UInt64(3)) + 1
+    w = philox4x64_10(lane, entity_id, sub_id, block, k0, noise.replicate)
+    return @inbounds w[word_idx]
+end
+
+@inline function draw_uniform(noise::QMCSellkeNoise, lane::UInt64,
+                              entity_id::Integer, sub_id::Integer, step::Integer)::Float64
+    d = _qmc_coord(lane, entity_id, sub_id, step, noise.max_qmc_dim)
+    if d > 0
+        x = halton_point(Int(noise.replicate), d)
+        if noise.shift_seed != UInt64(0)
+            sw = philox4x64_10(UInt64(d), UInt64(0), UInt64(0), UInt64(0), noise.shift_seed, UInt64(0))[1]
+            shift = uniform53(sw)
+            x += shift
+            if x >= 1.0
+                x -= 1.0
+            end
+        end
+        return clamp(x, 2.220446049250313e-16, 1.0 - 2.220446049250313e-16)
+    end
+    w = philox_word(noise, lane, UInt64(entity_id), UInt64(sub_id), step)
+    return uniform53(w)
 end

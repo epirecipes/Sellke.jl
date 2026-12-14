@@ -875,13 +875,13 @@ CompiledAutonomousExit(species_idx::Int, policy::Symbol,
 @inline _dest_to_int(d::Int)::Int = d
 
 """
-    _sample_autonomous_hop_int(noise::SellkeNoise, spec::CompiledAutonomousExit,
+    _sample_autonomous_hop_int(noise::AbstractSellkeNoise, spec::CompiledAutonomousExit,
                                entity_id::UInt64, hop_step::Int) -> Tuple{Float64, Int, Int}
 
 Zero-allocation concrete-return version of `sample_autonomous_hop` encoding `nothing`
 destinations as `0`.
 """
-@inline function _sample_autonomous_hop_int(noise::SellkeNoise, spec::CompiledAutonomousExit,
+@inline function _sample_autonomous_hop_int(noise::AbstractSellkeNoise, spec::CompiledAutonomousExit,
                                             entity_id::UInt64, hop_step::Int)::Tuple{Float64, Int, Int}
     pol = spec.policy
     if pol === :absorbing
@@ -928,13 +928,13 @@ destinations as `0`.
 end
 
 """
-    sample_autonomous_hop(noise::SellkeNoise, spec::CompiledAutonomousExit,
+    sample_autonomous_hop(noise::AbstractSellkeNoise, spec::CompiledAutonomousExit,
                           entity_id::UInt64, hop_step::Int) -> (τ::Float64, dest::Union{Int,Nothing}, rx_idx::Int)
 
 Single source of truth for sampling one autonomous compartment sojourn and exit
 destination. Used identically by both `SellkeFinalSize` and `SellkeIndividual`.
 """
-@inline function sample_autonomous_hop(noise::SellkeNoise, spec::CompiledAutonomousExit,
+@inline function sample_autonomous_hop(noise::AbstractSellkeNoise, spec::CompiledAutonomousExit,
                                        entity_id::UInt64, hop_step::Int)
     τ, d_int, rx = _sample_autonomous_hop_int(noise, spec, entity_id, hop_step)
     return (τ, d_int == 0 ? nothing : d_int, rx)
@@ -947,7 +947,7 @@ Enabling-time-aware autonomous hop sampler: delegates to the zero-overhead stati
 `_sample_autonomous_hop_int` when `!spec.has_time_dep`, and otherwise evaluates
 time-dependent `~ Dist(t)` specifications at compartment entry time `t_enter`.
 """
-@inline function _sample_autonomous_hop_at(noise::SellkeNoise, spec::CompiledAutonomousExit,
+@inline function _sample_autonomous_hop_at(noise::AbstractSellkeNoise, spec::CompiledAutonomousExit,
                                            entity_id::UInt64, hop_step::Int,
                                            t_enter::Float64)::Tuple{Float64, Int, Int}
     if !spec.has_time_dep
@@ -1149,7 +1149,7 @@ Exact conditional residual life `D - age | D > age` using tail-safe
 `invlogccdf(d, logccdf(d, age) - E) - age` (ADR-006).
 Throws `DomainError` if `P(D > age) == 0`.
 """
-function sample_conditional_residual(noise::SellkeNoise, d::UnivariateDistribution, age::Float64,
+function sample_conditional_residual(noise::AbstractSellkeNoise, d::UnivariateDistribution, age::Float64,
                                      lane::UInt64, entity_id::UInt64, sub_id::Integer, step::Integer;
                                      inclusive::Bool = false)::Float64
     age < 0.0 && throw(DomainError(age, "Initial age must be non-negative."))
@@ -1311,7 +1311,7 @@ function _build_age_density_table(density_fn::Function, t_cap::Float64, scale_hi
     return _AgeDensityTable(integrand_u, t_cap, s_eff, n_panels, panel_mass, cum, total_mass)
 end
 
-function _sample_from_age_table(noise::SellkeNoise, tbl::_AgeDensityTable,
+function _sample_from_age_table(noise::AbstractSellkeNoise, tbl::_AgeDensityTable,
                                 entity_id::UInt64, sub_id::Integer)::Float64
     u_target = draw_uniform(noise, LANE_INIT, entity_id, sub_id, 1)
     h = 1.0 / tbl.n_panels
@@ -1384,7 +1384,7 @@ Sample age `a` from unnormalized density `w(a) = exp(-r * a) * S(a)` on `[0, t_c
 using exact analytic formulas when available or high-precision piecewise Gauss–Legendre
 CDF inversion via `Roots.find_zero`.
 """
-function _sample_age_from_density(noise::SellkeNoise, density_fn::Function,
+function _sample_age_from_density(noise::AbstractSellkeNoise, density_fn::Function,
                                   t_cap::Float64, scale_hint::Float64,
                                   entity_id::UInt64, sub_id::Integer;
                                   cache_key = nothing)::Float64
@@ -1396,7 +1396,7 @@ function _sample_age_from_density(noise::SellkeNoise, density_fn::Function,
     return _sample_from_age_table(noise, tbl, entity_id, sub_id)
 end
 
-function _sample_euler_lotka_single(noise::SellkeNoise, d::UnivariateDistribution, r::Float64,
+function _sample_euler_lotka_single(noise::AbstractSellkeNoise, d::UnivariateDistribution, r::Float64,
                                     entity_id::UInt64, sub_id::Integer)::Float64
     if d isa Exponential
         rate_eff = r + 1.0 / Float64(Distributions.scale(d))
@@ -1450,7 +1450,7 @@ function _integrate_exp_surv(d::UnivariateDistribution, r::Float64)::Float64
     end
 end
 
-function _sample_given_age(noise::SellkeNoise, spec::CompiledAutonomousExit, age::Float64,
+function _sample_given_age(noise::AbstractSellkeNoise, spec::CompiledAutonomousExit, age::Float64,
                            entity_id::UInt64, t0::Float64 = 0.0)
     pol = spec.policy
     if pol === :absorbing
@@ -1538,7 +1538,7 @@ compartment `comp_name` under policy `ic` (`:fresh`, `:equilibrium`, `GrowthAge(
 `AgeDensity(f)`, or `InitialHistory(ages)`) per ADR-006.
 Shared verbatim between `SellkeFinalSize` and `SellkeIndividual`.
 """
-function _sample_initial_autonomous_hop_with_age(noise::SellkeNoise, spec::CompiledAutonomousExit,
+function _sample_initial_autonomous_hop_with_age(noise::AbstractSellkeNoise, spec::CompiledAutonomousExit,
                                                  ic, comp_name::Symbol, occ_idx::Int,
                                                  entity_id::UInt64, t0::Float64 = 0.0)
     if ic === :fresh
@@ -1655,7 +1655,7 @@ function _sample_initial_autonomous_hop_with_age(noise::SellkeNoise, spec::Compi
     end
 end
 
-function sample_initial_autonomous_hop(noise::SellkeNoise, spec::CompiledAutonomousExit,
+function sample_initial_autonomous_hop(noise::AbstractSellkeNoise, spec::CompiledAutonomousExit,
                                        ic, comp_name::Symbol, occ_idx::Int,
                                        entity_id::UInt64, t0::Float64 = 0.0)
     τ, dest, rx, _ = _sample_initial_autonomous_hop_with_age(noise, spec, ic, comp_name, occ_idx, entity_id, t0)

@@ -36,6 +36,10 @@ include("stratify.jl")
 include("observations.jl")
 include("convert.jl")
 include("diagnostics.jl")
+include("laplace.jl")
+include("deterministic.jl")
+include("rare_events.jl")
+include("sensitivity.jl")
 include("plotting.jl")
 include("experimental.jl")
 
@@ -43,12 +47,15 @@ export SellkeMetadataKey, SellkeSystemMetadata, FlowSpec,
        has_sellke_metadata, get_sellke_metadata, set_sellke_metadata, sellke_extend,
        AdapterError, AdaptedReaction, AdaptedSystem, CompiledPropensities,
        adapt_reaction_system, resolve_parameters, resolve_u0, compile_propensities,
-       philox4x64_10, SellkeNoise, next_replicate, philox_word, uniform53,
+       philox4x64_10, AbstractSellkeNoise, SellkeNoise, SplitSellkeNoise, mix_noise,
+       SELLKE_LANE_GROUPS, DeterministicSellkeNoise, QMCSellkeNoise,
+       van_der_corput, halton_point,
+       next_replicate, philox_word, uniform53,
        draw_uniform, draw_exp, draw_dwell, draw_from_dist, draw_categorical,
        draw_permutation, pack_entity_id,
        LANE_Q_ORD, LANE_PERM, LANE_Q_IND, LANE_DWELL, LANE_BRANCH, LANE_INIT,
        LANE_REENTRY, LANE_CHANNEL, LANE_DONOR, LANE_NULL, LANE_HET_SUS, LANE_HET_INF,
-       LANE_THRESH, LANE_CARRY,
+       LANE_THRESH, LANE_CARRY, LANE_PULSE,
        AbstractExitPolicy, CompetingRisks, BranchingSojourn,
        AbstractInitialCondition, GrowthAge, AgeDensity, InitialHistory,
        PassageSpec, ThresholdSpec, BranchSpec, InfectivityKernel, SpeciesSellkeSpec, CompiledAutonomousExit,
@@ -87,6 +94,19 @@ export SellkeMetadataKey, SellkeSystemMetadata, FlowSpec,
        convertible_types, can_convert, exact_targets, approximate_targets,
        to_ode_problem, to_sde_problem, to_discrete_problem, to_jump_problem,
        SellkeChainBinomial,
-       SellkeResidualResult, sellke_residuals, loglikelihood_jump_path, loglikelihood_sellke_path
+       SellkeResidualResult, sellke_residuals, loglikelihood_jump_path, loglikelihood_sellke_path,
+       AbstractSusceptibilityMap, HomogeneousSusceptibility, GammaFrailty,
+       InverseGaussianFrailty, TweedieFrailty, AllOrNothingVaccine, LeakyVaccine,
+       DegreePGF, MultiHitThreshold, BivariateTraitLaplace,
+       is_completely_monotone, mean_susceptibility, mean_infectivity, mean_sus_inf_product,
+       survival_laplace, survival_laplace_deriv, infectivity_laplace, infectivity_laplace_deriv,
+       excess_degree_pgf, effective_hazard, remaining_susceptibility_var,
+       herd_immunity_threshold, laplace_final_size, laplace_sellke_ode, laplace_renewal_trajectory,
+       dwell_laplace, branching_extinction_prob, euler_lotka_r, diagnose_frailty_vs_multihit,
+       DeterministicSellke, deterministic_sellke, continuum_sellke, QMCEnsembleResult, qmc_ensemble,
+       rb_order_stat_logprob, rb_order_stat_prob, RareEventResult,
+       rare_event_final_size, rare_event_exceedance_posterior,
+       SellkeSobolResult, sellke_sobol, CounterfactualResult, compare_interventions,
+       RetrospectiveResult, retrospective_counterfactual
 
 end # module Sellke

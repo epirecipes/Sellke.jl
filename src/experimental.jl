@@ -6,7 +6,7 @@
 module Experimental
 
 using Distributions
-using ..Sellke: SellkeNoise, LANE_Q_IND, LANE_DWELL, draw_exp, draw_dwell
+using ..Sellke: AbstractSellkeNoise, SellkeNoise, LANE_Q_IND, LANE_DWELL, draw_exp, draw_dwell
 
 export LowRankMixing, lowrank_final_size,
        DSASpec, dsa_survival_curve, dsa_loglikelihood
@@ -45,7 +45,7 @@ end
 """
     lowrank_final_size(lr::LowRankMixing, initial_infected::Vector{Int},
                        dwell_dist::UnivariateDistribution;
-                       noise::SellkeNoise = SellkeNoise(1, 1))
+                       noise::AbstractSellkeNoise = SellkeNoise(1, 1))
 
 Exact least-closure final size for a rank-`R` separable Sellke epidemic:
 each infected individual `j` contributes `ΔH_r = v_{jr} * τ_j` to shared hazard
@@ -54,7 +54,7 @@ coordinates `H ∈ R^R`; susceptible `i` is infected once `∑_r W_sus[i, r] * H
 function lowrank_final_size(lr::LowRankMixing,
                             initial_infected::AbstractVector{<:Integer},
                             dwell_dist::UnivariateDistribution;
-                            noise::SellkeNoise = SellkeNoise(1, 1))
+                            noise::AbstractSellkeNoise = SellkeNoise(1, 1))
     N, R = lr.N, lr.R
     allunique(initial_infected) ||
         throw(ArgumentError("`initial_infected` contains duplicate indices."))

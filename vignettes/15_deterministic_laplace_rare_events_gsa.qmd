@@ -1,0 +1,267 @@
+---
+title: "15. Deterministic Sellke, Laplace-Transform Frailty, Rare-Event RB & Global Sensitivity"
+subtitle: "Zero-variance harmonic/quantile & QMC trajectories, Laplace-transform susceptibility/network/multi-hit duality, doubly variance-reduced Rao–Blackwellized rare events, and epistemic–aleatoric Sobol' GSA & coupled counterfactuals"
+---
+
+## Overview
+
+This vignette introduces four theoretical extensions built directly on `Sellke.jl`'s keyed threshold-and-sojourn representation:
+
+1. **Truly Deterministic & QMC Sellke Trajectories (`DeterministicSellke`, `continuum_sellke`, `qmc_ensemble`):** harmonic expected order statistics $q_k = H_{S_0} - H_{S_0-k}$, midpoint quantiles, van der Corput stratified sojourns (preserving dispersion without Jensen collapse), measure-valued continuum renewal limits, and Cranley–Patterson randomized Halton QMC ensembles.
+2. **Laplace-Transform Susceptibility, Network PGF & Multi-Hit Calculus (`AbstractSusceptibilityMap`):** replacing $e^{-H}$ with $\mathcal{L}_A(H) = \mathbb{E}[e^{-AH}]$ unlocks exact low-dimensional closures for Gamma/Inverse-Gaussian/Tweedie frailty, all-or-nothing vs. leaky vaccines, configuration-model degree PGFs ($G_D(e^{-H})$), correlated $(A, B)$ traits ($\Phi(H) = \mathbb{E}[B e^{-AH}]$), non-Markovian renewal trajectories, and Bernstein's theorem separating static frailty from multi-hit cooperative infection.
+3. **Rao–Blackwellized Rare-Event Importance Sampling (`rb_order_stat_logprob`, `rare_event_final_size`, `rare_event_exceedance_posterior`):** stacking exact nonnegative log-space order-statistic DP (integrating out all $S_0$ thresholds analytically) with Cramér–Chernoff saddlepoint Esscher/scale dwell tilting to estimate $p = \mathbb{P}(Z \ge k) \ll 10^{-6}$ accurately for non-Markovian subcritical outbreaks.
+4. **Epistemic–Aleatoric Global Sensitivity Analysis & Coupled Counterfactuals (`sellke_sobol`, `compare_interventions`, `retrospective_counterfactual`):** exploiting `SplitSellkeNoise` (`mix_noise`) to decompose output variance into parameter uncertainty *and* individual Philox stochastic lanes (`:thresholds`, `:dwell`, `:branch`, `:het_sus`, `:het_inf`), alongside prospective and residual-audited retrospective counterfactual intervention analysis.
+
+---
+
+## 1. Truly Deterministic & QMC Sellke Trajectories
+
+In `SellkeOrderStat`, the $\mathrm{Exp}(1)$ thresholds satisfy Rényi's identity $Q_{(k)} = \sum_{j=1}^k E_j / (S_0 - j + 1)$. Replacing $E_j \equiv 1$ produces the exact expected order statistics $q_k^{\mathrm{harm}} = H_{S_0} - H_{S_0 - k}$, whose spacing $\Delta q_k = (S_0 - k + 1)^{-1}$ yields the exact expected inter-infection waiting time. Pairing harmonic or midpoint thresholds with **van der Corput stratified sojourns** ($\phi_2(i) \in (0, 1)$) preserves the empirical variance of non-Dirac infectious periods across every cohort, avoiding the wave-shape distortion caused by collapsing random dwells to a constant mean:
+
+```{julia}
+using Sellke, Catalyst, Distributions, SciMLBase, Statistics
+
+sir = @reaction_network begin
+    β / (S + I + R), S + I --> 2I
+    γ, I --> R
+end
+
+N = 1000
+prob_sir = SellkeProblem(sir, [:S => N - 20, :I => 20, :R => 0], (0.0, 80.0),
+                         [:β => 0.35, :γ => 0.14])  # R0 = 2.5
+
+sol_harm_strat = solve(prob_sir, DeterministicSellke(; threshold_mode = :harmonic, dwell_mode = :stratified))
+sol_mid_strat  = deterministic_sellke(prob_sir; threshold_mode = :midpoint, dwell_mode = :stratified)
+sol_harm_mean  = deterministic_sellke(prob_sir; threshold_mode = :harmonic, dwell_mode = :mean)
+cont_sir       = continuum_sellke(prob_sir; dt = 0.05)
+
+println("Final attack size (N = $N, R0 = 2.5):")
+println("  Continuum Sellke (FLLN)       : ", round((N - 20) - cont_sir.S[end]; digits = 1),
+        "  (peak I = ", round(maximum(cont_sir.I); digits = 1), ")")
+println("  Harmonic + Stratified dwells  : ", (N - 20) - sol_harm_strat[:S][end],
+        "  (peak I = ", maximum(sol_harm_strat[:I]), ")")
+println("  Midpoint + Stratified dwells  : ", (N - 20) - sol_mid_strat[:S][end],
+        "  (peak I = ", maximum(sol_mid_strat[:I]), ")")
+println("  Harmonic + Mean dwells (Dirac): ", (N - 20) - sol_harm_mean[:S][end],
+        "  (peak I = ", maximum(sol_harm_mean[:I]), "  <- sharper peak from zero dwell variance)")
+```
+
+Notice how `dwell_mode = :mean` artificially sharpens the epidemic peak (collapsing exponential sojourns into `Dirac(1/γ)`), whereas `dwell_mode = :stratified` closely tracks the true continuum SIR curve with zero Monte Carlo noise.
+
+The exact same workflow compiles non-Markovian `@sellke_network` models into both finite-$N$ deterministic trajectories and continuum Kermack–McKendrick renewal trajectories:
+
+```{julia}
+sir_gamma = @sellke_network begin
+    β / (S + I + R), S + I --> 2I
+    (~ Gamma(4.0, 1.0 / (4.0 * γ))), I --> R
+end
+
+prob_gam = SellkeProblem(sir_gamma, [:S => 500, :I => 10, :R => 0], (0.0, 80.0),
+                         [:β => 0.35, :γ => 0.14])
+det_gam  = deterministic_sellke(prob_gam)
+cont_gam = continuum_sellke(prob_gam; dt = 0.05)
+
+println("Gamma(k=4) non-Markovian SIR (N = 510):")
+println("  Continuum renewal : final size = ", round(500 - cont_gam.S[end]; digits = 1),
+        ", peak I = ", round(maximum(cont_gam.I); digits = 1))
+println("  Deterministic     : final size = ", 500 - det_gam[:S][end],
+        ", peak I = ", maximum(det_gam[:I]))
+```
+
+For expectations over stochastic ensembles, `qmc_ensemble` applies Cranley–Patterson randomized Halton low-discrepancy sequences across the leading high-variance Sellke coordinates, delivering unbiased estimates with shift-based standard errors:
+
+```{julia}
+prob_small = SellkeProblem(sir, [:S => 190, :I => 10, :R => 0], (0.0, 80.0),
+                           [:β => 0.30, :γ => 0.15])
+qres = qmc_ensemble(prob_small, sol -> 190 - sol[:S][end], 128; n_shifts = 8, seed = 42)
+println("QMC Ensemble (M = $(qres.n_samples), $(qres.n_shifts) shifts): mean = ",
+        round(qres.mean; digits = 2), " ± ", round(qres.se; digits = 2),
+        ", plain-MC SE = ", round(qres.mc_se_equiv; digits = 2),
+        ", VRF = ", round(qres.vrf_vs_mc; digits = 2), "x")
+```
+
+---
+
+## 2. Replacing the Hazard with the Laplace Transform $\mathcal{L}_A(H)$
+
+When host susceptibility follows a nonnegative frailty distribution $A \sim \mu_A$, survival up to cumulative hazard $H(t)$ is the Laplace–Stieltjes transform $S(t)/S_0 = \mathcal{L}_A(H(t)) = \mathbb{E}[e^{-A H(t)}]$. The effective population hazard $h_{\mathrm{eff}}(H) = -\frac{d}{dH}\ln \mathcal{L}_A(H) = \mathbb{E}[A \mid T > t]$ decreases monotonically as high-susceptibility hosts are depleted first (with $-h_{\mathrm{eff}}'(H) = \mathrm{Var}(A \mid T > t) \ge 0$).
+
+Comparing herd-immunity thresholds (HIT) and final attack rates at matched $R_0 = 3.0$ across heterogeneous frailty, vaccination architectures, configuration-model degree PGFs, and correlated $(A, B)$ traits:
+
+```{julia}
+R0 = 3.0
+maps = [
+    ("Homogeneous (A ≡ 1)",               HomogeneousSusceptibility()),
+    ("Gamma frailty (CV² = 2, k = 0.5)",  GammaFrailty(0.5)),
+    ("Inverse Gaussian (σ² = 2.0)",       InverseGaussianFrailty(2.0)),
+    ("Tweedie (20% immune, k = 1.0)",     TweedieFrailty(0.20, 1.0)),
+    ("All-or-nothing vaccine (60%, 80%)", AllOrNothingVaccine(0.60, 0.80)),
+    ("Leaky vaccine (60%, 80%)",          LeakyVaccine(0.60, 0.80)),
+    ("NegBin network degree PGF",         DegreePGF(NegativeBinomial(1.0, 0.2))),
+    ("Correlated Gamma (k=1, ρ=0.8)",     BivariateTraitLaplace(; sus_shape = 1.0, corr = 0.8)),
+]
+
+println(rpad("Model", 36), " |  HIT   | Final Size | Completely Monotone?")
+println("-"^82)
+for (label, m) in maps
+    fs = laplace_final_size(m, R0)
+    println(rpad(label, 36), " | ",
+            lpad(string(round(100 * fs.hit; digits = 1), "%"), 6), " | ",
+            lpad(string(round(100 * fs.final_size; digits = 1), "%"), 10), " | ",
+            is_completely_monotone(m))
+end
+```
+
+### Bernstein's Theorem: Static Frailty vs. Multi-Hit Cooperative Infection
+
+By Bernstein's theorem, $\bar{F}(H)$ is a frailty Laplace transform **if and only if** it is completely monotone. A multi-hit dose-response threshold (`MultiHitThreshold(Weibull(2.5, 1.5))`) violates complete monotonicity ($-h_{\mathrm{eff}}'(H) < 0$), which `diagnose_frailty_vs_multihit` detects directly from an empirical $(H, S(H))$ curve:
+
+```{julia}
+H_grid = collect(range(0.0, 2.5; length = 25))
+for (name, m) in [("GammaFrailty(0.8)", GammaFrailty(0.8)),
+                  ("Homogeneous",       HomogeneousSusceptibility()),
+                  ("MultiHit Weibull",  MultiHitThreshold(Weibull(2.5, 1.5)))]
+    diag = diagnose_frailty_vs_multihit(H_grid, [survival_laplace(m, h) for h in H_grid])
+    println(rpad(name, 18), " -> ", rpad(string(diag.classification), 20),
+            " (slope = ", round(diag.slope; digits = 4),
+            ", -h_eff'(1.0) = ", round(remaining_susceptibility_var(m, 1.0); digits = 4), ")")
+end
+```
+
+### Exact Non-Markovian Laplace-Sellke Renewal & Dual Dwell Laplace Transforms
+
+`laplace_renewal_trajectory` combines arbitrary susceptibility maps $\mathcal{L}_A(H)$ with arbitrary non-exponential infectious periods, while `dwell_laplace`, `branching_extinction_prob`, and `euler_lotka_r` provide the dual dwell-time Laplace calculus:
+
+```{julia}
+m_frail = GammaFrailty(1.0)
+γ = 0.2
+β = 2.5 * γ
+ren_exp = laplace_renewal_trajectory(m_frail, β, Exponential(1 / γ), (0.0, 120.0); S0 = 0.995, I0 = 0.005)
+ren_gam = laplace_renewal_trajectory(m_frail, β, Gamma(4.0, 1 / (4γ)), (0.0, 120.0); S0 = 0.995, I0 = 0.005)
+
+println("GammaFrailty(k=1), R0 = 2.5:")
+println("  Exponential renewal : final attack = ", round(0.995 - ren_exp.S[end]; digits = 3),
+        ", peak I = ", round(maximum(ren_exp.I); digits = 3))
+println("  Gamma(4) renewal    : final attack = ", round(0.995 - ren_gam.S[end]; digits = 3),
+        ", peak I = ", round(maximum(ren_gam.I); digits = 3))
+
+for (name, d) in [("Exponential(5)", Exponential(5.0)),
+                  ("Gamma(4, 1.25)", Gamma(4.0, 1.25)),
+                  ("Dirac(5)",       Dirac(5.0))]
+    q = branching_extinction_prob(d, 0.5)  # R0 = 2.5
+    r = euler_lotka_r(d, 2.5)
+    println("  ", rpad(name, 15), " : extinction q = ", round(q; digits = 4),
+            ", Euler–Lotka r = ", round(r; digits = 4))
+end
+```
+
+---
+
+## 3. Rao–Blackwellized Rare-Event Sellke Importance Sampling
+
+Estimating rare stuttering-chain exceedance probabilities $p = \mathbb{P}(Z \ge k)$ when $R_0 < 1$ is notoriously hard for plain Monte Carlo. In `Sellke.jl`:
+
+1. **`rb_order_stat_logprob(H, S0)`** integrates out **all $S_0$ susceptibility thresholds analytically** via a strictly nonnegative log-space Binomial interval DP (zero alternating-sign cancellation even at $p = 10^{-300}$).
+2. **`rare_event_final_size(...; method = :rb_esscher)`** pairs exact threshold Rao–Blackwellization with the exact joint Cramér–Chernoff saddlepoint dwell tilt $\mu^*/\mu_0 = (\alpha_{\mathrm{eff}} + 1)/(\alpha_{\mathrm{eff}} + R_{\mathrm{eff}})$ (splitting the rare-event deviation optimally between thresholds and dwells!).
+
+First, verify all four estimators agree on a moderate rare event ($R_0 = 0.55$, $S_0 = 60$, $k = 10$):
+
+```{julia}
+for meth in (:naive_mc, :stopping_is, :rb_plain, :rb_esscher)
+    M = meth === :naive_mc ? 25_000 : 1_500
+    r = rare_event_final_size(60, 1, 0.55, Exponential(1.0), 10;
+                              N = 61, method = meth, n_samples = M, seed = 11)
+    println(rpad(string(meth), 12), " (M=", lpad(string(M), 5), "): P(Z >= 10) = ",
+            round(r.prob; sigdigits = 4), " ± ", round(r.se; sigdigits = 2),
+            "  (rel err = ", round(100 * r.rel_error; digits = 1), "%, VRF = ",
+            round(r.vrf_vs_mc; digits = 1), "x)")
+end
+```
+
+Now push into the **deep rare-event regime** ($R_0 = 0.40$, $S_0 = 100$, $k = 20$, where $p \sim 10^{-11}\text{–}10^{-7}$ is completely unreachable by plain Monte Carlo) across non-Markovian dwell distributions — including `Dirac(1.0)`, which evaluates **exactly in 1 step with zero SE**:
+
+```{julia}
+for (name, d) in [("Dirac(1.0) [exact]", Dirac(1.0)),
+                  ("Gamma(3, 1/3)",      Gamma(3.0, 1.0 / 3.0)),
+                  ("Weibull(CV=0.52)",   weibull_mean_cv(1.0, 0.52)),
+                  ("LogNormal(mean=1)",  LogNormal(-0.125, 0.5)),
+                  ("Exponential(1.0)",   Exponential(1.0))]
+    r = rare_event_final_size(100, 1, 0.40, d, 20;
+                              N = 101, method = :rb_esscher, n_samples = 1500, seed = 5)
+    println(rpad(name, 19), ": P(Z >= 20) = ", round(r.prob; sigdigits = 3),
+            " ± ", round(r.se; sigdigits = 2),
+            "  (rel err = ", round(100 * r.rel_error; digits = 1), "%, VRF = ",
+            round(r.vrf_vs_mc; sigdigits = 2), "x)")
+end
+```
+
+Under parameter uncertainty $\beta \sim \pi(\beta)$, `rare_event_exceedance_posterior` integrates out $\beta$ analytically via the exact critical threshold $\beta_{\mathrm{crit}}(k; \mathbf{Q}, \boldsymbol{\tau})$:
+
+```{julia}
+prob_sub = SellkeProblem(sir, [:S => 60, :I => 1, :R => 0], (0.0, 100.0), [:β => 0.55, :γ => 1.0])
+r_post = rare_event_exceedance_posterior(prob_sub, 10, Gamma(4.0, 0.15); n_samples = 1000, seed = 3)
+println("Posterior predictive P(Z >= 10 | β ~ Gamma(4, 0.15)) = ",
+        round(r_post.prob; sigdigits = 4), " ± ", round(r_post.se; sigdigits = 2))
+```
+
+---
+
+## 4. Epistemic–Aleatoric Global Sensitivity Analysis & Coupled Counterfactuals
+
+### 4.1 Per-Lane Philox Sobol' Decomposition
+
+Because `SellkeNoise` isolates each stochastic primitive into its own orthogonal Philox lane and `mix_noise` mixes arbitrary lanes in zero allocations (`SplitSellkeNoise`), `sellke_sobol` cleanly separates **epistemic parameter uncertainty** from **individual aleatoric mechanisms** (`:thresholds`, `:dwell`, `:branch`, `:het_sus`, `:het_inf`):
+
+```{julia}
+prob_gsa = SellkeProblem(sir, [:S => 190, :I => 10, :R => 0], (0.0, 80.0),
+                         [:β => 0.35, :γ => 0.14])
+
+sob = sellke_sobol(prob_gsa,
+                   [:β => Uniform(0.24, 0.48), :γ => Uniform(0.10, 0.18)],
+                   sol -> 190 - sol[:S][end];
+                   n_samples = 128, lanes = [:thresholds, :dwell],
+                   seed = 42, bootstrap = 100)
+println(sob)
+```
+
+### 4.2 Prospective Coupled Counterfactuals
+
+`compare_interventions` pairs baseline and intervention policies over shared `SellkeNoise` seeds and automatically reports the empirical correlation and Variance Reduction Factor (VRF):
+
+```{julia}
+iv_mitigate = @interventions begin
+    scale_param(:β, 0.80; during = TimeSpan(5.0, 80.0))
+end
+
+cf = compare_interventions(prob_gsa, nothing, iv_mitigate,
+                           sol -> 190 - sol[:S][end];
+                           n_replicates = 100, seed = 19)
+println(cf)
+```
+
+### 4.3 Retrospective Conditioned Counterfactuals on an Observed Non-Markovian Outbreak
+
+Given a specific observed non-Markovian Gamma-SIR outbreak, `retrospective_counterfactual`:
+1. Audits realized Sellke thresholds via `sellke_residuals(observed_sol)`.
+2. Reconstructs exact active infective ages at `t_intervene` into an `InitialHistory` so non-Markovian residual sojourns are properly conditioned on survival to `t_intervene`.
+3. Runs coupled forward trajectories from `t_intervene` comparing the counterfactual policy against the conditioned baseline:
+
+```{julia}
+prob_obs = SellkeProblem(sir_gamma, [:S => 300, :I => 8, :R => 0], (0.0, 80.0),
+                         [:β => 0.38, :γ => 0.14])
+obs_sol = solve(prob_obs, SellkeIndividual(); seed = 101, save_events = true)
+
+iv_early = @interventions begin
+    scale_param(:β, 0.70; during = TimeSpan(10.0, 80.0))
+end
+
+retro = retrospective_counterfactual(prob_obs, obs_sol, 10.0, iv_early,
+                                     sol -> sol[:R][end] + sol[:I][end];
+                                     n_replicates = 80, seed = 55)
+println("Observed final cases: ", round(Int, retro.observed_summary),
+        " | State at t=10: S=", retro.u_at_intervention[1],
+        ", I=", retro.u_at_intervention[2], ", R=", retro.u_at_intervention[3])
+println("Audited Sellke residuals: ", length(retro.residuals.uncensored),
+        " uncensored, ", length(retro.residuals.censored), " censored")
+println(retro)
+```

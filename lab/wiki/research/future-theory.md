@@ -207,6 +207,25 @@ $$\widehat{\Delta} = \frac{1}{M} \sum_{m=1}^M \Big(Y(\mathrm{int}_1; \omega_m) -
 
 ---
 
+## Module Architecture (First Four Pillars)
+
+Before drafting manuscripts in `epirecipes/EpiPapers.jl`, the first four theoretical pillars are implemented directly in `Sellke.jl` with a dedicated executable vignette (`vignettes/15_deterministic_laplace_rare_events_gsa.qmd`):
+
+1. **Noise Abstraction (`src/noise.jl`):**
+   - `abstract type AbstractSellkeNoise end` with concrete `isbits` subtypes: `SellkeNoise` (unchanged hot path), `SplitSellkeNoise` (`UInt32` lane-bitmask mixing via `mix_noise`), `DeterministicSellkeNoise` (harmonic/midpoint/median thresholds + van der Corput stratified/mean/median sojourns), and `QMCSellkeNoise` (Cranley–Patterson randomized Halton low-discrepancy noise across leading coordinates).
+   - `SellkeProblem{RS, U, P, T, R, N<:AbstractSellkeNoise}` specializes on the concrete noise type with zero dispatch overhead.
+2. **Deterministic & QMC Sellke (`src/deterministic.jl`):**
+   - `DeterministicSellke` (`AbstractSellkeAlgorithm`), `deterministic_sellke`, `van_der_corput`, `halton_point`, `continuum_sellke_sir`, `continuum_sellke`, `qmc_ensemble`.
+3. **Laplace-Transform Susceptibility & Renewal Calculus (`src/laplace.jl`):**
+   - `AbstractSusceptibilityMap` (`HomogeneousSusceptibility`, `GammaFrailty`, `InverseGaussianFrailty`, `TweedieFrailty`, `AllOrNothingVaccine`, `LeakyVaccine`, `DegreePGF`, `MultiHitThreshold`, `BivariateTraitLaplace`).
+   - `survival_laplace`, `survival_laplace_deriv`, `effective_hazard`, `remaining_susceptibility_var`, `is_completely_monotone`, `herd_immunity_threshold`, `laplace_final_size`, `laplace_sellke_ode`, `laplace_renewal_trajectory`, `dwell_laplace`, `branching_extinction_prob`, `euler_lotka_r`, `diagnose_frailty_vs_multihit`.
+4. **Rao–Blackwellized Rare-Event Importance Sampling (`src/rare_events.jl`):**
+   - Strictly nonnegative log-space order-statistic DP `rb_order_stat_logprob` / `rb_order_stat_prob` directly in cumulative-hazard increments $\Delta H_j$ (zero alternating-sign cancellation down to $10^{-300}$).
+   - `rare_event_final_size` (`:rb_esscher`, `:rb_plain`, `:stopping_is`, `:naive_mc`) with automatic saddlepoint Esscher/scale tilting of non-Markovian dwells, and `rare_event_exceedance_posterior` (exact `beta_interval`-style parameter-space RB).
+5. **Global Sensitivity Analysis & Coupled Counterfactuals (`src/sensitivity.jl`):**
+   - `sellke_sobol` (Janon/Saltelli epistemic parameters + per-lane stochastic Sobol' indices + total epistemic vs. aleatoric decomposition with bootstrap CIs).
+   - `compare_interventions` (prospective coupled counterfactuals with correlation & VRF) and `retrospective_counterfactual` (latent-residual audit + `InitialHistory`-conditioned post-intervention counterfactual trajectories).
+
 ## Candidate Manuscripts for `epirecipes/EpiPapers.jl`
 
 | Potential Study | Core Theory | Key `Sellke.jl` Primitives |

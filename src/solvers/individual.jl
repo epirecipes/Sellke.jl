@@ -629,7 +629,7 @@ function _init_driven_pools(active_driven::Vector{Int},
                             groups_by_class::Vector{Vector{Int}},
                             u0::Vector{Int},
                             sus_dists::Vector{Union{Nothing, UnivariateDistribution}},
-                            noise::SellkeNoise,
+                            noise::AbstractSellkeNoise,
                             equivalence::Symbol;
                             track_active_for_thresh::Bool = false,
                             force_per_agent_species::Set{Int} = Set{Int}())
@@ -709,7 +709,7 @@ end
     end
 end
 
-function _pop_group_individual!(pool::_DrivenClassPool, g_loc::Int, tape::SellkeNoise)::Tuple{Float64, UInt64}
+function _pop_group_individual!(pool::_DrivenClassPool, g_loc::Int, tape::AbstractSellkeNoise)::Tuple{Float64, UInt64}
     if pool.mode === :lazy_ord
         q1 = pool.init_Q_next
         q2 = isempty(pool.reentry_heap) ? Inf : first(pool.reentry_heap)[1]
@@ -742,7 +742,7 @@ function _pop_group_individual!(pool::_DrivenClassPool, g_loc::Int, tape::Sellke
     end
 end
 
-function _pop_random_active!(pool::_DrivenClassPool, tape::SellkeNoise, draw_seq::Int,
+function _pop_random_active!(pool::_DrivenClassPool, tape::AbstractSellkeNoise, draw_seq::Int,
                              sub_id::Int = 0)::UInt64
     n_act = length(pool.active_agents)
     n_act > 0 || error("Cannot pop random active individual from empty pool.")
@@ -754,7 +754,7 @@ function _pop_random_active!(pool::_DrivenClassPool, tape::SellkeNoise, draw_seq
 end
 
 function _insert_reentrant!(pool::_DrivenClassPool, Λ::Vector{Float64},
-                            gids::Vector{Int}, tape::SellkeNoise)
+                            gids::Vector{Int}, tape::AbstractSellkeNoise)
     if pool.mode === :lazy_ord
         pool.reentry_seq += 1
         e = draw_exp(tape, LANE_REENTRY, pool.class_idx, 0, pool.reentry_seq)
@@ -1023,7 +1023,7 @@ function _individual_inner_loop!(
     has_het_inf::Bool,
     pools::Vector{_DrivenClassPool},
     event_heap::BinaryMinHeap{_AutoEvent},
-    noise::SellkeNoise,
+    noise::AbstractSellkeNoise,
     u::Vector{Int},
     u_counts::Vector{Float64},
     u_eff::Vector{Float64},
@@ -1589,7 +1589,7 @@ function _simulate_individual(report::CompilationReport,
                               u0::Vector{Int},
                               tspan::Tuple{Float64, Float64},
                               alg::SellkeIndividual;
-                              noise::SellkeNoise,
+                              noise::AbstractSellkeNoise,
                               saveat = nothing,
                               save_events::Bool = false,
                               save_transmission_tree::Bool = false,

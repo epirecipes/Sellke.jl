@@ -2,6 +2,19 @@
 
 Chronological log of planning, literature synthesis, architecture decisions, and implementation progress for **Sellke.jl** (newest first).
 
+## 2026-12-13 (Four Theoretical Modules & Vignette 15: Deterministic/QMC Sellke, Laplace Frailty/PGF, Rare-Event RB & Epistemic–Aleatoric Sobol' GSA)
+
+- Implemented and verified all four theoretical extension modules in `Sellke.jl` plus executable Vignette 15 (`vignettes/15_deterministic_laplace_rare_events_gsa.qmd`):
+  - **Noise abstraction (`src/noise.jl`, `src/problem.jl`, `src/solvers/*.jl`):** Introduced `AbstractSellkeNoise` with zero-overhead `SellkeNoise`, `isbits` `SplitSellkeNoise` (`mix_noise` with `UInt32` lane bitmask), `DeterministicSellkeNoise` (harmonic/midpoint/median thresholds + van der Corput stratified/mean/median sojourns), and `QMCSellkeNoise` (Cranley–Patterson randomized Halton across leading coordinates + Philox tail fallback); parameterized `SellkeProblem{RS, U, P, T, R, N<:AbstractSellkeNoise}`.
+  - **Deterministic & QMC Sellke (`src/deterministic.jl`):** `DeterministicSellke` algorithm, `deterministic_sellke`, `continuum_sellke`, `qmc_ensemble`.
+  - **Laplace-transform susceptibility, frailty, network PGF & renewal calculus (`src/laplace.jl`):** `HomogeneousSusceptibility`, `GammaFrailty`, `InverseGaussianFrailty`, `TweedieFrailty`, `AllOrNothingVaccine`, `LeakyVaccine`, `DegreePGF` (with exact $e^H$ chain-rule `excess_degree_pgf`), `MultiHitThreshold`, `BivariateTraitLaplace`, `herd_immunity_threshold`, `laplace_final_size`, `laplace_sellke_ode`, `laplace_renewal_trajectory`, `dwell_laplace`, `branching_extinction_prob`, `euler_lotka_r`, and Bernstein-theorem `diagnose_frailty_vs_multihit`.
+  - **Rao–Blackwellized rare-event importance sampling (`src/rare_events.jl`):** Strictly nonnegative log-space order-statistic DP (`rb_order_stat_logprob` / `rb_order_stat_prob`), doubly variance-reduced `rare_event_final_size` (`:rb_esscher` with exact joint Cramér–Chernoff saddlepoint dwell tilting $\mu^*/\mu_0 = (\alpha_{\mathrm{eff}} + 1)/(\alpha_{\mathrm{eff}} + R_{\mathrm{eff}})$, `:rb_plain`, `:stopping_is`, `:naive_mc`), and `rare_event_exceedance_posterior`.
+  - **Global sensitivity analysis & coupled counterfactuals (`src/sensitivity.jl`):** `sellke_sobol` (Janon/Jansen epistemic + per-lane Philox stochastic Sobol' indices + aggregate epistemic/aleatoric decomposition with bootstrap 95% CIs), prospective `compare_interventions` (with correlation & VRF), and residual-audited `InitialHistory`-conditioned `retrospective_counterfactual`.
+- **Verification (100% GREEN):**
+  - New test suite `test/test_theory_advances.jl`: **429 / 429 PASS**.
+  - Full unfiltered `Pkg.test()` (`--threads=2`, all 23 test files): **`32,546 / 32,546` PASS** (`4m53.7s`, `0` failures, `0` errors).
+  - Vignette 15 (`vignettes/15_deterministic_laplace_rare_events_gsa.qmd`) executed cleanly via `QuartoNotebookRunner` (`54s`); `docs/make.jl` clean (`16s`).
+
 ## 2026-12-13 (Research Roadmap & `epirecipes/EpiPapers.jl` Private Manuscript Repo)
 
 - Created private companion manuscript repository [`epirecipes/EpiPapers.jl`](https://github.com/epirecipes/EpiPapers.jl) mirroring `evorecipes/PhyloPapers.jl` (`Project.toml`, `src/EpiPapers.jl`, `test/runtests.jl`, `README.md`, `papers/`).

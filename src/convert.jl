@@ -2203,7 +2203,7 @@ function SciMLBase.DiscreteProblem(prob::SellkeProblem;
         end
         uv
     end
-    use_rng = rng === nothing ? Random.Xoshiro(prob.noise.seed ⊻ (prob.noise.replicate * 0x9e3779b97f4a7c15)) : rng
+    use_rng = rng === nothing ? Random.Xoshiro(_noise_seed(prob.noise) ⊻ (_noise_replicate(prob.noise) * 0x9e3779b97f4a7c15)) : rng
 
     cb = _ChainBinomialParams(
         tpl.cp, tpl.n_sp, tpl.n_rx, dtf, hm,

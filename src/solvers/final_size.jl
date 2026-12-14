@@ -28,7 +28,7 @@ struct FinalSizeResult
     effective_severity::Dict{Symbol, Float64} # infectivity-weighted severity ∑ ι_i ∫ 1{X_i(t)=u} dt
     total_pressure::Dict{Symbol, Float64}  # cumulative force-of-infection Λ_a per driven class
     min_margin::Float64                    # min |Q - Λ| across all threshold decisions (ADR-004)
-    noise::SellkeNoise
+    noise::AbstractSellkeNoise
     report::CompilationReport
 end
 
@@ -43,7 +43,7 @@ struct BetaInterval
     hi::Float64
     nonempty::Bool
     z_obs::Int
-    noise::SellkeNoise
+    noise::AbstractSellkeNoise
 end
 
 """
@@ -119,7 +119,7 @@ function _get_cached_het_dists(report::CompilationReport)
     end
 end
 
-function _choose_entry_compartment(noise::SellkeNoise, P_row::AbstractVector{Float64},
+function _choose_entry_compartment(noise::AbstractSellkeNoise, P_row::AbstractVector{Float64},
                                    autonomous::Vector{Int}, entity_id::UInt64)::Union{Int, Nothing}
     nU = length(autonomous)
     nz_count = 0
@@ -160,7 +160,7 @@ function _accumulate_autonomous_case!(ΔΛ::Vector{Float64},
                                       inf_pos::Vector{Int},
                                       auto_exits::Vector{Union{Nothing, CompiledAutonomousExit}},
                                       inf_dists::Vector{Union{Nothing, UnivariateDistribution}},
-                                      noise::SellkeNoise;
+                                      noise::AbstractSellkeNoise;
                                       first_hop = nothing,
                                       auto_pos::Union{Nothing, Vector{Int}} = nothing,
                                       B_scale::Float64 = 1.0,
@@ -537,7 +537,7 @@ function _extract_unit_beta_scale(rn::ReactionSystem, pmap, param::Symbol;
 end
 
 """
-    beta_interval(rn::ReactionSystem, u0map, pmap, z_obs::Int, noise::SellkeNoise;
+    beta_interval(rn::ReactionSystem, u0map, pmap, z_obs::Int, noise::AbstractSellkeNoise;
                   param::Symbol = :β, initial_condition = :fresh,
                   counter_species = Symbol[], allow_shed_species = false,
                   tol::Float64 = 1e-12, max_beta::Float64 = 1e6) -> BetaInterval
@@ -549,7 +549,7 @@ Compute the exact parameter interval `[lo, hi)` such that `Z(β; noise) == z_obs
   `L_z = max_{0 <= k < z} Q_{(k+1)} / S_k`, `U_z = Q_{(z+1)} / S_z` (`∞` if `z == n`).
 - **Multitype (`|D| > 1`):** Monotone bisection on scalar multiplier `param` scaling `B`.
 """
-function beta_interval(rn::ReactionSystem, u0map, pmap, z_obs::Int, noise::SellkeNoise;
+function beta_interval(rn::ReactionSystem, u0map, pmap, z_obs::Int, noise::AbstractSellkeNoise;
                        param::Symbol = :β,
                        initial_condition = :fresh,
                        counter_species::AbstractVector{Symbol} = Symbol[],
@@ -566,12 +566,12 @@ function beta_interval(rn::ReactionSystem, u0map, pmap, z_obs::Int, noise::Sellk
 end
 
 """
-    beta_interval(unit_beta_report::CompilationReport, u0map, z_obs::Int, noise::SellkeNoise;
+    beta_interval(unit_beta_report::CompilationReport, u0map, z_obs::Int, noise::AbstractSellkeNoise;
                   initial_condition = :fresh, tol = 1e-12, max_beta = 1e6) -> BetaInterval
 
 Fast path when `unit_beta_report` is already classified with `param => 1.0`.
 """
-function beta_interval(unit_report::CompilationReport, u0map, z_obs::Int, noise::SellkeNoise;
+function beta_interval(unit_report::CompilationReport, u0map, z_obs::Int, noise::AbstractSellkeNoise;
                        initial_condition = :fresh,
                        tol::Float64 = 1e-12, max_beta::Float64 = 1e6)
     validate_initial_condition(initial_condition)

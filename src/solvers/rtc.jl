@@ -75,7 +75,7 @@ end
     return Random.randexp(rng)
 end
 
-@inline function _next_exp(noise::SellkeNoise, ch::Int, firing_idx::Int)
+@inline function _next_exp(noise::AbstractSellkeNoise, ch::Int, firing_idx::Int)
     return draw_exp(noise, LANE_CHANNEL, ch, 0, firing_idx)
 end
 

@@ -159,7 +159,7 @@ end
     return steps * dt
 end
 
-@inline function _sample_discrete_hop_with_raw(noise::SellkeNoise, spec::CompiledAutonomousExit,
+@inline function _sample_discrete_hop_with_raw(noise::AbstractSellkeNoise, spec::CompiledAutonomousExit,
                                                entity_id::UInt64, hop_step::Int,
                                                dt::Float64, hazard_mode::Symbol,
                                                dwell_rounding::Symbol,
@@ -256,7 +256,7 @@ end
     end
 end
 
-@inline function _sample_discrete_hop_int(noise::SellkeNoise, spec::CompiledAutonomousExit,
+@inline function _sample_discrete_hop_int(noise::AbstractSellkeNoise, spec::CompiledAutonomousExit,
                                           entity_id::UInt64, hop_step::Int,
                                           dt::Float64, hazard_mode::Symbol,
                                           dwell_rounding::Symbol,
@@ -265,7 +265,7 @@ end
     return (τ_d, d_int, rx)
 end
 
-@inline function _sample_discrete_initial_hop_with_age_raw(noise::SellkeNoise, spec::CompiledAutonomousExit,
+@inline function _sample_discrete_initial_hop_with_age_raw(noise::AbstractSellkeNoise, spec::CompiledAutonomousExit,
                                                            ic, comp_name::Symbol, occ_idx::Int,
                                                            entity_id::UInt64, dt::Float64,
                                                            hazard_mode::Symbol, dwell_rounding::Symbol,
@@ -318,7 +318,7 @@ end
     return (_quantize_dwell_to_grid(τ_raw, dt, eff_rounding), τ_raw, _dest_to_int(u_next_r), rx_r, sampled_age)
 end
 
-@inline function _sample_discrete_initial_hop_with_age(noise::SellkeNoise, spec::CompiledAutonomousExit,
+@inline function _sample_discrete_initial_hop_with_age(noise::AbstractSellkeNoise, spec::CompiledAutonomousExit,
                                                        ic, comp_name::Symbol, occ_idx::Int,
                                                        entity_id::UInt64, dt::Float64,
                                                        hazard_mode::Symbol, dwell_rounding::Symbol,
@@ -500,7 +500,7 @@ end
     return n_out
 end
 
-@inline function _pick_donor_rx_from_cands(noise::SellkeNoise, grp::_DrivenExitGroup,
+@inline function _pick_donor_rx_from_cands(noise::AbstractSellkeNoise, grp::_DrivenExitGroup,
                                            rx_cands::Vector{Int}, rpos::Vector{Int},
                                            h_buf::Vector{Float64}, ev_num::Int)::Int
     length(rx_cands) == 1 && return grp.rx_idxs[rx_cands[1]]
@@ -574,7 +574,7 @@ function _apply_discrete_state_pulses!(
     dt::Float64,
     hazard_mode::Symbol,
     dwell_rounding::Symbol,
-    noise::SellkeNoise,
+    noise::AbstractSellkeNoise,
     st::_DiscreteLoopState
 )::BinaryMinHeap{_AutoEvent}
     isempty(pulses) && return event_heap
@@ -798,7 +798,7 @@ function _discrete_wellmixed_inner_loop!(
     absorbing_occ::Vector{Vector{Tuple{UInt64, Float64, Float64, Float64, Int}}},
     track_absorbing::BitVector,
     tree::Union{Nothing, _TreeTracker},
-    noise::SellkeNoise,
+    noise::AbstractSellkeNoise,
     u::Vector{Int},
     u_counts::Vector{Float64},
     u_eff::Vector{Float64},
@@ -1350,7 +1350,7 @@ function _simulate_discrete_wellmixed(report::CompilationReport,
                                       u0::Vector{Int},
                                       tspan::Tuple{Float64, Float64},
                                       alg::SellkeDiscrete;
-                                      noise::SellkeNoise,
+                                      noise::AbstractSellkeNoise,
                                       saveat = nothing,
                                       save_events::Bool = false,
                                       save_transmission_tree::Bool = false,
@@ -1781,7 +1781,7 @@ function _simulate_discrete_network_graph(report::CompilationReport,
                                           tspan::Tuple{Float64, Float64},
                                           net::NetworkContact,
                                           alg::SellkeDiscrete;
-                                          noise::SellkeNoise,
+                                          noise::AbstractSellkeNoise,
                                           saveat = nothing,
                                           save_events::Bool = false,
                                           save_transmission_tree::Bool = false,
@@ -2480,7 +2480,7 @@ function _simulate_discrete_households(report::CompilationReport,
                                        tspan::Tuple{Float64, Float64},
                                        hh::Households,
                                        alg::SellkeDiscrete;
-                                       noise::SellkeNoise,
+                                       noise::AbstractSellkeNoise,
                                        saveat = nothing,
                                        save_events::Bool = false,
                                        maxevents::Int = 10_000_000,
@@ -3018,7 +3018,7 @@ function _simulate_discrete(report::CompilationReport,
                             u0::Vector{Int},
                             tspan::Tuple{Float64, Float64},
                             alg::SellkeDiscrete;
-                            noise::SellkeNoise,
+                            noise::AbstractSellkeNoise,
                             saveat = nothing,
                             save_events::Bool = false,
                             save_transmission_tree::Bool = false,

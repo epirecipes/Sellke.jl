@@ -1,0 +1,1078 @@
+# ===========================================================================
+# Laplace-Transform Susceptibility, Frailty, Network PGF & Renewal Calculus
+# ===========================================================================
+#
+# Replaces the homogeneous Sellke survival map exp(-H) with an arbitrary
+# susceptibility Laplace–Stieltjes transform L_A(H) = E[exp(-A H)], a network
+# degree PGF G_D(exp(-H)), a bivariate correlated (A, B) trait transform
+# Phi(H) = E[B exp(-A H)], or a non-completely-monotone multi-hit threshold
+# survival function F_bar_Q(H).
+
+"""
+    AbstractSusceptibilityMap
+
+Abstract supertype for generalized Sellke survival maps `H ↦ S(H) / S₀`.
+Completely monotone maps correspond via Bernstein's theorem to nonnegative
+individual susceptibility frailty `A ~ μ_A` via `L_A(H) = E[exp(-A H)]`;
+non-completely-monotone maps (`MultiHitThreshold`) represent cumulative
+dose-response / multi-hit infection thresholds.
+"""
+abstract type AbstractSusceptibilityMap end
+
+"""
+    HomogeneousSusceptibility()
+
+Classical homogeneous Sellke survival map `L(H) = exp(-H)` (`A ≡ 1`).
+"""
+struct HomogeneousSusceptibility <: AbstractSusceptibilityMap end
+
+"""
+    GammaFrailty(k::Real; mean_a::Real = 1.0)
+
+Gamma-distributed susceptibility frailty `A ~ Gamma(k, mean_a / k)` (`CV² = 1/k`),
+yielding exact power-law incidence `dS/dt = -β (S/S₀)^(1 + 1/k) I` and exact
+herd-immunity threshold `HIT = 1 - R₀^(-k / (k + 1))`.
+"""
+struct GammaFrailty{T<:Real} <: AbstractSusceptibilityMap
+    k::T
+    mean_a::T
+    function GammaFrailty(k::Real; mean_a::Real = 1.0)
+        kf, mf = promote(float(k), float(mean_a))
+        (kf > 0 && mf > 0) ||
+            throw(ArgumentError("GammaFrailty requires k > 0 and mean_a > 0; got k=$k, mean_a=$mean_a."))
+        return new{typeof(kf)}(kf, mf)
+    end
+end
+
+"""
+    InverseGaussianFrailty(σ2::Real; mean_a::Real = 1.0)
+
+Inverse-Gaussian susceptibility frailty with mean `mean_a` and variance `σ2`:
+`L_A(H) = exp((mean_a / σ2) * (1 - sqrt(1 + 2 σ2 H / mean_a)))`.
+"""
+struct InverseGaussianFrailty{T<:Real} <: AbstractSusceptibilityMap
+    σ2::T
+    mean_a::T
+    function InverseGaussianFrailty(σ2::Real; mean_a::Real = 1.0)
+        s2, mf = promote(float(σ2), float(mean_a))
+        (s2 > 0 && mf > 0) ||
+            throw(ArgumentError("InverseGaussianFrailty requires σ2 > 0 and mean_a > 0."))
+        return new{typeof(s2)}(s2, mf)
+    end
+end
+
+"""
+    TweedieFrailty(p_immune::Real, k::Real; mean_active::Real = 1.0)
+
+Zero-inflated (compound Poisson–Gamma / Tweedie-type) frailty with a completely immune
+fraction `p_immune ∈ [0, 1)` (`A = 0`) and remaining active hosts having `Gamma(k, mean_active/k)`
+susceptibility: `L_A(H) = p_immune + (1 - p_immune) * (1 + mean_active * H / k)^(-k)`.
+"""
+struct TweedieFrailty{T<:Real} <: AbstractSusceptibilityMap
+    p_immune::T
+    k::T
+    mean_active::T
+    function TweedieFrailty(p_immune::Real, k::Real; mean_active::Real = 1.0)
+        p0, kf, ma = promote(float(p_immune), float(k), float(mean_active))
+        (0 <= p0 < 1 && kf > 0 && ma > 0) ||
+            throw(ArgumentError("TweedieFrailty requires 0 <= p_immune < 1, k > 0, mean_active > 0."))
+        return new{typeof(p0)}(p0, kf, ma)
+    end
+end
+
+"""
+    AllOrNothingVaccine(coverage::Real, efficacy::Real)
+
+All-or-nothing vaccine model with vaccinated fraction `coverage ∈ [0, 1]` and
+protection probability `efficacy ∈ [0, 1]`:
+`L_A(H) = v * ε + (1 - v * ε) * exp(-H)`.
+"""
+struct AllOrNothingVaccine{T<:Real} <: AbstractSusceptibilityMap
+    coverage::T
+    efficacy::T
+    function AllOrNothingVaccine(coverage::Real, efficacy::Real)
+        v, e = promote(float(coverage), float(efficacy))
+        (0 <= v <= 1 && 0 <= e <= 1) ||
+            throw(ArgumentError("AllOrNothingVaccine requires coverage, efficacy ∈ [0, 1]."))
+        return new{typeof(v)}(v, e)
+    end
+end
+
+"""
+    LeakyVaccine(coverage::Real, efficacy::Real)
+
+Leaky vaccine model with vaccinated fraction `coverage ∈ [0, 1]` whose per-exposure
+susceptibility is reduced by factor `1 - efficacy`:
+`L_A(H) = (1 - v) * exp(-H) + v * exp(-(1 - ε) * H)`.
+"""
+struct LeakyVaccine{T<:Real} <: AbstractSusceptibilityMap
+    coverage::T
+    efficacy::T
+    function LeakyVaccine(coverage::Real, efficacy::Real)
+        v, e = promote(float(coverage), float(efficacy))
+        (0 <= v <= 1 && 0 <= e <= 1) ||
+            throw(ArgumentError("LeakyVaccine requires coverage, efficacy ∈ [0, 1]."))
+        return new{typeof(v)}(v, e)
+    end
+end
+
+"""
+    DegreePGF(dist::DiscreteUnivariateDistribution)
+
+Configuration-model network degree PGF unified with the Sellke Laplace calculus:
+`L_D(H) = G_D(exp(-H)) = E[exp(-D H)]` where `H = -log(θ)` is the cumulative
+edge-level log-survival hazard. Supports `Poisson`, `NegativeBinomial`, `Binomial`,
+`Geometric`, and `DiscreteNonParametric` in closed form.
+"""
+struct DegreePGF{D<:DiscreteUnivariateDistribution} <: AbstractSusceptibilityMap
+    dist::D
+    function DegreePGF(dist::DiscreteUnivariateDistribution)
+        (dist isa Poisson || dist isa NegativeBinomial || dist isa Binomial ||
+         dist isa Geometric || dist isa DiscreteNonParametric) ||
+            throw(ArgumentError("DegreePGF supports Poisson, NegativeBinomial, Binomial, Geometric, and DiscreteNonParametric; got $(typeof(dist))."))
+        if dist isa DiscreteNonParametric
+            all(>=(0), Distributions.support(dist)) ||
+                throw(ArgumentError("DegreePGF DiscreteNonParametric support must be non-negative."))
+        end
+        return new{typeof(dist)}(dist)
+    end
+end
+
+"""
+    MultiHitThreshold(dist::ContinuousUnivariateDistribution)
+
+Generalized non-exponential Sellke threshold distribution `Q ~ dist` with survival
+map `F_bar_Q(H) = ccdf(dist, H)`. When `dist` has increasing hazard (e.g., `Gamma(k > 1)`
+or `Weibull(α > 1)`), `F_bar_Q` is NOT completely monotone and represents cumulative
+dose-response / multi-hit infection that no static frailty distribution can replicate.
+"""
+struct MultiHitThreshold{D<:ContinuousUnivariateDistribution} <: AbstractSusceptibilityMap
+    dist::D
+    function MultiHitThreshold(dist::ContinuousUnivariateDistribution)
+        Distributions.minimum(dist) >= 0.0 ||
+            throw(ArgumentError("MultiHitThreshold requires a distribution with non-negative support."))
+        return new{typeof(dist)}(dist)
+    end
+end
+
+"""
+    BivariateTraitLaplace
+
+Exact bivariate Laplace–Stieltjes transform for correlated susceptibility–infectivity
+traits `(A, B)`:
+- `survival_laplace(m, H) = E[exp(-A H)]`
+- `infectivity_laplace(m, H) = Φ(H) = E[B exp(-A H)]`
+- `infectivity_laplace_deriv(m, H) = Φ'(H) = -E[A B exp(-A H)]`
+
+Constructors:
+1. `BivariateTraitLaplace(probs, sus_vals, inf_vals)` — exact discrete `K`-type core-group
+   or joint vaccine-susceptibility/infectivity mixture.
+2. `BivariateTraitLaplace(; sus_shape, inf_mean = 1.0, corr = 0.5)` — exact correlated
+   Gamma–Gamma shared-factor model with `A ~ Gamma(k, 1/k)`, `E[B | A] = inf_mean * (1 - ρ + ρ A)`,
+   giving `E[A B] = inf_mean * (1 + ρ / k)` and closed-form `Φ(H)`.
+"""
+struct BivariateTraitLaplace <: AbstractSusceptibilityMap
+    kind::Symbol  # :discrete or :gamma_linear
+    probs::Vector{Float64}
+    sus_vals::Vector{Float64}
+    inf_vals::Vector{Float64}
+    sus_shape::Float64
+    inf_mean::Float64
+    corr::Float64
+end
+
+function BivariateTraitLaplace(probs::AbstractVector{<:Real},
+                               sus_vals::AbstractVector{<:Real},
+                               inf_vals::AbstractVector{<:Real})
+    length(probs) == length(sus_vals) == length(inf_vals) && !isempty(probs) ||
+        throw(ArgumentError("BivariateTraitLaplace requires non-empty equal-length vectors."))
+    ps = Float64.(probs)
+    as = Float64.(sus_vals)
+    bs = Float64.(inf_vals)
+    (all(x -> isfinite(x) && x >= 0.0, ps) && sum(ps) > 0.0) ||
+        throw(ArgumentError("probs must be finite, non-negative, and have positive sum."))
+    (all(x -> isfinite(x) && x >= 0.0, as) && all(x -> isfinite(x) && x >= 0.0, bs)) ||
+        throw(ArgumentError("sus_vals and inf_vals must be finite and non-negative."))
+    ps ./= sum(ps)
+    return BivariateTraitLaplace(:discrete, ps, as, bs, 0.0, sum(ps .* bs), 0.0)
+end
+
+function BivariateTraitLaplace(; sus_shape::Real, inf_mean::Real = 1.0, corr::Real = 0.5)
+    k = Float64(sus_shape)
+    b = Float64(inf_mean)
+    ρ = Float64(corr)
+    (isfinite(k) && k > 0.0) || throw(ArgumentError("sus_shape must be finite and > 0."))
+    (isfinite(b) && b > 0.0) || throw(ArgumentError("inf_mean must be finite and > 0."))
+    (isfinite(ρ) && 0.0 <= ρ <= 1.0) ||
+        throw(ArgumentError("corr must lie in [0, 1] for non-negative E[B | A] = inf_mean * (1 - corr + corr * A)."))
+    return BivariateTraitLaplace(:gamma_linear, Float64[], Float64[], Float64[], k, b, ρ)
+end
+
+# ---------------------------------------------------------------------------
+# Core Operators: L(H), L'(H), L''(H), h_eff(H), Var(A | T > t), Bernstein
+# ---------------------------------------------------------------------------
+
+"""
+    is_completely_monotone(m::AbstractSusceptibilityMap) -> Bool
+
+Bernstein's theorem indicator: `true` if `survival_laplace(m, H)` is completely monotone
+(hence representable as the Laplace transform of a nonnegative frailty distribution `A`),
+`false` for multi-hit increasing-hazard threshold distributions (`Gamma(k>1)`, `Weibull(α>1)`).
+"""
+is_completely_monotone(::AbstractSusceptibilityMap) = true
+function is_completely_monotone(m::MultiHitThreshold)
+    d = m.dist
+    d isa Exponential && return true
+    if d isa Gamma
+        return Distributions.shape(d) <= 1.0
+    elseif d isa Weibull
+        return Distributions.shape(d) <= 1.0
+    end
+    return false
+end
+
+"""
+    mean_susceptibility(m::AbstractSusceptibilityMap) -> Float64
+
+Return `E[A] = -L'(0)` (for `MultiHitThreshold`, returns the baseline hazard `h_eff(0)`).
+"""
+mean_susceptibility(::HomogeneousSusceptibility) = 1.0
+mean_susceptibility(m::GammaFrailty) = Float64(m.mean_a)
+mean_susceptibility(m::InverseGaussianFrailty) = Float64(m.mean_a)
+mean_susceptibility(m::TweedieFrailty) = Float64((1 - m.p_immune) * m.mean_active)
+mean_susceptibility(m::AllOrNothingVaccine) = Float64(1 - m.coverage * m.efficacy)
+mean_susceptibility(m::LeakyVaccine) = Float64(1 - m.coverage * m.efficacy)
+mean_susceptibility(m::DegreePGF) = Float64(Distributions.mean(m.dist))
+mean_susceptibility(m::MultiHitThreshold) = Float64(Distributions.pdf(m.dist, 0.0))
+function mean_susceptibility(m::BivariateTraitLaplace)
+    m.kind === :discrete && return sum(m.probs[i] * m.sus_vals[i] for i in eachindex(m.probs))
+    return 1.0
+end
+
+"""
+    mean_infectivity(m::AbstractSusceptibilityMap) -> Float64
+
+Return `E[B]` (defaults to `1.0` for univariate susceptibility maps).
+"""
+mean_infectivity(::AbstractSusceptibilityMap) = 1.0
+mean_infectivity(m::BivariateTraitLaplace) = m.inf_mean
+
+"""
+    mean_sus_inf_product(m::AbstractSusceptibilityMap) -> Float64
+
+Return `E[A B] = -Φ'(0)`. For correlated traits, `E[A B] = E[A]E[B] + Cov(A, B)`
+directly governs the `R₀` amplification factor.
+"""
+mean_sus_inf_product(m::AbstractSusceptibilityMap) = mean_susceptibility(m) * mean_infectivity(m)
+function mean_sus_inf_product(m::BivariateTraitLaplace)
+    if m.kind === :discrete
+        return sum(m.probs[i] * m.sus_vals[i] * m.inf_vals[i] for i in eachindex(m.probs))
+    end
+    return m.inf_mean * (1.0 + m.corr / m.sus_shape)
+end
+
+"""
+    survival_laplace(m::AbstractSusceptibilityMap, H::Real)
+
+Evaluate the generalized Sellke survival probability `S(H) / S₀ = L_A(H)` (or `F̄_Q(H)`).
+"""
+survival_laplace(::HomogeneousSusceptibility, H::Real) = exp(-H)
+survival_laplace(m::GammaFrailty, H::Real) = (one(H) + m.mean_a * H / m.k)^(-m.k)
+function survival_laplace(m::InverseGaussianFrailty, H::Real)
+    c = m.mean_a / m.σ2
+    r = sqrt(one(H) + 2 * m.σ2 * H / m.mean_a)
+    return exp(c * (one(r) - r))
+end
+survival_laplace(m::TweedieFrailty, H::Real) =
+    m.p_immune + (one(m.p_immune) - m.p_immune) * (one(H) + m.mean_active * H / m.k)^(-m.k)
+function survival_laplace(m::AllOrNothingVaccine, H::Real)
+    p0 = m.coverage * m.efficacy
+    return p0 + (one(p0) - p0) * exp(-H)
+end
+function survival_laplace(m::LeakyVaccine, H::Real)
+    return (one(m.coverage) - m.coverage) * exp(-H) + m.coverage * exp(-(one(m.efficacy) - m.efficacy) * H)
+end
+function survival_laplace(m::DegreePGF, H::Real)
+    x = exp(-H)
+    d = m.dist
+    if d isa Poisson
+        λ = Distributions.rate(d)
+        return exp(-λ * (-expm1(-H)))
+    elseif d isa NegativeBinomial
+        r, p = Distributions.params(d)
+        return (p / (one(x) - (one(p) - p) * x))^r
+    elseif d isa Binomial
+        n, p = Distributions.params(d)
+        return (one(p) - p + p * x)^n
+    elseif d isa Geometric
+        p = Distributions.succprob(d)
+        return p / (one(x) - (one(p) - p) * x)
+    else # DiscreteNonParametric
+        xs = Distributions.support(d)
+        ps = Distributions.probs(d)
+        acc = zero(float(H))
+        @inbounds for i in eachindex(xs)
+            acc += ps[i] * exp(-xs[i] * H)
+        end
+        return acc
+    end
+end
+survival_laplace(m::MultiHitThreshold, H::Real) = H <= 0 ? one(float(H)) : Distributions.ccdf(m.dist, H)
+function survival_laplace(m::BivariateTraitLaplace, H::Real)
+    if m.kind === :discrete
+        acc = zero(float(H))
+        @inbounds for i in eachindex(m.probs)
+            acc += m.probs[i] * exp(-m.sus_vals[i] * H)
+        end
+        return acc
+    end
+    return (one(H) + H / m.sus_shape)^(-m.sus_shape)
+end
+
+"""
+    survival_laplace_deriv(m::AbstractSusceptibilityMap, H::Real)
+
+First derivative `L'(H) = d/dH survival_laplace(m, H) <= 0`.
+"""
+survival_laplace_deriv(::HomogeneousSusceptibility, H::Real) = -exp(-H)
+survival_laplace_deriv(m::GammaFrailty, H::Real) =
+    -m.mean_a * (one(H) + m.mean_a * H / m.k)^(-(m.k + one(m.k)))
+function survival_laplace_deriv(m::InverseGaussianFrailty, H::Real)
+    r = sqrt(one(H) + 2 * m.σ2 * H / m.mean_a)
+    return -(m.mean_a / r) * survival_laplace(m, H)
+end
+survival_laplace_deriv(m::TweedieFrailty, H::Real) =
+    -(one(m.p_immune) - m.p_immune) * m.mean_active * (one(H) + m.mean_active * H / m.k)^(-(m.k + one(m.k)))
+function survival_laplace_deriv(m::AllOrNothingVaccine, H::Real)
+    p0 = m.coverage * m.efficacy
+    return -(one(p0) - p0) * exp(-H)
+end
+function survival_laplace_deriv(m::LeakyVaccine, H::Real)
+    av = one(m.efficacy) - m.efficacy
+    return -(one(m.coverage) - m.coverage) * exp(-H) - m.coverage * av * exp(-av * H)
+end
+function survival_laplace_deriv(m::DegreePGF, H::Real)
+    x = exp(-H)
+    d = m.dist
+    if d isa Poisson
+        λ = Distributions.rate(d)
+        return -λ * x * survival_laplace(m, H)
+    elseif d isa NegativeBinomial
+        r, p = Distributions.params(d)
+        q = one(p) - p
+        denom = one(x) - q * x
+        return -(r * q * x / denom) * (p / denom)^r
+    elseif d isa Binomial
+        n, p = Distributions.params(d)
+        n == 0 && return zero(float(H))
+        return -n * p * x * (one(p) - p + p * x)^(n - 1)
+    elseif d isa Geometric
+        p = Distributions.succprob(d)
+        q = one(p) - p
+        denom = one(x) - q * x
+        return -(p * q * x) / (denom * denom)
+    else
+        xs = Distributions.support(d)
+        ps = Distributions.probs(d)
+        acc = zero(float(H))
+        @inbounds for i in eachindex(xs)
+            acc -= ps[i] * xs[i] * exp(-xs[i] * H)
+        end
+        return acc
+    end
+end
+survival_laplace_deriv(m::MultiHitThreshold, H::Real) =
+    H < 0 ? zero(float(H)) : -Distributions.pdf(m.dist, H)
+function survival_laplace_deriv(m::BivariateTraitLaplace, H::Real)
+    if m.kind === :discrete
+        acc = zero(float(H))
+        @inbounds for i in eachindex(m.probs)
+            acc -= m.probs[i] * m.sus_vals[i] * exp(-m.sus_vals[i] * H)
+        end
+        return acc
+    end
+    return -(one(H) + H / m.sus_shape)^(-(m.sus_shape + 1.0))
+end
+
+# Second derivative L''(H) (for exact Var(A | T > t))
+function _survival_laplace_d2(m::HomogeneousSusceptibility, H::Real)
+    return exp(-H)
+end
+function _survival_laplace_d2(m::GammaFrailty, H::Real)
+    return (m.mean_a^2 * (m.k + one(m.k)) / m.k) * (one(H) + m.mean_a * H / m.k)^(-(m.k + 2))
+end
+function _survival_laplace_d2(m::InverseGaussianFrailty, H::Real)
+    L = survival_laplace(m, H)
+    r = sqrt(one(H) + 2 * m.σ2 * H / m.mean_a)
+    heff = m.mean_a / r
+    return (heff^2 + m.σ2 / r^3) * L
+end
+function _survival_laplace_d2(m::TweedieFrailty, H::Real)
+    return (one(m.p_immune) - m.p_immune) * (m.mean_active^2 * (m.k + one(m.k)) / m.k) *
+           (one(H) + m.mean_active * H / m.k)^(-(m.k + 2))
+end
+function _survival_laplace_d2(m::AllOrNothingVaccine, H::Real)
+    p0 = m.coverage * m.efficacy
+    return (one(p0) - p0) * exp(-H)
+end
+function _survival_laplace_d2(m::LeakyVaccine, H::Real)
+    av = one(m.efficacy) - m.efficacy
+    return (one(m.coverage) - m.coverage) * exp(-H) + m.coverage * av^2 * exp(-av * H)
+end
+function _survival_laplace_d2(m::DegreePGF, H::Real)
+    x = exp(-H)
+    d = m.dist
+    if d isa Poisson
+        λ = Distributions.rate(d)
+        L = survival_laplace(m, H)
+        return (λ * x + (λ * x)^2) * L
+    elseif d isa NegativeBinomial
+        r, p = Distributions.params(d)
+        q = one(p) - p
+        denom = one(x) - q * x
+        L = (p / denom)^r
+        heff = r * q * x / denom
+        var_rem = r * q * x / (denom * denom)
+        return (heff^2 + var_rem) * L
+    elseif d isa Binomial
+        n, p = Distributions.params(d)
+        n == 0 && return zero(float(H))
+        a = one(p) - p + p * x
+        L = a^n
+        heff = n * p * x / a
+        var_rem = n * p * (one(p) - p) * x / (a * a)
+        return (heff^2 + var_rem) * L
+    elseif d isa Geometric
+        p = Distributions.succprob(d)
+        q = one(p) - p
+        denom = one(x) - q * x
+        L = p / denom
+        heff = q * x / denom
+        var_rem = q * x / (denom * denom)
+        return (heff^2 + var_rem) * L
+    else
+        xs = Distributions.support(d)
+        ps = Distributions.probs(d)
+        acc = zero(float(H))
+        @inbounds for i in eachindex(xs)
+            acc += ps[i] * xs[i]^2 * exp(-xs[i] * H)
+        end
+        return acc
+    end
+end
+function _survival_laplace_d2(m::BivariateTraitLaplace, H::Real)
+    if m.kind === :discrete
+        acc = zero(float(H))
+        @inbounds for i in eachindex(m.probs)
+            acc += m.probs[i] * m.sus_vals[i]^2 * exp(-m.sus_vals[i] * H)
+        end
+        return acc
+    end
+    k = m.sus_shape
+    return ((k + 1.0) / k) * (one(H) + H / k)^(-(k + 2.0))
+end
+
+"""
+    infectivity_laplace(m::AbstractSusceptibilityMap, H::Real)
+
+Tilted remaining infectivity transform `Φ(H) = E[B exp(-A H)]`.
+For univariate susceptibility maps (`B ≡ 1`), `Φ(H) = survival_laplace(m, H)`.
+"""
+infectivity_laplace(m::AbstractSusceptibilityMap, H::Real) = survival_laplace(m, H)
+function infectivity_laplace(m::BivariateTraitLaplace, H::Real)
+    if m.kind === :discrete
+        acc = zero(float(H))
+        @inbounds for i in eachindex(m.probs)
+            acc += m.probs[i] * m.inf_vals[i] * exp(-m.sus_vals[i] * H)
+        end
+        return acc
+    end
+    k = m.sus_shape
+    base = one(H) + H / k
+    return m.inf_mean * ((1.0 - m.corr) * base^(-k) + m.corr * base^(-(k + 1.0)))
+end
+
+"""
+    infectivity_laplace_deriv(m::AbstractSusceptibilityMap, H::Real)
+
+Derivative `Φ'(H) = -E[A B exp(-A H)]`.
+"""
+infectivity_laplace_deriv(m::AbstractSusceptibilityMap, H::Real) = survival_laplace_deriv(m, H)
+function infectivity_laplace_deriv(m::BivariateTraitLaplace, H::Real)
+    if m.kind === :discrete
+        acc = zero(float(H))
+        @inbounds for i in eachindex(m.probs)
+            acc -= m.probs[i] * m.sus_vals[i] * m.inf_vals[i] * exp(-m.sus_vals[i] * H)
+        end
+        return acc
+    end
+    k = m.sus_shape
+    base = one(H) + H / k
+    return -m.inf_mean * ((1.0 - m.corr) * base^(-(k + 1.0)) +
+                          m.corr * ((k + 1.0) / k) * base^(-(k + 2.0)))
+end
+
+"""
+    excess_degree_pgf(m::DegreePGF, H::Real)
+
+Excess-degree generating function `G_1(exp(-H)) = G_0'(exp(-H)) / E[D] = exp(H) * (-L_D'(H)) / E[D]`
+governing secondary transmission along an already-traversed edge in a configuration-model network.
+"""
+function excess_degree_pgf(m::DegreePGF, H::Real)
+    μ = mean_susceptibility(m)
+    μ > 0.0 || throw(DomainError(μ, "Degree distribution must have positive mean for excess_degree_pgf."))
+    return exp(H) * (-survival_laplace_deriv(m, H)) / μ
+end
+
+"""
+    effective_hazard(m::AbstractSusceptibilityMap, H::Real)
+
+Population-level effective selection hazard `h_eff(H) = -d/dH log L(H) = -L'(H) / L(H)`.
+For frailty models, `h_eff(H) = E[A | T > t]` is non-increasing in `H`.
+For increasing-hazard `MultiHitThreshold` models, `h_eff(H)` increases with `H`.
+"""
+function effective_hazard(m::AbstractSusceptibilityMap, H::Real)
+    L = survival_laplace(m, H)
+    L > 0 ? -survival_laplace_deriv(m, H) / L : zero(float(H))
+end
+effective_hazard(::HomogeneousSusceptibility, H::Real) = one(float(H))
+effective_hazard(m::GammaFrailty, H::Real) = m.mean_a / (one(H) + m.mean_a * H / m.k)
+effective_hazard(m::InverseGaussianFrailty, H::Real) = m.mean_a / sqrt(one(H) + 2 * m.σ2 * H / m.mean_a)
+
+"""
+    remaining_susceptibility_var(m::AbstractSusceptibilityMap, H::Real)
+
+Return `-h_eff'(H)`. By the cumulant-generating property of Laplace transforms,
+`-h_eff'(H) = Var(A | T > t) >= 0` for every frailty (completely monotone) map.
+A **negative** value certifies a violation of Bernstein complete monotonicity
+(increasing hazard / multi-hit cooperative infection).
+"""
+function remaining_susceptibility_var(m::AbstractSusceptibilityMap, H::Real)
+    L = survival_laplace(m, H)
+    L > 0 || return zero(float(H))
+    L1 = survival_laplace_deriv(m, H)
+    L2 = _survival_laplace_d2(m, H)
+    return (L2 * L - L1 * L1) / (L * L)
+end
+remaining_susceptibility_var(::HomogeneousSusceptibility, H::Real) = zero(float(H))
+remaining_susceptibility_var(m::GammaFrailty, H::Real) =
+    (m.mean_a^2 / m.k) / (one(H) + m.mean_a * H / m.k)^2
+remaining_susceptibility_var(m::InverseGaussianFrailty, H::Real) =
+    m.σ2 / (one(H) + 2 * m.σ2 * H / m.mean_a)^(1.5)
+function remaining_susceptibility_var(m::MultiHitThreshold, H::Real)
+    d = m.dist
+    Hf = Float64(H)
+    if d isa Exponential
+        return 0.0
+    elseif d isa Weibull
+        α, θ = Distributions.params(d)
+        Hf <= 0.0 && return α > 1.0 ? -Inf : (α < 1.0 ? Inf : 0.0)
+        # h(H) = (α / θ) * (H / θ)^(α - 1) => -h'(H) = -(α (α - 1) / θ^2) * (H / θ)^(α - 2)
+        return -(α * (α - 1.0) / (θ * θ)) * (Hf / θ)^(α - 2.0)
+    end
+    # Central finite difference on h_eff(H)
+    δ = max(1e-6, 1e-5 * max(1.0, abs(Hf)))
+    h_lo = max(0.0, Hf - δ)
+    h_hi = Hf + δ
+    return -(effective_hazard(m, h_hi) - effective_hazard(m, h_lo)) / (h_hi - h_lo)
+end
+
+# ---------------------------------------------------------------------------
+# Herd-Immunity Threshold & Exact Final-Size Fixed Point
+# ---------------------------------------------------------------------------
+
+"""
+    herd_immunity_threshold(m::AbstractSusceptibilityMap, R0::Real) -> Float64
+
+Exact herd-immunity threshold `HIT = 1 - L_A(H_crit)` at which the instantaneous
+effective reproduction number reaches `1` under susceptibility map `m` and baseline
+reproduction number `R0` (scaled so that `R_eff(0) = R0`).
+Returns `0.0` when `R0 <= 1`.
+"""
+function herd_immunity_threshold(m::AbstractSusceptibilityMap, R0::Real)::Float64
+    r0 = Float64(R0)
+    (isfinite(r0) && r0 >= 0.0) || throw(ArgumentError("R0 must be finite and >= 0; got $R0."))
+    r0 <= 1.0 && return 0.0
+    if m isa HomogeneousSusceptibility
+        return 1.0 - 1.0 / r0
+    elseif m isa GammaFrailty
+        return 1.0 - r0^(-Float64(m.k) / (Float64(m.k) + 1.0))
+    end
+    # General completely-monotone or bivariate map: R_eff(H) = R0 * (-Φ'(H)) / (-Φ'(0))
+    d0 = -infectivity_laplace_deriv(m, 0.0)
+    d0 > 0.0 || return 0.0
+    f(H) = r0 * (-infectivity_laplace_deriv(m, H) / d0) - 1.0
+    # Bracket root H_crit > 0
+    hi = 1.0
+    while f(hi) > 0.0 && hi < 1e12
+        hi *= 2.0
+    end
+    f(hi) > 0.0 && return 1.0 - Float64(survival_laplace(m, hi))
+    H_crit = Roots.find_zero(f, (0.0, hi), Roots.Brent())
+    return clamp(1.0 - Float64(survival_laplace(m, H_crit)), 0.0, 1.0)
+end
+
+"""
+    laplace_final_size(m::AbstractSusceptibilityMap, R0::Real;
+                       s0::Real = 1.0, i0::Real = 0.0)
+
+Solve the exact generalized Sellke macroscopic final-size fixed-point equation:
+- Univariate susceptibility (`B ≡ 1`, `R0 = β * E[A] / γ`):
+  `h* = (R0 / E[A]) * (s0 * (1 - L_A(h*)) + i0)`, final attack rate `z* = s0 * (1 - L_A(h*))`.
+- Correlated `BivariateTraitLaplace` (`R0 = β * E[A B] / γ`):
+  `h* = (R0 / E[A B]) * (s0 * (E[B] - Φ(h*)) + i0 * E[B])`, `z* = s0 * (1 - L_A(h*))`.
+
+Returns `(final_size, total_hazard, susceptible_final, hit)`.
+"""
+function laplace_final_size(m::AbstractSusceptibilityMap, R0::Real;
+                            s0::Real = 1.0, i0::Real = 0.0)
+    r0 = Float64(R0)
+    s0f = Float64(s0)
+    i0f = Float64(i0)
+    (isfinite(r0) && r0 >= 0.0) || throw(ArgumentError("R0 must be finite and >= 0."))
+    (isfinite(s0f) && 0.0 <= s0f <= 1.0 && isfinite(i0f) && i0f >= 0.0) ||
+        throw(ArgumentError("Require 0 <= s0 <= 1 and i0 >= 0."))
+    eab = mean_sus_inf_product(m)
+    eb = mean_infectivity(m)
+    eab > 0.0 || return (final_size = 0.0, total_hazard = 0.0, susceptible_final = s0f, hit = 0.0)
+    scale_β = r0 / eab
+    if r0 == 0.0 || (i0f == 0.0 && r0 * s0f <= 1.0 && is_completely_monotone(m))
+        return (final_size = 0.0, total_hazard = 0.0, susceptible_final = s0f,
+                hit = herd_immunity_threshold(m, r0))
+    end
+    # Fixed point g(h) = scale_β * (s0 * (E[B] - Φ(h)) + i0 * E[B]) - h = 0
+    g(h) = scale_β * (s0f * (eb - Float64(infectivity_laplace(m, h))) + i0f * eb) - h
+    h_max = max(1.0, scale_β * (s0f + i0f) * eb + 1.0)
+    # Monotone fixed-point iteration from upper bound (finds largest / physical positive root)
+    h = h_max
+    for _ in 1:400
+        h_new = scale_β * (s0f * (eb - Float64(infectivity_laplace(m, h))) + i0f * eb)
+        if abs(h_new - h) <= 1e-13 * max(1.0, h_new)
+            h = h_new
+            break
+        end
+        h = h_new
+    end
+    # Polish with Brent if strictly positive
+    if h > 1e-12
+        lo = max(1e-14, 0.5 * h)
+        hi = max(h_max, 2.0 * h)
+        if g(lo) * g(hi) <= 0.0
+            h = Roots.find_zero(g, (lo, hi), Roots.Brent())
+        end
+    else
+        h = 0.0
+    end
+    s_fin = s0f * Float64(survival_laplace(m, h))
+    z_fin = s0f - s_fin
+    return (final_size = z_fin, total_hazard = h, susceptible_final = s_fin,
+            hit = herd_immunity_threshold(m, r0))
+end
+
+# ---------------------------------------------------------------------------
+# Exact Macroscopic Laplace-Sellke ODE & Non-Markovian Renewal Solvers
+# ---------------------------------------------------------------------------
+
+"""
+    laplace_sellke_ode(m::AbstractSusceptibilityMap, β::Real, γ::Real, tspan;
+                       S0 = 1.0, I0 = 1e-3, dt = 0.05)
+
+Exact low-dimensional macroscopic Sellke trajectory for Markovian recovery rate `γ`
+and arbitrary susceptibility map `m` (including `GammaFrailty`, `InverseGaussianFrailty`,
+`TweedieFrailty`, vaccines, `DegreePGF`, `MultiHitThreshold`, and correlated
+`BivariateTraitLaplace`!):
+- `dH/dt = β * I_eff`
+- `dI_eff/dt = -S0 * Φ'(H) * β * I_eff - γ * I_eff`
+- `S(t) = S0 * L_A(H(t))`, `R(t) = (S0 + I0) - S(t) - I(t)`
+
+Returns `(t, S, I, I_eff, R, H, h_eff)`.
+"""
+function laplace_sellke_ode(m::AbstractSusceptibilityMap, β::Real, γ::Real,
+                            tspan::Tuple{Real, Real};
+                            S0::Real = 1.0, I0::Real = 1e-3, dt::Real = 0.05)
+    βf, γf = Float64(β), Float64(γ)
+    t0, t1 = Float64(tspan[1]), Float64(tspan[2])
+    s0f, i0f, dtf = Float64(S0), Float64(I0), Float64(dt)
+    (isfinite(βf) && βf >= 0.0 && isfinite(γf) && γf > 0.0) ||
+        throw(ArgumentError("laplace_sellke_ode requires β >= 0 and γ > 0."))
+    (isfinite(t0) && isfinite(t1) && t1 >= t0 && dtf > 0.0) ||
+        throw(ArgumentError("Invalid tspan or dt."))
+    (s0f >= 0.0 && i0f >= 0.0) || throw(ArgumentError("S0 and I0 must be >= 0."))
+
+    n_steps = max(1, ceil(Int, (t1 - t0) / dtf))
+    h_grid = (t1 - t0) / n_steps
+    ts = Vector{Float64}(undef, n_steps + 1)
+    S_vec = Vector{Float64}(undef, n_steps + 1)
+    I_vec = Vector{Float64}(undef, n_steps + 1)
+    Ieff_vec = Vector{Float64}(undef, n_steps + 1)
+    R_vec = Vector{Float64}(undef, n_steps + 1)
+    H_vec = Vector{Float64}(undef, n_steps + 1)
+    heff_vec = Vector{Float64}(undef, n_steps + 1)
+
+    eb = mean_infectivity(m)
+    H = 0.0
+    I_count = i0f
+    I_eff = i0f * eb
+
+    @inline function rhs(h_val, i_c, i_e)
+        dH = βf * i_e
+        dIc = -s0f * Float64(survival_laplace_deriv(m, h_val)) * dH - γf * i_c
+        dIe = -s0f * Float64(infectivity_laplace_deriv(m, h_val)) * dH - γf * i_e
+        return dH, dIc, dIe
+    end
+
+    # Sub-step for numerical stability when rates are large
+    sub = max(1, ceil(Int, h_grid * (βf * (s0f * mean_sus_inf_product(m) + i0f * eb) + γf) / 0.1))
+    hs = h_grid / sub
+
+    for n in 0:n_steps
+        t_cur = t0 + n * h_grid
+        ts[n + 1] = t_cur
+        S_cur = s0f * Float64(survival_laplace(m, H))
+        S_vec[n + 1] = S_cur
+        I_vec[n + 1] = max(0.0, I_count)
+        Ieff_vec[n + 1] = max(0.0, I_eff)
+        R_vec[n + 1] = max(0.0, (s0f + i0f) - S_cur - max(0.0, I_count))
+        H_vec[n + 1] = H
+        heff_vec[n + 1] = Float64(effective_hazard(m, H))
+        n == n_steps && break
+        for _ in 1:sub
+            k1H, k1Ic, k1Ie = rhs(H, I_count, I_eff)
+            k2H, k2Ic, k2Ie = rhs(max(0.0, H + 0.5 * hs * k1H), max(0.0, I_count + 0.5 * hs * k1Ic), max(0.0, I_eff + 0.5 * hs * k1Ie))
+            k3H, k3Ic, k3Ie = rhs(max(0.0, H + 0.5 * hs * k2H), max(0.0, I_count + 0.5 * hs * k2Ic), max(0.0, I_eff + 0.5 * hs * k2Ie))
+            k4H, k4Ic, k4Ie = rhs(max(0.0, H + hs * k3H), max(0.0, I_count + hs * k3Ic), max(0.0, I_eff + hs * k3Ie))
+            H = max(H, H + (hs / 6.0) * (k1H + 2k2H + 2k3H + k4H))
+            I_count = max(0.0, I_count + (hs / 6.0) * (k1Ic + 2k2Ic + 2k3Ic + k4Ic))
+            I_eff = max(0.0, I_eff + (hs / 6.0) * (k1Ie + 2k2Ie + 2k3Ie + k4Ie))
+        end
+    end
+    return (t = ts, S = S_vec, I = I_vec, I_eff = Ieff_vec, R = R_vec, H = H_vec, h_eff = heff_vec)
+end
+
+"""
+    laplace_renewal_trajectory(m::AbstractSusceptibilityMap, β::Real,
+                               dwell_dist::UnivariateDistribution, tspan;
+                               S0 = 1.0, I0 = 1e-3, dt = 0.05,
+                               infectivity = nothing)
+
+Exact non-Markovian continuum Sellke / Kermack–McKendrick renewal trajectory combining
+an arbitrary susceptibility Laplace transform `m` with an arbitrary infectious-period
+distribution `dwell_dist` (e.g. `Gamma`, `Weibull`, `LogNormal`, `Dirac`, `Exponential`)
+and optional age-of-infection multiplier `infectivity(age)`.
+
+Solves the Volterra system:
+`S(t) = S0 * L_A(H(t))`,
+`I(t) = I0 * F̄_τ(t) + ∫_0^t F̄_τ(t - u) (-dS/du) du`,
+`dH/dt = β * I_eff(t)`
+via second-order midpoint/trapezoidal Volterra quadrature with fixed-point iteration.
+Returns `(t, S, I, I_eff, R, H, h_eff)`.
+"""
+function laplace_renewal_trajectory(m::AbstractSusceptibilityMap, β::Real,
+                                    dwell_dist::UnivariateDistribution,
+                                    tspan::Tuple{Real, Real};
+                                    S0::Real = 1.0, I0::Real = 1e-3,
+                                    dt::Real = 0.05,
+                                    infectivity = nothing)
+    βf = Float64(β)
+    t0, t1 = Float64(tspan[1]), Float64(tspan[2])
+    s0f, i0f, dtf = Float64(S0), Float64(I0), Float64(dt)
+    (isfinite(βf) && βf >= 0.0) || throw(ArgumentError("β must be finite and >= 0."))
+    (isfinite(t0) && isfinite(t1) && t1 >= t0 && dtf > 0.0) ||
+        throw(ArgumentError("Invalid tspan or dt."))
+    (s0f >= 0.0 && i0f >= 0.0) || throw(ArgumentError("S0 and I0 must be >= 0."))
+
+    n_steps = max(1, ceil(Int, (t1 - t0) / dtf))
+    h = (t1 - t0) / n_steps
+    ts = [t0 + n * h for n in 0:n_steps]
+
+    # Precompute survival kernel F̄_τ(a) and infectivity-weighted kernel K(a) at grid & half-grid lags
+    @inline function surv_at(a::Float64)::Float64
+        a <= 0.0 && return 1.0
+        if dwell_dist isa Dirac
+            return a < Float64(dwell_dist.value) ? 1.0 : 0.0
+        end
+        return Float64(Distributions.ccdf(dwell_dist, a))
+    end
+    @inline function inf_kern(a::Float64)::Float64
+        sv = surv_at(a)
+        infectivity === nothing && return sv
+        return sv * Float64(infectivity(a))
+    end
+
+    # Half-grid lag arrays: lag_half[d] = (d - 0.5) * h for d = 1..n_steps
+    S_kern_half = [surv_at((d - 0.5) * h) for d in 1:n_steps]
+    K_kern_half = [inf_kern((d - 0.5) * h) for d in 1:n_steps]
+    S_init = [surv_at(n * h) for n in 0:n_steps]
+    K_init = [inf_kern(n * h) for n in 0:n_steps]
+
+    eb = mean_infectivity(m)
+    S_vec = Vector{Float64}(undef, n_steps + 1)
+    I_vec = Vector{Float64}(undef, n_steps + 1)
+    Ieff_vec = Vector{Float64}(undef, n_steps + 1)
+    R_vec = Vector{Float64}(undef, n_steps + 1)
+    H_vec = Vector{Float64}(undef, n_steps + 1)
+    heff_vec = Vector{Float64}(undef, n_steps + 1)
+
+    dC_count = zeros(Float64, n_steps)  # new infection counts in interval (t_{k-1}, t_k]
+    dC_eff = zeros(Float64, n_steps)    # new tilted infectivity mass in (t_{k-1}, t_k]
+
+    H_vec[1] = 0.0
+    S_vec[1] = s0f
+    I_vec[1] = i0f * S_init[1]
+    Ieff_vec[1] = i0f * eb * K_init[1]
+    R_vec[1] = i0f * (1.0 - S_init[1])
+    heff_vec[1] = Float64(effective_hazard(m, 0.0))
+
+    C_count_prev = 0.0
+    C_eff_prev = 0.0
+
+    for n in 1:n_steps
+        # History contributions from intervals 1..(n-1) at time t_n
+        hist_I = i0f * S_init[n + 1]
+        hist_Ieff = i0f * eb * K_init[n + 1]
+        @inbounds for j in 1:(n - 1)
+            lag_idx = n - j + 1
+            hist_I += dC_count[j] * S_kern_half[lag_idx]
+            hist_Ieff += dC_eff[j] * K_kern_half[lag_idx]
+        end
+
+        H_prev = H_vec[n]
+        Ieff_prev = Ieff_vec[n]
+        # Predictor-corrector fixed-point iteration for H_n
+        H_cur = H_prev + h * βf * Ieff_prev
+        I_cur = hist_I
+        Ieff_cur = hist_Ieff
+        dCc = 0.0
+        dCe = 0.0
+        for _ in 1:30
+            C_count_cur = s0f * (1.0 - Float64(survival_laplace(m, H_cur)))
+            C_eff_cur = s0f * (eb - Float64(infectivity_laplace(m, H_cur)))
+            dCc = max(0.0, C_count_cur - C_count_prev)
+            dCe = max(0.0, C_eff_cur - C_eff_prev)
+            I_cur = hist_I + dCc * S_kern_half[1]
+            Ieff_cur = hist_Ieff + dCe * K_kern_half[1]
+            H_next = H_prev + 0.5 * h * βf * (Ieff_prev + Ieff_cur)
+            if abs(H_next - H_cur) <= 1e-12 * max(1.0, H_next)
+                H_cur = H_next
+                break
+            end
+            H_cur = H_next
+        end
+        C_count_cur = s0f * (1.0 - Float64(survival_laplace(m, H_cur)))
+        C_eff_cur = s0f * (eb - Float64(infectivity_laplace(m, H_cur)))
+        dCc = max(0.0, C_count_cur - C_count_prev)
+        dCe = max(0.0, C_eff_cur - C_eff_prev)
+        dC_count[n] = dCc
+        dC_eff[n] = dCe
+        C_count_prev = C_count_cur
+        C_eff_prev = C_eff_cur
+
+        H_vec[n + 1] = H_cur
+        S_vec[n + 1] = s0f - C_count_cur
+        I_vec[n + 1] = max(0.0, hist_I + dCc * S_kern_half[1])
+        Ieff_vec[n + 1] = max(0.0, hist_Ieff + dCe * K_kern_half[1])
+        R_vec[n + 1] = max(0.0, (s0f + i0f) - S_vec[n + 1] - I_vec[n + 1])
+        heff_vec[n + 1] = Float64(effective_hazard(m, H_cur))
+    end
+    return (t = ts, S = S_vec, I = I_vec, I_eff = Ieff_vec, R = R_vec, H = H_vec, h_eff = heff_vec)
+end
+
+# ---------------------------------------------------------------------------
+# Dual Laplace Transform on Dwell Times: L_τ(s), Extinction & Euler–Lotka
+# ---------------------------------------------------------------------------
+
+"""
+    dwell_laplace(d::UnivariateDistribution, s::Real) -> Float64
+
+Exact Laplace transform `L_τ(s) = E[exp(-s τ)]` for `s >= 0` (closed-form for
+`Exponential`, `Gamma`, `Erlang`, `Dirac`, `InverseGaussian`, `DiscreteNonParametric`,
+and quantile Gauss–Legendre quadrature for general nonnegative distributions).
+"""
+function dwell_laplace(d::UnivariateDistribution, s::Real)::Float64
+    sf = Float64(s)
+    isfinite(sf) || throw(DomainError(sf, "s must be finite."))
+    sf == 0.0 && return 1.0
+    if d isa Exponential
+        θ = Float64(Distributions.scale(d))
+        (1.0 + sf * θ) > 0.0 || return Inf
+        return 1.0 / (1.0 + sf * θ)
+    elseif d isa Gamma
+        α, θ = Float64(Distributions.shape(d)), Float64(Distributions.scale(d))
+        (1.0 + sf * θ) > 0.0 || return Inf
+        return (1.0 + sf * θ)^(-α)
+    elseif d isa Erlang
+        α, θ = Float64(Distributions.shape(d)), Float64(Distributions.scale(d))
+        (1.0 + sf * θ) > 0.0 || return Inf
+        return (1.0 + sf * θ)^(-α)
+    elseif d isa Dirac
+        return exp(-sf * Float64(d.value))
+    elseif d isa InverseGaussian
+        μ, λ = Float64(Distributions.mean(d)), Float64(Distributions.shape(d))
+        arg = 1.0 + 2.0 * μ * μ * sf / λ
+        arg >= 0.0 || return Inf
+        return exp((λ / μ) * (1.0 - sqrt(arg)))
+    elseif d isa DiscreteNonParametric
+        xs = Distributions.support(d)
+        ps = Distributions.probs(d)
+        acc = 0.0
+        @inbounds for i in eachindex(xs)
+            acc += ps[i] * exp(-sf * Float64(xs[i]))
+        end
+        return acc
+    else
+        # 64-point quantile midpoint quadrature: E[exp(-s τ)] = ∫_0^1 exp(-s Q(u)) du
+        n = 64
+        acc = 0.0
+        for i in 1:n
+            u = (i - 0.5) / n
+            acc += exp(-sf * Float64(Distributions.quantile(d, u)))
+        end
+        return acc / n
+    end
+end
+
+"""
+    branching_extinction_prob(dwell_dist::UnivariateDistribution, β::Real) -> Float64
+
+Exact early branching-process extinction probability `q ∈ (0, 1]` for a single initial
+infective with transmission rate `β` and infectious period `τ ~ dwell_dist`, solving
+the Laplace-transform fixed-point equation `q = L_τ(β (1 - q))`.
+"""
+function branching_extinction_prob(dwell_dist::UnivariateDistribution, β::Real)::Float64
+    βf = Float64(β)
+    (isfinite(βf) && βf >= 0.0) || throw(ArgumentError("β must be finite and >= 0."))
+    R0 = βf * Float64(Distributions.mean(dwell_dist))
+    R0 <= 1.0 && return 1.0
+    f(q) = dwell_laplace(dwell_dist, βf * (1.0 - q)) - q
+    # Note f(0) = L_τ(β) > 0 and f'(1) = R0 > 1 => f(1 - ε) < 0
+    hi = 1.0 - 1e-12
+    while hi > 1e-12 && f(hi) >= 0.0
+        hi = 1.0 - 2.0 * (1.0 - hi)
+    end
+    f(hi) >= 0.0 && return 1.0
+    return Roots.find_zero(f, (0.0, hi), Roots.Brent())
+end
+
+"""
+    euler_lotka_r(dwell_dist::UnivariateDistribution, R0::Real) -> Float64
+
+Solve the exact Euler–Lotka equation for the exponential growth rate `r` given
+constant infectivity over infectious period `τ ~ dwell_dist` and reproduction number `R0`:
+generation-time Laplace transform `L_g(r) = (1 - L_τ(r)) / (r * E[τ])`, solving `R0 * L_g(r) = 1`.
+"""
+function euler_lotka_r(dwell_dist::UnivariateDistribution, R0::Real)::Float64
+    r0 = Float64(R0)
+    (isfinite(r0) && r0 > 0.0) || throw(ArgumentError("R0 must be finite and > 0."))
+    abs(r0 - 1.0) <= 1e-14 && return 0.0
+    μ = Float64(Distributions.mean(dwell_dist))
+    μ > 0.0 || throw(DomainError(μ, "dwell_dist must have positive mean."))
+    # L_g(r) = (1 - L_τ(r)) / (r * μ) for r != 0
+    @inline function Lg(r::Float64)::Float64
+        abs(r) < 1e-10 && return 1.0
+        return (1.0 - dwell_laplace(dwell_dist, r)) / (r * μ)
+    end
+    f(r) = r0 * Lg(r) - 1.0
+    if r0 > 1.0
+        hi = (r0 - 1.0) / μ * 2.0 + 1.0
+        while f(hi) > 0.0 && hi < 1e8
+            hi *= 2.0
+        end
+        return Roots.find_zero(f, (0.0, hi), Roots.Brent())
+    else
+        # r < 0; lower bound limited by MGF domain of dwell_dist
+        lo = -0.5 / μ
+        while lo > -1e6
+            val = try
+                f(lo)
+            catch
+                NaN
+            end
+            if isfinite(val) && val > 0.0
+                return Roots.find_zero(f, (lo, 0.0), Roots.Brent())
+            end
+            if !isfinite(val)
+                # Shrink back into finite domain
+                lo_ok = 0.0
+                for _ in 1:60
+                    mid = 0.5 * (lo + lo_ok)
+                    vm = try
+                        f(mid)
+                    catch
+                        NaN
+                    end
+                    if isfinite(vm)
+                        lo_ok = mid
+                        if vm > 0.0
+                            return Roots.find_zero(f, (lo_ok, 0.0), Roots.Brent())
+                        end
+                    else
+                        lo = mid
+                    end
+                end
+                throw(DomainError(r0, "Euler–Lotka equation has no real root in the MGF domain of `dwell_dist` for R0=$r0."))
+            end
+            lo *= 2.0
+        end
+        throw(DomainError(r0, "Failed to bracket negative Euler–Lotka root for R0=$r0."))
+    end
+end
+
+# ---------------------------------------------------------------------------
+# Bernstein Complete-Monotonicity Diagnostic: Frailty vs. Multi-Hit
+# ---------------------------------------------------------------------------
+
+"""
+    diagnose_frailty_vs_multihit(H_grid::AbstractVector{<:Real},
+                                 S_grid::AbstractVector{<:Real};
+                                 tol = 1e-3)
+
+Non-parametric Bernstein-theorem diagnostic testing whether an observed `(H, S(H))`
+curve is consistent with static susceptibility frailty (completely monotone `S(H) = L_A(H)`,
+so empirical `h_eff(H) = -d/dH log S(H)` is non-increasing) versus multi-hit / cooperative
+infection thresholds (increasing `h_eff(H)`).
+
+Returns `(classification, H_mid, h_eff, slope, frac_increasing)` where `classification`
+is `:frailty_consistent`, `:homogeneous`, or `:multihit_violation`.
+"""
+function diagnose_frailty_vs_multihit(H_grid::AbstractVector{<:Real},
+                                      S_grid::AbstractVector{<:Real};
+                                      tol::Real = 1e-3)
+    length(H_grid) == length(S_grid) && length(H_grid) >= 3 ||
+        throw(ArgumentError("H_grid and S_grid must have equal length >= 3."))
+    Hs = Float64.(H_grid)
+    Ss = Float64.(S_grid)
+    issorted(Hs) || throw(ArgumentError("H_grid must be sorted ascending."))
+    all(>(0.0), Ss) || throw(ArgumentError("S_grid must be strictly positive."))
+
+    H_mid = Float64[]
+    heff = Float64[]
+    for i in 1:(length(Hs) - 1)
+        dH = Hs[i + 1] - Hs[i]
+        dH > 0.0 || continue
+        push!(H_mid, 0.5 * (Hs[i] + Hs[i + 1]))
+        push!(heff, -(log(Ss[i + 1]) - log(Ss[i])) / dH)
+    end
+    length(heff) >= 2 || throw(ArgumentError("Need at least two strictly increasing H intervals."))
+
+    # OLS slope of h_eff vs H_mid
+    hm = sum(H_mid) / length(H_mid)
+    ym = sum(heff) / length(heff)
+    num = sum((H_mid[i] - hm) * (heff[i] - ym) for i in eachindex(heff))
+    den = sum((H_mid[i] - hm)^2 for i in eachindex(heff))
+    slope = den > 0.0 ? num / den : 0.0
+
+    n_inc = count(i -> heff[i + 1] > heff[i] + Float64(tol) * max(1.0, abs(heff[i])),
+                  1:(length(heff) - 1))
+    frac_inc = n_inc / (length(heff) - 1)
+
+    scale_h = max(1.0, abs(ym)) / max(1e-12, H_mid[end] - H_mid[1])
+    cls = if slope > Float64(tol) * scale_h && frac_inc > 0.5
+        :multihit_violation
+    elseif slope < -Float64(tol) * scale_h && frac_inc < 0.5
+        :frailty_consistent
+    else
+        :homogeneous
+    end
+    return (classification = cls, H_mid = H_mid, h_eff = heff,
+            slope = slope, frac_increasing = frac_inc)
+end

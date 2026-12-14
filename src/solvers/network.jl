@@ -213,7 +213,7 @@ end
 # Also supports optional O(N) two-level global mixing (`β_global > 0`) for MultiLayer!
 # ---------------------------------------------------------------------------
 
-@inline function _draw_weighted_cand(noise::SellkeNoise,
+@inline function _draw_weighted_cand(noise::AbstractSellkeNoise,
                                      cands::Vector{Tuple{Int, Float64, Union{Int, Nothing}}},
                                      eid::UInt64, sub_id::Integer, step::Integer)
     n = length(cands)
@@ -244,7 +244,7 @@ function _simulate_network_graph(report::CompilationReport,
                                  tspan::Tuple{Float64, Float64},
                                  net::NetworkContact,
                                  explicit_init::Vector{Int};
-                                 noise::SellkeNoise,
+                                 noise::AbstractSellkeNoise,
                                  saveat = nothing,
                                  save_events::Bool = false,
                                  save_transmission_tree::Bool = false,
@@ -825,7 +825,7 @@ function _simulate_households(report::CompilationReport,
                               tspan::Tuple{Float64, Float64},
                               hh::Households,
                               explicit_init::Vector{Int};
-                              noise::SellkeNoise,
+                              noise::AbstractSellkeNoise,
                               saveat = nothing,
                               save_events::Bool = false,
                               save_transmission_tree::Bool = false,
@@ -1347,7 +1347,7 @@ function _simulate_network(report::CompilationReport,
                            u0::Vector{Int},
                            tspan::Tuple{Float64, Float64},
                            alg::SellkeNetwork;
-                           noise::SellkeNoise,
+                           noise::AbstractSellkeNoise,
                            saveat = nothing,
                            save_events::Bool = false,
                            save_transmission_tree::Bool = false,

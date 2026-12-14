@@ -698,7 +698,7 @@ end
 function _remove_auto_occupants_random!(event_heap::BinaryMinHeap{_AutoEvent},
                                         absorbing_list::Vector{Tuple{UInt64, Float64, Float64, Float64, Int}},
                                         src::Int, n_remove::Int,
-                                        noise::SellkeNoise, seq_base::Int)
+                                        noise::AbstractSellkeNoise, seq_base::Int)
     vals = event_heap.valtree
     heap_cands = Int[i for i in eachindex(vals) if vals[i].src_u == src]
     n_h = length(heap_cands)
@@ -752,7 +752,7 @@ function _apply_hybrid_state_pulses!(pulses::Vector{StatePulse}, t::Float64,
                                      absorbing_occ::Vector{Vector{Tuple{UInt64, Float64, Float64, Float64, Int}}},
                                      track_absorbing::BitVector,
                                      u::Vector{Int}, u_counts::Vector{Float64}, u_eff::Vector{Float64},
-                                     noise::SellkeNoise, st)
+                                     noise::AbstractSellkeNoise, st)
     isempty(pulses) && return (false, event_heap)
     changed = false
     is_auto = plan.is_auto
@@ -1867,7 +1867,7 @@ function _step_chv!(
     chv_budget::Float64,
     chv_budget_seq::Int,
     null_draw_seq::Int,
-    noise::SellkeNoise,
+    noise::AbstractSellkeNoise,
     gh_tmp::Vector{Float64},
     er_tmp::Vector{Float64},
     h_buf::Vector{Float64},
@@ -2167,7 +2167,7 @@ function _step_thinning!(
     t_limit::Float64,
     t_phys_limit::Float64,
     st::_HybridLoopCounters,
-    noise::SellkeNoise,
+    noise::AbstractSellkeNoise,
     gh_tmp::Vector{Float64},
     er_tmp::Vector{Float64},
     h_buf::Vector{Float64},
@@ -2383,7 +2383,7 @@ function _hybrid_inner_loop!(
     event_heap::BinaryMinHeap{_AutoEvent},
     absorbing_occ::Vector{Vector{Tuple{UInt64, Float64, Float64, Float64, Int}}},
     track_absorbing::BitVector,
-    noise::SellkeNoise,
+    noise::AbstractSellkeNoise,
     u::Vector{Int},
     u_counts::Vector{Float64},
     u_eff::Vector{Float64},
@@ -3025,7 +3025,7 @@ function _auto_specs_equal(a::Union{Nothing, CompiledAutonomousExit},
     return true
 end
 
-@inline function _draw_cat_carry(noise::SellkeNoise, weights::AbstractVector{Float64},
+@inline function _draw_cat_carry(noise::AbstractSellkeNoise, weights::AbstractVector{Float64},
                                  eid::UInt64, iv_seq::Int, salt::Int)::Int
     n = length(weights)
     n <= 1 && return 1
@@ -3052,7 +3052,7 @@ end
 
 @inline function _dequantize_discrete_dwell(d_old::UnivariateDistribution, a::Float64, τ_old::Float64,
                                             dt::Float64, dwell_rounding::Symbol,
-                                            noise::SellkeNoise, eid::UInt64, salt::Int, iv_seq::Int)::Float64
+                                            noise::AbstractSellkeNoise, eid::UInt64, salt::Int, iv_seq::Int)::Float64
     (d_old isa Distributions.Dirac || d_old isa Distributions.DiscreteUnivariateDistribution) && return τ_old
     lo_τ, hi_τ = if dwell_rounding === :ceil
         (max(a, τ_old - dt), τ_old)
@@ -3086,7 +3086,7 @@ end
 
 @inline function _carry_dist_eval(d_old::UnivariateDistribution, d_new::UnivariateDistribution,
                                   a::Float64, τ_old::Float64,
-                                  noise::SellkeNoise, eid::UInt64, salt::Int, iv_seq::Int;
+                                  noise::AbstractSellkeNoise, eid::UInt64, salt::Int, iv_seq::Int;
                                   dt::Union{Nothing, Float64} = nothing,
                                   dwell_rounding::Symbol = :ceil)::Float64
     τ_eff = dt === nothing ? τ_old :
@@ -3130,7 +3130,7 @@ end
 end
 
 @inline function _carry_sample_branch_at_age(spec::CompiledAutonomousExit, a::Float64,
-                                             noise::SellkeNoise, eid::UInt64, iv_seq::Int, salt::Int)
+                                             noise::AbstractSellkeNoise, eid::UInt64, iv_seq::Int, salt::Int)
     ws, tot_w = _log_branch_surv_weights(spec.branch_probs, spec.branch_dists, a)
     kn = if tot_w > 0.0
         _draw_cat_carry(noise, ws, eid, iv_seq, salt)
@@ -3159,7 +3159,7 @@ function _carry_event_heap(event_heap::BinaryMinHeap{_AutoEvent},
                            old_specs::Vector{Union{Nothing, CompiledAutonomousExit}},
                            new_specs::Vector{Union{Nothing, CompiledAutonomousExit}},
                            t_iv::Float64,
-                           noise::SellkeNoise,
+                           noise::AbstractSellkeNoise,
                            iv_seq::Int;
                            dt::Union{Nothing, Float64} = nothing,
                            dwell_rounding::Symbol = :ceil,
@@ -3174,7 +3174,7 @@ function _carry_event_heap(event_heap::BinaryMinHeap{_AutoEvent},
                            epoch_specs::Vector{Vector{Union{Nothing, CompiledAutonomousExit}}},
                            cur_epoch::Int,
                            t_iv::Float64,
-                           noise::SellkeNoise,
+                           noise::AbstractSellkeNoise,
                            iv_seq::Int;
                            dt::Union{Nothing, Float64} = nothing,
                            dwell_rounding::Symbol = :ceil,
@@ -3527,7 +3527,7 @@ function _simulate_hybrid(report::CompilationReport,
                           u0::Vector{Int},
                           tspan::Tuple{Float64, Float64},
                           alg::SellkeHybrid;
-                          noise::SellkeNoise,
+                          noise::AbstractSellkeNoise,
                           saveat = nothing,
                           save_events::Bool = false,
                           maxevents::Int = 10_000_000,
