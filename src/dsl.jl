@@ -875,6 +875,7 @@ function _parse_sellke_block(block_ex::Expr)
     note_strings = String[]
     branch_sources = Set{Symbol}()
     infectivity_species = Set{Symbol}()
+    susceptibility_species = Set{Symbol}()
     rx_counter = 0
 
     for st in stmts
@@ -1148,6 +1149,54 @@ function _parse_sellke_block(block_ex::Expr)
                 Expr(:->, Expr(:tuple, pdict_b), Expr(:block, Expr(:let, Expr(:block, param_bindings...), inner_tau)))
             push!(sp_spec_exprs,
                 :($(QuoteNode(Symbol(:infectivity_kernel_, sp_sym))) => $(GlobalRef(Sellke, :InfectivityKernel))(
+                    $(QuoteNode(sp_sym)), $kfn_ex, $k_pvec, $(string(eq_ex)), $bind_ex
+                )))
+            continue
+        end
+
+        # 1c. Handle @susceptibility R(a) = expr (continuous waning immunity kernels)
+        if st isa Expr && st.head === :macrocall && st.args[1] == Symbol("@susceptibility")
+            length(st.args) >= 3 || error("@sellke_network: `@susceptibility` expects `@susceptibility R(a) = expr`.")
+            eq_ex = st.args[3]
+            (eq_ex isa Expr && eq_ex.head === :(=) && eq_ex.args[1] isa Expr && eq_ex.args[1].head === :call && length(eq_ex.args[1].args) == 2) ||
+                error("@sellke_network: `@susceptibility` expects `@susceptibility Species(a) = expr`; got `$eq_ex`.")
+            sp_sym = eq_ex.args[1].args[1]
+            age_sym = eq_ex.args[1].args[2]
+            (sp_sym isa Symbol && age_sym isa Symbol) ||
+                error("@sellke_network: `@susceptibility` requires symbol species and age variable; got `$(eq_ex.args[1])`.")
+            if !(sp_sym in all_known_species)
+                error("@sellke_network: `@susceptibility` targets unknown species `$sp_sym` (not declared in `@species` or any reaction).")
+            end
+            if sp_sym in susceptibility_species
+                error("@sellke_network: duplicate `@susceptibility` kernel for species `$sp_sym`.")
+            end
+            push!(susceptibility_species, sp_sym)
+            rhs_ex = eq_ex.args[2]
+            k_params = Set{Symbol}()
+            bound_k = union(all_known_species, Set([age_sym]))
+            _collect_free_symbols!(k_params, rhs_ex, bound_k, declared_params)
+            union!(harvested_params, k_params)
+            k_pvec = sort!(collect(k_params))
+            pdict_sym = gensym(:p_sym)
+            age_var_sym = gensym(:age)
+            bindings = Any[Expr(:(=), esc(age_sym), age_var_sym)]
+            for ps in k_pvec
+                push!(bindings, Expr(:(=), esc(ps), :(Float64($pdict_sym[$(QuoteNode(ps))]))))
+            end
+            pdict_b = esc(gensym(:p_sym_b))
+            age_b = esc(gensym(:age_b))
+            param_bindings = Any[Expr(:(=), esc(ps), :(Float64($pdict_b[$(QuoteNode(ps))]))) for ps in k_pvec]
+            k_bound_set = union(Set{Symbol}(k_pvec), Set{Symbol}([age_sym]))
+            qual_rhs = _qualify_dist_calls(rhs_ex, k_bound_set)
+            kfn_ex = Expr(:->, Expr(:tuple, pdict_sym, age_var_sym),
+                          Expr(:let, Expr(:block, bindings...), :(float($qual_rhs))))
+            inner_age = Expr(:->, Expr(:tuple, age_b),
+                             Expr(:block, Expr(:let, Expr(:block, Expr(:(=), esc(age_sym), age_b)), :(float($qual_rhs)))))
+            bind_ex = isempty(param_bindings) ?
+                Expr(:->, Expr(:tuple, pdict_b), Expr(:block, inner_age)) :
+                Expr(:->, Expr(:tuple, pdict_b), Expr(:block, Expr(:let, Expr(:block, param_bindings...), inner_age)))
+            push!(sp_spec_exprs,
+                :($(QuoteNode(Symbol(:susceptibility_kernel_, sp_sym))) => $(GlobalRef(Sellke, :SusceptibilityKernel))(
                     $(QuoteNode(sp_sym)), $kfn_ex, $k_pvec, $(string(eq_ex)), $bind_ex
                 )))
             continue

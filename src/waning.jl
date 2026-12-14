@@ -1,0 +1,816 @@
+# ===========================================================================
+# Continuous Waning Immunity & Age-Since-Recovery Susceptibility
+# (Forien, Pang, Pardoux & Zotsa-Ngoufack, Ann. Appl. Probab. 2025; 2026)
+# ===========================================================================
+#
+# Individual-based exact Sellke simulation with continuous waning immunity
+# σ_i(t - T_i^rec), optional stochastic per-individual waning rates, optional
+# repeat-infection immune boosting, age-of-infection infectivity kernels,
+# deterministic age-structured PDE/Volterra FLLN limit (`waning_flln`), and
+# exact scalar endemic equilibrium (`waning_endemic_equilibrium`).
+
+"""
+    AbstractWaningCurve
+
+Abstract supertype for continuous waning-immunity susceptibility curves `a ↦ σ(a) >= 0`
+as a function of time `a = t - T_rec >= 0` elapsed since recovery (or vaccination).
+Callable directly as `curve(a)`.
+"""
+abstract type AbstractWaningCurve end
+
+"""
+    ExponentialWaning(ω::Real; max_sus::Real = 1.0)
+
+Exponential waning immunity `σ(a) = max_sus * (1 - exp(-ω * a))`, with exact analytic
+integral `∫_0^a σ(u) du = max_sus * (a - (1 - exp(-ω a)) / ω)`.
+"""
+struct ExponentialWaning <: AbstractWaningCurve
+    ω::Float64
+    max_sus::Float64
+    function ExponentialWaning(ω::Real; max_sus::Real = 1.0)
+        wf, mf = Float64(ω), Float64(max_sus)
+        (isfinite(wf) && wf >= 0.0 && isfinite(mf) && mf >= 0.0) ||
+            throw(ArgumentError("ExponentialWaning requires finite ω >= 0 and max_sus >= 0."))
+        return new(wf, mf)
+    end
+end
+
+@inline (w::ExponentialWaning)(a::Real)::Float64 =
+    a <= 0.0 ? 0.0 : w.max_sus * (-expm1(-w.ω * Float64(a)))
+
+"""
+    HillWaning(a50::Real, p::Real = 2.0; max_sus::Real = 1.0)
+
+Sigmoidal Hill waning immunity `σ(a) = max_sus * a^p / (a^p + a50^p)` modeling
+delayed antibody decay with half-waning time `a50 > 0` and steepness `p > 0`.
+"""
+struct HillWaning <: AbstractWaningCurve
+    a50::Float64
+    p::Float64
+    max_sus::Float64
+    function HillWaning(a50::Real, p::Real = 2.0; max_sus::Real = 1.0)
+        af, pf, mf = Float64(a50), Float64(p), Float64(max_sus)
+        (isfinite(af) && af > 0.0 && isfinite(pf) && pf > 0.0 && isfinite(mf) && mf >= 0.0) ||
+            throw(ArgumentError("HillWaning requires a50 > 0, p > 0, max_sus >= 0."))
+        return new(af, pf, mf)
+    end
+end
+
+@inline function (w::HillWaning)(a::Real)::Float64
+    af = Float64(a)
+    af <= 0.0 && return 0.0
+    r = (af / w.a50)^w.p
+    return w.max_sus * (r / (1.0 + r))
+end
+
+"""
+    DelayedExponentialWaning(delay::Real, ω::Real; max_sus::Real = 1.0)
+
+Refractory-period waning immunity: complete protection (`σ(a) = 0`) for `a <= delay`,
+followed by exponential waning `max_sus * (1 - exp(-ω * (a - delay)))` for `a > delay`.
+"""
+struct DelayedExponentialWaning <: AbstractWaningCurve
+    delay::Float64
+    ω::Float64
+    max_sus::Float64
+    function DelayedExponentialWaning(delay::Real, ω::Real; max_sus::Real = 1.0)
+        df, wf, mf = Float64(delay), Float64(ω), Float64(max_sus)
+        (isfinite(df) && df >= 0.0 && isfinite(wf) && wf >= 0.0 && isfinite(mf) && mf >= 0.0) ||
+            throw(ArgumentError("DelayedExponentialWaning requires delay >= 0, ω >= 0, max_sus >= 0."))
+        return new(df, wf, mf)
+    end
+end
+
+@inline function (w::DelayedExponentialWaning)(a::Real)::Float64
+    af = Float64(a)
+    af <= w.delay && return 0.0
+    return w.max_sus * (-expm1(-w.ω * (af - w.delay)))
+end
+
+"""
+    CallableWaning(fn; max_sus = 1.0)
+
+Wrap any user-supplied or `@susceptibility`-compiled callable `a -> σ(a)` as an
+`AbstractWaningCurve`.
+"""
+struct CallableWaning{F} <: AbstractWaningCurve
+    fn::F
+    max_sus::Float64
+    function CallableWaning(fn; max_sus::Real = 1.0)
+        mf = Float64(max_sus)
+        (isfinite(mf) && mf >= 0.0) || throw(ArgumentError("max_sus must be finite and >= 0."))
+        return new{typeof(fn)}(fn, mf)
+    end
+end
+
+@inline function (w::CallableWaning)(a::Real)::Float64
+    af = Float64(a)
+    af < 0.0 && return 0.0
+    v = Float64(w.fn(af))
+    return v < 0.0 ? 0.0 : v
+end
+
+# Cumulative integral Σ(a) = ∫_0^a σ(u) du (exact analytic where available, GL8 fallback)
+@inline function _waning_integral(w::ExponentialWaning, a::Float64)::Float64
+    a <= 0.0 && return 0.0
+    w.ω == 0.0 && return 0.0
+    wa = w.ω * a
+    if wa < 1e-5
+        return w.max_sus * a * (0.5 * wa - (wa * wa) / 6.0)
+    end
+    return w.max_sus * (a + expm1(-wa) / w.ω)
+end
+
+@inline function _waning_integral(w::DelayedExponentialWaning, a::Float64)::Float64
+    a <= w.delay && return 0.0
+    u = a - w.delay
+    w.ω == 0.0 && return 0.0
+    wu = w.ω * u
+    if wu < 1e-5
+        return w.max_sus * u * (0.5 * wu - (wu * wu) / 6.0)
+    end
+    return w.max_sus * (u + expm1(-wu) / w.ω)
+end
+
+# 4-point Gauss-Legendre on [a0, a1]
+const _GL4_X = (-0.8611363115940526, -0.3399810435848563, 0.3399810435848563, 0.8611363115940526)
+const _GL4_W = (0.3478548451374538, 0.6521451548625461, 0.6521451548625461, 0.3478548451374538)
+
+@inline function _waning_interval_integral(w::ExponentialWaning, a0::Float64, a1::Float64)::Float64
+    return _waning_integral(w, a1) - _waning_integral(w, a0)
+end
+@inline function _waning_interval_integral(w::DelayedExponentialWaning, a0::Float64, a1::Float64)::Float64
+    return _waning_integral(w, a1) - _waning_integral(w, a0)
+end
+@inline function _waning_interval_integral(w::AbstractWaningCurve, a0::Float64, a1::Float64)::Float64
+    a1 <= a0 && return 0.0
+    mid = 0.5 * (a0 + a1)
+    half = 0.5 * (a1 - a0)
+    acc = 0.0
+    @inbounds for q in 1:4
+        acc += _GL4_W[q] * w(mid + half * _GL4_X[q])
+    end
+    return half * acc
+end
+
+@inline function _waning_asymptotic_sus(w::AbstractWaningCurve)::Float64
+    if w isa ExponentialWaning || w isa HillWaning || w isa DelayedExponentialWaning
+        return w.max_sus
+    end
+    return Float64(w(1e6))
+end
+
+# ---------------------------------------------------------------------------
+# SellkeWaning Algorithm & WaningSellkeSolution
+# ---------------------------------------------------------------------------
+
+"""
+    SellkeWaning(; dt_max = 0.25, boost_factor = 1.0, waning_rate_dist = nothing,
+                   maxevents = 1_000_000)
+
+Continuous-time exact Sellke algorithm for epidemics with continuous waning immunity
+(`@susceptibility R(a) = ...` or `AbstractWaningCurve`), supporting arbitrary
+non-exponential infectious periods, `@infectivity` kernels, stochastic per-individual
+waning-speed multipliers (`waning_rate_dist`), and repeat-infection immune boosting
+(`boost_factor ∈ (0, 1]`, scaling post-infection susceptibility by `boost_factor^(m - 1)`).
+"""
+struct SellkeWaning <: AbstractSellkeAlgorithm
+    dt_max::Float64
+    boost_factor::Float64
+    waning_rate_dist::Union{Nothing, UnivariateDistribution}
+    maxevents::Int
+    function SellkeWaning(; dt_max::Real = 0.25,
+                            boost_factor::Real = 1.0,
+                            waning_rate_dist::Union{Nothing, UnivariateDistribution} = nothing,
+                            maxevents::Integer = 1_000_000)
+        dtf = Float64(dt_max)
+        bf = Float64(boost_factor)
+        me = Int(maxevents)
+        (isfinite(dtf) && dtf > 0.0) || throw(ArgumentError("dt_max must be finite and > 0."))
+        (isfinite(bf) && 0.0 <= bf <= 1.0) || throw(ArgumentError("boost_factor must lie in [0, 1]."))
+        me >= 1 || throw(ArgumentError("maxevents must be >= 1."))
+        return new(dtf, bf, waning_rate_dist, me)
+    end
+end
+
+"""
+    WaningSellkeSolution
+
+Trajectory output of `simulate_waning` and `solve(prob, SellkeWaning(...))`:
+- `t`: saved time grid
+- `S_naive`: count of never-infected susceptibles at each saved time
+- `I`: count of currently infectious individuals
+- `R_waning`: count of recovered / waning-immune individuals
+- `S_eff`: total instantaneous effective susceptibility `S_naive + ∑_{i ∈ R} σ_i(t - T_i^rec)`
+- `total_infections`: cumulative total infection events (primary + reinfections)
+- `total_reinfections`: cumulative reinfection events (`m_i >= 2`)
+- `infection_counts`: per-agent total infection count vector (length `N`)
+- `retcode`: `SciMLBase.ReturnCode.T`
+- `noise`: noise tape used
+"""
+struct WaningSellkeSolution
+    t::Vector{Float64}
+    S_naive::Vector{Int}
+    I::Vector{Int}
+    R_waning::Vector{Int}
+    S_eff::Vector{Float64}
+    total_infections::Int
+    total_reinfections::Int
+    infection_counts::Vector{Int}
+    retcode::SciMLBase.ReturnCode.T
+    noise::AbstractSellkeNoise
+end
+
+function Base.show(io::IO, s::WaningSellkeSolution)
+    println(io, "WaningSellkeSolution (retcode=$(s.retcode), points=$(length(s.t)), total_inf=$(s.total_infections), reinfections=$(s.total_reinfections))")
+    if !isempty(s.t)
+        println(io, "  Final state at t=$(round(s.t[end]; digits=2)): S_naive=$(s.S_naive[end]), I=$(s.I[end]), R_waning=$(s.R_waning[end]), S_eff=$(round(s.S_eff[end]; digits=2))")
+    end
+end
+
+"""
+    simulate_waning(S0::Integer, I0::Integer, β::Real,
+                    dwell_dist::UnivariateDistribution,
+                    waning_curve::AbstractWaningCurve,
+                    tspan::Tuple{Real, Real};
+                    R0_init = 0,
+                    dt_max = 0.25,
+                    saveat = nothing,
+                    boost_factor = 1.0,
+                    waning_rate_dist = nothing,
+                    infectivity = nothing,
+                    noise = SellkeNoise(1, 1),
+                    maxevents = 1_000_000) -> WaningSellkeSolution
+
+Exact continuous-time Sellke simulation of an individual-based epidemic with continuous
+waning immunity `σ_i(t - T_i^rec)` (Forien, Pang, Pardoux & Zotsa-Ngoufack 2025).
+"""
+function simulate_waning(S0::Integer, I0::Integer, β::Real,
+                         dwell_dist::UnivariateDistribution,
+                         waning_curve::AbstractWaningCurve,
+                         tspan::Tuple{Real, Real};
+                         R0_init::Integer = 0,
+                         dt_max::Real = 0.25,
+                         saveat = nothing,
+                         boost_factor::Real = 1.0,
+                         waning_rate_dist::Union{Nothing, UnivariateDistribution} = nothing,
+                         infectivity = nothing,
+                         noise::AbstractSellkeNoise = SellkeNoise(1, 1),
+                         maxevents::Integer = 1_000_000)::WaningSellkeSolution
+    s0 = Int(S0); i0 = Int(I0); r0 = Int(R0_init)
+    N = s0 + i0 + r0
+    (s0 >= 0 && i0 >= 0 && r0 >= 0 && N >= 1) ||
+        throw(ArgumentError("Requires non-negative S0, I0, R0_init with N >= 1."))
+    βf = Float64(β)
+    t0, t1 = Float64(tspan[1]), Float64(tspan[2])
+    dtf = Float64(dt_max)
+    bf = Float64(boost_factor)
+    (isfinite(βf) && βf >= 0.0 && isfinite(t0) && isfinite(t1) && t1 >= t0 && dtf > 0.0) ||
+        throw(ArgumentError("Invalid β, tspan, or dt_max."))
+    (0.0 <= bf <= 1.0) || throw(ArgumentError("boost_factor must lie in [0, 1]."))
+
+    # Agent states: 0 = naive S, 1 = infectious I, 2 = waning R
+    state = Vector{Int8}(undef, N)
+    inf_count = zeros(Int, N)
+    enter_t = zeros(Float64, N)
+    rec_t = zeros(Float64, N)
+    q_rem = zeros(Float64, N)
+    w_speed = ones(Float64, N)
+
+    if waning_rate_dist !== nothing
+        for i in 1:N
+            w_speed[i] = draw_from_dist(noise, LANE_HET_SUS, waning_rate_dist, i, 0, 1)
+        end
+    end
+
+    # Recovery event priority queue: (t_rec, agent_id)
+    rec_heap = DataStructures.BinaryMinHeap{Tuple{Float64, Int}}()
+    active_inf = Int[]
+
+    for i in 1:s0
+        state[i] = Int8(0)
+        q_rem[i] = draw_exp(noise, LANE_Q_IND, i, 0, 1)
+    end
+    for k in 1:i0
+        i = s0 + k
+        state[i] = Int8(1)
+        inf_count[i] = 1
+        enter_t[i] = t0
+        τ = draw_dwell(noise, dwell_dist, UInt64(i), 0, 1)
+        push!(rec_heap, (t0 + τ, i))
+        push!(active_inf, i)
+    end
+    for k in 1:r0
+        i = s0 + i0 + k
+        state[i] = Int8(2)
+        inf_count[i] = 1
+        rec_t[i] = t0
+        q_rem[i] = draw_exp(noise, LANE_REENTRY, i, 1, 1)
+    end
+
+    n_S = s0
+    n_I = i0
+    n_R = r0
+    tot_inf = 0
+    tot_reinf = 0
+    n_events = 0
+
+    @inline function foi_at(t_cur::Float64)::Float64
+        n_I == 0 && return 0.0
+        if infectivity === nothing
+            return βf * (Float64(n_I) / Float64(N))
+        end
+        acc = 0.0
+        @inbounds for j in active_inf
+            acc += max(0.0, Float64(infectivity(t_cur - enter_t[j])))
+        end
+        return βf * (acc / Float64(N))
+    end
+
+    @inline function sus_at(i::Int, t_cur::Float64)::Float64
+        st = state[i]
+        st == Int8(1) && return 0.0
+        st == Int8(0) && return 1.0
+        a = max(0.0, t_cur - rec_t[i]) * w_speed[i]
+        m = inf_count[i]
+        boost = (bf == 1.0 || m <= 1) ? 1.0 : bf^(m - 1)
+        return boost * waning_curve(a)
+    end
+
+    @inline function total_s_eff(t_cur::Float64)::Float64
+        acc = Float64(n_S)
+        @inbounds for i in 1:N
+            if state[i] == Int8(2)
+                acc += sus_at(i, t_cur)
+            end
+        end
+        return acc
+    end
+
+    # Compute hazard increment ΔA_i over [t_a, t_b] (exact for constant FOI, GL4 when infectivity varies)
+    @inline function hazard_inc(i::Int, t_a::Float64, t_b::Float64, λ_const::Float64)::Float64
+        dt_ab = t_b - t_a
+        dt_ab <= 0.0 && return 0.0
+        st = state[i]
+        st == Int8(1) && return 0.0
+        if infectivity === nothing
+            λ_const <= 0.0 && return 0.0
+            st == Int8(0) && return λ_const * dt_ab
+            sp = w_speed[i]
+            m = inf_count[i]
+            boost = (bf == 1.0 || m <= 1) ? 1.0 : bf^(m - 1)
+            (boost == 0.0 || sp == 0.0) && return 0.0
+            a0 = max(0.0, t_a - rec_t[i]) * sp
+            a1 = max(0.0, t_b - rec_t[i]) * sp
+            return (λ_const * boost / sp) * _waning_interval_integral(waning_curve, a0, a1)
+        else
+            mid = 0.5 * (t_a + t_b)
+            half = 0.5 * dt_ab
+            acc = 0.0
+            @inbounds for q in 1:4
+                tq = mid + half * _GL4_X[q]
+                acc += _GL4_W[q] * sus_at(i, tq) * foi_at(tq)
+            end
+            return half * acc
+        end
+    end
+
+    # Setup save grid
+    save_grid = if saveat === nothing
+        nothing
+    elseif saveat isa Real
+        collect(t0:Float64(saveat):t1)
+    else
+        sort(Float64.(collect(saveat)))
+    end
+
+    ts_out = Float64[t0]
+    S_out = Int[n_S]
+    I_out = Int[n_I]
+    R_out = Int[n_R]
+    Seff_out = Float64[total_s_eff(t0)]
+    save_idx = 2
+    if save_grid !== nothing
+        while save_idx <= length(save_grid) && save_grid[save_idx] <= t0
+            save_idx += 1
+        end
+    end
+
+    t = t0
+    retcode = SciMLBase.ReturnCode.Success
+
+    while t < t1
+        if n_I == 0
+            # Absorbed: flush remaining save points or t1
+            if save_grid !== nothing
+                while save_idx <= length(save_grid)
+                    tg = save_grid[save_idx]
+                    push!(ts_out, tg); push!(S_out, n_S); push!(I_out, 0); push!(R_out, n_R)
+                    push!(Seff_out, total_s_eff(tg))
+                    save_idx += 1
+                end
+            elseif ts_out[end] < t1
+                push!(ts_out, t1); push!(S_out, n_S); push!(I_out, 0); push!(R_out, n_R)
+                push!(Seff_out, total_s_eff(t1))
+            end
+            break
+        end
+        if n_events >= maxevents
+            retcode = SciMLBase.ReturnCode.MaxIters
+            break
+        end
+
+        t_next_rec = isempty(rec_heap) ? Inf : first(rec_heap)[1]
+        t_next_save = (save_grid !== nothing && save_idx <= length(save_grid)) ? save_grid[save_idx] : Inf
+        t_step_end = min(t + dtf, t_next_rec, t1)
+        if save_grid !== nothing && t_next_save < t_step_end
+            t_step_end = t_next_save
+        end
+
+        λ_c = infectivity === nothing ? foi_at(t) : 0.0
+
+        # Check whether any non-infectious individual crosses Q_rem inside (t, t_step_end]
+        earliest_t = Inf
+        earliest_i = 0
+        @inbounds for i in 1:N
+            state[i] == Int8(1) && continue
+            dA = hazard_inc(i, t, t_step_end, λ_c)
+            if dA >= q_rem[i]
+                # Solve monotone crossing time t* ∈ [t, t_step_end]
+                t_cross = if state[i] == Int8(0) && infectivity === nothing
+                    λ_c > 0.0 ? t + q_rem[i] / λ_c : t_step_end
+                else
+                    qr = q_rem[i]
+                    f_cross(tc) = hazard_inc(i, t, tc, λ_c) - qr
+                    if f_cross(t) >= 0.0
+                        t
+                    elseif f_cross(t_step_end) <= 0.0
+                        t_step_end
+                    else
+                        Roots.find_zero(f_cross, (t, t_step_end), Roots.Brent())
+                    end
+                end
+                if t_cross < earliest_t
+                    earliest_t = t_cross
+                    earliest_i = i
+                end
+            end
+        end
+
+        if earliest_i > 0
+            # Advance all surviving non-infectious individuals' q_rem to earliest_t
+            @inbounds for i in 1:N
+                (state[i] == Int8(1) || i == earliest_i) && continue
+                q_rem[i] = max(0.0, q_rem[i] - hazard_inc(i, t, earliest_t, λ_c))
+            end
+            t = earliest_t
+            was_naive = state[earliest_i] == Int8(0)
+            state[earliest_i] = Int8(1)
+            inf_count[earliest_i] += 1
+            enter_t[earliest_i] = t
+            if was_naive
+                n_S -= 1
+            else
+                n_R -= 1
+                tot_reinf += 1
+            end
+            n_I += 1
+            tot_inf += 1
+            n_events += 1
+            τ = draw_dwell(noise, dwell_dist, UInt64(earliest_i), inf_count[earliest_i] - 1, 1)
+            push!(rec_heap, (t + τ, earliest_i))
+            push!(active_inf, earliest_i)
+            if save_grid === nothing
+                push!(ts_out, t); push!(S_out, n_S); push!(I_out, n_I); push!(R_out, n_R)
+                push!(Seff_out, total_s_eff(t))
+            end
+        else
+            # No infection in [t, t_step_end]: advance all q_rem to t_step_end
+            @inbounds for i in 1:N
+                state[i] == Int8(1) && continue
+                q_rem[i] = max(0.0, q_rem[i] - hazard_inc(i, t, t_step_end, λ_c))
+            end
+            t = t_step_end
+
+            # Drain all recoveries occurring at t
+            rec_fired = false
+            while !isempty(rec_heap) && first(rec_heap)[1] <= t + 1e-13
+                _, j = pop!(rec_heap)
+                state[j] == Int8(1) || continue
+                state[j] = Int8(2)
+                rec_t[j] = t
+                n_I -= 1
+                n_R += 1
+                n_events += 1
+                rec_fired = true
+                # Remove j from active_inf (swap-pop O(1) after find)
+                pos = findfirst(==(j), active_inf)
+                if pos !== nothing
+                    active_inf[pos] = active_inf[end]
+                    pop!(active_inf)
+                end
+                # Draw fresh reinfection threshold keyed by (j, inf_count[j])
+                q_rem[j] = draw_exp(noise, LANE_REENTRY, j, inf_count[j], 1)
+            end
+
+            if save_grid !== nothing
+                while save_idx <= length(save_grid) && save_grid[save_idx] <= t + 1e-12
+                    tg = save_grid[save_idx]
+                    push!(ts_out, tg); push!(S_out, n_S); push!(I_out, n_I); push!(R_out, n_R)
+                    push!(Seff_out, total_s_eff(tg))
+                    save_idx += 1
+                end
+            elseif rec_fired || t >= t1
+                push!(ts_out, t); push!(S_out, n_S); push!(I_out, n_I); push!(R_out, n_R)
+                push!(Seff_out, total_s_eff(t))
+            end
+        end
+    end
+
+    return WaningSellkeSolution(ts_out, S_out, I_out, R_out, Seff_out,
+                                tot_inf, tot_reinf, inf_count, retcode, noise)
+end
+
+# SciMLBase.solve dispatch for SellkeProblem with `@susceptibility` kernel
+function SciMLBase.solve(prob::SellkeProblem, alg::SellkeWaning;
+                         saveat = nothing,
+                         noise::Union{Nothing, AbstractSellkeNoise} = nothing,
+                         seed::Union{Nothing, Integer} = nothing,
+                         replicate::Union{Nothing, Integer} = nothing,
+                         kwargs...)
+    p = _extract_single_sir_params(prob)
+    ad = prob.report.structural.adapted
+    meta = ad.system_metadata
+    p_sym = Dict{Symbol, Float64}(ad.parameter_names[i] => prob.report.param_values[ad.parameters[i]]
+                                  for i in eachindex(ad.parameters))
+
+    # Locate compiled @susceptibility kernel on metadata
+    sus_kernel = nothing
+    inf_kernel = nothing
+    if meta !== nothing
+        for (_, v) in meta.species_specs
+            if v isa SusceptibilityKernel
+                sus_kernel = v
+            elseif v isa InfectivityKernel
+                inf_kernel = v
+            elseif v isa SpeciesSellkeSpec && v.infectivity_kernel !== nothing
+                inf_kernel = v.infectivity_kernel
+            end
+        end
+    end
+    sus_kernel !== nothing ||
+        throw(ArgumentError("`solve(prob, SellkeWaning())` requires a `@susceptibility R(a) = ...` declaration on `@sellke_network` (or call `simulate_waning(...)` directly)."))
+
+    w_fn = sus_kernel.bind_fn !== nothing ? sus_kernel.bind_fn(p_sym) : (a -> sus_kernel.kernel_fn(p_sym, a))
+    w_curve = CallableWaning(w_fn)
+    inf_fn = if inf_kernel !== nothing
+        inf_kernel.bind_fn !== nothing ? inf_kernel.bind_fn(p_sym) : (a -> inf_kernel.kernel_fn(p_sym, a))
+    else
+        nothing
+    end
+
+    # Initial R0_init count (absorbing compartment)
+    sc = prob.report.structural
+    r0_idx = findfirst(k -> !(k in sc.driven) && !(k in sc.autonomous && haskey(compile_autonomous_exits(prob.report), k) && !isempty(compile_autonomous_exits(prob.report)[k].dists)),
+                       1:length(ad.species))
+    R0_init = r0_idx === nothing ? 0 : prob.u0[r0_idx]
+
+    tape = if noise !== nothing
+        noise
+    elseif seed !== nothing || replicate !== nothing
+        SellkeNoise(seed === nothing ? _noise_seed(prob.noise) : (seed % UInt64),
+                    replicate === nothing ? _noise_replicate(prob.noise) : (replicate % UInt64))
+    else
+        prob.noise
+    end
+
+    return simulate_waning(p.S0, p.I0, p.β, p.dwell_dist, w_curve, prob.tspan;
+                           R0_init = R0_init, dt_max = alg.dt_max, saveat = saveat,
+                           boost_factor = alg.boost_factor,
+                           waning_rate_dist = alg.waning_rate_dist,
+                           infectivity = inf_fn, noise = tape,
+                           maxevents = alg.maxevents)
+end
+
+# ---------------------------------------------------------------------------
+# Exact Endemic Equilibrium & Age-Structured PDE/Volterra FLLN (Forien et al. 2025)
+# ---------------------------------------------------------------------------
+
+"""
+    waning_endemic_equilibrium(β::Real, dwell_dist::UnivariateDistribution,
+                               waning_curve::AbstractWaningCurve;
+                               a_max = 1000.0)
+
+Exact endemic equilibrium of the Forien, Pang, Pardoux & Zotsa-Ngoufack (2025)
+continuous waning immunity model: solves the exact scalar fixed-point equation
+
+`λ* = β * E[τ] / (E[τ] + ∫_0^∞ exp(-λ* ∫_0^a σ(u) du) da)`
+
+for the endemic force of infection `λ*` and endemic prevalence `I* = λ* / β`.
+Returns `(R0, R0_reinf, endemic, I_star, R_star, lambda_star, mean_wait_R, S_eff_star)`.
+"""
+function waning_endemic_equilibrium(β::Real, dwell_dist::UnivariateDistribution,
+                                    waning_curve::AbstractWaningCurve;
+                                    a_max::Real = 1000.0)
+    βf = Float64(β)
+    (isfinite(βf) && βf >= 0.0) || throw(ArgumentError("β must be finite and >= 0."))
+    μ_τ = Float64(Distributions.mean(dwell_dist))
+    μ_τ > 0.0 || throw(ArgumentError("dwell_dist must have positive mean."))
+    R0 = βf * μ_τ
+    σ_inf = _waning_asymptotic_sus(waning_curve)
+    R0_reinf = R0 * σ_inf
+    if R0_reinf <= 1.0 + 1e-12
+        return (R0 = R0, R0_reinf = R0_reinf, endemic = false,
+                I_star = 0.0, R_star = 0.0, lambda_star = 0.0,
+                mean_wait_R = Inf, S_eff_star = σ_inf)
+    end
+
+    # Compute T_R(λ) = ∫_0^∞ exp(-λ Σ(a)) da via adaptive stretched grid + analytic exponential tail
+    function mean_wait_R(λ::Float64)::Float64
+        λ <= 0.0 && return Inf
+        # Integrate on [0, A_cut] using adaptive step sizes in a, plus exact tail if σ(A_cut) > 0
+        # Choose A_cut large enough that λ * Σ(A_cut) > 30 or a_max
+        A_cut = min(Float64(a_max), max(50.0, 40.0 / max(1e-6, λ * max(1e-4, σ_inf))))
+        n_sub = 400
+        # Non-uniform quadratic grid concentrates points near a = 0 where σ(a) changes rapidly
+        acc = 0.0
+        Σ_prev = 0.0
+        a_prev = 0.0
+        for k in 1:n_sub
+            u = k / n_sub
+            a_cur = A_cut * u * u
+            Σ_cur = Σ_prev + _waning_interval_integral(waning_curve, a_prev, a_cur)
+            # Midpoint Simpson/trapezoidal on [a_prev, a_cur]
+            a_mid = 0.5 * (a_prev + a_cur)
+            Σ_mid = Σ_prev + _waning_interval_integral(waning_curve, a_prev, a_mid)
+            acc += (a_cur - a_prev) / 6.0 * (exp(-λ * Σ_prev) + 4.0 * exp(-λ * Σ_mid) + exp(-λ * Σ_cur))
+            a_prev = a_cur
+            Σ_prev = Σ_cur
+        end
+        # Analytic exponential tail beyond A_cut assuming σ(a) ≈ σ(A_cut)
+        σ_tail = max(waning_curve(A_cut), 0.0)
+        if σ_tail > 0.0 && λ * Σ_prev < 700.0
+            acc += exp(-λ * Σ_prev) / (λ * σ_tail)
+        end
+        return acc
+    end
+
+    # Fixed point f(λ) = β * μ_τ / (μ_τ + T_R(λ)) - λ = 0 on (0, β)
+    # Note as λ -> 0+, T_R(λ) ≈ 1 / (λ * σ_inf) => f(λ)/λ -> β * μ_τ * σ_inf - 1 = R0_reinf - 1 > 0
+    # At λ = β, f(β) = β * μ_τ / (μ_τ + T_R(β)) - β < 0
+    f(λ) = βf * μ_τ / (μ_τ + mean_wait_R(λ)) - λ
+    lo = 1e-9 * βf
+    while lo > 1e-15 && f(lo) <= 0.0
+        lo *= 0.1
+    end
+    λ_star = Roots.find_zero(f, (lo, βf), Roots.Brent())
+    T_R = mean_wait_R(λ_star)
+    I_star = λ_star / βf
+    return (R0 = R0, R0_reinf = R0_reinf, endemic = true,
+            I_star = I_star, R_star = 1.0 - I_star,
+            lambda_star = λ_star, mean_wait_R = T_R,
+            S_eff_star = 1.0 / R0)
+end
+
+"""
+    waning_flln(β::Real, dwell_dist::UnivariateDistribution,
+                waning_curve::AbstractWaningCurve,
+                tspan::Tuple{Real, Real};
+                S0 = 0.99, I0 = 0.01, R0_init = 0.0,
+                dt = 0.1, a_max = nothing)
+
+Exact deterministic functional law of large numbers (FLLN) age-structured PDE/Volterra
+trajectory for continuous waning immunity (Forien, Pang, Pardoux & Zotsa-Ngoufack 2025):
+- Tracks naive susceptibles `S_naive(t)`, non-Markovian infectious prevalence `I(t)`
+  via exact renewal survival kernel `F̄_τ`, and recovered age-density `r(t, a)` advected
+  along characteristics `da/dt = 1` with hazard `σ(a) * λ_FOI(t)`.
+- Conserves total population mass `S_naive(t) + I(t) + R_waning(t) == S0 + I0 + R0_init`.
+
+Returns `(t, S_naive, I, R_waning, S_eff, incidence, foi)`.
+"""
+function waning_flln(β::Real, dwell_dist::UnivariateDistribution,
+                     waning_curve::AbstractWaningCurve,
+                     tspan::Tuple{Real, Real};
+                     S0::Real = 0.99, I0::Real = 0.01, R0_init::Real = 0.0,
+                     dt::Real = 0.1, a_max::Union{Nothing, Real} = nothing)
+    βf = Float64(β)
+    t0, t1 = Float64(tspan[1]), Float64(tspan[2])
+    dtf = Float64(dt)
+    s0f, i0f, r0f = Float64(S0), Float64(I0), Float64(R0_init)
+    (isfinite(βf) && βf >= 0.0 && t1 >= t0 && dtf > 0.0) ||
+        throw(ArgumentError("Invalid β, tspan, or dt."))
+
+    n_steps = max(1, ceil(Int, (t1 - t0) / dtf))
+    h = (t1 - t0) / n_steps
+    ts = [t0 + n * h for n in 0:n_steps]
+
+    amax_f = a_max === nothing ? max(t1 - t0 + 2h, 50.0) : Float64(a_max)
+    n_age = max(2, ceil(Int, amax_f / h))
+    # Age grid midpoints a_k = (k - 0.5) * h for k = 1..n_age; bin n_age acts as absorbing tail bin a >= a_max
+    σ_age = [waning_curve((k - 0.5) * h) for k in 1:n_age]
+    σ_tail = _waning_asymptotic_sus(waning_curve)
+
+    # Precompute dwell survival kernel:
+    # - Initial cohort I0 has exact age d * h at step d: S_init[d+1] = F̄_τ(d * h)
+    # - Newly infected cohorts entering during step j have midpoint age (d - 0.5) * h after d = n - j + 1 steps
+    #   (exact O(h^2) mean sojourn preservation AND exact machine-precision mass conservation!)
+    @inline function surv_τ(a::Float64)::Float64
+        a <= 0.0 && return 1.0
+        dwell_dist isa Dirac && return a < Float64(dwell_dist.value) ? 1.0 : 0.0
+        return Float64(Distributions.ccdf(dwell_dist, a))
+    end
+    S_init = [surv_τ(d * h) for d in 0:n_steps]
+    p_rec_init = [max(0.0, S_init[d] - S_init[d + 1]) for d in 1:n_steps]
+    S_mid = [surv_τ((d - 0.5) * h) for d in 1:n_steps]
+    p_rec_mid = Vector{Float64}(undef, n_steps)
+    p_rec_mid[1] = max(0.0, 1.0 - S_mid[1])
+    for d in 2:n_steps
+        p_rec_mid[d] = max(0.0, S_mid[d - 1] - S_mid[d])
+    end
+
+    r_bins = zeros(Float64, n_age)
+    r_bins[1] = r0f
+    r_next = zeros(Float64, n_age)
+
+    S_vec = Vector{Float64}(undef, n_steps + 1)
+    I_vec = Vector{Float64}(undef, n_steps + 1)
+    R_vec = Vector{Float64}(undef, n_steps + 1)
+    Seff_vec = Vector{Float64}(undef, n_steps + 1)
+    inc_vec = zeros(Float64, n_steps + 1)
+    foi_vec = Vector{Float64}(undef, n_steps + 1)
+
+    dC = zeros(Float64, n_steps)  # new infections in interval n
+
+    S_cur = s0f
+    I_cur = i0f
+    R_cur = r0f
+    S_vec[1] = S_cur
+    I_vec[1] = I_cur
+    R_vec[1] = R_cur
+    Seff_vec[1] = S_cur + r0f * σ_age[1]
+    foi_vec[1] = βf * I_cur
+
+    for n in 1:n_steps
+        λ_n = βf * I_cur
+        # New infections in step n from naive S and waning R bins (exact exponential depletion per bin)
+        surv_S = exp(-λ_n * h)
+        inf_S = S_cur * (-expm1(-λ_n * h))
+        S_new = S_cur * surv_S
+
+        inf_R = 0.0
+        fill!(r_next, 0.0)
+        @inbounds for k in 1:(n_age - 1)
+            rk = r_bins[k]
+            rk == 0.0 && continue
+            rate_k = σ_age[k] * λ_n * h
+            inf_k = rk * (-expm1(-rate_k))
+            inf_R += inf_k
+            r_next[k + 1] += rk - inf_k
+        end
+        # Tail bin stays in n_age
+        rt = r_bins[n_age]
+        if rt > 0.0
+            rate_t = σ_tail * λ_n * h
+            inf_t = rt * (-expm1(-rate_t))
+            inf_R += inf_t
+            r_next[n_age] += rt - inf_t
+        end
+
+        dC_n = inf_S + inf_R
+        dC[n] = dC_n
+
+        # Recoveries during step n from initial I0 and all previous infection cohorts dC[1..n]
+        rec_n = i0f * p_rec_init[n]
+        @inbounds for j in 1:n
+            rec_n += dC[j] * p_rec_mid[n - j + 1]
+        end
+        r_next[1] += rec_n
+
+        # Exact active prevalence I(t_n) matching midpoint survival S_mid
+        I_new = i0f * S_init[n + 1]
+        @inbounds for j in 1:n
+            I_new += dC[j] * S_mid[n - j + 1]
+        end
+
+        S_cur = S_new
+        I_cur = max(0.0, I_new)
+        r_bins, r_next = r_next, r_bins
+        R_cur = sum(r_bins)
+
+        seff = S_cur
+        @inbounds for k in 1:(n_age - 1)
+            seff += r_bins[k] * σ_age[k]
+        end
+        seff += r_bins[n_age] * σ_tail
+
+        S_vec[n + 1] = S_cur
+        I_vec[n + 1] = I_cur
+        R_vec[n + 1] = R_cur
+        Seff_vec[n + 1] = seff
+        inc_vec[n + 1] = dC_n / h
+        foi_vec[n + 1] = βf * I_cur
+    end
+
+    return (t = ts, S_naive = S_vec, I = I_vec, R_waning = R_vec,
+            S_eff = Seff_vec, incidence = inc_vec, foi = foi_vec)
+end

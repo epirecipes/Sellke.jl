@@ -40,6 +40,10 @@ include("laplace.jl")
 include("deterministic.jl")
 include("rare_events.jl")
 include("sensitivity.jl")
+include("waning.jl")
+include("inference_ncp.jl")
+include("lowrank_epn.jl")
+include("volterra_limits.jl")
 include("plotting.jl")
 include("experimental.jl")
 
@@ -58,7 +62,7 @@ export SellkeMetadataKey, SellkeSystemMetadata, FlowSpec,
        LANE_THRESH, LANE_CARRY, LANE_PULSE,
        AbstractExitPolicy, CompetingRisks, BranchingSojourn,
        AbstractInitialCondition, GrowthAge, AgeDensity, InitialHistory,
-       PassageSpec, ThresholdSpec, BranchSpec, InfectivityKernel, SpeciesSellkeSpec, CompiledAutonomousExit,
+       PassageSpec, ThresholdSpec, BranchSpec, InfectivityKernel, SusceptibilityKernel, SpeciesSellkeSpec, CompiledAutonomousExit,
        gamma_mean_cv, gamma_mean_sd, weibull_mean_cv, weibull_mean_sd,
        lognormal_mean_cv, lognormal_mean_sd, carry_conditional_residual,
        validate_initial_condition, surrogate_rates_branching, surrogate_rates_competing,
@@ -107,6 +111,17 @@ export SellkeMetadataKey, SellkeSystemMetadata, FlowSpec,
        rb_order_stat_logprob, rb_order_stat_prob, RareEventResult,
        rare_event_final_size, rare_event_exceedance_posterior,
        SellkeSobolResult, sellke_sobol, CounterfactualResult, compare_interventions,
-       RetrospectiveResult, retrospective_counterfactual
+       RetrospectiveResult, retrospective_counterfactual,
+       AbstractWaningCurve, ExponentialWaning, HillWaning, DelayedExponentialWaning, CallableWaning,
+       SellkeWaning, WaningSellkeSolution, simulate_waning, waning_endemic_equilibrium, waning_flln,
+       GaussianSellkeNoise, gaussian_noise_dim, NCPInferenceResult,
+       ncp_elliptical_slice, ncp_smc,
+       LowRankContact, activity_driven_contact, sbm_lowrank_contact, LowRankSolution, simulate_lowrank,
+       AbstractCorrelatedTraits, GaussianCopulaTraits, GammaLinearTraits, DiscreteTraitMixture,
+       draw_correlated_traits, final_size_correlated_traits, simulate_correlated_traits,
+       EpidemicPercolationNetwork, build_epn, epn_out_component, epn_in_component,
+       epn_component_summary, epn_ensemble_stats,
+       VolterraFLLNSolution, VolterraFCLTSolution, can_convert_volterra,
+       to_volterra_flln, to_volterra_fclt
 
 end # module Sellke

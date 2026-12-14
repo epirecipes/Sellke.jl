@@ -207,24 +207,29 @@ $$\widehat{\Delta} = \frac{1}{M} \sum_{m=1}^M \Big(Y(\mathrm{int}_1; \omega_m) -
 
 ---
 
-## Module Architecture (First Four Pillars)
+## Module Architecture (Implemented Pillars — Vignettes 15–22)
 
-Before drafting manuscripts in `epirecipes/EpiPapers.jl`, the first four theoretical pillars are implemented directly in `Sellke.jl` with four dedicated executable vignettes (`vignettes/15_deterministic_and_qmc_sellke.qmd`, `vignettes/16_laplace_transform_frailty_and_renewal.qmd`, `vignettes/17_rare_event_rao_blackwell_importance_sampling.qmd`, and `vignettes/18_global_sensitivity_and_coupled_counterfactuals.qmd`):
+Before drafting manuscripts in `epirecipes/EpiPapers.jl`, eight theoretical pillars are now implemented directly in `Sellke.jl`, each with its own dedicated executable vignette (`vignettes/15`–`22`):
 
 1. **Noise Abstraction (`src/noise.jl`):**
-   - `abstract type AbstractSellkeNoise end` with concrete `isbits` subtypes: `SellkeNoise` (unchanged hot path), `SplitSellkeNoise` (`UInt32` lane-bitmask mixing via `mix_noise`), `DeterministicSellkeNoise` (harmonic/midpoint/median thresholds + van der Corput stratified/mean/median sojourns), and `QMCSellkeNoise` (Cranley–Patterson randomized Halton low-discrepancy noise across leading coordinates).
+   - `abstract type AbstractSellkeNoise end` with concrete subtypes: `SellkeNoise` (unchanged hot path), `SplitSellkeNoise` (`UInt32` lane-bitmask mixing via `mix_noise`), `DeterministicSellkeNoise` (harmonic/midpoint/median thresholds + van der Corput stratified/mean/median sojourns), `QMCSellkeNoise` (Cranley–Patterson randomized Halton across leading coordinates), and `GaussianSellkeNoise` (exact probability integral transform $U_d = \Phi(z_d)$).
    - `SellkeProblem{RS, U, P, T, R, N<:AbstractSellkeNoise}` specializes on the concrete noise type with zero dispatch overhead.
-2. **Deterministic & QMC Sellke (`src/deterministic.jl`):**
-   - `DeterministicSellke` (`AbstractSellkeAlgorithm`), `deterministic_sellke`, `van_der_corput`, `halton_point`, `continuum_sellke_sir`, `continuum_sellke`, `qmc_ensemble`.
-3. **Laplace-Transform Susceptibility & Renewal Calculus (`src/laplace.jl`):**
-   - `AbstractSusceptibilityMap` (`HomogeneousSusceptibility`, `GammaFrailty`, `InverseGaussianFrailty`, `TweedieFrailty`, `AllOrNothingVaccine`, `LeakyVaccine`, `DegreePGF`, `MultiHitThreshold`, `BivariateTraitLaplace`).
-   - `survival_laplace`, `survival_laplace_deriv`, `effective_hazard`, `remaining_susceptibility_var`, `is_completely_monotone`, `herd_immunity_threshold`, `laplace_final_size`, `laplace_sellke_ode`, `laplace_renewal_trajectory`, `dwell_laplace`, `branching_extinction_prob`, `euler_lotka_r`, `diagnose_frailty_vs_multihit`.
-4. **Rao–Blackwellized Rare-Event Importance Sampling (`src/rare_events.jl`):**
-   - Strictly nonnegative log-space order-statistic DP `rb_order_stat_logprob` / `rb_order_stat_prob` directly in cumulative-hazard increments $\Delta H_j$ (zero alternating-sign cancellation down to $10^{-300}$).
-   - `rare_event_final_size` (`:rb_esscher`, `:rb_plain`, `:stopping_is`, `:naive_mc`) with automatic saddlepoint Esscher/scale tilting of non-Markovian dwells, and `rare_event_exceedance_posterior` (exact `beta_interval`-style parameter-space RB).
-5. **Global Sensitivity Analysis & Coupled Counterfactuals (`src/sensitivity.jl`):**
-   - `sellke_sobol` (Janon/Saltelli epistemic parameters + per-lane stochastic Sobol' indices + total epistemic vs. aleatoric decomposition with bootstrap CIs).
-   - `compare_interventions` (prospective coupled counterfactuals with correlation & VRF) and `retrospective_counterfactual` (latent-residual audit + `InitialHistory`-conditioned post-intervention counterfactual trajectories).
+2. **Deterministic & QMC Sellke (`src/deterministic.jl`, Vignette 15):**
+   - `DeterministicSellke`, `deterministic_sellke`, `van_der_corput`, `halton_point`, `continuum_sellke`, `qmc_ensemble`.
+3. **Laplace-Transform Susceptibility & Renewal Calculus (`src/laplace.jl`, Vignette 16):**
+   - `AbstractSusceptibilityMap` (`HomogeneousSusceptibility`, `GammaFrailty`, `InverseGaussianFrailty`, `TweedieFrailty`, `AllOrNothingVaccine`, `LeakyVaccine`, `DegreePGF` & `excess_degree_pgf`, `MultiHitThreshold`, `BivariateTraitLaplace`), `herd_immunity_threshold`, `laplace_final_size`, `laplace_sellke_ode`, `laplace_renewal_trajectory`, `dwell_laplace`, `branching_extinction_prob`, `euler_lotka_r`, `diagnose_frailty_vs_multihit`.
+4. **Rao–Blackwellized Rare-Event Importance Sampling (`src/rare_events.jl`, Vignette 17):**
+   - Strictly nonnegative log-space order-statistic DP `rb_order_stat_logprob` / `rb_order_stat_prob`, `rare_event_final_size` (`:rb_esscher` with exact joint Cramér–Chernoff saddlepoint dwell tilting, `:rb_plain`, `:stopping_is`, `:naive_mc`), and `rare_event_exceedance_posterior`.
+5. **Global Sensitivity Analysis & Coupled Counterfactuals (`src/sensitivity.jl`, Vignette 18):**
+   - `sellke_sobol` (Janon/Jansen epistemic + per-lane Philox stochastic Sobol' indices + aggregate epistemic/aleatoric decomposition with bootstrap CIs), `compare_interventions`, and residual-audited `InitialHistory`-conditioned `retrospective_counterfactual`.
+6. **Continuous Waning Immunity (`src/waning.jl`, `@susceptibility`, Vignette 19):**
+   - `@susceptibility R(a) = ...` DSL support (`SusceptibilityKernel`), `AbstractWaningCurve` (`ExponentialWaning`, `HillWaning`, `DelayedExponentialWaning`, `CallableWaning`), `SellkeWaning`, `simulate_waning` (with stochastic waning speeds & repeat-infection boosting), exact $O(h^2)$ mass-conserving `waning_flln` PDE/Volterra solver, and exact `waning_endemic_equilibrium`.
+7. **Non-Centered Sellke Bayesian Inference (`src/inference_ncp.jl`, Vignette 20):**
+   - `GaussianSellkeNoise`, `gaussian_noise_dim`, tuning-free `ncp_elliptical_slice` (Murray–Adams–MacKay ESS + adaptive non-centered MH), and adaptively tempered `ncp_smc` with unbiased log marginal likelihood (`log_evidence`) integrating directly with `AbstractObservationModel` / `observe(...)`.
+8. **Dynamic Low-Rank Graphon Mixing, Correlated Traits & EPNs (`src/lowrank_epn.jl`, Vignette 21):**
+   - Exact $O(R N \log N)$ competing-channel `LowRankContact` (`activity_driven_contact`, `sbm_lowrank_contact`, `simulate_lowrank`), correlated $(A_i, B_i)$ traits (`GaussianCopulaTraits`, `GammaLinearTraits`, `DiscreteTraitMixture`, `final_size_correlated_traits`, `simulate_correlated_traits`), and directed Kenah–Miller `EpidemicPercolationNetwork` (`build_epn`, `epn_out_component`, `epn_in_component`, `epn_component_summary`, `epn_ensemble_stats`).
+9. **Non-Markovian Volterra FLLN & FCLT Converters (`src/volterra_limits.jl`, Vignette 22):**
+   - Exact multi-compartment renewal FLLN (`to_volterra_flln`, `can_convert_volterra`, topologically sorted stages + 2-pass midpoint predictor-corrector) and Gaussian SVIE FCLT fluctuation bands (`to_volterra_fclt`) without Erlang phase-type approximation.
 
 ## Candidate Manuscripts for `epirecipes/EpiPapers.jl`
 

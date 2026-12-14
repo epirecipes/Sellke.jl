@@ -1,0 +1,109 @@
+---
+title: "19. Continuous Waning Immunity, Immune Boosting & Repeat-Infection Dynamics"
+subtitle: "Individual-based Sellke epidemics with age-since-recovery susceptibility curves (@susceptibility), stochastic waning speeds, repeat-infection boosting, and exact Forien–Pang–Pardoux–Zotsa-Ngoufack (2025) PDE limits & endemic equilibria"
+---
+
+## Overview
+
+Classical compartmental SIRS models assume that immunity disappears instantaneously at a single random jump `R --> S`. In reality, neutralizing antibodies and protection against reinfection wane **continuously** as a function of time $a = t - T_i^{\mathrm{rec}}$ since recovery (or vaccination), often with an initial refractory period, partial permanent immunity, individual-level heterogeneity in waning speed, and boosting across repeated infections.
+
+Following **Forien, Pang, Pardoux & Zotsa-Ngoufack (*Ann. Appl. Probab.* 2025)** and **Forien & Pardoux (2026)**, `Sellke.jl` models continuous waning immunity directly inside the Sellke construction:
+
+- Each recovered individual $i$ (with infection count $m_i \ge 1$) has instantaneous susceptibility $\sigma_i(t) = b^{m_i - 1}\sigma\big(\omega_i (t - T_i^{\mathrm{rec}})\big)$ and accumulates personal reinfection hazard
+  $$A_i(t) = \int_{T_i^{\mathrm{rec}}}^t \sigma_i(s)\,\lambda_{\mathrm{FOI}}(s)\,ds \ge Q_i^{\mathrm{reinf}} \sim \mathrm{Exp}(1).$$
+- Declared ergonomically via `@susceptibility R(a) = ...` inside `@sellke_network` (the exact dual to `@infectivity I(τ) = ...`), and solved via `SellkeWaning()`, `simulate_waning`, `waning_flln` (deterministic age-structured PDE/Volterra FLLN), and `waning_endemic_equilibrium` (exact scalar endemic threshold & prevalence).
+
+---
+
+## 1. Declaring `@susceptibility` Inside `@sellke_network`
+
+Declare a non-Markovian Gamma-infectious SIR model with continuous exponential waning immunity $\sigma(a) = 1 - e^{-\omega a}$ and solve it with `SellkeWaning()`:
+
+```{julia}
+using Sellke, Catalyst, Distributions, SciMLBase, Statistics
+
+waning_sir = @sellke_network begin
+    @parameters β γ ω
+    β / (S + I + R), S + I --> 2I
+    (~ Gamma(4.0, 1.0 / (4.0 * γ))), I --> R
+    @susceptibility R(a) = 1 - exp(-ω * a)
+end
+
+prob = SellkeProblem(waning_sir, [:S => 480, :I => 20, :R => 0], (0.0, 240.0),
+                     [:β => 0.50, :γ => 0.20, :ω => 0.05])  # R0 = 2.5
+
+sol = solve(prob, SellkeWaning(; dt_max = 0.5); seed = 42, saveat = 1.0)
+println(sol)
+println("Mean infections per host by t=240: ", round(mean(sol.infection_counts); digits = 2),
+        " (max = ", maximum(sol.infection_counts), ")")
+```
+
+---
+
+## 2. Exact Endemic Equilibrium & Age-Structured FLLN Limit
+
+Forien, Pang, Pardoux & Zotsa-Ngoufack (2025) prove that for **any** continuous waning curve $\sigma(a)$ and **any** non-exponential infectious period $\tau$ with mean $\mathbb{E}[\tau]$, the large-$N$ endemic force of infection $\lambda^*$ satisfies the exact scalar fixed point
+
+$$\lambda^* = \frac{\beta\,\mathbb{E}[\tau]}{\mathbb{E}[\tau] + \int_0^\infty \exp\!\left(-\lambda^*\int_0^a \sigma(u)\,du\right) da}, \qquad I^* = \frac{\lambda^*}{\beta}, \qquad S_{\mathrm{eff}}^* = \frac{1}{R_0}.$$
+
+Compare `waning_endemic_equilibrium`, the deterministic age-structured PDE/Volterra FLLN (`waning_flln`), and the individual-based stochastic `SellkeWaning` trajectory across different waning shapes (exponential, sigmoidal Hill, delayed refractory, and partial permanent immunity):
+
+```{julia}
+dwell = Gamma(4.0, 1.25)  # mean = 5.0 -> R0 = β * 5 = 2.5
+curves = [
+    ("Exponential (ω = 0.05)",             ExponentialWaning(0.05)),
+    ("Hill sigmoidal (a50 = 25, p = 3)",   HillWaning(25.0, 3.0)),
+    ("Delayed refractory (d = 15, ω=0.1)", DelayedExponentialWaning(15.0, 0.10)),
+    ("Partial permanent (max_sus = 0.5)",  ExponentialWaning(0.05; max_sus = 0.5)),
+    ("Strong permanent (max_sus = 0.3)",   ExponentialWaning(0.05; max_sus = 0.3)),
+]
+
+println(rpad("Waning Curve", 36), " | R0_reinf | Endemic? |   I*   | Mean Wait T_R")
+println("-"^84)
+for (name, c) in curves
+    eq = waning_endemic_equilibrium(0.50, dwell, c)
+    println(rpad(name, 36), " | ",
+            lpad(string(round(eq.R0_reinf; digits = 2)), 8), " | ",
+            rpad(string(eq.endemic), 8), " | ",
+            lpad(string(round(100 * eq.I_star; digits = 1), "%"), 6), " | ",
+            eq.endemic ? string(round(eq.mean_wait_R; digits = 1)) : "∞")
+end
+
+# Verify FLLN PDE & stochastic Sellke convergence to exact endemic equilibrium
+c_exp = ExponentialWaning(0.05)
+eq_exp = waning_endemic_equilibrium(0.50, dwell, c_exp)
+flln = waning_flln(0.50, dwell, c_exp, (0.0, 350.0); S0 = 0.96, I0 = 0.04, dt = 0.25)
+late_stoch_I = mean(sol.I[160:end]) / 500.0
+
+println("\nConvergence check (ExponentialWaning(0.05), R0 = 2.5):")
+println("  Exact endemic I*         : ", round(100 * eq_exp.I_star; digits = 2), "%")
+println("  FLLN PDE at t = 350      : ", round(100 * flln.I[end]; digits = 2), "%  (mass err = ",
+        round(maximum(abs.(flln.S_naive .+ flln.I .+ flln.R_waning .- 1.0)); sigdigits = 2), ")")
+println("  Stochastic Sellke mean I : ", round(100 * late_stoch_I; digits = 2), "%")
+```
+
+Notice the sharp threshold under partial permanent immunity: when `max_sus = 0.3` at $R_0 = 2.5$, $R_{0,\mathrm{reinf}} = 0.75 < 1$, so the pathogen causes a single epidemic wave and then **cannot sustain endemicity**!
+
+---
+
+## 3. Repeat-Infection Immune Boosting & Heterogeneous Waning Speeds
+
+Because `simulate_waning` keys every agent's thresholds and dwells through `SellkeNoise`, we can run **Sellke-coupled counterfactuals** comparing no boosting (`boost_factor = 1.0`), progressive immune boosting (`boost_factor = 0.5`), and stochastic host-to-host waning speeds (`waning_rate_dist = Gamma(1.5, 1/1.5)`) paired with an age-of-infection infectivity kernel:
+
+```{julia}
+noise = SellkeNoise(101, 1)
+s_base  = simulate_waning(480, 20, 0.50, dwell, HillWaning(25.0, 3.0), (0.0, 200.0);
+                          dt_max = 0.5, boost_factor = 1.0, noise = noise)
+s_boost = simulate_waning(480, 20, 0.50, dwell, HillWaning(25.0, 3.0), (0.0, 200.0);
+                          dt_max = 0.5, boost_factor = 0.5, noise = noise)
+s_het   = simulate_waning(480, 20, 0.50, dwell, HillWaning(25.0, 3.0), (0.0, 200.0);
+                          dt_max = 0.5, boost_factor = 1.0,
+                          waning_rate_dist = Gamma(1.5, 1.0 / 1.5),
+                          infectivity = a -> 1.8 * (a / 3.0) * exp(1.0 - a / 3.0),
+                          noise = noise)
+
+println("Coupled Hill-waning scenarios (N = 500, t ∈ [0, 200]):")
+println("  Baseline (no boosting)          : total inf = ", s_base.total_infections,  ", reinfections = ", s_base.total_reinfections)
+println("  Immune boosting (b = 0.5)       : total inf = ", s_boost.total_infections, ", reinfections = ", s_boost.total_reinfections)
+println("  Stochastic waning + age kernel  : total inf = ", s_het.total_infections,   ", reinfections = ", s_het.total_reinfections)
+```

@@ -1,0 +1,104 @@
+---
+title: "22. Non-Markovian Fluid & Diffusion Limits: Volterra FLLN & Stochastic Volterra FCLT"
+subtitle: "Exact multi-compartment Kermack–McKendrick renewal FLLN (to_volterra_flln) and Gaussian Stochastic Volterra Integral Equation FCLT fluctuation bands (to_volterra_fclt) for non-exponential & @infectivity models without Erlang approximations"
+---
+
+## Overview
+
+For Markovian models, large-$N$ fluid and fluctuation limits are ordinary and stochastic differential equations (`to_ode_problem`, `to_sde_problem`). For **non-Markovian** epidemics with arbitrary passage times (`Gamma`, `Weibull`, `LogNormal`, `Dirac`), `@branch` routing, or age-of-infection `@infectivity` kernels, **Pang & Pardoux (2022)** and **Forien, Pang & Pardoux (2022–2025)** proved that:
+
+1. **Functional Law of Large Numbers (`to_volterra_flln`):** The large-$N$ trajectory converges to a deterministic multi-compartment **Volterra / Kermack–McKendrick renewal system** (exact—zero Erlang phase-type discretization error!).
+2. **Functional Central Limit Theorem (`to_volterra_fclt`):** The scaled fluctuation process $\hat{U}^N(t) = N^{-1/2}(U^N(t) - \bar{u}(t))$ converges to a **Gaussian-driven Stochastic Volterra Integral Equation (SVIE)** with two orthogonal noise sources:
+   - Poissonian infection-channel Brownian martingales, and
+   - Exact non-Markovian cohort survival covariance $\mathrm{Cov}(\mathbf{1}\{\tau > t\}, \mathbf{1}\{\tau > s\}) = \bar{F}(t)(1 - \bar{F}(s))$, which vanishes identically for `Dirac` dwells and reduces to the Chemical Langevin SDE for `Exponential` dwells!
+
+---
+
+## 1. Exact Multi-Compartment Renewal FLLN (`to_volterra_flln`)
+
+Compile a five-compartment non-Markovian branching SEIR model (`Gamma` latent period, `@branch` into `Gamma` asymptomatic and `Weibull` symptomatic infectious stages) directly into its exact renewal FLLN and compare against a stochastic `SellkeIndividual` ensemble:
+
+```{julia}
+using Sellke, Catalyst, Distributions, SciMLBase, Statistics
+
+seir_branch = @sellke_network begin
+    β_a / (S + E + Ia + Is + R), S + Ia --> E + Ia
+    β_s / (S + E + Ia + Is + R), S + Is --> E + Is
+    @branch E begin
+        p_a,     ~ Gamma(3.0, 1.0), E --> Ia
+        1 - p_a, ~ Gamma(3.0, 1.0), E --> Is
+    end
+    (~ Gamma(4.0, 1.25)),  Ia --> R
+    (~ Weibull(2.0, 6.0)), Is --> R
+end
+
+prob_seir = SellkeProblem(seir_branch,
+                          [:S => 960, :E => 0, :Ia => 20, :Is => 20, :R => 0],
+                          (0.0, 90.0),
+                          [:β_a => 0.20, :β_s => 0.45, :p_a => 0.4])
+
+println("can_convert_volterra(prob_seir) = ", can_convert_volterra(prob_seir))
+flln = to_volterra_flln(prob_seir; dt = 0.2)
+println(flln)
+
+# Mass conservation & comparison with stochastic SellkeIndividual ensemble
+tot_err = maximum(abs.(flln[:S] .+ flln[:E] .+ flln[:Ia] .+ flln[:Is] .+ flln[:R] .- 1000.0))
+ens_S_end = [solve(prob_seir, SellkeIndividual(); seed = 10, replicate = r)[:S][end] for r in 1:40]
+println("Max mass conservation error : ", round(tot_err; sigdigits = 2))
+println("Final S (FLLN vs 40-run MC) : ", round(flln[:S][end]; digits = 1),
+        " vs ", round(mean(ens_S_end); digits = 1), " ± ", round(std(ens_S_end) / sqrt(40); digits = 1))
+```
+
+---
+
+## 2. Age-of-Infection `@infectivity` Renewal FLLN
+
+Unlike `to_ode_problem`, `to_volterra_flln` natively supports age-of-infection `@infectivity` kernels with zero finite-dimensional ODE approximation:
+
+```{julia}
+ren_sir = @sellke_network begin
+    @parameters β N_tot
+    β / N_tot, S + I --> 2I
+    (~ Gamma(4.0, 1.25)), I --> R
+    @infectivity I(τ) = 2.0 * (τ / 4.0) * exp(1.0 - τ / 4.0)
+end
+
+prob_ren = SellkeProblem(ren_sir, [:S => 480, :I => 20, :R => 0], (0.0, 60.0),
+                         [:β => 0.25, :N_tot => 500.0])
+flln_ren = to_volterra_flln(prob_ren; dt = 0.2)
+println(flln_ren)
+println("Peak I (renewal FLLN): ", round(maximum(flln_ren[:I]); digits = 1),
+        " at t = ", round(flln_ren.t[argmax(flln_ren[:I])]; digits = 1))
+```
+
+---
+
+## 3. Stochastic Volterra FCLT Fluctuation Bands (`to_volterra_fclt`)
+
+Validate the Gaussian SVIE FCLT standard deviations and 95% confidence bands against direct `SellkeOrderStat` Monte Carlo ensembles for **both** deterministic `Dirac(5.0)` infectious periods (zero sojourn survival noise!) and `Exponential(5.0)` infectious periods (maximal Markovian sojourn noise):
+
+```{julia}
+sir_dirac = @sellke_network begin
+    β / (S + I + R), S + I --> 2I
+    (~ Dirac(5.0)), I --> R
+end
+sir_exp = @reaction_network begin
+    β / (S + I + R), S + I --> 2I
+    γ, I --> R
+end
+
+prob_dir = SellkeProblem(sir_dirac, [:S => 960, :I => 40, :R => 0], (0.0, 60.0), [:β => 0.45])
+prob_exp = SellkeProblem(sir_exp,   [:S => 960, :I => 40, :R => 0], (0.0, 60.0), [:β => 0.45, :γ => 0.20])
+
+for (label, pr) in [("Dirac(5.0) [zero sojourn noise]", prob_dir),
+                    ("Exponential(5.0) [Markovian]   ", prob_exp)]
+    fclt = to_volterra_fclt(pr; dt = 0.5, n_paths = 300, seed = 7)
+    sims_S = [solve(pr, SellkeOrderStat(); seed = 21, replicate = r)[:S][end] for r in 1:150]
+    println(label, ":")
+    println("  FCLT final S  : ", round(fclt[:S].mean[end]; digits = 1), " ± ", round(fclt[:S].sd[end]; digits = 1),
+            "  (95% band: [", round(fclt[:S].lo95[end]; digits = 1), ", ", round(fclt[:S].hi95[end]; digits = 1), "])")
+    println("  Sellke MC S   : ", round(mean(sims_S); digits = 1), " ± ", round(std(sims_S); digits = 1))
+end
+```
+
+Notice how `to_volterra_fclt` captures both the sharper deterministic wave *and* the noticeably narrower stochastic fluctuation envelope of `Dirac(5.0)` relative to `Exponential(5.0)`—directly matching the exact Sellke Monte Carlo ensembles!

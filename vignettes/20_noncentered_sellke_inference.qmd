@@ -1,0 +1,90 @@
+---
+title: "20. Non-Centered Sellke Bayesian Inference from Partially Observed Outbreaks"
+subtitle: "Gaussian Sellke reparameterization (GaussianSellkeNoise), tuning-free Elliptical Slice Sampling (ncp_elliptical_slice), and adaptively tempered SMC with marginal evidence (ncp_smc) for partially observed & delayed non-Markovian surveillance data"
+---
+
+## Overview
+
+In data-augmented MCMC (DA-MCMC) for partially observed stochastic epidemics, **centered** parameterizations (proposing transmission rate $\beta$ while holding infection times $\mathbf{T}$ fixed) mix poorly because $\beta$ and $\mathbf{T}$ are tightly coupled. Under the **Non-Centered Sellke Parameterization (NCP)** (**Neal & Roberts 2005; Xiang & Neal 2016**), we instead fix a standard Gaussian latent tape $\mathbf{z} \sim \mathcal{N}(0, I_D)$, map it through the exact probability integral transform $U_d = \Phi(z_d)$ via `GaussianSellkeNoise`, and evaluate the observation model on the deterministic Sellke trajectory $X(t; \theta, \mathbf{z})$:
+
+$$p(\theta, \mathbf{z} \mid y_{\mathrm{obs}}) \propto p(\theta)\,\mathcal{N}(\mathbf{z}; 0, I_D)\,p\big(y_{\mathrm{obs}} \mid X(\theta, \mathbf{z})\big).$$
+
+`Sellke.jl` provides two full Bayesian inference engines that plug directly into `AbstractObservationModel` (`BinomialReporting`, `PoissonReporting`, `NegativeBinomialReporting`, `PrevalenceSurvey`, `DelayedReporting`):
+
+1. **`ncp_elliptical_slice`:** Alternates tuning-free **Murray–Adams–MacKay (2010) Elliptical Slice Sampling** over the entire latent trajectory $\mathbf{z}$ with adaptive non-centered parameter updates on $\theta$ (holding $\mathbf{z}$ fixed).
+2. **`ncp_smc`:** Adaptively tempered Sequential Monte Carlo annealing from prior ($\gamma = 0$) to posterior ($\gamma = 1$), producing both posterior samples and an **unbiased estimate of the log marginal likelihood $\log \widehat{Z}$** for Bayesian model comparison.
+
+---
+
+## 1. Synthetic Partially Observed Outbreak
+
+Simulate a non-Markovian Gamma-infectious SIR outbreak ($N = 200$, true $\beta = 0.42$, $\gamma = 0.16$) and observe under-reported, overdispersed, reporting-delayed 5-day case counts via `DelayedReporting(NegativeBinomialReporting(0.65, 8.0; background = 0.05), ...)`. Using `PoissonReporting` or `NegativeBinomialReporting` with a small positive `background` rate gives smooth full support for every simulated trajectory (avoiding the hard $C_k \ge y_k$ zero-likelihood walls of pure `BinomialReporting`):
+
+```{julia}
+using Sellke, Catalyst, Distributions, Random, SciMLBase, Statistics
+
+sir_gamma = @sellke_network begin
+    β / (S + I + R), S + I --> 2I
+    (~ Gamma(3.0, 1.0 / (3.0 * γ))), I --> R
+end
+
+prob_true = SellkeProblem(sir_gamma, [:S => 180, :I => 20, :R => 0], (0.0, 50.0),
+                          [:β => 0.42, :γ => 0.16])
+
+obs_times = collect(0.0:5.0:45.0)
+obs_model = DelayedReporting(NegativeBinomialReporting(0.65, 8.0; background = 0.05), [0.7, 0.3])
+
+sol_true = solve(prob_true, SellkeOrderStat(); seed = 55)
+y_obs = observe(obs_model, sol_true; times = obs_times, mode = :incidence,
+                rng = Random.Xoshiro(66))
+
+println("True final infections : ", 180 - sol_true[:S][end])
+println("Observed 5-day counts : ", y_obs.counts, " (total reported = ", sum(y_obs.counts), ")")
+println("Auto Gaussian latent dim: ", gaussian_noise_dim(prob_true))
+```
+
+---
+
+## 2. Non-Centered Elliptical Slice Sampling (`ncp_elliptical_slice`)
+
+Infer $\beta$ (and optionally $\gamma$) directly from the noisy delayed case counts `y_obs`, with zero manual tuning of latent trajectory proposals:
+
+```{julia}
+res_ess = ncp_elliptical_slice(prob_true,
+                               [:β => Uniform(0.15, 0.85)],
+                               obs_model, y_obs;
+                               n_samples = 200, burnin = 80, seed = 11)
+println(res_ess)
+println("True β = 0.42 lies inside 95% CI? ",
+        res_ess.param_ci95[:β][1] <= 0.42 <= res_ess.param_ci95[:β][2])
+```
+
+---
+
+## 3. Tempered NCP-SMC & Bayesian Model Comparison via Marginal Evidence
+
+`ncp_smc` anneals from the prior to the posterior automatically while accumulating the unbiased log marginal likelihood $\log \widehat{Z}$. This allows direct Bayesian model comparison between competing sojourn hypotheses (e.g., Markovian `Exponential` vs. non-Markovian `Gamma(3)` infectious periods) on the exact same observed surveillance time series:
+
+```{julia}
+sir_exp = @reaction_network begin
+    β / (S + I + R), S + I --> 2I
+    γ, I --> R
+end
+prob_exp = SellkeProblem(sir_exp, [:S => 180, :I => 20, :R => 0], (0.0, 50.0),
+                         [:β => 0.42, :γ => 0.16])
+
+smc_gam = ncp_smc(prob_true, [:β => Uniform(0.15, 0.85)], obs_model, y_obs;
+                  n_particles = 64, ess_target = 0.5, n_rejuv = 1, seed = 9)
+smc_exp = ncp_smc(prob_exp,  [:β => Uniform(0.15, 0.85)], obs_model, y_obs;
+                  n_particles = 64, ess_target = 0.5, n_rejuv = 1, seed = 9)
+
+println("Gamma(3) model SMC:")
+println(smc_gam)
+println("  Annealing steps: ", length(smc_gam.temperatures) - 1,
+        "  (schedule: ", round.(smc_gam.temperatures; digits = 2), ")")
+
+println("\nExponential model SMC:")
+println(smc_exp)
+println("Log Bayes factor (Gamma(3) vs Exponential): ",
+        round(smc_gam.log_evidence - smc_exp.log_evidence; digits = 3))
+```

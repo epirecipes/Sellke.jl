@@ -1,0 +1,105 @@
+---
+title: "21. Dynamic Low-Rank Graphon Mixing, Correlated Traits & Epidemic Percolation Networks"
+subtitle: "Exact O(R N log N) competing-channel simulation for dense rank-R separable networks (LowRankContact), correlated individual (A_i, B_i) traits vs. BivariateTraitLaplace, and directed Epidemic Percolation Networks (Kenah & Miller 2011)"
+---
+
+## Overview
+
+Real contact populations rarely reduce to homogeneous mixing, yet simulating dense $N \times N$ contact matrices naively costs $O(N^2)$ per event. This vignette showcases three exact structural engines in `Sellke.jl`:
+
+1. **Dynamic Rank-$R$ Separable / Graphon Mixing (`LowRankContact`, `simulate_lowrank`):** Exploiting the exact competing-channel identity $\exp(-\sum_{r=1}^R w_{ir} H_r(t)) = \prod_{r=1}^R \exp(-w_{ir} H_r(t))$, pre-sorting $R$ channel threshold lists reduces dense $N \times N$ activity-driven, stochastic-block, and graphon epidemics to **$O(R N \log N)$ total time** with arbitrary non-exponential infectious periods.
+2. **Correlated Individual $(A_i, B_i)$ Traits (`GaussianCopulaTraits`, `GammaLinearTraits`, `DiscreteTraitMixture`):** Finite-$N$ individual-level realizations of correlated susceptibility and infectivity (superspreading core groups, leaky vaccines reducing both acquisition and transmission), verified directly against the exact `BivariateTraitLaplace` scaling limit.
+3. **Directed Epidemic Percolation Networks (`build_epn`, `epn_component_summary`, `epn_ensemble_stats`):** Following **Kenah & Miller (2011)**, builds the exact directed transmission graph on `NetworkContact`, `Households`, and `MultiLayer` populations—preserving the outgoing-edge correlation induced by random infectious periods $\tau_j$—to compute node-level invasion probability (giant in-component) and final size (giant out-component) without simulating trajectories.
+
+---
+
+## 1. Exact $O(R N \log N)$ Dynamic Low-Rank & Graphon Mixing
+
+Build a two-block Stochastic Block Model (`sbm_lowrank_contact`) with a high-activity core and peripheral population, and a rank-1 activity-driven network (`activity_driven_contact`) with $N = 5{,}000$ hosts:
+
+```{julia}
+using Sellke, Distributions, SciMLBase, Statistics
+
+# Rank-2 Stochastic Block Model (50 core + 150 periphery)
+N_sbm = 200
+gids = vcat(fill(1, 50), fill(2, 150))
+B = [0.008 0.001; 0.001 0.002]
+lr_sbm = sbm_lowrank_contact(gids, B)
+dwell = Gamma(3.0, 2.0)  # mean = 6.0
+
+sol_sbm = simulate_lowrank(lr_sbm, [1, 2, 3], dwell, (0.0, 120.0);
+                           mode = :channel_exact, saveat = 2.0, noise = SellkeNoise(7, 1))
+println("Rank-2 SBM (N = $N_sbm, Gamma dwell): final_size = ", sol_sbm.final_size,
+        ", peak I = ", maximum(sol_sbm.I),
+        ", cumulative H = ", round.(sol_sbm.H; digits = 3))
+
+# Dense rank-1 activity-driven network on N = 5,000 individuals (25M implicit pairs!)
+N_big = 5000
+acts = [draw_from_dist(SellkeNoise(5, 1), LANE_HET_SUS, Gamma(1.5, 1 / 1.5), i, 0, 1) for i in 1:N_big]
+lr_act = activity_driven_contact(acts; β = 0.35)
+t_start = time()
+sol_big = simulate_lowrank(lr_act, collect(1:20), Exponential(5.0), (0.0, 100.0);
+                           mode = :channel_exact, saveat = 5.0, noise = SellkeNoise(3, 1))
+elapsed_ms = round(1000 * (time() - t_start); digits = 1)
+println("Dense activity-driven graphon (N = $N_big): final_size = ", sol_big.final_size,
+        ", peak I = ", maximum(sol_big.I), "  (runtime = $(elapsed_ms) ms)")
+```
+
+---
+
+## 2. Correlated Individual $(A_i, B_i)$ Traits vs. `BivariateTraitLaplace`
+
+Compare positive vs. negative susceptibility–infectivity correlation via `GaussianCopulaTraits`, and verify that finite-$N$ `GammaLinearTraits` converges directly to the exact `BivariateTraitLaplace` final-size fixed point:
+
+```{julia}
+# Effect of correlation sign on R0 amplification and attack rate at identical marginals!
+for ρ in (-0.8, 0.0, 0.8)
+    tr = GaussianCopulaTraits(Gamma(1.5, 1 / 1.5), Gamma(1.5, 1 / 1.5), ρ)
+    fs = [final_size_correlated_traits(tr, 980, 20, 0.25, Gamma(3.0, 5 / 3);
+                                       noise = SellkeNoise(41, r)) for r in 1:25]
+    println("Gaussian copula ρ = ", lpad(string(ρ), 4),
+            " : emp E[AB] = ", round(mean(f.emp_eab for f in fs); digits = 2),
+            ", mean attack rate = ", round(100 * mean(f.attack_rate for f in fs); digits = 1), "%")
+end
+
+# Exact large-N check: GammaLinearTraits vs BivariateTraitLaplace
+gl_tr = GammaLinearTraits(1.0; inf_mean = 1.0, corr = 0.8)
+bv_lp = BivariateTraitLaplace(; sus_shape = 1.0, inf_mean = 1.0, corr = 0.8)
+β_tr = 0.35; d_tr = Gamma(4.0, 1.25)
+R0_eff = β_tr * mean(d_tr) * mean_sus_inf_product(bv_lp)
+fs_exact = laplace_final_size(bv_lp, R0_eff; s0 = 0.99, i0 = 0.01)
+z_emp = mean(final_size_correlated_traits(gl_tr, 1980, 20, β_tr, d_tr;
+                                          noise = SellkeNoise(31, r)).attack_rate for r in 1:25)
+println("\nBivariateTraitLaplace check (k = 1, ρ = 0.8, R0_eff = ", round(R0_eff; digits = 2), "):")
+println("  Exact Laplace attack rate   : ", round(100 * fs_exact.final_size; digits = 2), "%")
+println("  Finite-N (N=2000) Sellke    : ", round(100 * z_emp; digits = 2), "%")
+```
+
+---
+
+## 3. Directed Epidemic Percolation Networks (EPNs)
+
+On a structured contact network with non-Dirac infectious periods, outgoing transmission edges from node $j$ are **positively correlated** through $\tau_j$. Consequently, the probability of a major outbreak from a random index node (**giant in-component** $\neq$ **giant out-component**) differs from the conditional final size! `build_epn` and `epn_ensemble_stats` quantify both exactly on `NetworkContact`, `Households`, and `MultiLayer` structures:
+
+```{julia}
+# Compare Dirac vs Exponential dwells at matched R0 = 2.5 on a complete graph (N = 50):
+# Same final size (out-component), DIFFERENT invasion probability (in-component)!
+net = complete_network(50; weight = 1 / 50)
+for (name, d) in [("Dirac(5.0) [constant]",       Dirac(5.0)),
+                  ("Gamma(4, 1.25) [CV = 0.5]",  Gamma(4.0, 1.25)),
+                  ("Exponential(5.0) [CV = 1.0]", Exponential(5.0))]
+    ens = epn_ensemble_stats(net, d; β = 0.50, n_replicates = 60, major_threshold = 0.25, seed = 17)
+    q_bp = branching_extinction_prob(d, 0.50)
+    println(rpad(name, 30), ": EPN invasion = ", round(100 * ens.invasion_prob; digits = 1),
+            "% (branching 1-q = ", round(100 * (1 - q_bp); digits = 1),
+            "%), major attack = ", round(100 * ens.mean_major_attack; digits = 1), "%")
+end
+
+# Two-level Households EPN (25 households of size 4)
+hh = Households(fill(4, 25); β_local = 0.6, β_global = 0.25)
+ens_hh = epn_ensemble_stats(hh, Gamma(3.0, 1.5);
+                            n_replicates = 60, major_threshold = 0.15, seed = 9)
+println("\nHouseholds EPN (25 × 4, Gamma dwell): invasion = ",
+        round(100 * ens_hh.invasion_prob; digits = 1), "%, mean major attack = ",
+        round(100 * ens_hh.mean_major_attack; digits = 1), "%")
+```

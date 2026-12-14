@@ -1,0 +1,731 @@
+# ===========================================================================
+# Non-Markovian Scaling-Limit Converters: Volterra FLLN & Stochastic Volterra FCLT
+# (Pang & Pardoux 2022; Forien, Pang & Pardoux 2022–2025)
+# ===========================================================================
+#
+# Provides exact non-Markovian large-N scaling limits directly from any
+# well-mixed `@sellke_network` `SellkeProblem` (SIR, SEIR, multi-stage chains,
+# `@branch` routing, competing risks, arbitrary Gamma/Weibull/LogNormal/Dirac
+# dwells, and `@infectivity` kernels) WITHOUT Erlang phase-type approximation:
+#   1. `to_volterra_flln(prob; dt)` — exact multi-compartment Kermack–McKendrick
+#      renewal Fluid Law of Large Numbers (FLLN) with exact mass conservation.
+#   2. `to_volterra_fclt(prob; dt, n_paths, seed)` — exact Gaussian-driven
+#      Stochastic Volterra Integral Equation (SVIE) Functional Central Limit
+#      Theorem (FCLT) fluctuation paths & pointwise 95% confidence bands around
+#      the FLLN (capturing exact non-Markovian sojourn survival covariance
+#      F̄(t)(1 - F̄(s)), which vanishes identically for Dirac dwells!).
+
+"""
+    VolterraFLLNSolution
+
+Deterministic multi-compartment non-Markovian renewal FLLN trajectory returned by
+[`to_volterra_flln`](@ref). Supports symbolic indexing `sol[:S]`, `sol[:E]`, `sol[:I]`,
+`sol[:R]` and `sol[[:S, :I]]`.
+"""
+struct VolterraFLLNSolution
+    t::Vector{Float64}
+    u::Vector{Vector{Float64}}
+    species_names::Vector{Symbol}
+    driven_flux::Matrix{Float64}    # (n_steps × n_driven_rx) per-step deterministic reaction counts
+    auto_influx::Matrix{Float64}    # (n_steps × n_species) per-step influx into each compartment
+    prob::SellkeProblem
+    dt::Float64
+end
+
+function Base.getindex(sol::VolterraFLLNSolution, sym::Symbol)::Vector{Float64}
+    idx = findfirst(==(sym), sol.species_names)
+    idx === nothing && throw(KeyError(sym))
+    return Float64[v[idx] for v in sol.u]
+end
+
+function Base.getindex(sol::VolterraFLLNSolution, syms::AbstractVector{Symbol})::Matrix{Float64}
+    out = Matrix{Float64}(undef, length(sol.t), length(syms))
+    for (j, s) in enumerate(syms)
+        out[:, j] = sol[s]
+    end
+    return out
+end
+
+function Base.show(io::IO, sol::VolterraFLLNSolution)
+    println(io, "VolterraFLLNSolution (steps=$(length(sol.t) - 1), dt=$(sol.dt), species=$(sol.species_names))")
+    if !isempty(sol.u)
+        finals = join(["$(sol.species_names[i])=$(round(sol.u[end][i]; digits=2))" for i in eachindex(sol.species_names)], ", ")
+        println(io, "  Final state at t=$(round(sol.t[end]; digits=2)): $finals")
+    end
+end
+
+"""
+    VolterraFCLTSolution
+
+Gaussian Stochastic Volterra Integral Equation (SVIE) FCLT fluctuation summary
+returned by [`to_volterra_fclt`](@ref). Supports symbolic indexing `sol[:I]` returning
+`(mean, sd, lo95, hi95)`.
+"""
+struct VolterraFCLTSolution
+    t::Vector{Float64}
+    flln::VolterraFLLNSolution
+    species_names::Vector{Symbol}
+    mean::Dict{Symbol, Vector{Float64}}
+    sd::Dict{Symbol, Vector{Float64}}
+    lo95::Dict{Symbol, Vector{Float64}}
+    hi95::Dict{Symbol, Vector{Float64}}
+    paths::Array{Float64, 3}        # (n_times × n_species × n_paths)
+    n_paths::Int
+end
+
+function Base.getindex(sol::VolterraFCLTSolution, sym::Symbol)
+    haskey(sol.mean, sym) || throw(KeyError(sym))
+    return (mean = sol.mean[sym], sd = sol.sd[sym], lo95 = sol.lo95[sym], hi95 = sol.hi95[sym])
+end
+
+function Base.show(io::IO, sol::VolterraFCLTSolution)
+    println(io, "VolterraFCLTSolution (steps=$(length(sol.t) - 1), n_paths=$(sol.n_paths), species=$(sol.species_names))")
+    for s in sol.species_names
+        m = sol.mean[s][end]; sd = sol.sd[s][end]
+        println(io, "  $(rpad(string(s), 8)) at t=$(round(sol.t[end]; digits=2)): $(round(m; digits=2)) ± $(round(sd; digits=2))  (95% band: [$(round(sol.lo95[s][end]; digits=2)), $(round(sol.hi95[s][end]; digits=2))])")
+    end
+end
+
+# Precompute per-autonomous-compartment survival & per-destination exit probability kernels
+struct _AutoVolterraKernel
+    sp_idx::Int
+    dests::Vector{Int}              # unique destination species indices (0 for death/removal)
+    S_init::Vector{Float64}         # length n_steps + 1: F̄(d * h) for initial cohort
+    S_mid::Vector{Float64}          # length n_steps:     F̄((d - 0.5) * h) for cohort entering in step j
+    p_init::Matrix{Float64}         # (n_steps × n_dests): exit prob to dest k in step d for initial cohort
+    p_mid::Matrix{Float64}          # (n_steps × n_dests): exit prob to dest k at lag d for cohort entering in step j
+    K_init::Vector{Float64}         # infectivity-weighted survival k(d * h) * S_init[d+1]
+    K_mid::Vector{Float64}          # infectivity-weighted survival k((d - 0.5) * h) * S_mid[d]
+    has_inf_kernel::Bool
+end
+
+@inline function _dist_surv_at(d::UnivariateDistribution, a::Float64)::Float64
+    a <= 0.0 && return 1.0
+    if d isa Dirac
+        return a < Float64(d.value) ? 1.0 : 0.0
+    end
+    return Float64(Distributions.ccdf(d, a))
+end
+
+function _build_auto_volterra_kernel(sp_idx::Int, spec::CompiledAutonomousExit,
+                                     n_steps::Int, h::Float64,
+                                     inf_fn)::Union{Nothing, _AutoVolterraKernel}
+    # Determine effective routes (dists, weights, dests)
+    is_branch = (spec.policy === :branching) || !isempty(spec.branch_probs)
+    dists = is_branch ? spec.branch_dists : spec.dists
+    dest_raw = is_branch ? spec.branch_dest_idxs : spec.dest_idxs
+    probs = is_branch ? spec.branch_probs : ones(Float64, length(dists))
+    isempty(dists) && return nothing
+
+    n_routes = length(dists)
+    dests_clean = Int[d === nothing ? 0 : Int(d) for d in dest_raw]
+    uniq_dests = unique(dests_clean)
+    n_dest = length(uniq_dests)
+    route_to_dest = [findfirst(==(d), uniq_dests) for d in dests_clean]
+
+    S_init = Vector{Float64}(undef, n_steps + 1)
+    S_mid  = Vector{Float64}(undef, n_steps)
+    p_init = zeros(Float64, n_steps, n_dest)
+    p_mid  = zeros(Float64, n_steps, n_dest)
+
+    if is_branch || n_routes == 1
+        # Exact mixture of routes (each route j has probability probs[j] and dwell dists[j])
+        S_init .= 0.0
+        S_mid  .= 0.0
+        for r in 1:n_routes
+            dr = dists[r]
+            pr = Float64(probs[r])
+            dk = route_to_dest[r]
+            si_r = [_dist_surv_at(dr, d * h) for d in 0:n_steps]
+            sm_r = [_dist_surv_at(dr, (d - 0.5) * h) for d in 1:n_steps]
+            @inbounds for d in 0:n_steps
+                S_init[d + 1] += pr * si_r[d + 1]
+            end
+            @inbounds for d in 1:n_steps
+                S_mid[d] += pr * sm_r[d]
+                p_init[d, dk] += pr * max(0.0, si_r[d] - si_r[d + 1])
+                s_prev = d == 1 ? 1.0 : sm_r[d - 1]
+                p_mid[d, dk] += pr * max(0.0, s_prev - sm_r[d])
+            end
+        end
+    else
+        # Competing risks: S(a) = ∏_r F̄_r(a); per-route exit mass on [a0, a1] via product rule
+        si_mat = [_dist_surv_at(dists[r], d * h) for d in 0:n_steps, r in 1:n_routes]
+        sm_mat = [_dist_surv_at(dists[r], (d - 0.5) * h) for d in 1:n_steps, r in 1:n_routes]
+        for d in 0:n_steps
+            S_init[d + 1] = prod(@view si_mat[d + 1, :])
+        end
+        for d in 1:n_steps
+            S_mid[d] = prod(@view sm_mat[d, :])
+            # Exact total exit mass in interval d, split across routes by midpoint hazard share
+            tot_i = max(0.0, S_init[d] - S_init[d + 1])
+            s_prev_m = d == 1 ? 1.0 : S_mid[d - 1]
+            tot_m = max(0.0, s_prev_m - S_mid[d])
+
+            # Route weights on init interval [(d-1)h, d h]
+            w_i = zeros(Float64, n_routes)
+            w_m = zeros(Float64, n_routes)
+            for r in 1:n_routes
+                other_i = 1.0
+                other_m = 1.0
+                for l in 1:n_routes
+                    l == r && continue
+                    other_i *= 0.5 * (si_mat[d, l] + si_mat[d + 1, l])
+                    sl_prev = d == 1 ? 1.0 : sm_mat[d - 1, l]
+                    other_m *= 0.5 * (sl_prev + sm_mat[d, l])
+                end
+                w_i[r] = max(0.0, si_mat[d, r] - si_mat[d + 1, r]) * other_i
+                sr_prev = d == 1 ? 1.0 : sm_mat[d - 1, r]
+                w_m[r] = max(0.0, sr_prev - sm_mat[d, r]) * other_m
+            end
+            sw_i = sum(w_i); sw_m = sum(w_m)
+            for r in 1:n_routes
+                dk = route_to_dest[r]
+                if sw_i > 0.0
+                    p_init[d, dk] += tot_i * (w_i[r] / sw_i)
+                end
+                if sw_m > 0.0
+                    p_mid[d, dk] += tot_m * (w_m[r] / sw_m)
+                end
+            end
+        end
+    end
+
+    has_ik = inf_fn !== nothing
+    K_init = Vector{Float64}(undef, n_steps + 1)
+    K_mid  = Vector{Float64}(undef, n_steps)
+    if has_ik
+        for d in 0:n_steps
+            K_init[d + 1] = max(0.0, Float64(inf_fn(d * h))) * S_init[d + 1]
+        end
+        for d in 1:n_steps
+            K_mid[d] = max(0.0, Float64(inf_fn((d - 0.5) * h))) * S_mid[d]
+        end
+    else
+        copyto!(K_init, S_init)
+        copyto!(K_mid, S_mid)
+    end
+
+    return _AutoVolterraKernel(sp_idx, uniq_dests, S_init, S_mid, p_init, p_mid,
+                               K_init, K_mid, has_ik)
+end
+
+function _validate_volterra_prob(prob::SellkeProblem)
+    _has_problem_flow(prob) &&
+        throw(ArgumentError("Volterra FLLN/FCLT converters do not support `@flow` / `ContinuousFlow` models; use `SellkeHybrid`."))
+    _has_problem_interventions(prob) &&
+        throw(ArgumentError("Volterra FLLN/FCLT converters do not currently support time-scheduled `@interventions`; use `SellkeHybrid`."))
+    prob.initial_condition === :fresh ||
+        throw(ArgumentError("Volterra FLLN/FCLT converters require `initial_condition = :fresh`; got `$(prob.initial_condition)`."))
+    report = prob.report
+    (report.level === :final_size || report.level === :trajectory) ||
+        throw(ArgumentError("Volterra FLLN/FCLT converters require a Level-1 or Level-2 Sellke model; got level `:$(report.level)`."))
+    return nothing
+end
+
+"""
+    can_convert_volterra(prob::SellkeProblem) -> Bool
+
+Return `true` if `prob` can be lowered directly to an exact non-Markovian Volterra
+FLLN / FCLT scaling limit via [`to_volterra_flln`](@ref) and [`to_volterra_fclt`](@ref).
+"""
+function can_convert_volterra(prob::SellkeProblem)::Bool
+    _has_problem_flow(prob) && return false
+    _has_problem_interventions(prob) && return false
+    prob.initial_condition === :fresh || return false
+    return prob.report.level === :final_size || prob.report.level === :trajectory
+end
+
+function _extract_volterra_setup(prob::SellkeProblem, dt::Real)
+    _validate_volterra_prob(prob)
+    t0, t1 = prob.tspan
+    dtf = Float64(dt)
+    (isfinite(dtf) && dtf > 0.0 && t1 > t0) ||
+        throw(ArgumentError("Requires finite dt > 0 and tspan[2] > tspan[1]."))
+
+    n_steps = max(1, ceil(Int, (t1 - t0) / dtf))
+    h = (t1 - t0) / n_steps
+    ts = [t0 + n * h for n in 0:n_steps]
+
+    sc = prob.report.structural
+    ad = sc.adapted
+    n_sp = length(ad.species)
+    plan = _get_cached_driven_plan(prob.report, prob.exit_grouping)
+    auto_specs = compile_autonomous_exits(prob.report)
+    inf_kernels = _get_cached_infectivity_kernels(prob.report)
+
+    # Build kernels for all non-absorbing autonomous compartments
+    kernels = Dict{Int, _AutoVolterraKernel}()
+    for a in sc.autonomous
+        haskey(auto_specs, a) || continue
+        inf_fn = (inf_kernels !== nothing && haskey(inf_kernels, a)) ? inf_kernels[a] : nothing
+        k = _build_auto_volterra_kernel(a, auto_specs[a], n_steps, h, inf_fn)
+        k !== nothing && (kernels[a] = k)
+    end
+    # Topological sort of autonomous compartments so upstream stages (e.g. E) precede downstream (e.g. Ia, Is)
+    raw_auto = sort!(collect(keys(kernels)))
+    auto_set = Set(raw_auto)
+    indeg = Dict{Int, Int}(a => 0 for a in raw_auto)
+    adj = Dict{Int, Vector{Int}}(a => Int[] for a in raw_auto)
+    for a in raw_auto
+        for d in kernels[a].dests
+            if d in auto_set && d != a
+                push!(adj[a], d)
+                indeg[d] += 1
+            end
+        end
+    end
+    auto_list = Int[]
+    queue = sort!([a for a in raw_auto if indeg[a] == 0])
+    while !isempty(queue)
+        u = popfirst!(queue)
+        push!(auto_list, u)
+        for v in adj[u]
+            indeg[v] -= 1
+            if indeg[v] == 0
+                push!(queue, v)
+            end
+        end
+    end
+    # Append any remaining cyclic autonomous nodes cleanly
+    for a in raw_auto
+        if !(a in auto_list)
+            push!(auto_list, a)
+        end
+    end
+    is_active_auto = falses(n_sp)
+    for a in auto_list
+        is_active_auto[a] = true
+    end
+
+    return (t0 = t0, t1 = t1, n_steps = n_steps, h = h, ts = ts,
+            sc = sc, ad = ad, n_sp = n_sp, plan = plan,
+            kernels = kernels, auto_list = auto_list, is_active_auto = is_active_auto)
+end
+
+"""
+    to_volterra_flln(prob::SellkeProblem; dt = 0.05) -> VolterraFLLNSolution
+
+Compile a well-mixed (possibly non-Markovian) `SellkeProblem` directly into its exact
+multi-compartment **Kermack–McKendrick renewal Fluid Law of Large Numbers (FLLN)**
+without Erlang phase-type approximation (Pang & Pardoux 2022).
+
+Supports arbitrary `Gamma`, `Weibull`, `LogNormal`, `Dirac`, and `Exponential` passage
+times, multi-stage chains (SEIR, SEIAR), `@branch` routing, competing risks, and
+`@infectivity` age-of-infection kernels.
+"""
+function to_volterra_flln(prob::SellkeProblem; dt::Real = 0.05)::VolterraFLLNSolution
+    st = _extract_volterra_setup(prob, dt)
+    n_steps, h, ts, n_sp = st.n_steps, st.h, st.ts, st.n_sp
+    plan = st.plan
+    ad = st.ad
+    kernels = st.kernels
+    auto_list = st.auto_list
+    is_active_auto = st.is_active_auto
+
+    n_drx = length(plan.driven_rx_list)
+    h_buf = zeros(Float64, n_drx)
+
+    u_out = Vector{Vector{Float64}}(undef, n_steps + 1)
+    u_cur = Float64.(prob.u0)
+    u_eff = copy(u_cur)
+    u_out[1] = copy(u_cur)
+
+    # Initialize effective count for @infectivity kernels at t0
+    for a in auto_list
+        k = kernels[a]
+        if k.has_inf_kernel
+            u_eff[a] = u_cur[a] * (k.S_init[1] > 0.0 ? k.K_init[1] / k.S_init[1] : 0.0)
+        end
+    end
+
+    driven_flux = zeros(Float64, n_steps, n_drx)
+    auto_influx = zeros(Float64, n_steps, n_sp)
+    u0_f = Float64.(prob.u0)
+
+    for n in 1:n_steps
+        t_mid = ts[n] + 0.5 * h
+
+        # 2-pass midpoint predictor-corrector for O(h^2) accuracy & exact machine-precision mass conservation
+        u_eval = u_eff
+        u_next = copy(u_cur)
+        u_eff_next = copy(u_cur)
+        d_rx = zeros(Float64, n_drx)
+
+        for pc in 1:2
+            if n_drx > 0
+                plan.driven_h_eval(h_buf, u_eval, t_mid)
+            end
+
+            fill!(d_rx, 0.0)
+            src_tot_rate = Dict{Int, Float64}()
+            for g in eachindex(plan.groups)
+                src_sp = plan.groups[g].src_sp
+                r_sum = 0.0
+                for pos in plan.grp_rx_pos[g]
+                    r_sum += max(0.0, h_buf[pos])
+                end
+                src_tot_rate[src_sp] = get(src_tot_rate, src_sp, 0.0) + r_sum
+            end
+            for g in eachindex(plan.groups)
+                src_sp = plan.groups[g].src_sp
+                r_tot = get(src_tot_rate, src_sp, 0.0)
+                (r_tot > 0.0 && u_cur[src_sp] > 0.0) || continue
+                tot_out = u_cur[src_sp] * (-expm1(-r_tot * h))
+                for pos in plan.grp_rx_pos[g]
+                    hr = max(0.0, h_buf[pos])
+                    d_rx[pos] = tot_out * (hr / r_tot)
+                    driven_flux[n, pos] = d_rx[pos]
+                end
+            end
+
+            # Reset step-n influx and non-autonomous next state
+            for sp in 1:n_sp
+                auto_influx[n, sp] = 0.0
+                u_next[sp] = u_cur[sp]
+            end
+            for pos in 1:n_drx
+                flux = d_rx[pos]
+                flux == 0.0 && continue
+                rx = ad.reactions[plan.driven_rx_list[pos]]
+                for (sp, c) in rx.net
+                    if is_active_auto[sp]
+                        if c > 0
+                            auto_influx[n, sp] += c * flux
+                        end
+                    else
+                        u_next[sp] += c * flux
+                    end
+                end
+            end
+
+            # Single topological pass: upstream autonomous stages feed downstream before downstream computes exits!
+            for a in auto_list
+                k = kernels[a]
+                u0a = u0_f[a]
+                for (di, dest) in enumerate(k.dests)
+                    out_ad = u0a * k.p_init[n, di]
+                    @inbounds for j in 1:n
+                        out_ad += auto_influx[j, a] * k.p_mid[n - j + 1, di]
+                    end
+                    if dest > 0
+                        if is_active_auto[dest]
+                            auto_influx[n, dest] += out_ad
+                        else
+                            u_next[dest] += out_ad
+                        end
+                    end
+                end
+            end
+
+            # Recompute exact active counts and @infectivity effective counts for autonomous species
+            copyto!(u_eff_next, u_next)
+            for a in auto_list
+                k = kernels[a]
+                u0a = u0_f[a]
+                ua = u0a * k.S_init[n + 1]
+                ue = u0a * k.K_init[n + 1]
+                @inbounds for j in 1:n
+                    inf_j = auto_influx[j, a]
+                    if inf_j != 0.0
+                        ua += inf_j * k.S_mid[n - j + 1]
+                        ue += inf_j * k.K_mid[n - j + 1]
+                    end
+                end
+                u_next[a] = max(0.0, ua)
+                u_eff_next[a] = max(0.0, ue)
+            end
+            for sp in 1:n_sp
+                u_next[sp] = max(0.0, u_next[sp])
+                u_eff_next[sp] = max(0.0, u_eff_next[sp])
+            end
+
+            if pc == 1
+                u_eval = 0.5 .* (u_eff .+ u_eff_next)
+            end
+        end
+
+        u_cur = u_next
+        u_eff = u_eff_next
+        u_out[n + 1] = copy(u_cur)
+    end
+
+    return VolterraFLLNSolution(ts, u_out, copy(ad.species_names),
+                                driven_flux, auto_influx, prob, h)
+end
+
+"""
+    to_volterra_fclt(prob::SellkeProblem; dt = 0.25, n_paths = 400,
+                     seed = 1) -> VolterraFCLTSolution
+
+Compute the Gaussian-driven **Stochastic Volterra Integral Equation (SVIE)** Functional
+Central Limit Theorem (FCLT) fluctuation distribution around `to_volterra_flln(prob; dt)`
+(Pang & Pardoux 2022; Forien, Pang & Pardoux 2022).
+
+Captures BOTH orthogonal Gaussian fluctuation sources:
+1. Poissonian infection-channel Brownian martingale (`Var = ΔC̄_r[n]`).
+2. Exact non-Markovian cohort survival covariance `Cov(1{τ > t}, 1{τ > s}) = F̄(t)(1 - F̄(s))`
+   via sequential conditional-exit Gaussian thinning (which vanishes identically for `Dirac`
+   sojourns and reduces to the Chemical Langevin SDE for `Exponential` sojourns!).
+"""
+function to_volterra_fclt(prob::SellkeProblem;
+                          dt::Real = 0.25,
+                          n_paths::Integer = 400,
+                          seed::Integer = 1)::VolterraFCLTSolution
+    M = Int(n_paths)
+    M >= 4 || throw(ArgumentError("to_volterra_fclt requires n_paths >= 4; got $M."))
+
+    flln = to_volterra_flln(prob; dt = dt)
+    st = _extract_volterra_setup(prob, flln.dt)
+    n_steps, h, ts, n_sp = st.n_steps, st.h, st.ts, st.n_sp
+    plan = st.plan
+    ad = st.ad
+    kernels = st.kernels
+    auto_list = st.auto_list
+    is_active_auto = st.is_active_auto
+    n_drx = length(plan.driven_rx_list)
+
+    # Precompute linearized Jacobian of driven reaction propensities along the FLLN trajectory:
+    # prop_r(u) = u[src_sp] * h_r(u, t), Jacobian J[n, r, k] = ∂prop_r / ∂u_k at u = flln.u[n]
+    J_mat = zeros(Float64, n_steps, n_drx, n_sp)
+    h_base = zeros(Float64, n_drx)
+    h_pert = zeros(Float64, n_drx)
+    rx_src = Vector{Int}(undef, n_drx)
+    for g in eachindex(plan.groups)
+        for pos in plan.grp_rx_pos[g]
+            rx_src[pos] = plan.groups[g].src_sp
+        end
+    end
+
+    for n in 1:n_steps
+        n_drx == 0 && break
+        t_mid = ts[n] + 0.5 * h
+        u_bar = flln.u[n]
+        plan.driven_h_eval(h_base, u_bar, t_mid)
+        for k in 1:n_sp
+            δ = max(1e-5, 1e-4 * max(1.0, u_bar[k]))
+            u_p = copy(u_bar)
+            u_p[k] += δ
+            plan.driven_h_eval(h_pert, u_p, t_mid)
+            for pos in 1:n_drx
+                sp_s = rx_src[pos]
+                p0 = u_bar[sp_s] * max(0.0, h_base[pos])
+                p1 = u_p[sp_s] * max(0.0, h_pert[pos])
+                J_mat[n, pos, k] = (p1 - p0) / δ
+            end
+        end
+    end
+
+    # Precompute conditional exit hazard probabilities q_cond for exact cohort sojourn noise:
+    # For a cohort of mean size m, sequential conditional exit fraction at step d given survival
+    # to d-1 is q_d = p_d / S_{d-1}, with exact step variance m * S_{d-1} * q_d * (1 - q_d)
+    # yielding exact marginal covariance m * S(t) * (1 - S(s)) for all t >= s!
+    # For multi-destination (@branch/competing), split total exit variance + multinomial routing variance.
+    q_init_tot = Dict{Int, Vector{Float64}}()
+    q_mid_tot  = Dict{Int, Vector{Float64}}()
+    s_init_prev = Dict{Int, Vector{Float64}}()
+    s_mid_prev  = Dict{Int, Vector{Float64}}()
+    dest_share_init = Dict{Int, Matrix{Float64}}()
+    dest_share_mid  = Dict{Int, Matrix{Float64}}()
+
+    for a in auto_list
+        k = kernels[a]
+        nd = length(k.dests)
+        qi = zeros(Float64, n_steps); qm = zeros(Float64, n_steps)
+        si = zeros(Float64, n_steps); sm = zeros(Float64, n_steps)
+        dsi = zeros(Float64, n_steps, nd); dsm = zeros(Float64, n_steps, nd)
+        for d in 1:n_steps
+            sp_i = k.S_init[d]
+            pt_i = sum(@view k.p_init[d, :])
+            si[d] = sp_i
+            qi[d] = sp_i > 1e-14 ? clamp(pt_i / sp_i, 0.0, 1.0) : 0.0
+            if pt_i > 0.0
+                for di in 1:nd
+                    dsi[d, di] = k.p_init[d, di] / pt_i
+                end
+            end
+
+            sp_m = d == 1 ? 1.0 : k.S_mid[d - 1]
+            pt_m = sum(@view k.p_mid[d, :])
+            sm[d] = sp_m
+            qm[d] = sp_m > 1e-14 ? clamp(pt_m / sp_m, 0.0, 1.0) : 0.0
+            if pt_m > 0.0
+                for di in 1:nd
+                    dsm[d, di] = k.p_mid[d, di] / pt_m
+                end
+            end
+        end
+        q_init_tot[a] = qi; q_mid_tot[a] = qm
+        s_init_prev[a] = si; s_mid_prev[a] = sm
+        dest_share_init[a] = dsi; dest_share_mid[a] = dsm
+    end
+
+    paths = Array{Float64, 3}(undef, n_steps + 1, n_sp, M)
+    rng = Random.Xoshiro(UInt64(seed) ⊻ 0x2545f4914f6cdd1d)
+    u0_f = Float64.(prob.u0)
+
+    # Simulate M independent exact linearized SVIE Gaussian fluctuation paths
+    for m_idx in 1:M
+        δu = zeros(Float64, n_sp)
+        δ_in = zeros(Float64, n_steps, n_sp)
+        # Per-cohort residual survival perturbation δS_cohort[j] for initial (j=0) and steps 1..n_steps
+        δS_init = Dict{Int, Float64}(a => 0.0 for a in auto_list)
+        δS_coh  = Dict{Int, Vector{Float64}}(a => zeros(Float64, n_steps) for a in auto_list)
+
+        for sp in 1:n_sp
+            paths[1, sp, m_idx] = flln.u[1][sp]
+        end
+
+        for n in 1:n_steps
+            # 1. Linearized driven flux perturbation + Poissonian Brownian noise
+            δ_rx = zeros(Float64, n_drx)
+            for pos in 1:n_drx
+                lin = 0.0
+                @inbounds for k in 1:n_sp
+                    lin += J_mat[n, pos, k] * δu[k]
+                end
+                bar_flux = max(0.0, flln.driven_flux[n, pos])
+                δ_rx[pos] = lin * h + sqrt(bar_flux) * randn(rng)
+            end
+
+            δu_next = copy(δu)
+            for pos in 1:n_drx
+                df = δ_rx[pos]
+                rx = ad.reactions[plan.driven_rx_list[pos]]
+                for (sp, c) in rx.net
+                    if is_active_auto[sp]
+                        if c > 0
+                            δ_in[n, sp] += c * df
+                            δS_coh[sp][n] += c * df
+                        end
+                    else
+                        δu_next[sp] += c * df
+                    end
+                end
+            end
+
+            # 2. Exact non-Markovian cohort survival & exit fluctuations
+            for a in auto_list
+                k = kernels[a]
+                nd = length(k.dests)
+                qi = q_init_tot[a][n]
+                si = s_init_prev[a][n]
+                # Initial cohort exit perturbation at step n
+                var_i = u0_f[a] * si * qi * (1.0 - qi)
+                δ_ex_i = qi * δS_init[a] + (var_i > 0.0 ? sqrt(var_i) * randn(rng) : 0.0)
+                δS_init[a] -= δ_ex_i
+
+                tot_δ_out_dest = zeros(Float64, nd)
+                if nd == 1
+                    tot_δ_out_dest[1] += δ_ex_i
+                else
+                    for di in 1:nd
+                        tot_δ_out_dest[di] += dest_share_init[a][n, di] * δ_ex_i
+                    end
+                end
+
+                # Entering cohorts j = 1..n at lag d = n - j + 1
+                coh_a = δS_coh[a]
+                qm_vec = q_mid_tot[a]
+                sm_vec = s_mid_prev[a]
+                dsm_mat = dest_share_mid[a]
+                @inbounds for j in 1:n
+                    d = n - j + 1
+                    qm = qm_vec[d]
+                    sm = sm_vec[d]
+                    bar_in = max(0.0, flln.auto_influx[j, a])
+                    var_m = bar_in * sm * qm * (1.0 - qm)
+                    δ_ex_m = qm * coh_a[j] + (var_m > 0.0 ? sqrt(var_m) * randn(rng) : 0.0)
+                    coh_a[j] -= δ_ex_m
+                    if nd == 1
+                        tot_δ_out_dest[1] += δ_ex_m
+                    else
+                        for di in 1:nd
+                            tot_δ_out_dest[di] += dsm_mat[d, di] * δ_ex_m
+                        end
+                    end
+                end
+
+                # Route destination perturbations (and add multinomial routing noise if nd > 1)
+                if nd > 1
+                    # Total deterministic exits from a in step n for routing variance
+                    tot_bar_out = u0_f[a] * sum(@view k.p_init[n, :])
+                    @inbounds for j in 1:n
+                        tot_bar_out += flln.auto_influx[j, a] * sum(@view k.p_mid[n - j + 1, :])
+                    end
+                    if tot_bar_out > 0.0
+                        # Zero-sum multinomial routing perturbation across nd destinations
+                        ps_r = Float64[sum(u0_f[a] * k.p_init[n, di] +
+                                           sum(flln.auto_influx[j, a] * k.p_mid[n - j + 1, di] for j in 1:n)
+                                           for _ in 1:1) / tot_bar_out for di in 1:nd]
+                        # Draw centered multinomial Gaussian noise via sequential binomial splitting
+                        rem_p = 1.0
+                        rem_δ = 0.0
+                        for di in 1:(nd - 1)
+                            p_cond = rem_p > 1e-14 ? clamp(ps_r[di] / rem_p, 0.0, 1.0) : 0.0
+                            v_r = tot_bar_out * rem_p * p_cond * (1.0 - p_cond)
+                            z_r = p_cond * rem_δ + (v_r > 0.0 ? sqrt(v_r) * randn(rng) : 0.0)
+                            tot_δ_out_dest[di] += z_r
+                            rem_δ -= z_r
+                            rem_p = max(0.0, rem_p - ps_r[di])
+                        end
+                        tot_δ_out_dest[nd] += rem_δ
+                    end
+                end
+
+                for (di, dest) in enumerate(k.dests)
+                    dest <= 0 && continue
+                    if is_active_auto[dest]
+                        δ_in[n, dest] += tot_δ_out_dest[di]
+                        δS_coh[dest][n] += tot_δ_out_dest[di]
+                    else
+                        δu_next[dest] += tot_δ_out_dest[di]
+                    end
+                end
+            end
+
+            # Total active perturbation for autonomous species a is exact sum of remaining cohort perturbations
+            for a in auto_list
+                acc = δS_init[a]
+                coh_a = δS_coh[a]
+                @inbounds for j in 1:n
+                    acc += coh_a[j]
+                end
+                δu_next[a] = acc
+            end
+
+            δu = δu_next
+            @inbounds for sp in 1:n_sp
+                paths[n + 1, sp, m_idx] = flln.u[n + 1][sp] + δu[sp]
+            end
+        end
+    end
+
+    mean_d = Dict{Symbol, Vector{Float64}}()
+    sd_d   = Dict{Symbol, Vector{Float64}}()
+    lo_d   = Dict{Symbol, Vector{Float64}}()
+    hi_d   = Dict{Symbol, Vector{Float64}}()
+    n_t = n_steps + 1
+    for (sp_i, sym) in enumerate(ad.species_names)
+        mv = Vector{Float64}(undef, n_t)
+        sv = Vector{Float64}(undef, n_t)
+        lv = Vector{Float64}(undef, n_t)
+        hv = Vector{Float64}(undef, n_t)
+        for ti in 1:n_t
+            slice = @view paths[ti, sp_i, :]
+            m = sum(slice) / M
+            s = sqrt(sum((x - m)^2 for x in slice) / (M - 1))
+            mv[ti] = m
+            sv[ti] = s
+            lv[ti] = max(0.0, m - 1.96 * s)
+            hv[ti] = m + 1.96 * s
+        end
+        mean_d[sym] = mv
+        sd_d[sym] = sv
+        lo_d[sym] = lv
+        hi_d[sym] = hv
+    end
+
+    return VolterraFCLTSolution(ts, flln, copy(ad.species_names),
+                                mean_d, sd_d, lo_d, hi_d, paths, M)
+end

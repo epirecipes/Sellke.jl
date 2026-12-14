@@ -2,6 +2,18 @@
 
 Chronological log of planning, literature synthesis, architecture decisions, and implementation progress for **Sellke.jl** (newest first).
 
+## 2026-12-13 (Four Additional Theoretical Modules & Vignettes 19–22: Continuous Waning `@susceptibility`, Non-Centered Sellke Inference, Dynamic Low-Rank/Correlated Traits/EPNs & Volterra FLLN/FCLT)
+
+- Implemented and verified all four next-tier theoretical modules in `Sellke.jl`, each with its own dedicated test file and executable Quarto vignette (`19`–`22`):
+  - **Continuous waning immunity (`src/waning.jl`, `src/dsl.jl`, `src/distributions.jl`, Vignette 19):** Added `@susceptibility R(a) = ...` (`SusceptibilityKernel`), `AbstractWaningCurve` (`ExponentialWaning`, `HillWaning`, `DelayedExponentialWaning`, `CallableWaning`), `SellkeWaning` / `simulate_waning` (supporting non-exponential dwells, `@infectivity` kernels, stochastic per-individual waning speeds, and repeat-infection immune boosting), exact $O(h^2)$ mass-conserving `waning_flln` PDE/Volterra solver, and exact scalar `waning_endemic_equilibrium` (Forien, Pang, Pardoux & Zotsa-Ngoufack 2025).
+  - **Non-centered Sellke Bayesian inference (`src/inference_ncp.jl`, Vignette 20):** Added `GaussianSellkeNoise` (probability integral transform $U_d = \Phi(z_d)$), `gaussian_noise_dim`, tuning-free `ncp_elliptical_slice` (Murray–Adams–MacKay Elliptical Slice Sampling + adaptive non-centered MH), and adaptively tempered `ncp_smc` with unbiased log marginal likelihood (`log_evidence`), integrating directly with `AbstractObservationModel` and `observe(...)` `NamedTuple`s.
+  - **Dynamic Low-Rank Graphon Mixing, Correlated Traits & EPNs (`src/lowrank_epn.jl`, Vignette 21):** Added exact $O(R N \log N)$ competing-channel `LowRankContact` (`activity_driven_contact`, `sbm_lowrank_contact`, `simulate_lowrank`), correlated $(A_i, B_i)$ individual traits (`GaussianCopulaTraits`, `GammaLinearTraits`, `DiscreteTraitMixture`, `final_size_correlated_traits`, `simulate_correlated_traits` with pathwise alignment & convergence to `BivariateTraitLaplace`), and directed Kenah–Miller `EpidemicPercolationNetwork` (`build_epn` on `NetworkContact`/`Households`/`MultiLayer`, `epn_out_component`, `epn_in_component`, `epn_component_summary`, `epn_ensemble_stats`).
+  - **Non-Markovian Volterra FLLN & FCLT Converters (`src/volterra_limits.jl`, Vignette 22):** Added topologically ordered, 2-pass midpoint predictor-corrector multi-compartment renewal FLLN (`to_volterra_flln`, `can_convert_volterra`) and Gaussian SVIE FCLT fluctuation bands (`to_volterra_fclt`) without Erlang phase-type approximation (Pang & Pardoux 2022).
+- **Verification (100% GREEN):**
+  - New test suites: `test_waning.jl` (`33/33`), `test_inference_ncp.jl` (`20/20`), `test_lowrank_epn.jl` (`27/27`), `test_volterra_limits.jl` (`20/20`).
+  - Full unfiltered `Pkg.test()` (`--threads=2`, all 27 test files): **`32,646 / 32,646` PASS** (`5m41.7s`, `0` failures, `0` errors).
+  - Vignettes `19`–`22` via `QuartoNotebookRunner`: **4 / 4 PASS** (`2m1s`); local `docs/make.jl` clean (`14s`, 0 cross-reference warnings).
+
 ## 2026-12-13 (Four Theoretical Modules & Vignettes 15–18: Deterministic/QMC Sellke, Laplace Frailty/PGF, Rare-Event RB & Epistemic–Aleatoric Sobol' GSA)
 
 - Implemented and verified all four theoretical extension modules in `Sellke.jl` with four dedicated executable vignettes (`vignettes/15_deterministic_and_qmc_sellke.qmd`, `vignettes/16_laplace_transform_frailty_and_renewal.qmd`, `vignettes/17_rare_event_rao_blackwell_importance_sampling.qmd`, `vignettes/18_global_sensitivity_and_coupled_counterfactuals.qmd`):

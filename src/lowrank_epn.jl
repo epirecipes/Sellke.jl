@@ -1,0 +1,845 @@
+# ===========================================================================
+# Dynamic Low-Rank / Graphon Mixing, Correlated (A, B) Traits & EPNs
+# (Kenah & Miller 2011; Ball et al. 2019; Pang & Pardoux 2023–2025)
+# ===========================================================================
+#
+# Three tightly unified structural modules:
+#   1. Dynamic `LowRankContact` & `simulate_lowrank`: exact O(R N log N)
+#      continuous-time competing-channel Sellke simulator for dense rank-R
+#      separable / activity-driven / SBM / graphon contact matrices.
+#   2. Correlated Individual `(A_i, B_i)` Susceptibility–Infectivity Traits:
+#      `GaussianCopulaTraits`, `GammaLinearTraits`, `DiscreteTraitMixture`,
+#      exact O(N log N) `simulate_correlated_traits` and `final_size_correlated_traits`
+#      matching `BivariateTraitLaplace` in the large-N limit.
+#   3. Directed Epidemic Percolation Networks (EPNs): `build_epn`,
+#      `epn_out_component`, `epn_in_component`, `epn_component_summary`,
+#      and `epn_ensemble_stats` directly on `NetworkContact`, `Households`,
+#      and `MultiLayer` graphs (preserving exact outgoing dwell correlation).
+
+# ---------------------------------------------------------------------------
+# 1. Dynamic Rank-R Separable / Graphon Mixing (LowRankContact)
+# ---------------------------------------------------------------------------
+
+"""
+    LowRankContact(W_sus::AbstractMatrix{<:Real}, W_inf::AbstractMatrix{<:Real})
+
+Rank-`R` separable contact structure for `N` individuals where the pairwise transmission
+rate from infectious node `j` to susceptible node `i` is `∑_{r=1}^R W_sus[i, r] * W_inf[j, r]`.
+Enables exact `O(R N log N)` continuous-time Sellke simulation on dense bipartite,
+activity-driven, stochastic block, and graphon networks via competing-channel
+decomposition `min_{r=1..R} Q_{i,r} / W_sus[i, r] <= H_r(t)`.
+"""
+struct LowRankContact <: AbstractContactStructure
+    N::Int
+    R::Int
+    W_sus::Matrix{Float64}
+    W_inf::Matrix{Float64}
+    function LowRankContact(W_sus::AbstractMatrix{<:Real}, W_inf::AbstractMatrix{<:Real})
+        N1, R1 = size(W_sus)
+        N2, R2 = size(W_inf)
+        (N1 == N2 && R1 == R2 && N1 >= 1 && R1 >= 1) ||
+            throw(ArgumentError("LowRankContact requires matching (N, R) matrices with N >= 1, R >= 1."))
+        Ws = Float64.(W_sus)
+        Wi = Float64.(W_inf)
+        (all(x -> isfinite(x) && x >= 0.0, Ws) && all(x -> isfinite(x) && x >= 0.0, Wi)) ||
+            throw(ArgumentError("LowRankContact loadings must be finite and non-negative."))
+        return new(N1, R1, Ws, Wi)
+    end
+end
+
+"""
+    activity_driven_contact(activities::AbstractVector{<:Real}; β = 1.0) -> LowRankContact
+
+Construct a rank-1 separable activity-driven contact model with pairwise hazard
+`(β / N) * a_i * a_j`.
+"""
+function activity_driven_contact(activities::AbstractVector{<:Real}; β::Real = 1.0)::LowRankContact
+    a = Float64.(collect(activities))
+    N = length(a)
+    (N >= 1 && all(x -> isfinite(x) && x >= 0.0, a) && isfinite(Float64(β)) && Float64(β) >= 0.0) ||
+        throw(ArgumentError("activity_driven_contact requires non-negative activities and β >= 0."))
+    scale = sqrt(Float64(β) / N)
+    W = reshape(scale .* a, N, 1)
+    return LowRankContact(W, copy(W))
+end
+
+"""
+    sbm_lowrank_contact(group_ids::AbstractVector{<:Integer}, B::AbstractMatrix{<:Real}) -> LowRankContact
+
+Construct an exact rank-`G` stochastic block / multi-type graphon `LowRankContact` from
+`G × G` non-negative block transmission matrix `B` (where `B[g, h]` is the per-pair rate
+from an infective in group `h` to a susceptible in group `g`).
+"""
+function sbm_lowrank_contact(group_ids::AbstractVector{<:Integer},
+                             B::AbstractMatrix{<:Real})::LowRankContact
+    N = length(group_ids)
+    G1, G2 = size(B)
+    (G1 == G2 && G1 >= 1 && N >= 1) ||
+        throw(ArgumentError("sbm_lowrank_contact requires square G × G matrix B and non-empty group_ids."))
+    Bf = Float64.(B)
+    all(x -> isfinite(x) && x >= 0.0, Bf) ||
+        throw(ArgumentError("Block matrix B must be finite and non-negative."))
+    W_sus = zeros(Float64, N, G1)
+    W_inf = zeros(Float64, N, G1)
+    for i in 1:N
+        g = Int(group_ids[i])
+        (1 <= g <= G1) || throw(ArgumentError("group_ids[$i]=$g out of 1:$G1."))
+        W_inf[i, g] = 1.0
+        for h in 1:G1
+            W_sus[i, h] = Bf[g, h]
+        end
+    end
+    return LowRankContact(W_sus, W_inf)
+end
+
+"""
+    LowRankSolution
+
+Output of [`simulate_lowrank`](@ref):
+- `t`, `S`, `I`, `R`: trajectory counts at saved time points
+- `H`: final cumulative rank-`R` hazard coordinates `H ∈ R^R`
+- `final_size`: total secondary infections
+- `total_ever_infected`: initial + secondary infections
+- `infection_times`: per-node infection time (`Inf` if never infected, `t0` if initially infected)
+- `recovery_times`: per-node recovery time (`Inf` if never recovered)
+- `mode`: `:channel_exact` (`O(R N log N)`) or `:single_threshold`
+- `retcode`: `SciMLBase.ReturnCode.T`
+"""
+struct LowRankSolution
+    t::Vector{Float64}
+    S::Vector{Int}
+    I::Vector{Int}
+    R::Vector{Int}
+    H::Vector{Float64}
+    final_size::Int
+    total_ever_infected::Int
+    infection_times::Vector{Float64}
+    recovery_times::Vector{Float64}
+    mode::Symbol
+    retcode::SciMLBase.ReturnCode.T
+end
+
+"""
+    simulate_lowrank(lr::LowRankContact, initial_infected::AbstractVector{<:Integer},
+                     dwell_dist::UnivariateDistribution, tspan::Tuple{Real, Real};
+                     mode = :channel_exact, saveat = nothing,
+                     noise = SellkeNoise(1, 1)) -> LowRankSolution
+
+Exact continuous-time Sellke simulation on a rank-`R` separable contact model:
+- `mode = :channel_exact` (default): uses the exact competing-channel identity
+  `exp(-∑_r w_{ir} H_r) = ∏_r exp(-w_{ir} H_r)`, sorting normalized channel thresholds
+  `θ_{i,r} = Q_{i,r} / W_sus[i, r]` once upfront so every infection event takes `O(R)`
+  time (total `O(R N log N)` even on fully dense `N × N` graphon networks!).
+- `mode = :single_threshold`: tracks a single threshold `Q_i` per node (`w_i' H(t) >= Q_i`),
+  giving exact pathwise agreement with `Experimental.lowrank_final_size`.
+"""
+function simulate_lowrank(lr::LowRankContact,
+                          initial_infected::AbstractVector{<:Integer},
+                          dwell_dist::UnivariateDistribution,
+                          tspan::Tuple{Real, Real};
+                          mode::Symbol = :channel_exact,
+                          saveat = nothing,
+                          noise::AbstractSellkeNoise = SellkeNoise(1, 1))::LowRankSolution
+    mode in (:channel_exact, :single_threshold) ||
+        throw(ArgumentError("mode must be :channel_exact or :single_threshold; got :$mode."))
+    N, R = lr.N, lr.R
+    t0, t1 = Float64(tspan[1]), Float64(tspan[2])
+    (isfinite(t0) && isfinite(t1) && t1 >= t0) || throw(ArgumentError("Invalid tspan $tspan."))
+    allunique(initial_infected) || throw(ArgumentError("initial_infected contains duplicate indices."))
+
+    state = zeros(Int8, N)  # 0 = S, 1 = I, 2 = R
+    inf_t = fill(Inf, N)
+    rec_t = fill(Inf, N)
+    rec_heap = DataStructures.BinaryMinHeap{Tuple{Float64, Int}}()
+    H = zeros(Float64, R)
+    V = zeros(Float64, R)   # active infectious loading sum ∑_{j ∈ I} W_inf[j, r]
+
+    n_init = 0
+    for j_raw in initial_infected
+        j = Int(j_raw)
+        (1 <= j <= N) || throw(ArgumentError("Initial infected index $j out of 1:$N."))
+        state[j] = Int8(1)
+        inf_t[j] = t0
+        n_init += 1
+        τ = draw_dwell(noise, dwell_dist, UInt64(j), 0, 1)
+        push!(rec_heap, (t0 + τ, j))
+        @inbounds for r in 1:R
+            V[r] += lr.W_inf[j, r]
+        end
+    end
+
+    n_S = N - n_init
+    n_I = n_init
+    n_R = 0
+    n_sec = 0
+
+    # Pre-sort per-channel normalized thresholds for O(R N log N) exact simulation
+    ch_thresh = Vector{Vector{Float64}}(undef, R)
+    ch_nodes  = Vector{Vector{Int}}(undef, R)
+    ch_ptr    = ones(Int, R)
+    Q_single  = Float64[]
+
+    if mode === :channel_exact
+        for r in 1:R
+            pairs = Tuple{Float64, Int}[]
+            sizehint!(pairs, n_S)
+            for i in 1:N
+                state[i] == Int8(0) || continue
+                w = lr.W_sus[i, r]
+                w > 0.0 || continue
+                q = draw_exp(noise, LANE_Q_IND, i, r, 1)
+                push!(pairs, (q / w, i))
+            end
+            sort!(pairs; by = first)
+            ch_thresh[r] = [p[1] for p in pairs]
+            ch_nodes[r]  = [p[2] for p in pairs]
+        end
+    else
+        Q_single = [draw_exp(noise, LANE_Q_IND, 1, 0, i) for i in 1:N]
+    end
+
+    save_grid = if saveat === nothing
+        nothing
+    elseif saveat isa Real
+        collect(t0:Float64(saveat):t1)
+    else
+        sort(Float64.(collect(saveat)))
+    end
+    ts_out = Float64[t0]
+    S_out = Int[n_S]; I_out = Int[n_I]; R_out = Int[n_R]
+    save_idx = 2
+    if save_grid !== nothing
+        while save_idx <= length(save_grid) && save_grid[save_idx] <= t0
+            save_idx += 1
+        end
+    end
+
+    t = t0
+    while t < t1 && n_I > 0
+        t_next_rec = isempty(rec_heap) ? Inf : first(rec_heap)[1]
+
+        # Find earliest infection time under constant active loading vector V
+        t_next_inf = Inf
+        next_node = 0
+        if mode === :channel_exact
+            @inbounds for r in 1:R
+                vr = V[r]
+                vr > 0.0 || continue
+                ptr = ch_ptr[r]
+                nodes_r = ch_nodes[r]
+                thresh_r = ch_thresh[r]
+                len_r = length(nodes_r)
+                while ptr <= len_r && state[nodes_r[ptr]] != Int8(0)
+                    ptr += 1
+                end
+                ch_ptr[r] = ptr
+                if ptr <= len_r
+                    dt_r = max(0.0, thresh_r[ptr] - H[r]) / vr
+                    tc = t + dt_r
+                    if tc < t_next_inf
+                        t_next_inf = tc
+                        next_node = nodes_r[ptr]
+                    end
+                end
+            end
+        else
+            @inbounds for i in 1:N
+                state[i] == Int8(0) || continue
+                rate_i = 0.0
+                acc_i = 0.0
+                for r in 1:R
+                    w = lr.W_sus[i, r]
+                    if w != 0.0
+                        rate_i += w * V[r]
+                        acc_i += w * H[r]
+                    end
+                end
+                rate_i > 0.0 || continue
+                dt_i = max(0.0, Q_single[i] - acc_i) / rate_i
+                tc = t + dt_i
+                if tc < t_next_inf
+                    t_next_inf = tc
+                    next_node = i
+                end
+            end
+        end
+
+        t_ev = min(t_next_rec, t_next_inf)
+        if t_ev > t1
+            dt_rem = t1 - t
+            @inbounds for r in 1:R
+                H[r] += V[r] * dt_rem
+            end
+            t = t1
+            break
+        end
+
+        # Flush saveat points strictly before t_ev
+        if save_grid !== nothing
+            while save_idx <= length(save_grid) && save_grid[save_idx] < t_ev
+                push!(ts_out, save_grid[save_idx])
+                push!(S_out, n_S); push!(I_out, n_I); push!(R_out, n_R)
+                save_idx += 1
+            end
+        end
+
+        dt_ev = t_ev - t
+        @inbounds for r in 1:R
+            H[r] += V[r] * dt_ev
+        end
+        t = t_ev
+
+        if t_next_inf <= t_next_rec && next_node > 0 && state[next_node] == Int8(0)
+            state[next_node] = Int8(1)
+            inf_t[next_node] = t
+            n_S -= 1; n_I += 1; n_sec += 1
+            τ = draw_dwell(noise, dwell_dist, UInt64(next_node), 0, 1)
+            push!(rec_heap, (t + τ, next_node))
+            @inbounds for r in 1:R
+                V[r] += lr.W_inf[next_node, r]
+            end
+        else
+            _, j = pop!(rec_heap)
+            if state[j] == Int8(1)
+                state[j] = Int8(2)
+                rec_t[j] = t
+                n_I -= 1; n_R += 1
+                @inbounds for r in 1:R
+                    V[r] = max(0.0, V[r] - lr.W_inf[j, r])
+                end
+            end
+        end
+
+        if save_grid === nothing
+            push!(ts_out, t); push!(S_out, n_S); push!(I_out, n_I); push!(R_out, n_R)
+        else
+            while save_idx <= length(save_grid) && save_grid[save_idx] <= t + 1e-12
+                push!(ts_out, save_grid[save_idx])
+                push!(S_out, n_S); push!(I_out, n_I); push!(R_out, n_R)
+                save_idx += 1
+            end
+        end
+    end
+
+    # Flush trailing save points
+    if save_grid !== nothing
+        while save_idx <= length(save_grid)
+            push!(ts_out, save_grid[save_idx])
+            push!(S_out, n_S); push!(I_out, n_I); push!(R_out, n_R)
+            save_idx += 1
+        end
+    elseif ts_out[end] < t1
+        push!(ts_out, t1); push!(S_out, n_S); push!(I_out, n_I); push!(R_out, n_R)
+    end
+
+    return LowRankSolution(ts_out, S_out, I_out, R_out, H, n_sec, n_init + n_sec,
+                           inf_t, rec_t, mode, SciMLBase.ReturnCode.Success)
+end
+
+# ---------------------------------------------------------------------------
+# 2. Correlated Individual (A_i, B_i) Susceptibility–Infectivity Traits
+# ---------------------------------------------------------------------------
+
+"""
+    AbstractCorrelatedTraits
+
+Abstract supertype for joint individual susceptibility–infectivity `(A_i, B_i)`
+trait distributions (`GaussianCopulaTraits`, `GammaLinearTraits`, `DiscreteTraitMixture`).
+"""
+abstract type AbstractCorrelatedTraits end
+
+"""
+    GaussianCopulaTraits(sus_dist, inf_dist, ρ::Real)
+
+Joint `(A_i, B_i)` drawn via a bivariate Gaussian copula with correlation `ρ ∈ [-1, 1]`
+and arbitrary non-negative marginals `sus_dist` and `inf_dist`.
+"""
+struct GaussianCopulaTraits{D1<:UnivariateDistribution, D2<:UnivariateDistribution} <: AbstractCorrelatedTraits
+    sus_dist::D1
+    inf_dist::D2
+    ρ::Float64
+    function GaussianCopulaTraits(sus_dist::UnivariateDistribution,
+                                  inf_dist::UnivariateDistribution, ρ::Real)
+        rf = Float64(ρ)
+        (isfinite(rf) && -1.0 <= rf <= 1.0) ||
+            throw(ArgumentError("GaussianCopulaTraits requires ρ ∈ [-1, 1]; got $ρ."))
+        return new{typeof(sus_dist), typeof(inf_dist)}(sus_dist, inf_dist, rf)
+    end
+end
+
+"""
+    GammaLinearTraits(sus_shape::Real; inf_mean = 1.0, corr = 0.5)
+
+Exact finite-`N` individual-level realization of `BivariateTraitLaplace(; sus_shape, inf_mean, corr)`:
+`A_i ~ Gamma(k, 1/k)` and `B_i = inf_mean * ((1 - corr) * U_i + corr * A_i)` where
+`U_i ~ Gamma(k, 1/k)` is independent of `A_i` (Wait: `E[B_i | A_i] = inf_mean * (1 - corr + corr * A_i)`,
+`B_i >= 0`, `E[A_i B_i] = inf_mean * (1 + corr / k)` — exact match to `BivariateTraitLaplace`!).
+"""
+struct GammaLinearTraits <: AbstractCorrelatedTraits
+    sus_shape::Float64
+    inf_mean::Float64
+    corr::Float64
+    function GammaLinearTraits(sus_shape::Real; inf_mean::Real = 1.0, corr::Real = 0.5)
+        k, b, r = Float64(sus_shape), Float64(inf_mean), Float64(corr)
+        (isfinite(k) && k > 0.0 && isfinite(b) && b > 0.0 && isfinite(r) && 0.0 <= r <= 1.0) ||
+            throw(ArgumentError("GammaLinearTraits requires sus_shape > 0, inf_mean > 0, corr ∈ [0, 1]."))
+        return new(k, b, r)
+    end
+end
+
+"""
+    DiscreteTraitMixture(probs, sus_vals, inf_vals)
+
+Discrete `K`-type individual trait mixture (exact finite-`N` counterpart of
+`BivariateTraitLaplace(probs, sus_vals, inf_vals)`).
+"""
+struct DiscreteTraitMixture <: AbstractCorrelatedTraits
+    probs::Vector{Float64}
+    sus_vals::Vector{Float64}
+    inf_vals::Vector{Float64}
+    function DiscreteTraitMixture(probs::AbstractVector{<:Real},
+                                  sus_vals::AbstractVector{<:Real},
+                                  inf_vals::AbstractVector{<:Real})
+        length(probs) == length(sus_vals) == length(inf_vals) && !isempty(probs) ||
+            throw(ArgumentError("DiscreteTraitMixture requires equal-length non-empty vectors."))
+        ps = Float64.(probs); as = Float64.(sus_vals); bs = Float64.(inf_vals)
+        (all(>=(0.0), ps) && sum(ps) > 0.0 && all(>=(0.0), as) && all(>=(0.0), bs)) ||
+            throw(ArgumentError("DiscreteTraitMixture values must be non-negative with positive prob sum."))
+        ps ./= sum(ps)
+        return new(ps, as, bs)
+    end
+end
+
+@inline function _norm_invcdf(u::Float64)::Float64
+    return -1.4142135623730951 * SpecialFunctions.erfcinv(2.0 * u)
+end
+
+"""
+    draw_correlated_traits(traits::AbstractCorrelatedTraits, N::Integer;
+                           noise = SellkeNoise(1, 1))
+
+Draw `N` paired `(A_i, B_i)` susceptibility–infectivity traits deterministically from
+`noise` (`LANE_HET_SUS`, `LANE_HET_INF`). Returns `(A, B, emp_corr, emp_eab)`.
+"""
+function draw_correlated_traits(traits::AbstractCorrelatedTraits, N::Integer;
+                                noise::AbstractSellkeNoise = SellkeNoise(1, 1))
+    Nf = Int(N)
+    Nf >= 1 || throw(ArgumentError("N must be >= 1."))
+    A = Vector{Float64}(undef, Nf)
+    B = Vector{Float64}(undef, Nf)
+    if traits isa GaussianCopulaTraits
+        ρ = traits.ρ
+        s_orth = sqrt(max(0.0, 1.0 - ρ * ρ))
+        for i in 1:Nf
+            u1 = draw_uniform(noise, LANE_HET_SUS, i, 0, 1)
+            u2 = draw_uniform(noise, LANE_HET_INF, i, 0, 1)
+            z1 = _norm_invcdf(u1)
+            z2 = ρ * z1 + s_orth * _norm_invcdf(u2)
+            v2 = _std_norm_cdf(z2)
+            A[i] = max(0.0, Float64(Distributions.quantile(traits.sus_dist, u1)))
+            B[i] = max(0.0, Float64(Distributions.quantile(traits.inf_dist, v2)))
+        end
+    elseif traits isa GammaLinearTraits
+        d_g = Gamma(traits.sus_shape, 1.0 / traits.sus_shape)
+        ρ = traits.corr
+        bm = traits.inf_mean
+        for i in 1:Nf
+            ai = draw_from_dist(noise, LANE_HET_SUS, d_g, i, 0, 1)
+            ui = draw_from_dist(noise, LANE_HET_INF, d_g, i, 0, 1)
+            A[i] = ai
+            B[i] = bm * ((1.0 - ρ) * ui + ρ * ai)
+        end
+    elseif traits isa DiscreteTraitMixture
+        for i in 1:Nf
+            u = draw_uniform(noise, LANE_HET_SUS, i, 0, 1)
+            acc = 0.0
+            idx = length(traits.probs)
+            for k in eachindex(traits.probs)
+                acc += traits.probs[k]
+                if u <= acc
+                    idx = k
+                    break
+                end
+            end
+            A[i] = traits.sus_vals[idx]
+            B[i] = traits.inf_vals[idx]
+        end
+    end
+    ma = sum(A) / Nf; mb = sum(B) / Nf
+    va = Nf > 1 ? sum((a - ma)^2 for a in A) / (Nf - 1) : 0.0
+    vb = Nf > 1 ? sum((b - mb)^2 for b in B) / (Nf - 1) : 0.0
+    cov_ab = Nf > 1 ? sum((A[i] - ma) * (B[i] - mb) for i in 1:Nf) / (Nf - 1) : 0.0
+    corr = (va > 0.0 && vb > 0.0) ? clamp(cov_ab / sqrt(va * vb), -1.0, 1.0) : 0.0
+    eab = sum(A[i] * B[i] for i in 1:Nf) / Nf
+    return (A = A, B = B, emp_corr = corr, emp_eab = eab)
+end
+
+"""
+    final_size_correlated_traits(traits::AbstractCorrelatedTraits,
+                                 S0::Integer, I0::Integer, β::Real,
+                                 dwell_dist::UnivariateDistribution;
+                                 N = S0 + I0, noise = SellkeNoise(1, 1))
+
+Exact `O(N log N)` time-free Sellke final size under correlated `(A_i, B_i)` traits:
+susceptible `i` has effective threshold `Q_i / A_i`; each infected individual `j`
+adds `(β / N) * B_j * τ_j` to scalar cumulative hazard `H`.
+"""
+function final_size_correlated_traits(traits::AbstractCorrelatedTraits,
+                                      S0::Integer, I0::Integer, β::Real,
+                                      dwell_dist::UnivariateDistribution;
+                                      N::Real = S0 + I0,
+                                      noise::AbstractSellkeNoise = SellkeNoise(1, 1))
+    s0, i0 = Int(S0), Int(I0)
+    N_tot = s0 + i0
+    Nf = Float64(N)
+    βf = Float64(β)
+    tr = draw_correlated_traits(traits, N_tot; noise = noise)
+    A, B = tr.A, tr.B
+
+    # Sort susceptible effective thresholds θ_i = Q_i / A_i once in O(S0 log S0)
+    # Uses sub_id = 1 to match rank-1 simulate_lowrank(..., mode = :channel_exact) pathwise!
+    sus_pairs = Tuple{Float64, Int}[]
+    sizehint!(sus_pairs, s0)
+    for i in 1:s0
+        q = draw_exp(noise, LANE_Q_IND, i, 1, 1)
+        θ = A[i] > 0.0 ? q / A[i] : Inf
+        push!(sus_pairs, (θ, i))
+    end
+    sort!(sus_pairs; by = first)
+
+    H = 0.0
+    for k in 1:i0
+        j = s0 + k
+        τ = draw_dwell(noise, dwell_dist, UInt64(j), 0, 1)
+        H += (βf / Nf) * B[j] * τ
+    end
+
+    infected = falses(N_tot)
+    for j in (s0 + 1):N_tot
+        infected[j] = true
+    end
+    z = 0
+    ptr = 1
+    while ptr <= s0 && sus_pairs[ptr][1] <= H
+        i = sus_pairs[ptr][2]
+        infected[i] = true
+        z += 1
+        τ = draw_dwell(noise, dwell_dist, UInt64(i), 0, 1)
+        H += (βf / Nf) * B[i] * τ
+        ptr += 1
+    end
+    return (final_size = z, attack_rate = z / max(1, s0), total_hazard = H,
+            A = A, B = B, emp_corr = tr.emp_corr, emp_eab = tr.emp_eab,
+            infected_mask = infected)
+end
+
+"""
+    simulate_correlated_traits(traits::AbstractCorrelatedTraits,
+                               S0::Integer, I0::Integer, β::Real,
+                               dwell_dist::UnivariateDistribution,
+                               tspan::Tuple{Real, Real};
+                               N = S0 + I0, saveat = nothing,
+                               noise = SellkeNoise(1, 1)) -> LowRankSolution
+
+Exact `O(N log N)` continuous-time Sellke simulation under correlated `(A_i, B_i)` traits,
+realized as a rank-1 `LowRankContact` (`W_sus[i, 1] = A_i`, `W_inf[j, 1] = (β / N) * B_j`).
+"""
+function simulate_correlated_traits(traits::AbstractCorrelatedTraits,
+                                    S0::Integer, I0::Integer, β::Real,
+                                    dwell_dist::UnivariateDistribution,
+                                    tspan::Tuple{Real, Real};
+                                    N::Real = S0 + I0,
+                                    saveat = nothing,
+                                    noise::AbstractSellkeNoise = SellkeNoise(1, 1))::LowRankSolution
+    s0, i0 = Int(S0), Int(I0)
+    N_tot = s0 + i0
+    Nf = Float64(N)
+    βf = Float64(β)
+    tr = draw_correlated_traits(traits, N_tot; noise = noise)
+    W_sus = reshape(tr.A, N_tot, 1)
+    W_inf = reshape((βf / Nf) .* tr.B, N_tot, 1)
+    lr = LowRankContact(W_sus, W_inf)
+    init_inf = collect((s0 + 1):N_tot)
+    return simulate_lowrank(lr, init_inf, dwell_dist, tspan;
+                            mode = :channel_exact, saveat = saveat, noise = noise)
+end
+
+# ---------------------------------------------------------------------------
+# 3. Directed Epidemic Percolation Networks (EPNs — Kenah & Miller 2011)
+# ---------------------------------------------------------------------------
+
+"""
+    EpidemicPercolationNetwork
+
+Directed Epidemic Percolation Network (Kenah & Miller 2011) capturing the **exact**
+final-size and invasion-probability graph structure of a stochastic epidemic on a
+contact network with arbitrary non-exponential infectious periods `τ_j ~ dwell_dist`:
+directed edge `j -> i` is present iff `w_{ji} * τ_j >= E_{j -> i} ~ Exp(1)`
+(preserving exact outgoing-edge correlation induced by random `τ_j`!).
+Stored in compact CSR forward (`out_*`) and reverse (`in_*`) adjacency arrays.
+"""
+struct EpidemicPercolationNetwork
+    N::Int
+    n_edges::Int
+    out_ptr::Vector{Int}
+    out_nbr::Vector{Int}
+    in_ptr::Vector{Int}
+    in_nbr::Vector{Int}
+    dwells::Vector{Float64}
+end
+
+function Base.show(io::IO, epn::EpidemicPercolationNetwork)
+    print(io, "EpidemicPercolationNetwork(N=$(epn.N), directed_edges=$(epn.n_edges), mean_out_deg=$(round(epn.n_edges / max(1, epn.N); digits=2)))")
+end
+
+function _build_csr_from_directed(N::Int, src::Vector{Int}, dst::Vector{Int},
+                                  dwells::Vector{Float64})::EpidemicPercolationNetwork
+    m = length(src)
+    out_cnt = zeros(Int, N)
+    in_cnt = zeros(Int, N)
+    @inbounds for e in 1:m
+        out_cnt[src[e]] += 1
+        in_cnt[dst[e]] += 1
+    end
+    out_ptr = Vector{Int}(undef, N + 1)
+    in_ptr = Vector{Int}(undef, N + 1)
+    out_ptr[1] = 1
+    in_ptr[1] = 1
+    for i in 1:N
+        out_ptr[i + 1] = out_ptr[i] + out_cnt[i]
+        in_ptr[i + 1] = in_ptr[i] + in_cnt[i]
+    end
+    out_nbr = Vector{Int}(undef, m)
+    in_nbr = Vector{Int}(undef, m)
+    oc = copy(out_ptr)
+    ic = copy(in_ptr)
+    @inbounds for e in 1:m
+        u = src[e]; v = dst[e]
+        out_nbr[oc[u]] = v; oc[u] += 1
+        in_nbr[ic[v]] = u; ic[v] += 1
+    end
+    return EpidemicPercolationNetwork(N, m, out_ptr, out_nbr, in_ptr, in_nbr, dwells)
+end
+
+"""
+    build_epn(contact::NetworkContact, dwell_dist::UnivariateDistribution;
+              β = 1.0, noise = SellkeNoise(1, 1)) -> EpidemicPercolationNetwork
+
+    build_epn(contact::Households, dwell_dist::UnivariateDistribution;
+              β_local = 1.0, β_global = 0.0, noise = SellkeNoise(1, 1)) -> EpidemicPercolationNetwork
+
+    build_epn(contact::MultiLayer, dwell_dist::UnivariateDistribution;
+              β = 1.0, noise = SellkeNoise(1, 1)) -> EpidemicPercolationNetwork
+
+Build an exact directed Epidemic Percolation Network (Kenah & Miller 2011) from a
+`NetworkContact`, `Households`, or `MultiLayer` contact structure and infectious period
+`dwell_dist`.
+"""
+function build_epn(contact::NetworkContact, dwell_dist::UnivariateDistribution;
+                   β::Real = 1.0,
+                   noise::AbstractSellkeNoise = SellkeNoise(1, 1))::EpidemicPercolationNetwork
+    N = contact.N
+    βf = Float64(β)
+    (isfinite(βf) && βf >= 0.0) || throw(ArgumentError("β must be finite and >= 0."))
+    dwells = [draw_dwell(noise, dwell_dist, UInt64(j), 0, 1) for j in 1:N]
+    src = Int[]
+    dst = Int[]
+    for j in 1:N
+        τ_j = dwells[j]
+        for (i, w_raw) in contact.out_neighbors[j]
+            w = βf * w_raw
+            w > 0.0 || continue
+            # Directed edge j -> i transmitted iff w * τ_j >= E_{j->i}
+            e_thresh = draw_exp(noise, LANE_Q_IND, pack_entity_id(0, j), i, 1)
+            if w * τ_j >= e_thresh
+                push!(src, j)
+                push!(dst, i)
+            end
+        end
+    end
+    return _build_csr_from_directed(N, src, dst, dwells)
+end
+
+function build_epn(contact::Households, dwell_dist::UnivariateDistribution;
+                   β_local::Real = 1.0, β_global::Real = 1.0,
+                   noise::AbstractSellkeNoise = SellkeNoise(1, 1))::EpidemicPercolationNetwork
+    N = contact.N
+    bl = Float64(β_local) * contact.β_local
+    bg = Float64(β_global) * contact.β_global / Float64(N)
+    dwells = [draw_dwell(noise, dwell_dist, UInt64(j), 0, 1) for j in 1:N]
+    src = Int[]
+    dst = Int[]
+    # Local household clique edges
+    for members in contact.members
+        mh = length(members)
+        mh <= 1 && continue
+        denom = contact.freq_dep_local ? Float64(mh) : 1.0
+        w_loc = bl / denom
+        w_loc > 0.0 || continue
+        for a in 1:mh, b in 1:mh
+            a == b && continue
+            j = members[a]; i = members[b]
+            e_thresh = draw_exp(noise, LANE_Q_IND, pack_entity_id(1, j), i, 1)
+            if w_loc * dwells[j] >= e_thresh
+                push!(src, j); push!(dst, i)
+            end
+        end
+    end
+    # Global well-mixed edges (exact Poisson-thinned sampling in O(N + E_global) when bg > 0!)
+    if bg > 0.0
+        for j in 1:N
+            rate_j = bg * dwells[j]
+            rate_j > 0.0 || continue
+            p_edge = -expm1(-rate_j)
+            if N <= 500
+                for i in 1:N
+                    i == j && continue
+                    u = draw_uniform(noise, LANE_Q_IND, pack_entity_id(2, j), i, 1)
+                    if u < p_edge
+                        push!(src, j); push!(dst, i)
+                    end
+                end
+            else
+                # Geometric jump sampling in O(E[deg]) for large N
+                log1mp = -rate_j
+                step_k = 1
+                i = 0
+                while true
+                    u = draw_uniform(noise, LANE_Q_IND, pack_entity_id(2, j), step_k, 1)
+                    step_k += 1
+                    skip = floor(Int, log(u) / log1mp)
+                    i += skip + 1
+                    i > N && break
+                    i == j && continue
+                    push!(src, j); push!(dst, i)
+                end
+            end
+        end
+    end
+    return _build_csr_from_directed(N, src, dst, dwells)
+end
+
+function build_epn(contact::MultiLayer, dwell_dist::UnivariateDistribution;
+                   β::Real = 1.0,
+                   noise::AbstractSellkeNoise = SellkeNoise(1, 1))::EpidemicPercolationNetwork
+    net = _multilayer_to_network(contact; include_global = true)
+    return build_epn(net, dwell_dist; β = β, noise = noise)
+end
+
+function _bfs_reachable(N::Int, ptr::Vector{Int}, nbr::Vector{Int},
+                        seeds::AbstractVector{<:Integer})::Vector{Int}
+    visited = falses(N)
+    queue = Int[]
+    sizehint!(queue, min(N, max(16, length(seeds) * 4)))
+    for s_raw in seeds
+        s = Int(s_raw)
+        (1 <= s <= N) || throw(ArgumentError("Seed node $s out of 1:$N."))
+        if !visited[s]
+            visited[s] = true
+            push!(queue, s)
+        end
+    end
+    head = 1
+    while head <= length(queue)
+        u = @inbounds queue[head]
+        head += 1
+        @inbounds for idx in ptr[u]:(ptr[u + 1] - 1)
+            v = nbr[idx]
+            if !visited[v]
+                visited[v] = true
+                push!(queue, v)
+            end
+        end
+    end
+    return queue
+end
+
+"""
+    epn_out_component(epn::EpidemicPercolationNetwork, seeds) -> Vector{Int}
+
+Exact set of nodes reachable from `seeds` along directed transmission edges of `epn`
+(exact final-size outbreak set when epidemic starts at `seeds`).
+"""
+epn_out_component(epn::EpidemicPercolationNetwork, seed::Integer) =
+    _bfs_reachable(epn.N, epn.out_ptr, epn.out_nbr, Int[Int(seed)])
+epn_out_component(epn::EpidemicPercolationNetwork, seeds::AbstractVector{<:Integer}) =
+    _bfs_reachable(epn.N, epn.out_ptr, epn.out_nbr, seeds)
+
+"""
+    epn_in_component(epn::EpidemicPercolationNetwork, target) -> Vector{Int}
+
+Exact set of index nodes from which a directed transmission path reaches `target`
+(vulnerability / invasion domain of `target`).
+"""
+epn_in_component(epn::EpidemicPercolationNetwork, target::Integer) =
+    _bfs_reachable(epn.N, epn.in_ptr, epn.in_nbr, Int[Int(target)])
+epn_in_component(epn::EpidemicPercolationNetwork, targets::AbstractVector{<:Integer}) =
+    _bfs_reachable(epn.N, epn.in_ptr, epn.in_nbr, targets)
+
+"""
+    epn_component_summary(epn::EpidemicPercolationNetwork; major_threshold = 0.1)
+
+Compute exact out-component sizes (outbreak size if node `i` is index case) and
+in-component sizes (vulnerability of node `i`) for every node `i = 1..N`.
+Returns `(out_sizes, in_sizes, invasion_prob, mean_major_size, max_out_size, max_in_size)`.
+"""
+function epn_component_summary(epn::EpidemicPercolationNetwork; major_threshold::Real = 0.1)
+    N = epn.N
+    out_sizes = Vector{Int}(undef, N)
+    in_sizes = Vector{Int}(undef, N)
+    for i in 1:N
+        out_sizes[i] = length(epn_out_component(epn, i))
+        in_sizes[i] = length(epn_in_component(epn, i))
+    end
+    cut = max(2, ceil(Int, Float64(major_threshold) * N))
+    major_outs = [s for s in out_sizes if s >= cut]
+    inv_prob = length(major_outs) / N
+    mean_maj = isempty(major_outs) ? 0.0 : (sum(major_outs) / length(major_outs)) / N
+    return (out_sizes = out_sizes, in_sizes = in_sizes,
+            invasion_prob = inv_prob, mean_major_size = mean_maj,
+            max_out_size = maximum(out_sizes), max_in_size = maximum(in_sizes))
+end
+
+"""
+    epn_ensemble_stats(contact, dwell_dist; n_replicates = 100, major_threshold = 0.1,
+                       seed = 1, kwargs...)
+
+Monte Carlo ensemble of exact directed EPNs across `n_replicates` `SellkeNoise` seeds,
+estimating invasion probability, conditional major-outbreak attack rate, and per-node
+mean outbreak risk (`node_outbreak_risk`) and vulnerability (`node_vulnerability`).
+"""
+function epn_ensemble_stats(contact, dwell_dist::UnivariateDistribution;
+                            n_replicates::Integer = 100,
+                            major_threshold::Real = 0.1,
+                            seed::Integer = 1,
+                            kwargs...)
+    M = Int(n_replicates)
+    M >= 1 || throw(ArgumentError("n_replicates must be >= 1."))
+    N = contact.N
+    inv_probs = Vector{Float64}(undef, M)
+    maj_sizes = Float64[]
+    node_risk = zeros(Float64, N)
+    node_vuln = zeros(Float64, N)
+    for rep in 1:M
+        epn = build_epn(contact, dwell_dist; noise = SellkeNoise(seed, rep), kwargs...)
+        sm = epn_component_summary(epn; major_threshold = major_threshold)
+        inv_probs[rep] = sm.invasion_prob
+        if sm.invasion_prob > 0.0
+            push!(maj_sizes, sm.mean_major_size)
+        end
+        @inbounds for i in 1:N
+            node_risk[i] += sm.out_sizes[i] / N
+            node_vuln[i] += sm.in_sizes[i] / N
+        end
+    end
+    node_risk ./= M
+    node_vuln ./= M
+    mean_inv = sum(inv_probs) / M
+    se_inv = M > 1 ? sqrt(sum((x - mean_inv)^2 for x in inv_probs) / (M * (M - 1))) : 0.0
+    mean_maj = isempty(maj_sizes) ? 0.0 : sum(maj_sizes) / length(maj_sizes)
+    return (invasion_prob = mean_inv, invasion_se = se_inv,
+            mean_major_attack = mean_maj,
+            node_outbreak_risk = node_risk,
+            node_vulnerability = node_vuln,
+            n_replicates = M)
+end

@@ -114,6 +114,23 @@ InfectivityKernel(species::Symbol, kernel_fn, param_syms::Vector{Symbol}, label:
     InfectivityKernel(species, kernel_fn, param_syms, label, nothing)
 
 """
+    SusceptibilityKernel
+
+Age-since-recovery continuous waning susceptibility profile `σ_R(a)` declared via
+`@susceptibility R(a) = ...` in `@sellke_network` (Forien, Pang, Pardoux & Zotsa-Ngoufack 2025).
+"""
+struct SusceptibilityKernel
+    species::Symbol
+    kernel_fn::Any                 # (p_sym::Dict{Symbol,Float64}, a::Float64) -> Float64
+    param_syms::Vector{Symbol}
+    label::String
+    bind_fn::Any                   # nothing or (p_sym::Dict{Symbol,Float64} -> (a::Float64 -> Float64))
+end
+
+SusceptibilityKernel(species::Symbol, kernel_fn, param_syms::Vector{Symbol}, label::String) =
+    SusceptibilityKernel(species, kernel_fn, param_syms, label, nothing)
+
+"""
     SpeciesSellkeSpec
 
 Per-species Sellke annotations: individual susceptibility multiplier distribution `α_i`,
