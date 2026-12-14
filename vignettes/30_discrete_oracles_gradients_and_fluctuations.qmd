@@ -1,0 +1,206 @@
+---
+title: "30. Discrete-Time Sellke Oracles, Weak Derivatives, Empirical-Process Bounds & Episode MCMC"
+subtitle: "Exact finite-state DTMC sensitivity recursion, single-episode boundary & local weak-derivative gradients, persistent-threshold vs. stepwise-uniform coupling, Massart (1990) DKW bands, discrete Gaussian fluctuation covariance, and native discrete episode non-centered MCMC"
+---
+
+## Overview
+
+In discrete-time epidemic models (`SellkeDiscrete`, Vignette 11), every event time is integer-valued and piecewise constant in model parameters $\theta$, so naive automatic differentiation of discrete counts or infection days returns zero almost everywhere. Following **Discrete_Sellke_Research_and_Implementation.md** (and building on Ball 2019; Massart 1990; McVinish & Pollett 2012; Bootsma & van Boven 2026; Rippler 2026; Frost et al. 2026), `Sellke.jl` provides native discrete-time oracles, unbiased gradient estimators, finite-sample empirical-process diagnostics, and episode-based non-centered MCMC:
+
+1. **Exact Discrete Finite-State Transition-Matrix & Sensitivity Oracle (`build_discrete_sir_oracle`, `discrete_oracle_propagate`):** propagates exact synchronous binomial distributions $\mu_K = \mu_0 P^K$ and exact sensitivities $\dot{\mu}_{k+1} = \dot{\mu}_k P + \mu_k \dot{P}$.
+2. **Exact Discrete Stochastic Differentiation (`discrete_boundary_gradient`, `discrete_score_gradient`, `discrete_weak_derivative_gradient`):** contrasts single-episode boundary differentiation $\nabla J = \sum p_k^* \nabla L_k + \sum e^{-H_k}\nabla H_k(L_k - L_{k+1})$, complete-path Binomial score gradients, and strictly unbiased **Local Weak Derivatives** using the exact Binomial weak-derivative identity $\partial_p \mathrm{Bin}(S, p) = S(\mathrm{Bin}(S-1, p) + 1 - \mathrm{Bin}(S-1, p))$.
+3. **Mutually Exclusive Competing Exits (`discrete_competing_exit`) & Persistent vs. Stepwise Coupling:** demonstrates why total-exit hazard $h = -\log(1 - p_\bullet)$ + categorical mark $p_j/p_\bullet$ is exact whereas naive independent clocks $-\log(1 - p_j)$ fail, and contrasts persistent Sellke thresholds with time-indexed stepwise uniforms.
+4. **Hazard-Indexed Empirical-Process Diagnostics (`discrete_dkw_band`, `verify_discrete_dkw_coverage`, `discrete_fluctuation_covariance`):** verifies Massart’s (1990) exact finite-$N$ uniform bound $\Pr(\sup_k |S_k^n / n - e^{-H_k^n}| > \epsilon) \le 2 e^{-2 n \epsilon^2}$ even under endogenous epidemic feedback, and benchmarks the exact discrete fluctuation covariance recursion $\Sigma_{k+1} = DF(x_k)\Sigma_k DF(x_k)^\top + V(x_k)$ against finite-$N$ simulations.
+5. **Discrete Network SIR Cavity (`discrete_network_sir_cavity`) & Native Discrete Episode Non-Centered MCMC (`discrete_episode_mcmc`, `draw_truncated_exp`).**
+
+---
+
+## 1. Exact Discrete Oracle vs. Score & Local Weak-Derivative Gradients
+
+Build the exact finite-state synchronous binomial SIR oracle ($S_0 = 7$, $I_0 = 1$, $N = 8$, $\beta = 0.55$, $\gamma = 0.25$, $K = 6$ steps) and benchmark both `discrete_score_gradient` and `discrete_weak_derivative_gradient` against exact matrix sensitivities for expected secondary infections $C(K)$ and the discontinuous extinction indicator $\mathbf{1}\{I_K = 0\}$:
+
+```{julia}
+using Sellke, Catalyst, Distributions, LinearAlgebra, Random, SciMLBase, Statistics
+
+S0, I0, N, β, γ, dt, K = 7, 1, 8, 0.55, 0.25, 1.0, 6
+orc = build_discrete_sir_oracle(S0, I0, β, γ; N = N, dt = dt)
+println(orc)
+
+f_cases = st -> Float64(S0 - st[1])
+f_ext   = st -> (st[2] == 0 ? 1.0 : 0.0)
+ex_β   = discrete_oracle_propagate(orc, K; param = :β, f = f_cases)
+ex_γ   = discrete_oracle_propagate(orc, K; param = :γ, f = f_cases)
+ex_ext = discrete_oracle_propagate(orc, K; param = :β, f = f_ext)
+
+g_sc_β  = discrete_score_gradient(S0, I0, β, γ, K; param = :β, N = N, dt = dt, f = f_cases, n_replicates = 5000, seed = 3001)
+g_wd_β  = discrete_weak_derivative_gradient(S0, I0, β, γ, K; param = :β, N = N, dt = dt, f = f_cases, n_replicates = 3000, seed = 3002)
+g_wd_γ  = discrete_weak_derivative_gradient(S0, I0, β, γ, K; param = :γ, N = N, dt = dt, f = f_cases, n_replicates = 3000, seed = 3003)
+g_wd_ex = discrete_weak_derivative_gradient(S0, I0, β, γ, K; param = :β, N = N, dt = dt, f = f_ext,   n_replicates = 3000, seed = 3004)
+
+println("\nTarget ∂E[C(6)]/∂β (exact = ", round(ex_β.gradient; digits = 4), "):")
+println("  Discrete Binomial Score (M=5000) : ", round(g_sc_β.gradient; digits = 4), " ± ", round(g_sc_β.se; digits = 4))
+println("  Local Weak Derivative   (M=3000) : ", round(g_wd_β.gradient; digits = 4), " ± ", round(g_wd_β.se; digits = 4),
+        "  (VRF vs score = ", round((g_sc_β.se^2 * 5000) / (g_wd_β.se^2 * 3000); digits = 1), "x per draw!)")
+println("Target ∂E[C(6)]/∂γ (exact = ", round(ex_γ.gradient; digits = 4), "):")
+println("  Local Weak Derivative   (M=3000) : ", round(g_wd_γ.gradient; digits = 4), " ± ", round(g_wd_γ.se; digits = 4))
+println("Target ∂P(extinct at K=6)/∂β (exact = ", round(ex_ext.gradient; digits = 4), "):")
+println("  Local Weak Derivative   (M=3000) : ", round(g_wd_ex.gradient; digits = 4), " ± ", round(g_wd_ex.se; digits = 4))
+```
+
+### Exact Single-Episode Boundary Differentiation
+
+For a prescribed discrete hazard sequence $p_1, \dots, p_K$, `discrete_boundary_gradient` differentiates the expected episode outcome $J = \sum_{k=1}^K (e^{-H_{k-1}} - e^{-H_k}) L_k + e^{-H_K} L_{K+1}$ exactly via boundary terms $e^{-H_k} (\nabla H_k)(L_k - L_{k+1})$:
+
+```{julia}
+θ = 0.6
+p_fn(x)  = [1 - exp(-0.2x), 1 - exp(-0.5x), 1 - exp(-0.3x), 1 - exp(-0.1x)]
+dp_fn(x) = [0.2 * exp(-0.2x), 0.5 * exp(-0.5x), 0.3 * exp(-0.3x), 0.1 * exp(-0.1x)]
+L_days   = [10.0, 6.0, 3.0, 1.0, 0.0]  # outcome if infected on day 1, 2, 3, 4, or escaped
+
+bg = discrete_boundary_gradient(p_fn(θ), dp_fn(θ), L_days)
+fd = (discrete_boundary_gradient(p_fn(θ + 1e-6), dp_fn(θ + 1e-6), L_days).value -
+      discrete_boundary_gradient(p_fn(θ - 1e-6), dp_fn(θ - 1e-6), L_days).value) / 2e-6
+println("Single-episode boundary gradient: exact = ", round(bg.gradient; digits = 6),
+        ", central FD = ", round(fd; digits = 6),
+        "  (boundary terms = ", round.(bg.boundary_terms; digits = 4), ")")
+```
+
+---
+
+## 2. Mutually Exclusive Competing Exits & Persistent vs. Stepwise Coupling
+
+Verify two subtle discrete-time principles from §§4 & 6:
+1. For mutually exclusive probabilities $(p_1, p_2) = (0.2, 0.3)$, `discrete_competing_exit` uses total exit hazard $h = -\log(1 - 0.5)$ + categorical mark $(0.4, 0.6)$ to recover exact `(0.50, 0.20, 0.30)`, whereas racing naive independent clocks $-\log(1 - 0.2)$ and $-\log(1 - 0.3)$ gives the wrong stay probability $0.8 \times 0.7 = 0.56$!
+2. Under two delayed exposure schedules $p^A = (0.5, 0)$ vs. $p^B = (0, 0.5)$, **persistent Sellke thresholds** infect the **exact same individuals** by day 2 ($\mathrm{Var}(Y_A - Y_B) = 0$), whereas **time-indexed stepwise uniforms** (shared day-by-day) infect independent sets!
+
+```{julia}
+rng = Random.Xoshiro(3005)
+M_c = 10_000
+cnt_exact = zeros(Int, 3)
+cnt_naive = zeros(Int, 3)
+for _ in 1:M_c
+    r = discrete_competing_exit([0.2, 0.3], -log(rand(rng)), rand(rng))
+    cnt_exact[r.exited ? (r.dest + 1) : 1] += 1
+    e1 = -log(rand(rng)) <= -log1p(-0.2)
+    e2 = -log(rand(rng)) <= -log1p(-0.3)
+    cnt_naive[(!e1 && !e2) ? 1 : (e1 && !e2) ? 2 : (!e1 && e2) ? 3 : (rand(rng) < 0.5 ? 2 : 3)] += 1
+end
+println("Competing exits probs=[0.2, 0.3] (true = [0.50, 0.20, 0.30]):")
+println("  Exact total-exit + mark : ", round.(cnt_exact ./ M_c; digits = 3))
+println("  Naive independent clocks: ", round.(cnt_naive ./ M_c; digits = 3), "  <- WRONG stay prob 0.56!")
+
+# Persistent thresholds vs. stepwise time-indexed uniforms on (0.5, 0) vs (0, 0.5)
+h05 = -log1p(-0.5)
+diff_persist = Float64[]
+diff_stepwise = Float64[]
+for _ in 1:2000
+    Q = -log(rand(rng))
+    # Persistent threshold: total exposure is h05 in both A and B -> identical indicator!
+    yA_p = (h05 >= Q) ? 1.0 : 0.0
+    yB_p = (h05 >= Q) ? 1.0 : 0.0
+    push!(diff_persist, yA_p - yB_p)
+    # Time-indexed stepwise uniforms (U1 on day 1, U2 on day 2) -> independent!
+    u1, u2 = rand(rng), rand(rng)
+    yA_s = (u1 <= 0.5) ? 1.0 : 0.0
+    yB_s = (u2 <= 0.5) ? 1.0 : 0.0
+    push!(diff_stepwise, yA_s - yB_s)
+end
+println("\nDelayed exposure (0.5, 0) vs (0, 0.5) coupling variance:")
+println("  Persistent Sellke threshold : Var(Y_A - Y_B) = ", round(var(diff_persist); digits = 4))
+println("  Stepwise time-indexed U_k   : Var(Y_A - Y_B) = ", round(var(diff_stepwise); digits = 4))
+```
+
+---
+
+## 3. Hazard-Indexed Empirical-Process Diagnostics: DKW–Massart Band & Fluctuation CLT
+
+Because the pathwise identity $S_k^n / n = 1 - F_n(H_k^n)$ holds even when $H_k^n$ is endogenous, **Massart’s (1990) DKW inequality** guarantees $\Pr(\sup_k |S_k^n/n - e^{-H_k^n}| > \epsilon) \le \alpha$ at *any* finite $n$ (`discrete_dkw_band`, `verify_discrete_dkw_coverage`), while `discrete_fluctuation_covariance` gives the exact limiting covariance matrix $\Sigma_k$ of $\sqrt{N}(x_k^N - x_k)$:
+
+```{julia}
+dkw = verify_discrete_dkw_coverage(200, 10, 0.45, 0.20, 25; alpha = 0.05, n_replicates = 600, seed = 3006)
+println("Endogenous SIR DKW–Massart finite-N band (S0 = 200, α = 0.05):")
+println("  Exact radius ε = ", round(dkw.epsilon; digits = 4),
+        ", empirical coverage = ", round(100 * dkw.empirical_coverage; digits = 1), "% (nominal >= 95%)")
+println("  Mean sup_k |S_k/S0 - exp(-H_k)| = ", round(dkw.mean_sup_err; digits = 4))
+
+# Exact discrete fluctuation covariance Σ_K vs finite-N = 2000 ensemble
+N_big = 2000; S_init = 1800; I_init = 200
+fl = discrete_fluctuation_covariance(S_init / N_big, I_init / N_big, 0.45, 0.20, 15; dt = 1.0)
+pR_big = -expm1(-0.20)
+zs_s = Float64[]; zs_i = Float64[]
+for r in 1:1000
+    rr = Random.Xoshiro(UInt64(3007) * 0x9e3779b97f4a7c15 + UInt64(r))
+    s, i = S_init, I_init
+    for _ in 1:15
+        pI = -expm1(-0.45 * i / N_big)
+        c = (s > 0 && pI > 0.0) ? rand(rr, Binomial(s, pI)) : 0
+        d = (i > 0 && pR_big > 0.0) ? rand(rr, Binomial(i, pR_big)) : 0
+        s -= c; i += c - d
+    end
+    push!(zs_s, sqrt(N_big) * (s / N_big - fl.s[end]))
+    push!(zs_i, sqrt(N_big) * (i / N_big - fl.i[end]))
+end
+println("\nScaled fluctuation variance at K = 15 (N = $N_big, M = 1000):")
+println("  N*Var(s_K) : exact recursion = ", round(fl.cov[end][1, 1]; digits = 4),
+        ", empirical = ", round(var(zs_s); digits = 4))
+println("  N*Var(i_K) : exact recursion = ", round(fl.cov[end][2, 2]; digits = 4),
+        ", empirical = ", round(var(zs_i); digits = 4))
+```
+
+---
+
+## 4. Discrete Network Cavity & Native Discrete Episode Non-Centered MCMC
+
+Verify exact discrete-time network cavity marginalization (`discrete_network_sir_cavity`) and run native discrete episode non-centered pCN MCMC (`discrete_episode_mcmc`) on a partially observed discrete SIR outbreak:
+
+```{julia}
+P_net = [0.0  0.30 0.25 0.0  0.0;
+         0.30 0.0  0.20 0.35 0.0;
+         0.25 0.20 0.0  0.0  0.30;
+         0.0  0.35 0.0  0.0  0.25;
+         0.0  0.0  0.30 0.25 0.0]
+cav_d = discrete_network_sir_cavity(P_net, fill(0.25, 5), [1], 8; n_replicates = 1000, seed = 3008)
+println("Discrete network SIR cavity (5-node loopy graph, K = 8):")
+println("  ", cav_d, "  (VRF = ", round((cav_d.se_indicator / cav_d.se_cavity)^2; digits = 2), "x)")
+
+# Native discrete episode non-centered pCN MCMC on SellkeDiscrete
+sir = @reaction_network begin
+    β / N, S + I --> 2I
+    γ, I --> R
+end
+prob_d = SellkeProblem(sir, [:S => 70, :I => 8, :R => 0], (0.0, 25.0),
+                       [:β => 0.42, :γ => 0.20, :N => 78.0])
+sol_d = solve(prob_d, SellkeDiscrete(; dt = 1.0); seed = 3009)
+obs_m = PoissonReporting(0.75; background = 0.05)
+y_obs = observe(obs_m, sol_d; times = collect(0.0:5.0:25.0), mode = :incidence,
+                rng = Random.Xoshiro(3010))
+
+res_ep = discrete_episode_mcmc(prob_d, [:β => Uniform(0.15, 0.85)], obs_m, y_obs;
+                               dt = 1.0, n_samples = 220, burnin = 80, pcn_rho = 0.88, seed = 3011)
+println("\nNative discrete episode pCN MCMC (true β = 0.42):")
+println("  Post mean β = ", round(res_ep.param_means[:β]; digits = 3),
+        " ± ", round(res_ep.param_sds[:β]; digits = 3),
+        "  (95% CI: [", round(res_ep.param_ci95[:β][1]; digits = 3), ", ",
+        round(res_ep.param_ci95[:β][2]; digits = 3), "], ESS = ",
+        round(res_ep.ess_per_param[:β]; digits = 1), ")")
+```
+
+---
+
+## Scope & Caveats
+
+- **Synchronous discrete vs. sampled CTMC:** Synchronous discrete binomial updates (`SellkeDiscrete`) forbid within-step multi-event chains and have $O(\Delta)$ weak discrepancy from a continuous-time CTMC sampled on the same grid.
+- **DKW band interpretation:** Massart’s (1990) DKW inequality bounds $|S_k^n/n - e^{-H_k^n}|$ at the *realized* endogenous cumulative hazard $H_k^n$ (not the discrepancy from the deterministic mean-field trajectory $e^{-H_k}$).
+- **Episode vs. Rippler MCMC:** Global pCN episode updates (`discrete_episode_mcmc`) use $O(N + E)$ active episode variables rather than $O(NK)$ stepwise uniforms, but can induce larger posterior jumps on tightly observed data; direct head-to-head ESS/sec comparisons against Rippler (`arXiv:2602.10924`) depend on observation precision and residence-time scale.
+
+## References
+
+- Sellke, T. (1983). On the asymptotic distribution of the size of a stochastic epidemic. *Journal of Applied Probability*, 20(2), 390–394. `https://doi.org/10.2307/3213811`
+- Massart, P. (1990). The tight constant in the Dvoretzky–Kiefer–Wolfowitz inequality. *Annals of Probability*, 18(3), 1269–1283. `https://doi.org/10.1214/aop/1176990746`
+- McVinish, R., & Pollett, P. (2012). A central limit theorem for a discrete-time SIS model with individual variation. *Journal of Applied Probability*, 49(3), 779–794. `https://doi.org/10.1239/jap/1339878802`
+- Ball, F. (2019). Susceptibility sets and the final outcome of collective Reed–Frost epidemics. *Methodology and Computing in Applied Probability*, 21, 401–421. `https://doi.org/10.1007/s11009-018-9631-6`
+- Bootsma, M. C. J., & van Boven, M. (2026). Efficient stochastic epidemic simulation via the Sellke construction. *medRxiv* preprint. `https://doi.org/10.64898/2026.07.16.26358219`
+- Non-centering for discrete-valued state transition models: an application to ESBL-producing *E. coli* transmission in Malawi. (2026). *Statistics and Computing*. `https://doi.org/10.1007/s11222-026-10956-z` (`arXiv:2504.11836`)
+- Non-centred Bayesian inference for discrete-valued state-transition models: the Rippler algorithm. (2026). Preprint `https://arxiv.org/abs/2602.10924`
+- Frost, S. D. W., et al. (2026). Discrete dynamic survival analysis of epidemic case line lists. *medRxiv* preprint. `https://doi.org/10.64898/2026.11.10.26367756`
+- Lynch, O., Myers, D. J., Rischel, E. F., & Staton, S. (2026). Clock systems for stochastic and non-deterministic categorical systems theories. Preprint `https://arxiv.org/abs/2603.29573`

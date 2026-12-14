@@ -47,6 +47,7 @@ include("lowrank_epn.jl")
 include("volterra_limits.jl")
 include("oracles.jl")
 include("gradients.jl")
+include("discrete_methods.jl")
 include("plotting.jl")
 include("experimental.jl")
 
@@ -132,6 +133,11 @@ export SellkeMetadataKey, SellkeSystemMetadata, FlowSpec,
        EventSensitivityResult, local_event_sensitivities, hybrid_saltation_sensitivity,
        GradientEstimate, score_function_gradient, coupled_fd_gradient, auxiliary_path_gradient,
        CavityResult, network_sir_cavity_exact, randomized_cavity_gradient,
-       MessagePassingSolution, network_sir_message_passing
+       MessagePassingSolution, network_sir_message_passing,
+       ExactDiscreteOracle, build_discrete_sir_oracle, discrete_oracle_propagate,
+       discrete_boundary_gradient, discrete_score_gradient, discrete_weak_derivative_gradient,
+       draw_truncated_exp, discrete_competing_exit, discrete_episode_mcmc,
+       discrete_dkw_band, verify_discrete_dkw_coverage, discrete_fluctuation_covariance,
+       discrete_network_sir_cavity
 
 end # module Sellke

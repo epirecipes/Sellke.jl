@@ -2,6 +2,16 @@
 
 Chronological log of planning, literature synthesis, architecture decisions, and implementation progress for **Sellke.jl** (newest first).
 
+## 2026-12-13 (Generalized Discrete-Time Sellke Audit, `src/discrete_methods.jl` & Vignette 30)
+
+- Audited `lab/reviews/Discrete_Sellke_Research_and_Implementation.md` against existing `SellkeDiscrete` (`src/solvers/discrete.jl`) and prior literature (`[D1]`–`[D23]`), distinguishing established discrete Sellke/Reed–Frost basics from genuinely missing high-value methods and novel paper tracks.
+- Implemented **`src/discrete_methods.jl`** and exported:
+  - Exact DTMC finite-state transition-matrix & sensitivity oracle (`ExactDiscreteOracle`, `build_discrete_sir_oracle`, `discrete_oracle_propagate`).
+  - Exact discrete stochastic differentiation: single-episode boundary gradient (`discrete_boundary_gradient`), complete-path Binomial score (`discrete_score_gradient`), and strictly unbiased Binomial **Local Weak Derivative** (`discrete_weak_derivative_gradient`).
+  - Cancellation-free `draw_truncated_exp`, exact mutually exclusive `discrete_competing_exit`, and native discrete episode non-centered pCN MCMC (`discrete_episode_mcmc`).
+  - Hazard-indexed empirical-process diagnostics (`discrete_dkw_band`, `verify_discrete_dkw_coverage`, `discrete_fluctuation_covariance`) and discrete network SIR cavity marginalization (`discrete_network_sir_cavity`).
+- Added `test/test_discrete_methods.jl`, new Vignette 30 (`vignettes/30_discrete_oracles_gradients_and_fluctuations.qmd`), and prior-art citations/caveats in Vignette 11 (`vignettes/11_discrete_time_sellke.qmd`).
+
 ## 2026-12-13 (Seven Additional Literature-Grounded Vignettes `23`–`29` & Supporting Modules: Exact CTMC Oracles, Differentiable Sellke Gradients, Exact Cavity/Message Passing, Split Coupling & ASIS)
 
 - Implemented clean, reusable supporting library modules in `Sellke.jl` (with `LinearAlgebra` stdlib added to `[deps]` in `Project.toml`) and seven new executable Quarto vignettes (`vignettes/23`–`29`):
