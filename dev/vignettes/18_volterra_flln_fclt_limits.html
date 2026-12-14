@@ -2323,10 +2323,10 @@ window.Quarto = {
 <p>For Markovian models, large-<span class="math inline">N</span> fluid and fluctuation limits are ordinary and stochastic differential equations (<code>to_ode_problem</code>, <code>to_sde_problem</code>). For <strong>non-Markovian</strong> epidemics with arbitrary passage times (<code>Gamma</code>, <code>Weibull</code>, <code>LogNormal</code>, <code>Dirac</code>), <code>@branch</code> routing, or age-of-infection <code>@infectivity</code> kernels, <strong>Pang &amp; Pardoux (2022)</strong> and <strong>Forien, Pang &amp; Pardoux (2022–2025)</strong> proved that:</p>
 <ol type="1">
 <li><strong>Functional Law of Large Numbers (<code>to_volterra_flln</code>):</strong> The large-<span class="math inline">N</span> trajectory converges to a deterministic multi-compartment <strong>Volterra / Kermack–McKendrick renewal system</strong> (eliminating Erlang phase-type approximation error; only numerical quadrature step <code>dt</code> remains).</li>
-<li><strong>Functional Central Limit Theorem (<code>to_volterra_fclt</code>):</strong> The scaled fluctuation process <span class="math inline">\hat{U}^N(t) = N^{-1/2}(U^N(t) - \bar{u}(t))</span> converges to a <strong>Gaussian-driven Stochastic Volterra Integral Equation (SVIE)</strong> with two orthogonal noise sources:
+<li><strong>Functional Central Limit Theorem (<code>to_volterra_fclt</code>):</strong> In count coordinates (where <span class="math inline">\bar{u}(t) = N \bar{x}(t)</span> is the count-scaled FLLN), the fluctuation process <span class="math inline">\hat{U}^N(t) = N^{-1/2}(U^N(t) - \bar{u}(t))</span> converges to a <strong>Gaussian-driven Stochastic Volterra Integral Equation (SVIE)</strong> with two orthogonal noise sources:
 <ul>
 <li>Poissonian infection-channel Brownian martingales, and</li>
-<li>Exact non-Markovian cohort survival covariance <span class="math inline">\mathrm{Cov}(\mathbf{1}\{\tau &gt; t\}, \mathbf{1}\{\tau &gt; s\}) = \bar{F}(t \vee s)(1 - \bar{F}(t \wedge s))</span>, which vanishes identically for <code>Dirac</code> dwells and reduces to the Chemical Langevin SDE for <code>Exponential</code> dwells!</li>
+<li>Exact non-Markovian cohort survival covariance <span class="math inline">\mathrm{Cov}(\mathbf{1}\{\tau &gt; t\}, \mathbf{1}\{\tau &gt; s\}) = \bar{F}(t \vee s)(1 - \bar{F}(t \wedge s))</span>, which vanishes identically for <code>Dirac</code> dwells and reduces to the linear-noise Gaussian diffusion (van Kampen / Kurtz FCLT) for <code>Exponential</code> dwells!</li>
 </ul></li>
 </ol>
 <hr>
@@ -2452,9 +2452,9 @@ Exponential(5.0) [Markovian]   :
 <li>Reinert, G. (1995). The asymptotic evolution of the general stochastic epidemic. <em>Annals of Applied Probability</em>, 5(4), 1061–1086. <code>https://doi.org/10.1214/aoap/1177004606</code></li>
 <li>Pang, G., &amp; Pardoux, E. (2022). Functional limit theorems for non-Markovian epidemic models. <em>Annals of Applied Probability</em>, 32(3), 1615–1665. <code>https://doi.org/10.1214/21-AAP1717</code></li>
 <li>Forien, R., Pang, G., &amp; Pardoux, E. (2022). Multi-patch multi-group epidemic model with varying infectivity. <em>Probability, Uncertainty and Quantitative Risk</em>, 7(4), 333–364. <code>https://doi.org/10.3934/puqr.2022019</code></li>
-<li>Forien, R., Pang, G., Pardoux, E., &amp; Zotsa-Ngoufack, A.-B. (2025). Stochastic epidemic models with varying infectivity and susceptibility. <em>Annals of Applied Probability</em>, 35(3), 2175–2216. <code>https://doi.org/10.1214/25-AAP2170</code></li>
+<li>Forien, R., Pang, G., Pardoux, E., &amp; Zotsa-Ngoufack, A.-B. (2025). Stochastic epidemic models with varying infectivity and waning immunity. <em>Annals of Applied Probability</em>, 35(3), 2175–2216. <code>https://doi.org/10.1214/25-AAP2170</code></li>
 <li>Anderson, D. F. (2007). A modified next reaction method for simulating chemical systems with time dependent propensities and delays. <em>Journal of Chemical Physics</em>, 127, 214107. <code>https://doi.org/10.1063/1.2799998</code></li>
-<li>Prescott, T. P., &amp; Baker, R. E. (2020). Multifidelity approximate Bayesian computation. <em>SIAM/ASA Journal on Uncertainty Quantification</em>, 8(1), 114–138. <code>https://doi.org/10.1137/19M1245655</code></li>
+<li>Prescott, T. P., &amp; Baker, R. E. (2020). Multifidelity approximate Bayesian computation. <em>SIAM/ASA Journal on Uncertainty Quantification</em>, 8(1), 114–138. <code>https://doi.org/10.1137/18M1229742</code></li>
 <li>Steele, T. P., &amp; Warne, D. J. (2026). Simulation and inference methods for non-Markovian stochastic reaction networks. <em>PLOS Computational Biology</em>, 22(8), e1014687. <code>https://doi.org/10.1371/journal.pcbi.1014687</code></li>
 </ul>
 </section>

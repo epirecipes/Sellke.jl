@@ -2334,7 +2334,7 @@ window.Quarto = {
 </section>
 <section id="exogenous-physiology-mortality-hybrid-model-flow-sellkehybrid" class="level2">
 <h2 class="anchored" data-anchor-id="exogenous-physiology-mortality-hybrid-model-flow-sellkehybrid">1. Exogenous Physiology + Mortality Hybrid Model (<code>@flow</code> + <code>SellkeHybrid</code>)</h2>
-<p>Model a cohort of <span class="math inline">N = 100</span> organisms with continuous physiological stress <span class="math inline">s(t)</span> and energy <span class="math inline">e(t)</span> declared via <code>@flow</code>, stratified into stress-tolerant (<code>T</code>) and stress-sensitive (<code>V</code>) genotypes, exposed to a seasonal environment <span class="math inline">E(t)</span> and a sudden mid-summer heatwave intervention (<code>@interventions</code>):</p>
+<p>Model a cohort of <span class="math inline">N = 100</span> organisms with continuous physiological stress <span class="math inline">s(t)</span> and energy <span class="math inline">e(t)</span> declared via <code>@flow</code>, stratified into stress-tolerant (<code>T</code>) and stress-sensitive (<code>V</code>) genotypes, exposed to a baseline environment <span class="math inline">E_0 = 0.5</span> punctuated by a sudden mid-summer heatwave intervention (<code>@interventions</code>, <span class="math inline">E = 2.2</span> on days <span class="math inline">6</span>–<span class="math inline">12</span>):</p>
 <div id="2" class="cell" data-execution_count="1">
 <div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb1"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb1-1"><a href="#cb1-1" aria-hidden="true" tabindex="-1"></a><span class="im">using</span> <span class="bu">Sellke</span>, <span class="bu">Catalyst</span>, <span class="bu">Distributions</span>, <span class="bu">SciMLBase</span>, <span class="bu">Statistics</span></span>
 <span id="cb1-2"><a href="#cb1-2" aria-hidden="true" tabindex="-1"></a></span>
@@ -2425,15 +2425,15 @@ Single coupled realization under heatwave:
 <span id="cb3-31"><a href="#cb3-31" aria-hidden="true" tabindex="-1"></a><span class="cf">end</span></span>
 <span id="cb3-32"><a href="#cb3-32" aria-hidden="true" tabindex="-1"></a></span>
 <span id="cb3-33"><a href="#cb3-33" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Heatwave survival validation (exogenous E(t)):&quot;</span>)</span>
-<span id="cb3-34"><a href="#cb3-34" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;  Exact analytical E[Alive(20)] : &quot;</span>, <span class="fu">round</span>(exact_hw.expected_alive; digits <span class="op">=</span> <span class="fl">3</span>))</span>
-<span id="cb3-35"><a href="#cb3-35" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;  SellkeHybrid MC  E[Alive(20)] : &quot;</span>, <span class="fu">round</span>(<span class="fu">mean</span>(mc_alive); digits <span class="op">=</span> <span class="fl">3</span>),</span>
+<span id="cb3-34"><a href="#cb3-34" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;  Midpoint-ODE reference E[Alive(20)] : &quot;</span>, <span class="fu">round</span>(exact_hw.expected_alive; digits <span class="op">=</span> <span class="fl">3</span>))</span>
+<span id="cb3-35"><a href="#cb3-35" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;  SellkeHybrid MC        E[Alive(20)] : &quot;</span>, <span class="fu">round</span>(<span class="fu">mean</span>(mc_alive); digits <span class="op">=</span> <span class="fl">3</span>),</span>
 <span id="cb3-36"><a href="#cb3-36" aria-hidden="true" tabindex="-1"></a>        <span class="st">&quot; ± &quot;</span>, <span class="fu">round</span>(<span class="fu">std</span>(mc_alive) <span class="op">/</span> <span class="fu">sqrt</span>(<span class="fu">length</span>(mc_alive)); digits <span class="op">=</span> <span class="fl">3</span>))</span>
-<span id="cb3-37"><a href="#cb3-37" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;  Exact sensitivity ∂E[Alive]/∂η_s = &quot;</span>, <span class="fu">round</span>(exact_hw.d_alive_dηs; digits <span class="op">=</span> <span class="fl">3</span>))</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<span id="cb3-37"><a href="#cb3-37" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;  Midpoint-ODE ∂E[Alive]/∂η_s         = &quot;</span>, <span class="fu">round</span>(exact_hw.d_alive_dηs; digits <span class="op">=</span> <span class="fl">3</span>))</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <div class="cell-output cell-output-stdout">
 <pre><code>Heatwave survival validation (exogenous E(t)):
-  Exact analytical E[Alive(20)] : 0.144
-  SellkeHybrid MC  E[Alive(20)] : 0.17 ± 0.024
-  Exact sensitivity ∂E[Alive]/∂η_s = -1.936</code></pre>
+  Midpoint-ODE reference E[Alive(20)] : 0.144
+  SellkeHybrid MC        E[Alive(20)] : 0.17 ± 0.024
+  Midpoint-ODE ∂E[Alive]/∂η_s         = -1.936</code></pre>
 </div>
 </div>
 <hr>
@@ -2479,18 +2479,21 @@ Single coupled realization under heatwave:
 <span id="cb5-34"><a href="#cb5-34" aria-hidden="true" tabindex="-1"></a>N_mf, R_mf <span class="op">=</span> mf_res.N_mf, mf_res.R_mf</span>
 <span id="cb5-35"><a href="#cb5-35" aria-hidden="true" tabindex="-1"></a></span>
 <span id="cb5-36"><a href="#cb5-36" aria-hidden="true" tabindex="-1"></a>surv_R <span class="op">=</span> [stoch_R[i] for i <span class="kw">in</span> <span class="fu">eachindex</span>(stoch_R) if stoch_alive[i] <span class="op">&gt;</span> <span class="fl">0.0</span>]</span>
-<span id="cb5-37"><a href="#cb5-37" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Shared-resource feedback ABM (N0 = 12, T = 25):&quot;</span>)</span>
-<span id="cb5-38"><a href="#cb5-38" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;  Exact stochastic PDMP : E[Alive] = &quot;</span>, <span class="fu">round</span>(<span class="fu">mean</span>(stoch_alive); digits <span class="op">=</span> <span class="fl">3</span>),</span>
-<span id="cb5-39"><a href="#cb5-39" aria-hidden="true" tabindex="-1"></a>        <span class="st">&quot; ± &quot;</span>, <span class="fu">round</span>(<span class="fu">std</span>(stoch_alive) <span class="op">/</span> <span class="fu">sqrt</span>(M_res); digits <span class="op">=</span> <span class="fl">3</span>),</span>
-<span id="cb5-40"><a href="#cb5-40" aria-hidden="true" tabindex="-1"></a>        <span class="st">&quot;, E[R(25)] (all) = &quot;</span>, <span class="fu">round</span>(<span class="fu">mean</span>(stoch_R); digits <span class="op">=</span> <span class="fl">3</span>),</span>
-<span id="cb5-41"><a href="#cb5-41" aria-hidden="true" tabindex="-1"></a>        <span class="st">&quot;, E[R(25) | Alive &gt; 0] = &quot;</span>, <span class="fu">isempty</span>(surv_R) ? <span class="cn">NaN</span> <span class="op">:</span> <span class="fu">round</span>(<span class="fu">mean</span>(surv_R); digits <span class="op">=</span> <span class="fl">3</span>))</span>
-<span id="cb5-42"><a href="#cb5-42" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;  Naive mean-field ODE  : N_mf     = &quot;</span>, <span class="fu">round</span>(N_mf; digits <span class="op">=</span> <span class="fl">3</span>),</span>
-<span id="cb5-43"><a href="#cb5-43" aria-hidden="true" tabindex="-1"></a>        <span class="st">&quot;, R_mf(25) = &quot;</span>, <span class="fu">round</span>(R_mf; digits <span class="op">=</span> <span class="fl">3</span>))</span>
-<span id="cb5-44"><a href="#cb5-44" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;  Fraction with total collapse (Alive == 0): &quot;</span>,</span>
-<span id="cb5-45"><a href="#cb5-45" aria-hidden="true" tabindex="-1"></a>        <span class="fu">round</span>(<span class="fl">100</span> <span class="op">*</span> <span class="fu">count</span>(<span class="op">==</span>(<span class="fl">0.0</span>), stoch_alive) <span class="op">/</span> M_res; digits <span class="op">=</span> <span class="fl">1</span>), <span class="st">&quot;%&quot;</span>)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<span id="cb5-37"><a href="#cb5-37" aria-hidden="true" tabindex="-1"></a>ext_R  <span class="op">=</span> [stoch_R[i] for i <span class="kw">in</span> <span class="fu">eachindex</span>(stoch_R) if stoch_alive[i] <span class="op">==</span> <span class="fl">0.0</span>]</span>
+<span id="cb5-38"><a href="#cb5-38" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Shared-resource feedback ABM (N0 = 12, T = 25):&quot;</span>)</span>
+<span id="cb5-39"><a href="#cb5-39" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;  Exact stochastic PDMP : E[Alive] = &quot;</span>, <span class="fu">round</span>(<span class="fu">mean</span>(stoch_alive); digits <span class="op">=</span> <span class="fl">3</span>),</span>
+<span id="cb5-40"><a href="#cb5-40" aria-hidden="true" tabindex="-1"></a>        <span class="st">&quot; ± &quot;</span>, <span class="fu">round</span>(<span class="fu">std</span>(stoch_alive) <span class="op">/</span> <span class="fu">sqrt</span>(M_res); digits <span class="op">=</span> <span class="fl">3</span>),</span>
+<span id="cb5-41"><a href="#cb5-41" aria-hidden="true" tabindex="-1"></a>        <span class="st">&quot;, E[R(25)] (all) = &quot;</span>, <span class="fu">round</span>(<span class="fu">mean</span>(stoch_R); digits <span class="op">=</span> <span class="fl">3</span>))</span>
+<span id="cb5-42"><a href="#cb5-42" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;                          E[R(25) | Alive &gt; 0] = &quot;</span>, <span class="fu">isempty</span>(surv_R) ? <span class="cn">NaN</span> <span class="op">:</span> <span class="fu">round</span>(<span class="fu">mean</span>(surv_R); digits <span class="op">=</span> <span class="fl">3</span>),</span>
+<span id="cb5-43"><a href="#cb5-43" aria-hidden="true" tabindex="-1"></a>        <span class="st">&quot;, E[R(25) | Alive == 0] = &quot;</span>, <span class="fu">isempty</span>(ext_R) ? <span class="cn">NaN</span> <span class="op">:</span> <span class="fu">round</span>(<span class="fu">mean</span>(ext_R); digits <span class="op">=</span> <span class="fl">3</span>))</span>
+<span id="cb5-44"><a href="#cb5-44" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;  Naive mean-field ODE  : N_mf     = &quot;</span>, <span class="fu">round</span>(N_mf; digits <span class="op">=</span> <span class="fl">3</span>),</span>
+<span id="cb5-45"><a href="#cb5-45" aria-hidden="true" tabindex="-1"></a>        <span class="st">&quot;, R_mf(25) = &quot;</span>, <span class="fu">round</span>(R_mf; digits <span class="op">=</span> <span class="fl">3</span>))</span>
+<span id="cb5-46"><a href="#cb5-46" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;  Fraction with total collapse (Alive == 0): &quot;</span>,</span>
+<span id="cb5-47"><a href="#cb5-47" aria-hidden="true" tabindex="-1"></a>        <span class="fu">round</span>(<span class="fl">100</span> <span class="op">*</span> <span class="fu">count</span>(<span class="op">==</span>(<span class="fl">0.0</span>), stoch_alive) <span class="op">/</span> M_res; digits <span class="op">=</span> <span class="fl">1</span>), <span class="st">&quot;%&quot;</span>)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <div class="cell-output cell-output-stdout">
 <pre><code>Shared-resource feedback ABM (N0 = 12, T = 25):
-  Exact stochastic PDMP : E[Alive] = 0.26 ± 0.026, E[R(25)] (all) = 0.886, E[R(25) | Alive &gt; 0] = 0.708
+  Exact stochastic PDMP : E[Alive] = 0.26 ± 0.026, E[R(25)] (all) = 0.886
+                          E[R(25) | Alive &gt; 0] = 0.708, E[R(25) | Alive == 0] = 0.946
   Naive mean-field ODE  : N_mf     = 0.392, R_mf(25) = 0.861
   Fraction with total collapse (Alive == 0): 74.7%</code></pre>
 </div>
@@ -2502,7 +2505,7 @@ Single coupled realization under heatwave:
 <h2 class="anchored" data-anchor-id="scope-caveats">Scope &amp; Caveats</h2>
 <ul>
 <li><strong>Exogenous vs. endogenous marginalization:</strong> Analytic survival <span class="math inline">e^{-H_i(T)}</span> is exact when hazards depend solely on exogenous forcing <span class="math inline">E(t)</span> (Section 2), and fails as a deterministic closure once agents interact through a shared stochastic resource (Section 3).</li>
-<li><strong>Coupled ecological counterfactuals:</strong> Pairing baseline and heatwave scenarios on the same <code>SellkeNoise</code> tape yields a valid population-averaged contrast (whose empirical VRF should be inspected directly, since order-statistic interleaving across two mortality classes can reduce correlation compared to single-class per-agent coupling), and individual-level counterfactual survival depends on the structural invariance assumption that latent stress thresholds do not change under the intervention.</li>
+<li><strong>Coupled ecological counterfactuals:</strong> Pairing baseline and heatwave scenarios on the same <code>SellkeNoise</code> tape yields a valid population-averaged contrast (whose empirical VRF should always be inspected alongside the paired CI), and individual-level counterfactual survival depends on the structural invariance assumption that latent stress thresholds do not change under the intervention.</li>
 </ul>
 </section>
 <section id="references" class="level2">

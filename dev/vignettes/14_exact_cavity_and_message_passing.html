@@ -2342,7 +2342,7 @@ window.Quarto = {
 <span id="cb1-8"><a href="#cb1-8" aria-hidden="true" tabindex="-1"></a>γ_tree <span class="op">=</span> <span class="fu">fill</span>(<span class="fl">0.30</span>, <span class="fl">5</span>)</span>
 <span id="cb1-9"><a href="#cb1-9" aria-hidden="true" tabindex="-1"></a>T_end <span class="op">=</span> <span class="fl">4.0</span></span>
 <span id="cb1-10"><a href="#cb1-10" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb1-11"><a href="#cb1-11" aria-hidden="true" tabindex="-1"></a><span class="co"># Exact labelled CTMC oracle (3^5 reachable configurations)</span></span>
+<span id="cb1-11"><a href="#cb1-11" aria-hidden="true" tabindex="-1"></a><span class="co"># Exact labelled CTMC oracle (reachable subset of the 3^5 state space)</span></span>
 <span id="cb1-12"><a href="#cb1-12" aria-hidden="true" tabindex="-1"></a>orc_tree <span class="op">=</span> <span class="fu">build_network_sir_ctmc_oracle</span>(W_tree, γ_tree, [<span class="fl">1</span>])</span>
 <span id="cb1-13"><a href="#cb1-13" aria-hidden="true" tabindex="-1"></a>f_sec <span class="op">=</span> st <span class="op">-&gt;</span> <span class="fu">Float64</span>(<span class="fu">count</span>(i <span class="op">-&gt;</span> st[i] <span class="op">!=</span> <span class="fl">0</span>, <span class="fl">2</span><span class="op">:</span><span class="fl">5</span>))</span>
 <span id="cb1-14"><a href="#cb1-14" aria-hidden="true" tabindex="-1"></a>ex_tree <span class="op">=</span> <span class="fu">ctmc_sensitivity</span>(orc_tree, T_end, <span class="op">:</span>β_scale; f <span class="op">=</span> f_sec)</span>
@@ -2460,14 +2460,14 @@ Recovery gradient ∂E[C(4)]/∂γ_scale (exact = -0.6657):
 <span id="cb7-18"><a href="#cb7-18" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Complete graph (N = 4, frequency-dependent β/N):&quot;</span>)</span>
 <span id="cb7-19"><a href="#cb7-19" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;  Exact P(node 4 infected by t=4)               : &quot;</span>, <span class="fu">round</span>(p_node4_exact; digits <span class="op">=</span> <span class="fl">4</span>))</span>
 <span id="cb7-20"><a href="#cb7-20" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;  Cavity (clamped susceptible, 1/N kept)        : &quot;</span>, <span class="fu">round</span>(cav_clamped.node_probs_cavity[<span class="fl">4</span>]; digits <span class="op">=</span> <span class="fl">4</span>),</span>
-<span id="cb7-21"><a href="#cb7-21" aria-hidden="true" tabindex="-1"></a>        <span class="st">&quot; ± &quot;</span>, <span class="fu">round</span>(cav_clamped.node_se_cavity[<span class="fl">4</span>]; digits <span class="op">=</span> <span class="fl">4</span>), <span class="st">&quot;  (exact!)&quot;</span>)</span>
+<span id="cb7-21"><a href="#cb7-21" aria-hidden="true" tabindex="-1"></a>        <span class="st">&quot; ± &quot;</span>, <span class="fu">round</span>(cav_clamped.node_se_cavity[<span class="fl">4</span>]; digits <span class="op">=</span> <span class="fl">4</span>), <span class="st">&quot;  (unbiased!)&quot;</span>)</span>
 <span id="cb7-22"><a href="#cb7-22" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;  Node 3 prob in 3-node cavity (clamped 1/N)    : &quot;</span>, <span class="fu">round</span>(p_node3_clamped; digits <span class="op">=</span> <span class="fl">4</span>))</span>
 <span id="cb7-23"><a href="#cb7-23" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;  Node 3 prob if node 4 deleted (rescaled 1/N-1): &quot;</span>, <span class="fu">round</span>(p_node3_deleted; digits <span class="op">=</span> <span class="fl">4</span>),</span>
 <span id="cb7-24"><a href="#cb7-24" aria-hidden="true" tabindex="-1"></a>        <span class="st">&quot;  (inflated by +&quot;</span>, <span class="fu">round</span>(p_node3_deleted <span class="op">-</span> p_node3_clamped; digits <span class="op">=</span> <span class="fl">4</span>), <span class="st">&quot;!)&quot;</span>)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <div class="cell-output cell-output-stdout">
 <pre><code>Complete graph (N = 4, frequency-dependent β/N):
   Exact P(node 4 infected by t=4)               : 0.5393
-  Cavity (clamped susceptible, 1/N kept)        : 0.5385 ± 0.0067  (exact!)
+  Cavity (clamped susceptible, 1/N kept)        : 0.5385 ± 0.0067  (unbiased!)
   Node 3 prob in 3-node cavity (clamped 1/N)    : 0.47
   Node 3 prob if node 4 deleted (rescaled 1/N-1): 0.5606  (inflated by +0.0906!)</code></pre>
 </div>
@@ -2477,8 +2477,8 @@ Recovery gradient ∂E[C(4)]/∂γ_scale (exact = -0.6657):
 <section id="scope-caveats" class="level2">
 <h2 class="anchored" data-anchor-id="scope-caveats">Scope &amp; Caveats</h2>
 <ul>
-<li><strong>Model conditions for exact cavity identity:</strong> Exactness of <span class="math inline">\{T_i \le T\} = \{Q_i \le H_i^{(-i)}(T)\}</span> requires that node <span class="math inline">i</span> exerts no effect on other agents’ hazards while it remains susceptible (satisfied by standard SIR/SEIR on fixed contact graphs, violated if susceptible presence modifies contact denominators, host behavior, or shared resources).</li>
-<li><strong>Cost scaling:</strong> All-agent cavity costs <span class="math inline">O(N)</span> simulations per replicate; for large networks, <code>randomized_cavity_gradient</code> with small <code>k_cavity</code> keeps per-replicate cost <span class="math inline">O(k_{\text{cavity}})</span> while remaining strictly unbiased.</li>
+<li><strong>Model conditions for exact cavity identity:</strong> Exactness of <span class="math inline">\{T_i \le T\} = \{Q_i \le H_i^{(-i)}(T)\}</span> requires that node <span class="math inline">i</span> exerts no effect on other agents’ hazards while it remains susceptible (satisfied by SIR/SEIR on fixed contact graphs with constant pairwise transmission rates, violated if susceptible presence modifies contact denominators, host behavior, or shared resources).</li>
+<li><strong>Cost scaling:</strong> All-agent cavity simulates <span class="math inline">O(N)</span> cavity trajectories per replicate; for large networks, <code>randomized_cavity_gradient</code> with small <code>k_cavity</code> reduces per-replicate cost to <span class="math inline">O(k_{\text{cavity}})</span> trajectories while remaining strictly unbiased.</li>
 </ul>
 </section>
 <section id="references" class="level2">

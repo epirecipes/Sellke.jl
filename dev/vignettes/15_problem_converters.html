@@ -2585,9 +2585,9 @@ Markov SIR mean newly infected (M=1000): JumpProblem = 147.68, SellkeFinalSize =
 <span id="cb9-26"><a href="#cb9-26" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;  SellkeFinalSize (time-free) : &quot;</span>, <span class="fu">round</span>(<span class="fl">1000</span> <span class="op">*</span> t_fs <span class="op">/</span> n_reps; digits <span class="op">=</span> <span class="fl">3</span>), <span class="st">&quot; ms/rep&quot;</span>)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <div class="cell-output cell-output-stdout">
 <pre><code>N = 2000 (30 reps):
-  JumpProblem (SortingDirect) : 0.224 ms/rep
-  SellkeOrderStat (full path) : 0.437 ms/rep
-  SellkeFinalSize (time-free) : 0.324 ms/rep</code></pre>
+  JumpProblem (SortingDirect) : 0.107 ms/rep
+  SellkeOrderStat (full path) : 0.273 ms/rep
+  SellkeFinalSize (time-free) : 0.199 ms/rep</code></pre>
 </div>
 </div>
 </section>
@@ -2768,7 +2768,7 @@ Weibull moment-matched Erlang ODE dim: 7 (vs Markov surrogate dim 3)</code></pre
 <span id="cb19-27"><a href="#cb19-27" aria-hidden="true" tabindex="-1"></a>        <span class="st">&quot; ms -&gt; final (S, I, R) = &quot;</span>, sol_10m.u[<span class="kw">end</span>])</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <div class="cell-output cell-output-stdout">
 <pre><code>Reed–Frost mean Z (M=1000): DiscreteProblem/ChainBinomial = 75.66, SellkeDiscrete = 75.64
-N = 10,000,000 (120 steps) solved in 0.097 ms -&gt; final (S, I, R) = [1545893, 1898, 8452209]</code></pre>
+N = 10,000,000 (120 steps) solved in 0.094 ms -&gt; final (S, I, R) = [1545893, 1898, 8452209]</code></pre>
 </div>
 </div>
 </section>
@@ -2821,6 +2821,8 @@ Coupled ContinuousFlow ODE final [S,I,R,xc] = [47.166, 0.08, 152.754, 0.001]</co
 <section id="references" class="level2">
 <h2 class="anchored" data-anchor-id="references">References</h2>
 <ul>
+<li>Gillespie, D. T. (1977). Exact stochastic simulation of coupled chemical reactions. <em>Journal of Physical Chemistry</em>, 81(25), 2340–2361. <code>https://doi.org/10.1021/j100540a008</code></li>
+<li>Gillespie, D. T. (2000). The chemical Langevin equation. <em>Journal of Chemical Physics</em>, 113(1), 297–306. <code>https://doi.org/10.1063/1.481811</code></li>
 <li>Rackauckas, C., &amp; Nie, Q. (2017). DifferentialEquations.jl – A performant and feature-rich ecosystem for solving differential equations in Julia. <em>Journal of Open Research Software</em>, 5(1), 15. <code>https://doi.org/10.5334/jors.151</code></li>
 <li>Loman, T. E., Ma, Y., Ilin, V., Gowda, S., Korsbo, N., Yewale, N., Rackauckas, C., &amp; Isaacson, S. A. (2023). Catalyst: Fast and flexible modeling of reaction networks. <em>PLoS Computational Biology</em>, 19(10), e1011530. <code>https://doi.org/10.1371/journal.pcbi.1011530</code></li>
 <li>Lloyd, A. L. (2001). Destabilization of epidemic models with the inclusion of realistic distributions of infectious periods. <em>Proceedings of the Royal Society B</em>, 268(1470), 985–993. <code>https://doi.org/10.1098/rspb.2001.1599</code></li>

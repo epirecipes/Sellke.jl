@@ -2328,7 +2328,7 @@ window.Quarto = {
 <li><strong>Derivative 1 — Local Fixed-Tape Event-Time &amp; Saltation Derivatives (<code>local_event_sensitivities</code>, <code>hybrid_saltation_sensitivity</code>):</strong> Holding the random Sellke tape fixed on a locally stable event sequence, implicit differentiation of <span class="math inline">H_i(T_i; \theta) = Q_i</span> gives exact event-time sensitivities <span class="math inline">\frac{dT_i}{d\theta} = -\frac{\partial_\theta H_i}{\partial_t H_i}</span> and hybrid reset jump updates via the <strong>saltation matrix</strong> <span class="math inline">\Xi</span>. On the exact same tape, discrete counts <span class="math inline">C(T)</span> are piecewise constant, so their naive pathwise derivative is <strong><code>0.0</code> almost everywhere</strong>!</li>
 <li><strong>Derivative 2 — Expectation Gradients (<span class="math inline">\nabla_\theta \mathbb{E}[L(X)]</span>):</strong>
 <ul>
-<li>Strictly unbiased complete-path <strong>score / likelihood-ratio estimator</strong> (<code>score_function_gradient</code>, using exact <code>loglikelihood_jump_path</code> — introduced in Vignette 24 — or non-Markovian <code>loglikelihood_sellke_path</code> with a leave-one-out control variate; Glynn 1990);</li>
+<li>Complete-path <strong>score / likelihood-ratio estimator</strong> (<code>score_function_gradient</code>, strictly unbiased for autonomous Markov CTMCs via symbolic propensity derivatives and leave-one-out control variate, with composite 4-point Gauss–Legendre quadrature for time-dependent Markov hazards and central-FD score on <code>loglikelihood_sellke_path</code> for non-Markovian models; Glynn 1990);</li>
 <li>Strictly unbiased <strong>Gupta–Khammash (2013, 2014) generator / auxiliary-path estimator</strong> (<code>auxiliary_path_gradient</code>), with zero finite-difference step-size bias for arbitrary discontinuous terminal functionals;</li>
 <li>Low-variance <strong><span class="math inline">O(h^2)</span>-biased coupled finite differences</strong> (<code>coupled_fd_gradient</code>) under shared <code>SellkeNoise</code> (<code>:sellke</code>), <strong>Anderson (2012) split-coupled Poisson clocks</strong> (<code>:split</code>), and independent streams (<code>:independent</code>).</li>
 </ul></li>
@@ -2338,7 +2338,7 @@ window.Quarto = {
 </section>
 <section id="derivative-1-local-event-time-sensitivity-why-naive-count-ad-fails" class="level2">
 <h2 class="anchored" data-anchor-id="derivative-1-local-event-time-sensitivity-why-naive-count-ad-fails">1. Derivative 1: Local Event-Time Sensitivity &amp; Why Naive Count AD Fails</h2>
-<p>Evaluate <code>local_event_sensitivities</code> on a small stochastic SIR epidemic across 10 fixed Sellke noise tapes. Notice that on every stable tape, event times differentiate smoothly (<span class="math inline">\frac{dT_k}{d\beta} &lt; 0</span>: higher transmission accelerates infection times), yet <code>naive_count_deriv</code> on final infections <span class="math inline">C(T)</span> is identically <code>0.0</code>:</p>
+<p>Evaluate <code>local_event_sensitivities</code> on a small stochastic SIR epidemic across 12 fixed Sellke noise tapes. Notice that on every stable tape, event times differentiate smoothly (<span class="math inline">\frac{dT_k}{d\beta} &lt; 0</span>: higher transmission accelerates infection times), yet <code>naive_count_deriv</code> on final infections <span class="math inline">C(T)</span> is identically <code>0.0</code>:</p>
 <div id="2" class="cell" data-execution_count="1">
 <div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb1"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb1-1"><a href="#cb1-1" aria-hidden="true" tabindex="-1"></a><span class="im">using</span> <span class="bu">Sellke</span>, <span class="bu">Catalyst</span>, <span class="bu">Distributions</span>, <span class="bu">SciMLBase</span>, <span class="bu">Statistics</span></span>
 <span id="cb1-2"><a href="#cb1-2" aria-hidden="true" tabindex="-1"></a></span>
@@ -2449,12 +2449,12 @@ Coupled FD (:independent)  |       13.0 |   3.5687 |   6.6746 |   1.87
 Auxiliary-path (G–K 2013)  |     6.4484 |   0.1396 |   0.1231 |   0.88</code></pre>
 </div>
 </div>
-<p>Notice the stark contrast: - <strong>Independent FD</strong> explodes in variance (<span class="math inline">\propto h^{-2}</span>). - <strong>Coupled FD (<code>:sellke</code> and <code>:split</code>)</strong> dramatically cuts variance, trading a small <span class="math inline">O(h^2)</span> step-size bias for very small SE. - <strong>Score function</strong> and <strong>Gupta–Khammash auxiliary-path</strong> are <strong>strictly unbiased</strong> (zero step-size bias), with auxiliary-path split-coupled continuations achieving substantially lower variance than complete-path score!</p>
+<p>Notice the stark contrast: - <strong>Independent FD</strong> explodes in variance (<span class="math inline">\propto h^{-2}</span>). - <strong>Coupled FD (<code>:sellke</code> and <code>:split</code>)</strong> dramatically cuts variance, trading a small <span class="math inline">O(h^2)</span> step-size bias for very small SE. - <strong>Autonomous Markov score function</strong> and <strong>Gupta–Khammash auxiliary-path</strong> are <strong>strictly unbiased</strong> (zero step-size bias), with auxiliary-path split-coupled continuations achieving substantially lower variance than complete-path score!</p>
 <hr>
 </section>
 <section id="non-markovian-complete-path-score-gradient" class="level2">
 <h2 class="anchored" data-anchor-id="non-markovian-complete-path-score-gradient">3. Non-Markovian Complete-Path Score Gradient</h2>
-<p>Because <code>score_function_gradient</code> dispatches to <code>loglikelihood_sellke_path</code> whenever non-exponential passage times are present, it estimates parameter sensitivities seamlessly for Gamma/Weibull epidemics too:</p>
+<p>Because <code>score_function_gradient</code> dispatches to central-FD differentiation of <code>loglikelihood_sellke_path</code> whenever non-exponential passage times are present, it estimates parameter sensitivities seamlessly for Gamma/Weibull epidemics too:</p>
 <div id="8" class="cell" data-execution_count="1">
 <div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb7"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb7-1"><a href="#cb7-1" aria-hidden="true" tabindex="-1"></a>sir_gam <span class="op">=</span> <span class="pp">@sellke_network</span> <span class="cf">begin</span></span>
 <span id="cb7-2"><a href="#cb7-2" aria-hidden="true" tabindex="-1"></a>    β <span class="op">/</span> N, S <span class="op">+</span> I <span class="op">--&gt;</span> <span class="fl">2</span>I</span>
@@ -2501,7 +2501,7 @@ Auxiliary-path (G–K 2013)  |     6.4484 |   0.1396 |   0.1231 |   0.88</code><
 <li>Asmussen, S., &amp; Glynn, P. W. (2007). <em>Stochastic Simulation: Algorithms and Analysis</em>. Springer. <code>https://doi.org/10.1007/978-0-387-69033-9</code></li>
 <li>Kong, N. J., Payne, J. J., Zhu, J., &amp; Johnson, A. M. (2024). Saltation matrices: The essential tool for linearizing hybrid dynamical systems. <em>Proceedings of the IEEE</em>, 112(6), 585–608. <code>https://doi.org/10.1109/JPROC.2024.3440211</code></li>
 <li>Quera-Bofarull, A., et al. (2025). Automatic differentiation of agent-based models. Preprint <code>https://arxiv.org/abs/2509.03303</code></li>
-<li>Gao, Z., Li, S., &amp; An, B. (2026). DEpiABS: Differentiable epidemic agent-based simulator. Preprint <code>https://arxiv.org/abs/2602.12102</code></li>
+<li>Gao, Z., Li, S., &amp; An, B. (2026). DEpiABS: Differentiable epidemic agent-based simulator. <em>Proceedings of AAMAS 2026</em>. <code>https://arxiv.org/abs/2602.12102</code></li>
 </ul>
 </section>
 

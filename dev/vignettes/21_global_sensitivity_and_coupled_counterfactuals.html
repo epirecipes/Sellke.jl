@@ -2325,7 +2325,7 @@ window.Quarto = {
 <p><span class="math display">Y = f\big(\theta,\; \mathbf{U}_{\mathrm{thresholds}},\; \mathbf{U}_{\mathrm{dwell}},\; \mathbf{U}_{\mathrm{branch}},\; \mathbf{U}_{\mathrm{het\_sus}},\; \mathbf{U}_{\mathrm{het\_inf}},\; \mathbf{U}_{\mathrm{pulse}}\big).</span></p>
 <p>This vignette demonstrates three capabilities unlocked by <code>SplitSellkeNoise</code> (<code>mix_noise</code>):</p>
 <ol type="1">
-<li><strong>Per-Lane Epistemic–Aleatoric Sobol’ Decomposition (<code>sellke_sobol</code>):</strong> Extending variance-based global sensitivity analysis for stochastic simulators (Sobol’ 1993; Jansen 1999; Janon et al. 2014; Le Maître, Knio &amp; Moraes 2015; Hart, Alexanderian &amp; Gremaud 2017; Kouye et al. 2022) to Sellke noise lanes, separates total output variance into epistemic parameter uncertainty (<span class="math inline">\mathrm{Var}_\theta(\mathbb{E}[Y \mid \theta])</span>), total aleatoric stochasticity (<span class="math inline">\mathbb{E}_\theta[\mathrm{Var}(Y \mid \theta)]</span>), and <em>individual stochastic mechanisms</em> (<code>:thresholds</code>, <code>:dwell</code>, <code>:branch</code>, <code>:het_sus</code>, <code>:het_inf</code>) with bootstrap 95% confidence intervals.</li>
+<li><strong>Per-Lane Epistemic–Aleatoric Sobol’ Decomposition (<code>sellke_sobol</code>):</strong> Extending variance-based global sensitivity analysis for stochastic simulators (Sobol’ 1993; Jansen 1999; Janon et al. 2014; Le Maître, Knio &amp; Moraes 2015; Hart, Alexanderian &amp; Gremaud 2017; Kouye et al. 2024) to Sellke noise lanes, separates total output variance into epistemic parameter uncertainty (<span class="math inline">\mathrm{Var}_\theta(\mathbb{E}[Y \mid \theta])</span>), total aleatoric stochasticity (<span class="math inline">\mathbb{E}_\theta[\mathrm{Var}(Y \mid \theta)]</span>), and <em>individual stochastic mechanisms</em> (<code>:thresholds</code>, <code>:dwell</code>, <code>:branch</code>, <code>:het_sus</code>, <code>:het_inf</code>) with bootstrap 95% confidence intervals.</li>
 <li><strong>Prospective Coupled Counterfactuals (<code>compare_interventions</code>):</strong> Evaluates paired <code>@interventions</code> under shared <code>SellkeNoise</code> seeds (cf. Anderson 2012; Bootsma &amp; van Boven 2026) and reports exact paired CIs, correlation, and empirical Variance Reduction Factor (VRF).</li>
 <li><strong>History-Conditioned Policy Contrasts (<code>retrospective_counterfactual</code>):</strong> Motivated by historical outbreak intervention analyses (Cook et al. 2008; Neri et al. 2014), audits realized Sellke thresholds via <code>sellke_residuals</code>, reconstructs exact state counts and active infective ages at <code>t_intervene</code> into an <code>InitialHistory</code>, and runs Sellke-coupled post-<code>t_intervene</code> continuations comparing baseline vs. alternative policies.</li>
 </ol>
@@ -2446,8 +2446,11 @@ Available lane groups: [:all, :branch, :carry, :channel, :donor, :dwell, :het_in
 <span id="cb7-23"><a href="#cb7-23" aria-hidden="true" tabindex="-1"></a>cf_vax <span class="op">=</span> <span class="fu">compare_interventions</span>(prob_sirv, <span class="cn">nothing</span>, iv_pulse_vax,</span>
 <span id="cb7-24"><a href="#cb7-24" aria-hidden="true" tabindex="-1"></a>                               sol <span class="op">-&gt;</span> <span class="fu">Float64</span>(sol[<span class="op">:</span>R][<span class="kw">end</span>] <span class="op">+</span> sol[<span class="op">:</span>I][<span class="kw">end</span>] <span class="op">-</span> <span class="fl">10</span>);</span>
 <span id="cb7-25"><a href="#cb7-25" aria-hidden="true" tabindex="-1"></a>                               n_replicates <span class="op">=</span> <span class="fl">120</span>, seed <span class="op">=</span> <span class="fl">19</span>)</span>
-<span id="cb7-26"><a href="#cb7-26" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Day-8 pulse vaccination of 30 susceptibles (averted natural infections):&quot;</span>)</span>
-<span id="cb7-27"><a href="#cb7-27" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(cf_vax)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<span id="cb7-26"><a href="#cb7-26" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Day-8 pulse vaccination of 30 susceptibles (Δ = alt - base natural infections):&quot;</span>)</span>
+<span id="cb7-27"><a href="#cb7-27" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(cf_vax)</span>
+<span id="cb7-28"><a href="#cb7-28" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;  Natural infections averted (-Δ): &quot;</span>, <span class="fu">round</span>(<span class="op">-</span>cf_vax.mean_diff; digits <span class="op">=</span> <span class="fl">2</span>),</span>
+<span id="cb7-29"><a href="#cb7-29" aria-hidden="true" tabindex="-1"></a>        <span class="st">&quot; ± &quot;</span>, <span class="fu">round</span>(cf_vax.se_diff; digits <span class="op">=</span> <span class="fl">2</span>))</span>
+<span id="cb7-30"><a href="#cb7-30" aria-hidden="true" tabindex="-1"></a><span class="pp">@assert</span> cf_vax.vrf <span class="op">&gt;</span> <span class="fl">3.0</span></span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <div class="cell-output cell-output-stdout">
 <pre><code>20% sustained transmission reduction:
 CounterfactualResult (n_replicates=120)
@@ -2456,13 +2459,14 @@ CounterfactualResult (n_replicates=120)
   Paired Δ      : -17.7 ± 0.7689  (95% CI: [-19.2071, -16.1929])
   Coupling corr : 0.8318,  Empirical VRF = 3.58x
 
-Day-8 pulse vaccination of 30 susceptibles (averted natural infections):
+Day-8 pulse vaccination of 30 susceptibles (Δ = alt - base natural infections):
 CounterfactualResult (n_replicates=120)
-  Baseline mean : 168.0167
+  Baseline mean : 168.175
   Alt mean      : 133.2333
-  Paired Δ      : -34.7833 ± 0.979  (95% CI: [-36.7022, -32.8645])
-  Coupling corr : 0.3092,  Empirical VRF = 1.43x
-</code></pre>
+  Paired Δ      : -34.9417 ± 0.5311  (95% CI: [-35.9827, -33.9006])
+  Coupling corr : 0.8185,  Empirical VRF = 5.35x
+
+  Natural infections averted (-Δ): 34.94 ± 0.53</code></pre>
 </div>
 </div>
 <p>Because <code>Sellke.jl</code> isolates random pulse selection onto dedicated <code>LANE_PULSE</code>, even instantaneous <code>transfer_pop</code> vaccination pulses keep every remaining susceptible’s personal threshold and sojourn time locked across the coupled pair!</p>
@@ -2538,9 +2542,9 @@ CounterfactualResult (n_replicates=100)
 <li>Sobol’, I. M. (1993). Sensitivity estimates for nonlinear mathematical models. <em>Mathematical Modelling and Computational Experiments</em>, 1(4), 407–414.</li>
 <li>Jansen, M. J. W. (1999). Analysis of variance designs for model output. <em>Computer Physics Communications</em>, 117(1–2), 35–43. <code>https://doi.org/10.1016/S0010-4655(98)00154-4</code></li>
 <li>Janon, A., Klein, T., Lagnoux, A., Nodet, M., &amp; Prieur, C. (2014). Asymptotic normality and efficiency of two Sobol index estimators. <em>ESAIM: Probability and Statistics</em>, 18, 342–364. <code>https://doi.org/10.1051/ps/2013040</code></li>
-<li>Le Maître, O. P., Knio, O. M., &amp; Moraes, A. (2015). Variance decomposition in stochastic simulators. <em>Journal of Chemical Physics</em>, 142, 244115. <code>https://doi.org/10.1063/1.4922905</code></li>
+<li>Le Maître, O. P., Knio, O. M., &amp; Moraes, A. (2015). Variance decomposition in stochastic simulators. <em>Journal of Chemical Physics</em>, 142, 244115. <code>https://doi.org/10.1063/1.4922922</code></li>
 <li>Hart, J. L., Alexanderian, A., &amp; Gremaud, P. A. (2017). Efficient computation of Sobol’ indices for stochastic models. <em>SIAM Journal on Scientific Computing</em>, 39(4), A1514–A1530. <code>https://doi.org/10.1137/16M106193X</code></li>
-<li>Kouye, H. M., Mazo, G., Prieur, C., &amp; Vergu, E. (2022). Performing global sensitivity analysis on simulations of a stochastic epidemic model with a large number of parameters. Preprint <code>https://arxiv.org/abs/2202.07277</code></li>
+<li>Kouye, H. M., Mazo, G., Prieur, C., &amp; Vergu, E. (2024). Performing global sensitivity analysis on simulations of a continuous-time Markov chain model motivated by epidemiology. <em>Computational and Applied Mathematics</em>, 43(7), 409. <code>https://doi.org/10.1007/s40314-024-02897-y</code></li>
 <li>Bootsma, M. C. J., &amp; van Boven, M. (2026). Efficient stochastic epidemic simulation via the Sellke construction. <em>medRxiv</em> preprint. <code>https://doi.org/10.64898/2026.07.16.26358219</code></li>
 </ul>
 </section>

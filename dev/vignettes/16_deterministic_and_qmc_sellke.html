@@ -2363,7 +2363,7 @@ First 6 Halton (base 2, base 3) pairs:
 Max error vs. exact harmonic numbers (S0 = 20): 4.440892098500626e-16</code></pre>
 </div>
 </div>
-<p>Compare how <code>dwell_mode = :stratified</code> preserves both the mean and variance of a <code>Gamma(2, 2.5)</code> infectious period, whereas <code>dwell_mode = :mean</code> collapses variance to zero:</p>
+<p>Compare how <code>dwell_mode = :stratified</code> closely approximates both the mean and variance of a <code>Gamma(2, 2.5)</code> infectious period at finite <span class="math inline">n = 256</span>, whereas <code>dwell_mode = :mean</code> collapses variance to zero:</p>
 <div id="4" class="cell" data-execution_count="1">
 <div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb3"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb3-1"><a href="#cb3-1" aria-hidden="true" tabindex="-1"></a>d_gam <span class="op">=</span> <span class="fu">Gamma</span>(<span class="fl">2.0</span>, <span class="fl">2.5</span>)  <span class="co"># mean = 5.0, var = 12.5</span></span>
 <span id="cb3-2"><a href="#cb3-2" aria-hidden="true" tabindex="-1"></a>dn_mean <span class="op">=</span> <span class="fu">DeterministicSellkeNoise</span>(; threshold_mode <span class="op">=</span> <span class="op">:</span>harmonic, dwell_mode <span class="op">=</span> <span class="op">:</span>mean, n_sus <span class="op">=</span> <span class="fl">256</span>)</span>
@@ -2414,10 +2414,10 @@ Max error vs. exact harmonic numbers (S0 = 20): 4.440892098500626e-16</code></pr
 <div class="cell-output cell-output-stdout">
 <pre><code>SIR comparison (N = 1000, R0 = 2.5):
   Continuum Sellke (FLLN)       : attack = 875.1, peak I = 241.6
-  Harmonic + Stratified dwells  : attack = 874, peak I = 242
-  Midpoint + Stratified dwells  : attack = 874, peak I = 242
+  Harmonic + Stratified dwells  : attack = 870, peak I = 237
+  Midpoint + Stratified dwells  : attack = 870, peak I = 237
   Harmonic + Mean dwells (Dirac): attack = 875, peak I = 466  &lt;- distorted sharper peak!
-  Median   + Stratified dwells  : attack = 949, peak I = 374</code></pre>
+  Median   + Stratified dwells  : attack = 949, peak I = 370</code></pre>
 </div>
 </div>
 <section id="convergence-scaling-with-population-size-n" class="level3">
@@ -2437,9 +2437,9 @@ Max error vs. exact harmonic numbers (S0 = 20): 4.440892098500626e-16</code></pr
 <span id="cb7-11"><a href="#cb7-11" aria-hidden="true" tabindex="-1"></a><span class="cf">end</span></span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <div class="cell-output cell-output-stdout">
 <pre><code>Attack-fraction convergence toward continuum limit (0.893):
-  N =  100 : z_det = 0.8878 (|err| = 0.0052)
-  N =  500 : z_det = 0.8898 (|err| = 0.0032)
-  N = 2000 : z_det = 0.8918 (|err| = 0.0012)</code></pre>
+  N =  100 : z_det = 0.8571 (|err| = 0.0359)
+  N =  500 : z_det = 0.8837 (|err| = 0.0093)
+  N = 2000 : z_det = 0.8903 (|err| = 0.0027)</code></pre>
 </div>
 </div>
 <hr>
@@ -2476,8 +2476,8 @@ Max error vs. exact harmonic numbers (S0 = 20): 4.440892098500626e-16</code></pr
 <div class="cell-output cell-output-stdout">
 <pre><code>Gamma(k=4) SIR (N = 510):
   Continuum renewal : final size = 446.7, peak I = 190.8
-  Deterministic     : final size = 446, peak I = 190
-  Deterministic w/ 45% mitigation on [10, 35]: final size = 353, peak I = 126</code></pre>
+  Deterministic     : final size = 445, peak I = 190
+  Deterministic w/ 45% mitigation on [10, 35]: final size = 348, peak I = 125</code></pre>
 </div>
 </div>
 <hr>
@@ -2497,13 +2497,14 @@ Max error vs. exact harmonic numbers (S0 = 20): 4.440892098500626e-16</code></pr
 <span id="cb11-9"><a href="#cb11-9" aria-hidden="true" tabindex="-1"></a></span>
 <span id="cb11-10"><a href="#cb11-10" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Final size expectation (N = 200, R0 = 2.0, M = 128):&quot;</span>)</span>
 <span id="cb11-11"><a href="#cb11-11" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;  Randomized QMC (8 shifts) : &quot;</span>, <span class="fu">round</span>(qres.mean; digits <span class="op">=</span> <span class="fl">2</span>), <span class="st">&quot; ± &quot;</span>, <span class="fu">round</span>(qres.se; digits <span class="op">=</span> <span class="fl">2</span>),</span>
-<span id="cb11-12"><a href="#cb11-12" aria-hidden="true" tabindex="-1"></a>        <span class="st">&quot;  (95% CI: [&quot;</span>, <span class="fu">round</span>(qres.ci95[<span class="fl">1</span>]; digits <span class="op">=</span> <span class="fl">2</span>), <span class="st">&quot;, &quot;</span>, <span class="fu">round</span>(qres.ci95[<span class="fl">2</span>]; digits <span class="op">=</span> <span class="fl">2</span>), <span class="st">&quot;], VRF = &quot;</span>,</span>
-<span id="cb11-13"><a href="#cb11-13" aria-hidden="true" tabindex="-1"></a>        <span class="fu">round</span>(qres.vrf_vs_mc; digits <span class="op">=</span> <span class="fl">2</span>), <span class="st">&quot;x)&quot;</span>)</span>
-<span id="cb11-14"><a href="#cb11-14" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;  Plain Sellke Monte Carlo  : &quot;</span>, <span class="fu">round</span>(mc_mean; digits <span class="op">=</span> <span class="fl">2</span>), <span class="st">&quot; ± &quot;</span>, <span class="fu">round</span>(mc_se; digits <span class="op">=</span> <span class="fl">2</span>))</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<span id="cb11-12"><a href="#cb11-12" aria-hidden="true" tabindex="-1"></a>        <span class="st">&quot;  (95% CI: [&quot;</span>, <span class="fu">round</span>(qres.ci95[<span class="fl">1</span>]; digits <span class="op">=</span> <span class="fl">2</span>), <span class="st">&quot;, &quot;</span>, <span class="fu">round</span>(qres.ci95[<span class="fl">2</span>]; digits <span class="op">=</span> <span class="fl">2</span>),</span>
+<span id="cb11-13"><a href="#cb11-13" aria-hidden="true" tabindex="-1"></a>        <span class="st">&quot;], internal VRF = &quot;</span>, <span class="fu">round</span>(qres.vrf_vs_mc; digits <span class="op">=</span> <span class="fl">2</span>), <span class="st">&quot;x)&quot;</span>)</span>
+<span id="cb11-14"><a href="#cb11-14" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;  Plain Sellke Monte Carlo  : &quot;</span>, <span class="fu">round</span>(mc_mean; digits <span class="op">=</span> <span class="fl">2</span>), <span class="st">&quot; ± &quot;</span>, <span class="fu">round</span>(mc_se; digits <span class="op">=</span> <span class="fl">2</span>),</span>
+<span id="cb11-15"><a href="#cb11-15" aria-hidden="true" tabindex="-1"></a>        <span class="st">&quot;  (external VRF = &quot;</span>, <span class="fu">round</span>((mc_se <span class="op">/</span> qres.se)<span class="op">^</span><span class="fl">2</span>; digits <span class="op">=</span> <span class="fl">2</span>), <span class="st">&quot;x)&quot;</span>)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <div class="cell-output cell-output-stdout">
 <pre><code>Final size expectation (N = 200, R0 = 2.0, M = 128):
-  Randomized QMC (8 shifts) : 145.61 ± 1.3  (95% CI: [142.54, 148.68], VRF = 2.06x)
-  Plain Sellke Monte Carlo  : 148.6 ± 1.44</code></pre>
+  Randomized QMC (8 shifts) : 145.61 ± 1.3  (95% CI: [142.54, 148.68], internal VRF = 2.06x)
+  Plain Sellke Monte Carlo  : 148.6 ± 1.44  (external VRF = 1.22x)</code></pre>
 </div>
 </div>
 <hr>
@@ -2526,6 +2527,7 @@ Max error vs. exact harmonic numbers (S0 = 20): 4.440892098500626e-16</code></pr
 <li>Sellke, T. (1983). On the asymptotic distribution of the size of a stochastic epidemic. <em>Journal of Applied Probability</em>, 20(2), 390–394. <code>https://doi.org/10.2307/3213811</code></li>
 <li>Ball, F. (1986). A unified approach to the distribution of total size and total area under the trajectory of infectives in epidemic models. <em>Advances in Applied Probability</em>, 18(2), 289–310. <code>https://doi.org/10.2307/1427301</code></li>
 <li>Reinert, G. (1995). The asymptotic evolution of the general stochastic epidemic. <em>Annals of Applied Probability</em>, 5(4), 1061–1086. <code>https://doi.org/10.1214/aoap/1177004606</code></li>
+<li>Beentjes, C. H. L., &amp; Baker, R. E. (2019). Quasi-Monte Carlo methods applied to tau-leaping in stochastic biological systems. <em>Bulletin of Mathematical Biology</em>, 81(8), 2931–2959. <code>https://doi.org/10.1007/s11538-018-0442-2</code></li>
 </ul>
 </section>
 

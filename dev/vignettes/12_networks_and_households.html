@@ -2320,7 +2320,7 @@ window.Quarto = {
 
 <section id="exact-event-driven-network-sellke-sellkenetwork" class="level2">
 <h2 class="anchored" data-anchor-id="exact-event-driven-network-sellke-sellkenetwork">Exact Event-Driven Network Sellke (<code>SellkeNetwork</code>)</h2>
-<p>In structured populations, each susceptible individual <span class="math inline">i</span> experiences a <strong>personalized</strong> infection hazard <span class="math inline">\lambda_i(t)</span> determined by their currently infectious neighbours. <code>SellkeNetwork(contact)</code> implements the indexed <code>MutableBinaryMinHeap</code> algorithm of Bootsma &amp; van Boven (2026), lazily advancing each node’s accumulated pressure only when its local hazard changes—supporting <strong>non-exponential infectious periods</strong>, <strong>SIRS re-entry</strong>, and <strong><code>TransmissionTree</code></strong> recording!</p>
+<p>In structured populations, each susceptible individual <span class="math inline">i</span> experiences a <strong>personalized</strong> infection hazard <span class="math inline">\lambda_i(t)</span> determined by their currently infectious neighbours. <code>SellkeNetwork(contact)</code> implements the event-driven network Sellke algorithm of Bootsma &amp; van Boven (2026) using an indexed min-heap (<code>MutableBinaryMinHeap</code>), lazily advancing each node’s accumulated pressure only when its local hazard changes—supporting <strong>non-exponential infectious periods</strong>, <strong>SIRS re-entry</strong>, and <strong><code>TransmissionTree</code></strong> recording!</p>
 </section>
 <section id="contact-networks-via-graphs.jl" class="level2">
 <h2 class="anchored" data-anchor-id="contact-networks-via-graphs.jl">Contact Networks via <code>Graphs.jl</code></h2>
