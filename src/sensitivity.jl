@@ -197,9 +197,16 @@ function sellke_sobol(prob::SellkeProblem,
         end
     end
 
+    if haskey(kwargs, :noise) || haskey(kwargs, :seed) || haskey(kwargs, :replicate)
+        throw(ArgumentError("`sellke_sobol` controls noise tapes internally via Philox4x64 lane splitting; do not pass `noise`, `seed`, or `replicate` in forwarded solver kwargs."))
+    end
+
     @inline function eval_run(p_row::Vector{Pair{Symbol, Float64}}, noise_tape::AbstractSellkeNoise)::Float64
         pr = isempty(p_row) ? prob : SciMLBase.remake(prob; p = p_row)
         sol = SciMLBase.solve(pr, resolved_alg; noise = noise_tape, kwargs...)
+        if sol.retcode !== SciMLBase.ReturnCode.Success
+            throw(ErrorException("sellke_sobol: simulation terminated early with retcode $(sol.retcode); increase `maxevents`."))
+        end
         return Float64(summary_fn(sol))
     end
 
@@ -427,12 +434,18 @@ function compare_interventions(prob_base::SellkeProblem, prob_alt::SellkeProblem
         alg_alt isa SellkeHybrid && (alg_alt = _with_force_per_agent(alg_alt))
     end
 
+    if haskey(kwargs, :noise) || haskey(kwargs, :seed) || haskey(kwargs, :replicate)
+        throw(ArgumentError("`compare_interventions` controls paired noise tapes internally; do not pass `noise`, `seed`, or `replicate` in forwarded solver kwargs."))
+    end
     base_vals = Vector{Float64}(undef, M)
     alt_vals = Vector{Float64}(undef, M)
     for rep in 1:M
         noise = SellkeNoise(seed, rep)
         sb = SciMLBase.solve(prob_base, alg_base; noise = noise, kwargs...)
         sa = SciMLBase.solve(prob_alt, alg_alt; noise = noise, kwargs...)
+        if sb.retcode !== SciMLBase.ReturnCode.Success || sa.retcode !== SciMLBase.ReturnCode.Success
+            throw(ErrorException("compare_interventions: simulation terminated early (base=$(sb.retcode), alt=$(sa.retcode)); increase `maxevents`."))
+        end
         base_vals[rep] = Float64(summary_fn(sb))
         alt_vals[rep] = Float64(summary_fn(sa))
     end
@@ -629,6 +642,12 @@ function retrospective_counterfactual(prob::SellkeProblem,
     if _has_problem_flow(prob)
         throw(ArgumentError("`retrospective_counterfactual` does not currently support `@flow` / `ContinuousFlow` problems because continuous state `xc(t_intervene)` is not transferred into the post-intervention `remake`."))
     end
+    if observed_sol.retcode !== SciMLBase.ReturnCode.Success
+        throw(ArgumentError("`retrospective_counterfactual` requires a completed `observed_sol` with `retcode == ReturnCode.Success`; got `$(observed_sol.retcode)`."))
+    end
+    if observed_sol.alg isa SellkeHybrid && observed_sol.alg.continuous_flow !== nothing
+        throw(ArgumentError("`retrospective_counterfactual` does not currently support `@flow` / `ContinuousFlow` trajectories because continuous state `xc(t_intervene)` is not transferred into the post-intervention `remake`."))
+    end
     if !(prob.initial_condition === :fresh || prob.initial_condition isa InitialHistory) && !allow_approximate_ages
         throw(ArgumentError("`retrospective_counterfactual` requires `initial_condition = :fresh` or `InitialHistory` (random initial-age specifications such as `$(typeof(prob.initial_condition))` cannot be deterministically reconstructed from event ledgers). Pass `allow_approximate_ages = true` to override."))
     end
@@ -656,10 +675,12 @@ function retrospective_counterfactual(prob::SellkeProblem,
     ic_eff = ic_hist === nothing ? :fresh : ic_hist
 
     # Strip already-applied state pulses at t <= t_int from baseline continuation (since u_int = observed_sol(t_int)
-    # is right-continuous and already includes any pulse at t_int), while retaining active parameter shifts at t <= t_int.
-    base_ivs_compiled = _resolve_problem_interventions(prob, ScheduledIntervention[])
+    # is right-continuous and already includes any pulse at t_int), while retaining active parameter shifts at t <= t_int
+    # from BOTH problem-level and algorithm-level interventions on `observed_sol`.
+    base_ivs_compiled = _solution_interventions(observed_sol)
     base_post_ivs = ScheduledIntervention[]
     pre_param_updates = Dict{Symbol, Float64}()
+    has_noncarry_pre_update = false
     for iv in base_ivs_compiled
         if iv.time > t_int
             push!(base_post_ivs, iv)
@@ -667,31 +688,49 @@ function retrospective_counterfactual(prob::SellkeProblem,
             push!(base_post_ivs, ScheduledIntervention(iv.time, iv.updates;
                                                        state_pulses = StatePulse[],
                                                        carry_autonomous = false))
+            if !iv.carry_autonomous
+                has_noncarry_pre_update = true
+            end
             for (k, v) in iv.updates
                 pre_param_updates[k] = v
+            end
+        end
+    end
+    # Reject mixed-epoch non-exponential dwell laws created by pre-t_int `carry_autonomous = false`
+    # parameter shifts when active occupants exist at t_int (InitialHistory carries ages under a single parameter epoch).
+    if has_noncarry_pre_update && !allow_approximate_ages && _get_cached_has_nonexp(prob.report) && ic_hist !== nothing
+        ad_chk = prob.report.structural.adapted
+        auto_base = compile_autonomous_exits(prob.report)
+        p_shifted = copy(prob.report.param_values)
+        for (k, v) in pre_param_updates
+            pi = findfirst(==(k), ad_chk.parameter_names)
+            pi !== nothing && (p_shifted[ad_chk.parameters[pi]] = v)
+        end
+        rep_shifted = classify_params(prob.report.structural, p_shifted; equivalence = prob.equivalence)
+        auto_shifted = compile_autonomous_exits(rep_shifted)
+        for (sp_nm, ages) in ic_hist.ages
+            isempty(ages) && continue
+            sp_i = findfirst(==(sp_nm), ad_chk.species_names)
+            sp_i === nothing && continue
+            s_old = get(auto_base, sp_i, nothing)
+            s_new = get(auto_shifted, sp_i, nothing)
+            if s_old !== nothing && s_new !== nothing && s_old.policy !== :markov && s_old.policy !== :absorbing &&
+               !_auto_specs_equal(s_old, s_new)
+                throw(ArgumentError("`retrospective_counterfactual` cannot reconstruct mixed-epoch non-exponential dwell laws for active occupants in `:$sp_nm` after a pre-`t_intervene` `carry_autonomous = false` parameter shift; use `carry_autonomous = true` or pass `allow_approximate_ages = true`."))
             end
         end
     end
     prob_post_base = SciMLBase.remake(prob; u0 = u_int, tspan = (t_int, t1),
                                       initial_condition = ic_eff,
                                       interventions = isempty(base_post_ivs) ? nothing : base_post_ivs)
-    # Propagate active pre-t_int parameter shifts from `prob` onto `prob_post_alt` unless
-    # explicitly overridden by `alt_interventions` at t <= t_int.
+    # Propagate active pre-t_int parameter shifts from `observed_sol` onto `prob_post_alt` unless
+    # explicitly overridden by `alt_interventions` at t <= t_int. Always compile `alt_interventions`
+    # against `prob.report.param_values` for consistency regardless of whether `inherited` is empty.
     alt_post_ivs = if isempty(pre_param_updates)
         alt_interventions
     else
         alt_compiled = if alt_interventions === nothing
             ScheduledIntervention[]
-        elseif alt_interventions isa InterventionProgram
-            if isempty(alt_interventions.atoms)
-                ScheduledIntervention[]
-            else
-                p_sym_int = _param_symbol_dict(prob.report.structural.adapted, prob.report.param_values)
-                for (k, v) in pre_param_updates
-                    p_sym_int[k] = v
-                end
-                compile_interventions(alt_interventions, p_sym_int)
-            end
         else
             prob_alt_tmp = SciMLBase.remake(prob; u0 = u_int, tspan = (t_int, t1),
                                             initial_condition = ic_eff,
@@ -708,7 +747,7 @@ function retrospective_counterfactual(prob::SellkeProblem,
         end
         inherited = Pair{Symbol, Float64}[k => v for (k, v) in pre_param_updates if !(k in alt_pre_keys)]
         if isempty(inherited)
-            alt_interventions
+            isempty(alt_compiled) ? nothing : alt_compiled
         else
             combined = vcat([ScheduledIntervention(t_int, inherited;
                                                    state_pulses = StatePulse[],
@@ -883,7 +922,7 @@ function simulate_split_coupled(prob_base::SellkeProblem, prob_alt::SellkeProble
         end
     end
 
-    if save_path && (isempty(ts) || ts[end] < t_end)
+    if save_path && isfinite(t_end) && (isempty(ts) || ts[end] < t_end)
         push!(ts, t_end)
         push!(pa_path, copy(ua))
         push!(pb_path, copy(ub))
@@ -970,6 +1009,9 @@ function compare_couplings(prob_base::SellkeProblem, prob_alt::SellkeProblem,
                 n_r = SellkeNoise(seed, r)
                 sb = solve(remake(prob_base; noise = n_r), alg)
                 sa = solve(remake(prob_alt;  noise = n_r), alg)
+                if sb.retcode !== SciMLBase.ReturnCode.Success || sa.retcode !== SciMLBase.ReturnCode.Success
+                    throw(ErrorException("compare_couplings(:order_stat): simulation terminated early (base=$(sb.retcode), alt=$(sa.retcode)); increase `maxevents`."))
+                end
                 yb[r] = Float64(f_state(sb.u[end]))
                 ya[r] = Float64(f_state(sa.u[end]))
             end
@@ -980,6 +1022,9 @@ function compare_couplings(prob_base::SellkeProblem, prob_alt::SellkeProblem,
                 n_r = SellkeNoise(seed, r)
                 sb = solve(remake(prob_base; noise = n_r), alg)
                 sa = solve(remake(prob_alt;  noise = n_r), alg)
+                if sb.retcode !== SciMLBase.ReturnCode.Success || sa.retcode !== SciMLBase.ReturnCode.Success
+                    throw(ErrorException("compare_couplings(:individual): simulation terminated early (base=$(sb.retcode), alt=$(sa.retcode)); increase `maxevents`."))
+                end
                 yb[r] = Float64(f_state(sb.u[end]))
                 ya[r] = Float64(f_state(sa.u[end]))
             end
@@ -989,6 +1034,9 @@ function compare_couplings(prob_base::SellkeProblem, prob_alt::SellkeProblem,
             for r in 1:M
                 sb = solve(remake(prob_base; noise = SellkeNoise(seed, r)), alg)
                 sa = solve(remake(prob_alt;  noise = SellkeNoise(seed_alt, r)), alg)
+                if sb.retcode !== SciMLBase.ReturnCode.Success || sa.retcode !== SciMLBase.ReturnCode.Success
+                    throw(ErrorException("compare_couplings(:independent): simulation terminated early (base=$(sb.retcode), alt=$(sa.retcode)); increase `maxevents`."))
+                end
                 yb[r] = Float64(f_state(sb.u[end]))
                 ya[r] = Float64(f_state(sa.u[end]))
             end

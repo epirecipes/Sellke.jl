@@ -499,6 +499,11 @@ function ctmc_absorption(oracle::ExactCTMCOracle; param::Union{Nothing, Symbol} 
     if param !== nothing
         haskey(oracle.dQ, param) || throw(ArgumentError("No generator derivative stored for :$param."))
         dQ = oracle.dQ[param]
+        for (a_pos, a_idx) in enumerate(A)
+            if probs[a_pos] > 0.0 && any(!iszero, @view dQ[a_idx, :])
+                throw(DomainError(param, "Reachable absorbing state $(oracle.states[a_idx]) has nonzero exit derivative in ∂Q/∂$param; absorption probabilities are non-differentiable at this parameter boundary."))
+            end
+        end
         dB = -(Q_TT \ (dQ[T, T] * B .+ dQ[T, A]))
         dprobs = vec(dB[t_row, :])
     end

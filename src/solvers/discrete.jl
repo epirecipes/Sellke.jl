@@ -778,6 +778,46 @@ function _apply_discrete_state_pulses!(
     return event_heap
 end
 
+function _rx_has_explicit_dwell(adapted::AdaptedSystem, sc::StructuralClassification, r_idx::Int)::Bool
+    rx = adapted.reactions[r_idx]
+    _extract_misc_dwell_spec(rx.misc) !== nothing && return true
+    meta = adapted.system_metadata
+    meta === nothing && return false
+    tag = _extract_rx_sellke_tag(rx.misc)
+    src_i = sc.reaction_sources[r_idx]
+    dst_i = sc.reaction_dests[r_idx]
+    src_nm = src_i === nothing ? nothing : adapted.species_names[src_i]
+    dst_nm = dst_i === nothing ? nothing : adapted.species_names[dst_i]
+    for (_, v) in meta.reaction_specs
+        if v isa PassageSpec
+            if (tag !== nothing && v.rx_tag === tag) ||
+               (v.rx_tag === :direct && v.source === src_nm && v.dest === dst_nm)
+                return true
+            end
+        end
+    end
+    return false
+end
+
+function _validate_discrete_prob_auto_exits(adapted::AdaptedSystem, sc::StructuralClassification,
+                                            auto_exits_vec::Vector{Union{Nothing, CompiledAutonomousExit}},
+                                            hazard_mode::Symbol)
+    hazard_mode === :probability || return nothing
+    for spec in auto_exits_vec
+        spec === nothing && continue
+        pol = spec.policy
+        if pol === :competing || pol === :composite
+            check_rxs = pol === :competing ? spec.rx_idxs : spec.ext_rx_idxs
+            for r_idx in check_rxs
+                if !_rx_has_explicit_dwell(adapted, sc, r_idx)
+                    throw(ArgumentError("`SellkeDiscrete(; hazard_mode = :probability)` does not support mixing rate-specified Markovian exits with non-exponential `~ Dist`/`@branch` exits on the same autonomous compartment; specify explicit discrete distributions (e.g. `~ Geometric(...)` or `~ Dirac(...)`) or use `hazard_mode = :hazard`."))
+                end
+            end
+        end
+    end
+    return nothing
+end
+
 @inline function _discrete_time_tol(t_ref::Float64, dt::Float64)::Float64
     return min(0.25 * dt, max(1e-12, 4.0 * eps(max(abs(t_ref), 1.0))))
 end
@@ -858,7 +898,7 @@ function _discrete_wellmixed_inner_loop!(
         step_dt = isfinite(t_end) ? min(dt, t_end - t) : dt
         t_next = isfinite(t_end) ? min(t_end, t0 + Float64(step_idx) * dt) : (t0 + Float64(step_idx) * dt)
         if t_next <= t
-            return false
+            throw(DomainError(dt, "SellkeDiscrete time step dt=$dt is below Float64 resolution at t=$t (t_next == t); cannot advance toward t_end=$t_end."))
         end
 
         # 1. Evaluate start-of-step hazards ΔΛ[1..nG] and entry rates at (u, u_eff, t)
@@ -1427,6 +1467,7 @@ function _simulate_discrete_wellmixed(report::CompilationReport,
     end
 
     auto_exits_vec = _get_cached_auto_exits_vec(active_report)
+    _validate_discrete_prob_auto_exits(adapted, sc, auto_exits_vec, hazard_mode)
     sus_dists, inf_dists = _get_cached_het_dists(active_report)
     has_het_inf = any(!isnothing, inf_dists)
     kernels = _get_cached_infectivity_kernels(active_report)
@@ -1660,6 +1701,7 @@ function _simulate_discrete_wellmixed(report::CompilationReport,
                 entry_eval = _compile_hazard_functions(adapted, entry_p_exprs, cur_pvals; cache_key = entry_key)
                 iv_rep = _get_cached_iv_epoch_report(report, cur_pvals, iv_touched_params)
                 auto_exits_vec = _get_cached_auto_exits_vec(iv_rep)
+                _validate_discrete_prob_auto_exits(adapted, sc, auto_exits_vec, hazard_mode)
                 push!(epoch_specs, auto_exits_vec)
                 st.cur_epoch = length(epoch_specs)
                 sus_dists, inf_dists = _get_cached_het_dists(iv_rep)
@@ -1833,6 +1875,7 @@ function _simulate_discrete_network_graph(report::CompilationReport,
     rx_for_comp = nparams.rx_for_comp
     is_auto = nparams.is_auto
     auto_exits_vec = _get_cached_auto_exits_vec(report)
+    _validate_discrete_prob_auto_exits(adapted, sc, auto_exits_vec, hazard_mode)
     sus_dists, inf_dists = _get_cached_het_dists(report)
     node_comp = _select_initial_infected_nodes(N, u0, s_sp, sc.autonomous, alg.initial_infected,
                                                sc.counter_indices)
@@ -2054,7 +2097,9 @@ function _simulate_discrete_network_graph(report::CompilationReport,
         step_idx += 1
         step_dt = isfinite(t_end) ? min(dt, t_end - t) : dt
         t_next = isfinite(t_end) ? min(t_end, t0 + Float64(step_idx) * dt) : (t0 + Float64(step_idx) * dt)
-        t_next <= t && break
+        if t_next <= t
+            throw(DomainError(dt, "SellkeDiscrete time step dt=$dt is below Float64 resolution at t=$t (t_next == t); cannot advance toward t_end=$t_end."))
+        end
 
         if save_grid !== nothing
             while save_cursor <= length(save_grid) && save_grid[save_cursor] < t_next
@@ -2525,6 +2570,7 @@ function _simulate_discrete_households(report::CompilationReport,
     rx_for_comp = nparams.rx_for_comp
     is_auto = nparams.is_auto
     auto_exits_vec = _get_cached_auto_exits_vec(report)
+    _validate_discrete_prob_auto_exits(adapted, sc, auto_exits_vec, hazard_mode)
     sus_dists, inf_dists = _get_cached_het_dists(report)
     node_comp = _select_initial_infected_nodes(N, u0, s_sp, sc.autonomous, alg.initial_infected,
                                                sc.counter_indices)
@@ -2772,7 +2818,9 @@ function _simulate_discrete_households(report::CompilationReport,
         step_idx += 1
         step_dt = isfinite(t_end) ? min(dt, t_end - t) : dt
         t_next = isfinite(t_end) ? min(t_end, t0 + Float64(step_idx) * dt) : (t0 + Float64(step_idx) * dt)
-        t_next <= t && break
+        if t_next <= t
+            throw(DomainError(dt, "SellkeDiscrete time step dt=$dt is below Float64 resolution at t=$t (t_next == t); cannot advance toward t_end=$t_end."))
+        end
 
         if save_grid !== nothing
             while save_cursor <= length(save_grid) && save_grid[save_cursor] < t_next

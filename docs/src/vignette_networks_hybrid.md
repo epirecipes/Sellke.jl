@@ -22,11 +22,20 @@ sol_chv  = solve(prob, SellkeHybrid(CHVInversion(phantom_rate = 0.2)))
 ```julia
 using Graphs
 
+sir = @reaction_network begin
+    β / N, S + I --> 2I
+    γ, I --> R
+end
+
 # Contact network (Bootsma & van Boven 2026 indexed min-heap)
 g = watts_strogatz(500, 8, 0.1)
+prob_net = SellkeProblem(sir, [:S => 495, :I => 5, :R => 0], (0.0, 50.0),
+                         [:β => 0.4, :γ => 0.2, :N => 500.0])
 sol_net = solve(prob_net, SellkeNetwork(NetworkContact(g)); save_transmission_tree = true)
 
 # Two-level Households (never expands global mixing into O(N^2)!)
 hh = Households(fill(4, 1_000); β_global = 0.08, β_local = 0.6)
+prob_hh = SellkeProblem(sir, [:S => 3_999, :I => 1, :R => 0], (0.0, 50.0),
+                        [:β => 0.4, :γ => 0.2, :N => 4_000.0])
 sol_hh = solve(prob_hh, SellkeNetwork(hh; initial_infected = [1]))
 ```

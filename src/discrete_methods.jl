@@ -922,7 +922,7 @@ function discrete_network_sir_cavity(P_edge::AbstractMatrix{<:Real},
             ind_mat[r, i] = was_inf ? 1.0 : 0.0
             cav_r = _sim_discrete_net_sir(H_edge, h_rec, init_vec, K, Q_vec, D_vec; clamped_node = i)
             Hi = cav_r.H[i]
-            cav_mat[r, i] = 1.0 - exp(-Hi)
+            cav_mat[r, i] = -expm1(-Hi)
             if was_inf == (Q_vec[i] <= Hi + 1e-12) || abs(Q_vec[i] - Hi) <= 1e-10
                 matches += 1
             end

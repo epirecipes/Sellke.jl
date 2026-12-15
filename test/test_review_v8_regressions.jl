@@ -284,8 +284,8 @@ using Sellke
                                [:β => 0.5, :γ => 0.2, :ω => 0.05])
         sol_auto = solve(prob_w, SellkeAuto(); seed = 1, saveat = [1.0, 2.0, 3.0])
         @test sol_auto isa WaningSellkeSolution
-        # R8-H11: saveat = [1.0, 2.0, 3.0] preserves 1.0!
-        @test sol_auto.t == [0.0, 1.0, 2.0, 3.0]
+        # R8-H11 & R12-M5: saveat = [1.0, 2.0, 3.0] preserves exact requested timestamps (without prepending t0)
+        @test sol_auto.t == [1.0, 2.0, 3.0]
         # Unsupported engines reject @susceptibility instead of silently ignoring it
         @test_throws ArgumentError solve(prob_w, SellkeIndividual())
         @test_throws ArgumentError final_size(prob_w)
@@ -311,8 +311,8 @@ using Sellke
     @testset "R8-H11, H12, M8: Low-rank & EPN" begin
         lr = activity_driven_contact(ones(5); β = 0.0) # zero transmission, two Dirac(1.0) founders
         sol_lr = simulate_lowrank(lr, [1, 2], Dirac(1.0), (0.0, 3.0); saveat = [1.0, 2.0, 3.0])
-        @test sol_lr.t == [0.0, 1.0, 2.0, 3.0]
-        @test sol_lr.I == [2, 0, 0, 0] # Both tied Dirac(1.0) recoveries drained at t = 1.0!
+        @test sol_lr.t == [1.0, 2.0, 3.0]
+        @test sol_lr.I == [0, 0, 0] # Both tied Dirac(1.0) recoveries drained at t = 1.0!
 
         # EPN deduplicates local+global edges on Households
         hh = Households([5, 5]; β_local = 10.0, β_global = 10.0)

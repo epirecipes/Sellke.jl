@@ -59,8 +59,12 @@ end
 @inline function (w::HillWaning)(a::Real)::Float64
     af = Float64(a)
     af <= 0.0 && return 0.0
-    r = (af / w.a50)^w.p
-    return w.max_sus * (r / (1.0 + r))
+    if af >= w.a50
+        return w.max_sus / (1.0 + (w.a50 / af)^w.p)
+    else
+        r = (af / w.a50)^w.p
+        return w.max_sus * (r / (1.0 + r))
+    end
 end
 
 """
@@ -361,7 +365,8 @@ function simulate_waning(S0::Integer, I0::Integer, β::Real,
             sp = w_speed[i]
             m = inf_count[i]
             boost = (bf == 1.0 || m <= 1) ? 1.0 : bf^(m - 1)
-            (boost == 0.0 || sp == 0.0) && return 0.0
+            boost == 0.0 && return 0.0
+            sp == 0.0 && return λ_const * boost * waning_curve(0.0) * dt_ab
             a0 = max(0.0, t_a - rec_t[i]) * sp
             a1 = max(0.0, t_b - rec_t[i]) * sp
             return (λ_const * boost / sp) * _waning_interval_integral(waning_curve, a0, a1)
@@ -380,14 +385,21 @@ function simulate_waning(S0::Integer, I0::Integer, β::Real,
     # Setup validated save grid filtered to [t0, t1]
     save_grid = _build_save_grid(saveat, t0, t1)
 
-    ts_out = Float64[t0]
-    S_out = Int[n_S]
-    I_out = Int[n_I]
-    R_out = Int[n_R]
-    Seff_out = Float64[total_s_eff(t0)]
+    ts_out = Float64[]
+    S_out = Int[]
+    I_out = Int[]
+    R_out = Int[]
+    Seff_out = Float64[]
     save_idx = 1
-    if save_grid !== nothing
-        while save_idx <= length(save_grid) && save_grid[save_idx] <= t0
+    if save_grid === nothing
+        push!(ts_out, t0); push!(S_out, n_S); push!(I_out, n_I); push!(R_out, n_R)
+        push!(Seff_out, total_s_eff(t0))
+    else
+        tol_sv0 = max(1e-12, 8.0 * eps(max(1.0, abs(t0))))
+        while save_idx <= length(save_grid) && save_grid[save_idx] <= t0 + tol_sv0
+            tg = save_grid[save_idx]
+            push!(ts_out, tg); push!(S_out, n_S); push!(I_out, n_I); push!(R_out, n_R)
+            push!(Seff_out, total_s_eff(tg))
             save_idx += 1
         end
     end
@@ -405,7 +417,7 @@ function simulate_waning(S0::Integer, I0::Integer, β::Real,
                     push!(Seff_out, total_s_eff(tg))
                     save_idx += 1
                 end
-            elseif ts_out[end] < t1
+            elseif isempty(ts_out) || ts_out[end] < t1
                 push!(ts_out, t1); push!(S_out, n_S); push!(I_out, 0); push!(R_out, n_R)
                 push!(Seff_out, total_s_eff(t1))
             end
@@ -421,6 +433,9 @@ function simulate_waning(S0::Integer, I0::Integer, β::Real,
         t_step_end = min(t + dtf, t_next_rec, t1)
         if save_grid !== nothing && t_next_save < t_step_end
             t_step_end = t_next_save
+        end
+        if t_step_end <= t && t_next_rec > t
+            throw(DomainError(dtf, "simulate_waning time step dt_max=$dtf is below Float64 resolution at t=$t (t + dt_max == t); cannot advance toward t1=$t1."))
         end
 
         λ_c = infectivity === nothing ? foi_at(t) : 0.0
@@ -480,9 +495,9 @@ function simulate_waning(S0::Integer, I0::Integer, β::Real,
                 push!(ts_out, t); push!(S_out, n_S); push!(I_out, n_I); push!(R_out, n_R)
                 push!(Seff_out, total_s_eff(t))
             end
-            # Drain any simultaneous recoveries tied at `t` (e.g., Dirac dwells or recovery coinciding at t == t1)
+            # Drain any simultaneous recoveries whose scheduled timestamp is at or before `t` (never past `t1`)
             rec_fired_tie = false
-            while !isempty(rec_heap) && first(rec_heap)[1] <= t + 1e-13
+            while !isempty(rec_heap) && first(rec_heap)[1] <= t
                 _, j = pop!(rec_heap)
                 state[j] == Int8(1) || continue
                 state[j] = Int8(2)
@@ -517,9 +532,9 @@ function simulate_waning(S0::Integer, I0::Integer, β::Real,
             end
             t = t_step_end
 
-            # Drain all recoveries occurring at t
+            # Drain all recoveries occurring at or before `t` (never pulling future events past `t` / `t1`)
             rec_fired = false
-            while !isempty(rec_heap) && first(rec_heap)[1] <= t + 1e-13
+            while !isempty(rec_heap) && first(rec_heap)[1] <= t
                 _, j = pop!(rec_heap)
                 state[j] == Int8(1) || continue
                 state[j] = Int8(2)
@@ -559,10 +574,17 @@ end
 # SciMLBase.solve dispatch for SellkeProblem with `@susceptibility` kernel
 function SciMLBase.solve(prob::SellkeProblem, alg::SellkeWaning;
                          saveat = nothing,
+                         maxevents = nothing,
                          noise::Union{Nothing, AbstractSellkeNoise} = nothing,
                          seed::Union{Nothing, Integer} = nothing,
                          replicate::Union{Nothing, Integer} = nothing,
                          kwargs...)
+    if !isempty(kwargs)
+        bad = join(string.(keys(kwargs)), ", ")
+        throw(ArgumentError("Unknown keyword argument(s) for `SellkeWaning`: $bad."))
+    end
+    saveat_eff = saveat !== nothing ? saveat : get(prob.kwargs, :saveat, nothing)
+    maxevents_eff = maxevents !== nothing ? Int(maxevents) : Int(get(prob.kwargs, :maxevents, alg.maxevents))
     p = _extract_single_sir_params(prob; allow_susceptibility_kernel = true,
                                    allow_infectivity_kernel = true,
                                    allow_latent_stages = false)
@@ -626,11 +648,11 @@ function SciMLBase.solve(prob::SellkeProblem, alg::SellkeWaning;
     N_sim = p.S0 + p.I0 + R0_init
     β_sim = p.h_at_I1 * Float64(max(1, N_sim))
     return simulate_waning(p.S0, p.I0, β_sim, p.dwell_dist, w_curve, prob.tspan;
-                           R0_init = R0_init, dt_max = alg.dt_max, saveat = saveat,
+                           R0_init = R0_init, dt_max = alg.dt_max, saveat = saveat_eff,
                            boost_factor = alg.boost_factor,
                            waning_rate_dist = alg.waning_rate_dist,
                            infectivity = inf_fn, noise = tape,
-                           maxevents = alg.maxevents)
+                           maxevents = maxevents_eff)
 end
 
 # ---------------------------------------------------------------------------
@@ -666,18 +688,31 @@ function waning_endemic_equilibrium(β::Real, dwell_dist::UnivariateDistribution
                 mean_wait_R = Inf, S_eff_star = σ_inf)
     end
 
-    # Compute T_R(λ) = ∫_0^∞ exp(-λ Σ(a)) da with exact refractory-plateau handling + dynamic domain extension
+    # Compute T_R(λ) = ∫_0^∞ exp(-λ Σ(a)) da with time-unit-invariant adaptive window scaling
     function mean_wait_R(λ::Float64)::Float64
         λ <= 0.0 && return Inf
         # Analytic exact integral over known zero-susceptibility refractory interval [0, d]
         a_start = waning_curve isa DelayedExponentialWaning ? max(0.0, waning_curve.delay) : 0.0
         base_wait = a_start
-        # Choose active integration window [a_start, A_cut] dynamically so λ * Σ(A_cut) >= 35 (never truncating a refractory plateau!)
-        span = max(50.0, 40.0 / max(1e-6, λ * max(1e-4, σ_inf)))
-        A_cut = max(Float64(a_max), a_start + span)
-        while A_cut < 1e8 && λ * _waning_interval_integral(waning_curve, a_start, A_cut) < 35.0
-            A_cut = a_start + 2.0 * (A_cut - a_start)
+        # Choose active integration window [a_start, a_start + win] dynamically in the problem's own time units
+        # so λ * Σ(a_start + win) ≈ 40 regardless of whether rates are 1e-6 or 1e6.
+        s_ref = 1.0 / max(λ * max(σ_inf, 1e-12), 1e-300)
+        win = min(Float64(a_max), max(40.0 * s_ref, 1e-300))
+        if !(isfinite(win) && win > 0.0)
+            win = max(1.0, μ_τ)
         end
+        win_cap = max(1e12, 1e12 * μ_τ, Float64(a_max))
+        for _ in 1:80
+            val_int = λ * _waning_interval_integral(waning_curve, a_start, a_start + win)
+            if val_int < 35.0 && win < win_cap
+                win *= 2.0
+            elseif val_int > 120.0 && win > 1e-15 * max(s_ref, μ_τ)
+                win *= 0.5
+            else
+                break
+            end
+        end
+        A_cut = a_start + win
         n_sub = 400
         acc = base_wait
         Σ_prev = 0.0
@@ -706,7 +741,7 @@ function waning_endemic_equilibrium(β::Real, dwell_dist::UnivariateDistribution
     # At λ = β, f(β) = β * μ_τ / (μ_τ + T_R(β)) - β < 0
     f(λ) = βf * μ_τ / (μ_τ + mean_wait_R(λ)) - λ
     lo = 1e-9 * βf
-    while lo > 1e-15 && f(lo) <= 0.0
+    while lo > 1e-15 * βf && f(lo) <= 0.0
         lo *= 0.1
     end
     λ_star = Roots.find_zero(f, (lo, βf), Roots.Brent())
@@ -772,7 +807,7 @@ function waning_flln(β::Real, dwell_dist::UnivariateDistribution,
     # - Newly infected cohorts entering during step j have midpoint age (d - 0.5) * h after d = n - j + 1 steps
     #   (exact O(h^2) mean sojourn preservation AND exact machine-precision mass conservation!)
     @inline function surv_τ(a::Float64)::Float64
-        a <= 0.0 && return 1.0
+        a < 0.0 && return 1.0
         dwell_dist isa Dirac && return a < Float64(dwell_dist.value) ? 1.0 : 0.0
         return Float64(Distributions.ccdf(dwell_dist, a))
     end
@@ -786,7 +821,7 @@ function waning_flln(β::Real, dwell_dist::UnivariateDistribution,
     end
 
     r_bins = zeros(Float64, n_age)
-    r_bins[1] = r0f
+    r_bins[1] = r0f + i0f * (1.0 - S_init[1])
     r_next = zeros(Float64, n_age)
 
     S_vec = Vector{Float64}(undef, n_steps + 1)
@@ -798,15 +833,13 @@ function waning_flln(β::Real, dwell_dist::UnivariateDistribution,
 
     dC = zeros(Float64, n_steps)  # new infections in interval n
 
-    N_tot = s0f + i0f + r0f
-    N_tot > 0.0 || throw(ArgumentError("Total population S0 + I0 + R0_init must be > 0."))
     S_cur = s0f
-    I_cur = i0f
-    R_cur = r0f
+    I_cur = i0f * S_init[1]
+    R_cur = r0f + i0f * (1.0 - S_init[1])
     S_vec[1] = S_cur
     I_vec[1] = I_cur
     R_vec[1] = R_cur
-    Seff_vec[1] = S_cur + r0f * σ_age[1]
+    Seff_vec[1] = S_cur + R_cur * σ_age[1]
     foi_vec[1] = βf * (I_cur / N_tot)
 
     for n in 1:n_steps

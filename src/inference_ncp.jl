@@ -583,8 +583,9 @@ end
 
 @inline function _to_unconstrained(b::_PriorBijection, x::Float64)::Float64
     if isfinite(b.lo) && isfinite(b.hi)
-        u = clamp((x - b.lo) / (b.hi - b.lo), 1e-15, 1.0 - 1e-15)
-        return log(u / (1.0 - u))
+        dx_lo = max(1e-300, x - b.lo)
+        dx_hi = max(1e-300, b.hi - x)
+        return log(dx_lo) - log(dx_hi)
     elseif isfinite(b.lo)
         return log(max(1e-300, x - b.lo))
     elseif isfinite(b.hi)
@@ -597,10 +598,18 @@ end
 @inline function _from_unconstrained(b::_PriorBijection, η::Float64)::Tuple{Float64, Float64}
     # Returns (x, log|dx/dη|)
     if isfinite(b.lo) && isfinite(b.hi)
-        # Stable sigmoid
-        s = η >= 0.0 ? 1.0 / (1.0 + exp(-η)) : (e = exp(η); e / (1.0 + e))
-        log_jac = log(b.hi - b.lo) + (η >= 0.0 ? (-η - 2.0 * log1p(exp(-η))) : (η - 2.0 * log1p(exp(η))))
-        return (b.lo + (b.hi - b.lo) * s, log_jac)
+        span = b.hi - b.lo
+        if η >= 0.0
+            e = exp(-η)
+            x = b.hi - span * (e / (1.0 + e))
+            log_jac = log(span) - η - 2.0 * log1p(e)
+            return (x, log_jac)
+        else
+            e = exp(η)
+            x = b.lo + span * (e / (1.0 + e))
+            log_jac = log(span) + η - 2.0 * log1p(e)
+            return (x, log_jac)
+        end
     elseif isfinite(b.lo)
         e = exp(η)
         return isfinite(e) ? (b.lo + e, η) : (Inf, -Inf)
@@ -978,7 +987,20 @@ function ncp_smc(prob::SellkeProblem,
     ljs = Vector{Float64}(undef, P)
     lls = Vector{Float64}(undef, P)
     for p in 1:P
-        θs[p], lps[p], ljs[p] = eval_lp_jac(ηs[p])
+        # Preserve exact representable prior draws in θs[p] while computing (lp, lj)
+        θ_rt, lp_rt, lj_rt = eval_lp_jac(ηs[p])
+        lp_exact = 0.0
+        for j in 1:np
+            lp_exact += Float64(Distributions.logpdf(p_dists[j], θs[p][j]))
+        end
+        if isfinite(lp_exact)
+            lps[p] = lp_exact
+            ljs[p] = lj_rt
+        else
+            θs[p] = θ_rt
+            lps[p] = lp_rt
+            ljs[p] = lj_rt
+        end
         lls[p] = eval_ll(θs[p], zs[p])
     end
     any(isfinite, lls) ||
@@ -1240,7 +1262,7 @@ function _reconstruct_orderstat_thresholds!(z::Vector{Float64}, dims::NamedTuple
     end
 
     # First uninfected susceptible conditioned on surviving remaining cumulative pressure
-    if inf_k < S0
+    if us[end][s_idx] > 0
         pos_tail = _gaussian_coord(gn_tmp, LANE_Q_ORD, grp.class_idx, grp.group_local - 1, inf_k + 1)
         if pos_tail > 0
             D_tail = max(0.0, acc_B) + (-log(max(1e-15, rand(rng))))
@@ -1295,6 +1317,10 @@ function _centered_or_asis_mcmc(prob::SellkeProblem,
         throw(ArgumentError("`$mode_alg` requires a single driven susceptible class (e.g., SIR/SEIR)."))
     !any(r -> sc.reaction_kinds[r] === :entry, prob.report.active_reactions) ||
         throw(ArgumentError("`$mode_alg` requires a closed population without entry/birth reactions."))
+    s_chk_idx = sc.driven[1]
+    if any(r -> any(pr -> pr[1] == s_chk_idx && pr[2] > 0, ad.reactions[r].net), prob.report.active_reactions)
+        throw(ArgumentError("`$mode_alg` does not support re-entry / waning back into the susceptible class `:$(ad.species_names[s_chk_idx])` (SIRS); use `ncp_elliptical_slice` or `ncp_smc`."))
+    end
     is_markov = _is_pure_markov(prob)
     is_markov ||
         throw(ArgumentError("`$mode_alg` currently requires a pure-jump Markov model with fixed autonomous exit rates; use `ncp_elliptical_slice` or `ncp_smc` for non-Markovian models."))

@@ -120,10 +120,18 @@ function hybrid_saltation_sensitivity(a::Real, b::Real, β::Real, η::Real,
     (βf > 0.0 && Qf > 0.0 && Tf > 0.0) || throw(ArgumentError("Requires β > 0, Q > 0, T > 0."))
 
     # Exact cumulative hazard H(t) = ∫_0^t β exp(η (y0 + a s)) ds
+    # Work in log-domain so extreme underflow of β * exp(η * y0) never misses crossings.
     k = ηf * af
-    rate0 = βf * exp(ηf * y0f)
-    x = (k * Qf) / rate0
-    if abs(x) < 1e-12
+    log_rate0 = log(βf) + ηf * y0f
+    rate0 = exp(log_rate0)
+    if k == 0.0
+        t_star = exp(log(Qf) - log_rate0)
+        crossed = isfinite(t_star) && t_star < Tf
+        y_minus = y0f + af * t_star
+        h_dot = rate0
+        dH_dβ = Qf / βf
+        dH_dη = y0f * Qf + 0.5 * af * Qf * t_star
+    elseif isfinite(rate0) && rate0 > 0.0 && abs((k * Qf) / rate0) < 1e-12
         t_star = Qf / rate0
         crossed = t_star < Tf
         y_minus = y0f + af * t_star
@@ -132,27 +140,33 @@ function hybrid_saltation_sensitivity(a::Real, b::Real, β::Real, η::Real,
         dH_dβ = Qf / βf
         dH_dη = y0f * Qf + 0.5 * af * rate0 * t_star^2
     else
-        # H(t) = (rate0 / k) * (exp(k*t) - 1) = Q  =>  exp(k*t) - 1 = k*Q/rate0
-        if 1.0 + x <= 0.0
-            return (crossed = false, t_star = Inf, y_minus = NaN, y_plus = NaN, y_T = y0f + af * Tf,
-                    dt_star_dβ = 0.0, dt_star_dη = 0.0,
-                    dyT_dβ = 0.0, dyT_dη = 0.0, dyT_dc = 0.0, dyT_dd = 0.0,
-                    saltation_matrix = [1.0 0.0; 0.0 1.0])
-        end
-        t_star = log1p(x) / k
-        crossed = t_star < Tf
-        y_minus = y0f + af * t_star
-        h_dot = βf * exp(ηf * y_minus)
-        dH_dβ = Qf / βf
-        # ∂H/∂η = y0 * Q + a * rate0 * t^2 * ψ(k * t), where ψ(u) = (u * exp(u) - expm1(u)) / u^2
-        # Taylor series for |u| < 1e-3 eliminates catastrophic cancellation for small η.
-        u = k * t_star
-        ψ = if abs(u) < 1e-3
-            0.5 + u * (1.0 / 3.0 + u * (0.125 + u * (1.0 / 30.0 + u / 144.0)))
+        # Solve exp(k * t_star) = 1 + k * Q / exp(log_rate0) via overflow-free softplus / log1mexp
+        if k > 0.0
+            L = log(k * Qf) - log_rate0
+            u = L > 0.0 ? (L + log1p(exp(-L))) : log1p(exp(L))
         else
-            (u * exp(u) - expm1(u)) / (u * u)
+            L = log((-k) * Qf) - log_rate0
+            if L >= 0.0
+                return (crossed = false, t_star = Inf, y_minus = NaN, y_plus = NaN, y_T = y0f + af * Tf,
+                        dt_star_dβ = 0.0, dt_star_dη = 0.0,
+                        dyT_dβ = 0.0, dyT_dη = 0.0, dyT_dc = 0.0, dyT_dd = 0.0,
+                        saltation_matrix = [1.0 0.0; 0.0 1.0])
+            end
+            u = log(-expm1(L))
         end
-        dH_dη = y0f * Qf + af * rate0 * (t_star * t_star) * ψ
+        t_star = u / k
+        crossed = isfinite(t_star) && t_star < Tf
+        y_minus = y0f + af * t_star
+        h_dot = exp(log_rate0 + u)
+        dH_dβ = Qf / βf
+        # ∂H/∂η = y0 * Q + (a / k) * (t_star * h_dot - Q) using crossing identity rate0*(e^u - 1) = k*Q,
+        # falling back to Taylor series for |u| < 1e-3 to avoid catastrophic cancellation.
+        if abs(u) < 1e-3
+            ψ = 0.5 + u * (1.0 / 3.0 + u * (0.125 + u * (1.0 / 30.0 + u / 144.0)))
+            dH_dη = y0f * Qf + af * rate0 * (t_star * t_star) * ψ
+        else
+            dH_dη = y0f * Qf + (af / k) * (t_star * h_dot - Qf)
+        end
     end
 
     if !crossed
@@ -300,6 +314,9 @@ function score_function_gradient(prob::SellkeProblem, param::Symbol, f;
            alg isa SellkeWaning || alg isa SellkeFinalSize
             throw(ArgumentError("`score_function_gradient` computes continuous-time well-mixed path likelihood-ratio scores and does not support `$(typeof(alg))`; use `SellkeAuto()`, `SellkeOrderStat()`, `SellkeIndividual()`, `SellkeHybrid()`, or `SellkeRTC()` (or `discrete_score_gradient` for discrete-time SIR)."))
         end
+        if alg isa SellkeHybrid && (alg.continuous_flow !== nothing || !isempty(alg.interventions))
+            throw(ArgumentError("`score_function_gradient` does not support algorithm-level `ContinuousFlow` or `ScheduledIntervention` on `SellkeHybrid`; use `coupled_fd_gradient`."))
+        end
         alg
     end
 
@@ -379,6 +396,9 @@ function score_function_gradient(prob::SellkeProblem, param::Symbol, f;
         for r in 1:n_replicates
             pr = remake(prob; noise = SellkeNoise(seed, r))
             sol = solve(pr, use_alg; save_events = true)
+            if sol.retcode !== SciMLBase.ReturnCode.Success
+                throw(ErrorException("score_function_gradient: simulation terminated early with retcode $(sol.retcode); increase `maxevents`."))
+            end
             vals[r] = Float64(f(sol))
             copyto!(u_cur, prob.u0)
             t_cur = t_start
@@ -427,9 +447,15 @@ function score_function_gradient(prob::SellkeProblem, param::Symbol, f;
         for r in 1:n_replicates
             pr = remake(prob; noise = SellkeNoise(seed, r))
             sol = solve(pr, use_alg; save_events = true)
+            if sol.retcode !== SciMLBase.ReturnCode.Success
+                throw(ErrorException("score_function_gradient: simulation terminated early with retcode $(sol.retcode); increase `maxevents`."))
+            end
             vals[r] = Float64(f(sol))
             ll_hi = loglikelihood_sellke_path(sol, p_hi)
             ll_lo = loglikelihood_sellke_path(sol, p_lo)
+            if !isfinite(ll_hi) || !isfinite(ll_lo)
+                throw(DomainError(pval, "score_function_gradient: perturbed path log-likelihood is nonfinite (ll_hi=$ll_hi, ll_lo=$ll_lo), e.g. parameter-dependent moving deterministic/discrete support; use `coupled_fd_gradient`."))
+            end
             scores[r] = (ll_hi - ll_lo) / (2.0 * h_eff)
         end
     end
@@ -586,6 +612,9 @@ function coupled_fd_gradient(prob::SellkeProblem, param::Symbol, f;
         for r in 1:n_replicates
             sol_hi = solve(remake(prob; p = p_hi_map, noise = SellkeNoise(seed, r)), use_alg)
             sol_lo = solve(remake(prob; p = p_lo_map, noise = SellkeNoise(seed_lo, r)), use_alg)
+            if sol_hi.retcode !== SciMLBase.ReturnCode.Success || sol_lo.retcode !== SciMLBase.ReturnCode.Success
+                throw(ErrorException("coupled_fd_gradient: simulation terminated early (hi=$(sol_hi.retcode), lo=$(sol_lo.retcode)); increase `maxevents`."))
+            end
             v_hi = Float64(f(sol_hi))
             v_lo = Float64(f(sol_lo))
             vals[r] = 0.5 * (v_hi + v_lo)
@@ -914,10 +943,12 @@ function network_sir_cavity_exact(W::AbstractMatrix{<:Real},
     N = size(W, 1)
     size(W, 2) == N || throw(ArgumentError("W must be square."))
     length(γ) == N || throw(ArgumentError("γ length != N."))
-    Wf = Float64.(W)
-    γf = Float64.(γ)
+    Wf = Matrix{Float64}(W)
+    γf = Float64.(collect(γ))
     Tf = Float64(T)
-    init_vec = Int.(collect(init_infected))
+    init_vec = unique(Int.(collect(init_infected)))
+    all(j -> 1 <= j <= N, init_vec) ||
+        throw(BoundsError(1:N, "init_infected contains out-of-range node indices."))
     init_set = Set(init_vec)
     sus_nodes = [i for i in 1:N if !(i in init_set)]
 
@@ -945,7 +976,7 @@ function network_sir_cavity_exact(W::AbstractMatrix{<:Real},
             ind_mat[r, i] = was_inf ? 1.0 : 0.0
             cav_res = _sim_network_sir_markov(Wf, γf, init_vec, Tf, Q_vec, D_vec; clamped_node = i)
             Hi = cav_res.H[i]
-            cav_mat[r, i] = 1.0 - exp(-Hi)
+            cav_mat[r, i] = -expm1(-Hi)
             # Exact pathwise cavity identity: {T_i <= T} <=> {Q_i <= H_i^{(-i)}(T)}
             # (with tiny float tolerance for exact-boundary crossings)
             if was_inf == (Q_vec[i] <= Hi + 1e-12) || (abs(Q_vec[i] - Hi) <= 1e-10)
@@ -1009,10 +1040,14 @@ function randomized_cavity_gradient(W::AbstractMatrix{<:Real},
     (param === :β_scale || param === :γ_scale) ||
         throw(ArgumentError("`param` must be :β_scale or :γ_scale; got :$param."))
     N = size(W, 1)
-    Wf = Float64.(W)
-    γf = Float64.(γ)
+    size(W, 2) == N || throw(ArgumentError("W must be square."))
+    length(γ) == N || throw(ArgumentError("γ length != N."))
+    Wf = Matrix{Float64}(W)
+    γf = Float64.(collect(γ))
     Tf = Float64(T)
-    init_vec = Int.(collect(init_infected))
+    init_vec = unique(Int.(collect(init_infected)))
+    all(j -> 1 <= j <= N, init_vec) ||
+        throw(BoundsError(1:N, "init_infected contains out-of-range node indices."))
     init_set = Set(init_vec)
     sus_nodes = [i for i in 1:N if !(i in init_set)]
     n_sus = length(sus_nodes)
@@ -1052,7 +1087,7 @@ function randomized_cavity_gradient(W::AbstractMatrix{<:Real},
             node = chosen[s]
             cav = _sim_network_sir_markov(Wf, γf, init_vec, Tf, Q_vec, D_vec; clamped_node = node)
             Hi = cav.H[node]
-            pi = 1.0 - exp(-Hi)
+            pi = -expm1(-Hi)
             picked_nodes[r, s] = node
             p_vals[r, s] = pi
             # Fixed-path derivative of H_i^{(-i)}(T) w.r.t. β_scale is Hi; w.r.t. γ_scale is 0

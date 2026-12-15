@@ -747,7 +747,7 @@ function SciMLBase.solve(prob::SellkeProblem, alg = SellkeAuto();
 
     if resolved_alg isa SellkeWaning
         return SciMLBase.solve(prob, resolved_alg;
-                               saveat = saveat_eff, noise = tape, kwargs...)
+                               saveat = saveat_eff, maxevents = maxevents_eff, noise = tape, kwargs...)
     end
     if _has_susceptibility_kernels(prob.report.structural.adapted)
         throw(ArgumentError("`$(typeof(resolved_alg))` does not support `@susceptibility` continuous waning immunity kernels; use `SellkeAuto()` or `SellkeWaning()`."))

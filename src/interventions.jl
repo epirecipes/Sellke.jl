@@ -593,7 +593,7 @@ function lift_interventions(prog::InterventionProgram,
         targets = get(target_map, a.target, Symbol[a.target])
         K = length(targets)
         for (idx, t_new) in enumerate(targets)
-            new_id = K == 1 ? a.id : Symbol(a.id, :_, t_new)
+            new_id = (K == 1 || a.id === :anon) ? a.id : Symbol(a.id, :_, t_new)
             eff = a.effect
             if eff isa TransferEffect
                 dests = get(target_map, eff.to, Symbol[eff.to])

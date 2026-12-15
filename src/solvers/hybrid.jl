@@ -409,7 +409,7 @@ function _dopri5_integrate!(ws::_DOPRI5Workspace, rhs!::FR, y0::Vector{Float64},
             err_norm += r * r
         end
         if !finite_ok || !isfinite(err_norm)
-            if h <= 1e-14 * max(1.0, abs(t))
+            if h <= max(1e-14, 16.0 * eps(max(1.0, abs(t))))
                 return (t = t, y = y, hit = false, status = :failed)
             end
             h *= 0.25
@@ -417,7 +417,7 @@ function _dopri5_integrate!(ws::_DOPRI5Workspace, rhs!::FR, y0::Vector{Float64},
         end
         err_norm = sqrt(err_norm * inv_n)
 
-        if err_norm <= 1.0 || h <= 1e-14 * max(1.0, abs(t))
+        if err_norm <= 1.0 || h <= max(1e-14, 16.0 * eps(max(1.0, abs(t))))
             # Step accepted — check stopping condition on [t, t + h]
             if FS !== Nothing
                 g0 = stop_cond(y, t)
@@ -459,7 +459,7 @@ function _dopri5_integrate!(ws::_DOPRI5Workspace, rhs!::FR, y0::Vector{Float64},
                     lo, hi = 0.0, 1.0
                     glo, ghi = g0, g1
                     tol_g = abstol + reltol * abs(g1 - g0)
-                    tol_t = max(1e-14, 1e-13 * max(1.0, abs(t)))
+                    tol_t = max(1e-14, 16.0 * eps(max(1.0, abs(t))))
                     for _ in 1:35
                         _dopri5_trial_step!(yinterp, k2, k3, k4, k5, k6, k7, ytmp, rhs!, y, k1, t, θ_cur * h)
                         gm = stop_cond(yinterp, t + θ_cur * h)
@@ -497,7 +497,8 @@ function _dopri5_integrate!(ws::_DOPRI5Workspace, rhs!::FR, y0::Vector{Float64},
         end
     end
 
-    if t < t1 - 1e-12 * max(1.0, abs(t1))
+    tol_end = min(0.01 * max(0.0, t1 - t0), max(1e-12, 16.0 * eps(max(1.0, abs(t1)))))
+    if t < t1 - tol_end
         return (t = t, y = y, hit = false, status = :failed)
     end
     return (t = t, y = y, hit = false, status = :endpoint)
@@ -2574,9 +2575,12 @@ function _hybrid_inner_loop!(
                         acc_hi = tot_inc
                         atol_t = inv_alg.abstol
                         rtol_t = inv_alg.reltol
-                        span_q = max(0.0, best_t - t)
+                        tol_h = max(atol_t, rtol_t * max(Δ, 1.0))
                         for _ in 1:80
-                            if hi - lo <= max(atol_t, rtol_t * span_q, 16.0 * eps(max(abs(lo), abs(hi), 1.0)))
+                            ulp_t = 16.0 * eps(max(abs(lo), abs(hi), 1.0))
+                            if hi - lo <= ulp_t ||
+                               (hi - lo <= max(atol_t, rtol_t * max(0.0, hi - t)) &&
+                                abs(acc_hi - acc_lo) <= tol_h)
                                 break
                             end
                             mid = 0.5 * (lo + hi)
@@ -3733,7 +3737,7 @@ function _simulate_hybrid(report::CompilationReport,
         track_absorbing[ts_idx] = true
     end
     fpa_hybrid = alg.force_per_agent ? union(transfer_srcs, Set(active_driven)) : transfer_srcs
-    use_pools_outer = !is_aggregate_inverter || has_thresh || alg.force_per_agent
+    use_pools_outer = !is_aggregate_inverter || has_thresh
     pools = if !use_pools_outer
         _DrivenClassPool[]
     else

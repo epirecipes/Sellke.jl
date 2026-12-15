@@ -279,6 +279,12 @@ function _build_auto_volterra_kernel(sp_idx::Int, spec::CompiledAutonomousExit,
             a0_m = d == 1 ? 0.0 : (d - 1.5) * h
             _competing_interval_weights!(w_m, dists, a0_m, (d - 0.5) * h)
             sw_i = sum(w_i); sw_m = sum(w_m)
+            if tot_i > 1e-12 && sw_i <= 0.0
+                throw(ErrorException("Volterra competing-clock weights vanished despite positive initial-cohort exit mass ($tot_i) on [$((d - 1) * h), $(d * h)]."))
+            end
+            if tot_m > 1e-12 && sw_m <= 0.0
+                throw(ErrorException("Volterra competing-clock weights vanished despite positive midpoint exit mass ($tot_m) on [$a0_m, $((d - 0.5) * h)]."))
+            end
             for r in 1:n_routes
                 dk = route_to_dest[r]
                 if sw_i > 0.0
@@ -538,8 +544,10 @@ function to_volterra_flln(prob::SellkeProblem; dt::Real = 0.05)::VolterraFLLNSol
                 for pos in plan.grp_rx_pos[g]
                     hr = max(0.0, h_buf[pos])
                     d_rx[pos] = tot_out * (hr / r_tot)
-                    driven_flux[n, pos] = d_rx[pos]
                 end
+            end
+            for pos in 1:n_drx
+                driven_flux[n, pos] = d_rx[pos]
             end
 
             # Accumulate driven-reaction contributions to step-n influx and non-autonomous states

@@ -893,7 +893,10 @@ end
 
 function _prior_interval_mass_and_sample(prior::UnivariateDistribution, lo::Float64, hi::Float64,
                                          u::Float64)
-    if prior isa Distributions.DiscreteNonParametric
+    if prior isa Dirac
+        v = Float64(prior.value)
+        return (lo <= v && v < hi) ? (1.0, v) : (0.0, NaN)
+    elseif prior isa Distributions.DiscreteNonParametric
         xs = Distributions.support(prior)
         ps = Distributions.probs(prior)
         w = 0.0

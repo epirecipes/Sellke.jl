@@ -199,11 +199,16 @@ function simulate_lowrank(lr::LowRankContact,
     end
 
     save_grid = _build_save_grid(saveat, t0, t1)
-    ts_out = Float64[t0]
-    S_out = Int[n_S]; I_out = Int[n_I]; R_out = Int[n_R]
+    ts_out = Float64[]
+    S_out = Int[]; I_out = Int[]; R_out = Int[]
     save_idx = 1
-    if save_grid !== nothing
-        while save_idx <= length(save_grid) && save_grid[save_idx] <= t0
+    if save_grid === nothing
+        push!(ts_out, t0); push!(S_out, n_S); push!(I_out, n_I); push!(R_out, n_R)
+    else
+        tol_sv0 = max(1e-12, 8.0 * eps(max(1.0, abs(t0))))
+        while save_idx <= length(save_grid) && save_grid[save_idx] <= t0 + tol_sv0
+            push!(ts_out, save_grid[save_idx])
+            push!(S_out, n_S); push!(I_out, n_I); push!(R_out, n_R)
             save_idx += 1
         end
     end
@@ -295,9 +300,9 @@ function simulate_lowrank(lr::LowRankContact,
             if save_grid === nothing
                 push!(ts_out, t); push!(S_out, n_S); push!(I_out, n_I); push!(R_out, n_R)
             end
-            # Drain any simultaneous recoveries tied at `t` (e.g., Dirac dwells or recovery at t == t1)
+            # Drain any simultaneous recoveries whose scheduled timestamp is at or before `t` (never past `t1`)
             rec_fired_tie = false
-            while !isempty(rec_heap) && first(rec_heap)[1] <= t + 1e-13
+            while !isempty(rec_heap) && first(rec_heap)[1] <= t
                 _, j = pop!(rec_heap)
                 if state[j] == Int8(1)
                     state[j] = Int8(2)
@@ -321,8 +326,8 @@ function simulate_lowrank(lr::LowRankContact,
                 end
             end
         else
-            # Drain all simultaneous recoveries tied at timestamp `t` (e.g., Dirac dwells)
-            while !isempty(rec_heap) && first(rec_heap)[1] <= t + 1e-13
+            # Drain all simultaneous recoveries whose scheduled timestamp is at or before `t`
+            while !isempty(rec_heap) && first(rec_heap)[1] <= t
                 _, j = pop!(rec_heap)
                 if state[j] == Int8(1)
                     state[j] = Int8(2)
@@ -538,7 +543,9 @@ function final_size_correlated_traits(traits::AbstractCorrelatedTraits,
     for k in 1:i0
         j = s0 + k
         τ = draw_dwell(noise, dwell_dist, UInt64(j), 0, 1)
-        H += (βf / Nf) * B[j] * τ
+        if βf > 0.0 && B[j] > 0.0 && τ > 0.0
+            H += (βf / Nf) * B[j] * τ
+        end
     end
 
     infected = falses(N_tot)
@@ -547,12 +554,14 @@ function final_size_correlated_traits(traits::AbstractCorrelatedTraits,
     end
     z = 0
     ptr = 1
-    while ptr <= s0 && sus_pairs[ptr][1] <= H
+    while ptr <= s0 && isfinite(sus_pairs[ptr][1]) && sus_pairs[ptr][1] <= H
         i = sus_pairs[ptr][2]
         infected[i] = true
         z += 1
         τ = draw_dwell(noise, dwell_dist, UInt64(i), 0, 1)
-        H += (βf / Nf) * B[i] * τ
+        if βf > 0.0 && B[i] > 0.0 && τ > 0.0
+            H += (βf / Nf) * B[i] * τ
+        end
         ptr += 1
     end
     return (final_size = z, attack_rate = z / max(1, s0), total_hazard = H,

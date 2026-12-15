@@ -2,7 +2,7 @@
 
 ## 1. Non-Exponential SEIR & `@branch` Routing
 
-`@sellke_network` extends `Catalyst.@reaction_network` with `~ Dist` passage times and `@branch` (`BranchingSojourn`) blocks while lowering to a genuine `Catalyst.ReactionSystem`. For single-exit and `@branch` compartments (without additional external competing exits), the lowered Markovian surrogate rates preserve exact $R_0$ and deterministic final size; when a compartment also has external competing exits (such as background mortality `I --> ∅`), exact mean-field / surrogate exit rates are computed by `surrogate_rates_competing` and the problem converters (`ODEProblem(prob)`, etc.):
+`@sellke_network` extends `Catalyst.@reaction_network` with `~ Dist` passage times and `@branch` (`BranchingSojourn`) blocks while lowering to a genuine `Catalyst.ReactionSystem`. For single-exit and `@branch` compartments (without additional external competing exits), the lowered Markovian surrogate rates preserve exact $R_0$ and deterministic final size; when a compartment has simultaneously active competing exits, exact surrogate rates are computed by `surrogate_rates_competing`, and when a `@branch` block also competes with external exits (such as background mortality `I --> ∅` below), exact surrogate rates are computed by `Sellke.surrogate_rates_composite` and the problem converters (`ODEProblem(prob)`, etc.):
 
 ```julia
 using Catalyst, Distributions, Sellke

@@ -86,7 +86,10 @@ function _resolve_deterministic_engine(prob::SellkeProblem, alg::DeterministicSe
     elseif alg.engine === :hybrid
         return SellkeHybrid(CalendarTimeInversion())
     end
-    # :auto: prefer SellkeOrderStat when eligible (exact harmonic Rényi spacing!)
+    # :auto: handle @susceptibility waning first, then prefer SellkeOrderStat when eligible
+    if _has_susceptibility_kernels(prob.report.structural.adapted)
+        return SellkeWaning()
+    end
     if _has_problem_flow(prob) || _has_problem_interventions(prob) ||
        _has_infectivity_kernels(prob.report.structural.adapted) ||
        !prob.report.structural.adapted.is_autonomous
@@ -130,13 +133,27 @@ function SciMLBase.solve(prob::SellkeProblem, alg::DeterministicSellke;
                                          0,
                                          _infer_class_susceptibles(prob))
     inner_alg = _resolve_deterministic_engine(prob, alg)
-    sol = SciMLBase.solve(prob, inner_alg;
-                          saveat = saveat,
-                          save_events = save_events,
-                          save_transmission_tree = save_transmission_tree,
-                          maxevents = maxevents,
-                          noise = det_noise,
-                          kwargs...)
+    sol = if inner_alg isa SellkeWaning
+        if save_events === true || save_transmission_tree === true
+            throw(ArgumentError("`DeterministicSellke` on `@susceptibility` waning models (`SellkeWaning`) does not support `save_events = true` or `save_transmission_tree = true`."))
+        end
+        SciMLBase.solve(prob, inner_alg;
+                        saveat = saveat,
+                        maxevents = maxevents,
+                        noise = det_noise,
+                        kwargs...)
+    else
+        SciMLBase.solve(prob, inner_alg;
+                        saveat = saveat,
+                        save_events = save_events,
+                        save_transmission_tree = save_transmission_tree,
+                        maxevents = maxevents,
+                        noise = det_noise,
+                        kwargs...)
+    end
+    if !(sol isa SellkeSolution)
+        return sol
+    end
     return SellkeSolution(sol.t, sol.u, prob, alg, sol.retcode,
                           sol.species_names, sol.events, sol.n_events,
                           sol.rebase_count, sol.min_margin, sol.severity,
@@ -244,7 +261,7 @@ function continuum_sellke(prob::SellkeProblem;
     h_vals = zeros(Float64, length(plan.driven_rx_list))
     plan.driven_h_eval(h_vals, u_probe, prob.tspan[1])
     h_tot = sum(h_vals[p] for p in plan.grp_rx_pos[1])
-    _verify_linear_sir_hazard(plan, s_idx, i_idx, abs_sp, N,
+    _verify_linear_sir_hazard(prob, plan, s_idx, i_idx, abs_sp, N,
                               Float64(prob.tspan[1]), h_tot, prob.u0,
                               "continuum_sellke")
     # h_tot is per-capita hazard per susceptible when I = 1 and total population = N
@@ -260,15 +277,9 @@ function continuum_sellke(prob::SellkeProblem;
         throw(ArgumentError("`continuum_sellke(prob)` requires an SIR/renewal model without direct re-entry to susceptible class."))
     end
 
-    # Check for @infectivity kernel
-    inf_fn = nothing
-    sp_meta = _species_spec(ad, i_idx)
-    if sp_meta !== nothing && sp_meta.infectivity_kernel !== nothing
-        ik = sp_meta.infectivity_kernel
-        p_vals = [prob.report.param_values[p] for p in ad.parameters]
-        compiled_k = _compile_infectivity_kernel(ik, ad, p_vals)
-        inf_fn = a -> compiled_k(a)
-    end
+    # Check for @infectivity kernel (handles both @sellke_network :infectivity_kernel_I and SpeciesSellkeSpec)
+    inf_kernels = _get_cached_infectivity_kernels(prob.report)
+    inf_fn = (inf_kernels !== nothing && haskey(inf_kernels, i_idx)) ? inf_kernels[i_idx] : nothing
 
     res = laplace_renewal_trajectory(susceptibility, β_macro, dwell_dist, prob.tspan;
                                      S0 = S0 / N, I0 = I0 / N, R0 = R0_init / N, dt = dt,

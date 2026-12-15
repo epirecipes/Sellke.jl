@@ -1914,9 +1914,17 @@ end
 @inline function _sample_multinomial_seq!(counts::Vector{Int}, rxs::Vector{Int},
                                           h_buf::Vector{Float64}, H_tot::Float64,
                                           m_tot::Int, nr::Int, rng::Random.AbstractRNG)
+    last_pos = 0
+    @inbounds for k in nr:-1:1
+        if h_buf[k] > 0.0
+            last_pos = k
+            break
+        end
+    end
+    last_pos == 0 && return nothing
     rem = m_tot
     h_rem = H_tot
-    @inbounds for k in 1:(nr - 1)
+    @inbounds for k in 1:(last_pos - 1)
         rem == 0 && break
         hk = h_buf[k]
         if hk <= 0.0
@@ -1934,7 +1942,7 @@ end
         h_rem -= hk
     end
     if rem > 0
-        @inbounds counts[rxs[nr]] = rem
+        @inbounds counts[rxs[last_pos]] = rem
     end
     return nothing
 end
@@ -2305,9 +2313,11 @@ function SciMLBase.solve(dprob::SciMLBase.DiscreteProblem, alg::SellkeChainBinom
     t1 = Float64(dprob.tspan[2])
     (isfinite(t0) && isfinite(t1) && t1 >= t0) ||
         throw(ArgumentError("SellkeChainBinomial requires finite tspan `(t0, t1)` with `t1 >= t0`."))
+    tol_rem = max(1e-12 * dt_use, 4.0 * eps(max(abs(t0), abs(t1))))
+    tol_sv  = min(0.25 * dt_use, max(1e-12 * dt_use, 4.0 * eps(max(abs(t0), abs(t1), abs(dt_use)))))
     n_full = max(0, floor(Int, (t1 - t0) / dt_use + 1e-12))
     rem_dt = t1 - (t0 + n_full * dt_use)
-    has_partial = rem_dt > 1e-12
+    has_partial = rem_dt > tol_rem
     total_steps = n_full + (has_partial ? 1 : 0)
 
     u_cur = copy(dprob.u0)
@@ -2327,7 +2337,7 @@ function SciMLBase.solve(dprob::SciMLBase.DiscreteProblem, alg::SellkeChainBinom
         push!(ts, t0)
         push!(us, copy(u_cur))
     else
-        while next_save_idx <= length(save_times) && save_times[next_save_idx] <= t0 + 1e-12
+        while next_save_idx <= length(save_times) && save_times[next_save_idx] <= t0 + tol_sv
             push!(ts, save_times[next_save_idx])
             push!(us, copy(u_cur))
             next_save_idx += 1
@@ -2357,12 +2367,12 @@ function SciMLBase.solve(dprob::SciMLBase.DiscreteProblem, alg::SellkeChainBinom
             push!(ts, t_next)
             push!(us, copy(u_next))
         else
-            while next_save_idx <= length(save_times) && save_times[next_save_idx] < t_next - 1e-12
+            while next_save_idx <= length(save_times) && save_times[next_save_idx] < t_next - tol_sv
                 push!(ts, save_times[next_save_idx])
                 push!(us, copy(u_cur))
                 next_save_idx += 1
             end
-            while next_save_idx <= length(save_times) && save_times[next_save_idx] <= t_next + 1e-12
+            while next_save_idx <= length(save_times) && save_times[next_save_idx] <= t_next + tol_sv
                 push!(ts, save_times[next_save_idx])
                 push!(us, copy(u_next))
                 next_save_idx += 1

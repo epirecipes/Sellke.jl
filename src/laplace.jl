@@ -30,8 +30,8 @@ struct HomogeneousSusceptibility <: AbstractSusceptibilityMap end
     GammaFrailty(k::Real; mean_a::Real = 1.0)
 
 Gamma-distributed susceptibility frailty `A ~ Gamma(k, mean_a / k)` (`CV² = 1/k`),
-yielding exact power-law incidence `dS/dt = -β (S/S₀)^(1 + 1/k) I` and exact
-herd-immunity threshold `HIT = 1 - R₀^(-k / (k + 1))`.
+yielding exact power-law incidence `dS/dt = -β * mean_a * S₀ * (S/S₀)^(1 + 1/k) * I`
+and exact herd-immunity threshold `HIT = 1 - R₀^(-k / (k + 1))`.
 """
 struct GammaFrailty{T<:Real} <: AbstractSusceptibilityMap
     k::T
@@ -290,14 +290,13 @@ end
 Evaluate the generalized Sellke survival probability `S(H) / S₀ = L_A(H)` (or `F̄_Q(H)`).
 """
 survival_laplace(::HomogeneousSusceptibility, H::Real) = exp(-H)
-survival_laplace(m::GammaFrailty, H::Real) = (one(H) + m.mean_a * H / m.k)^(-m.k)
+survival_laplace(m::GammaFrailty, H::Real) = exp(-m.k * log1p(m.mean_a * H / m.k))
 function survival_laplace(m::InverseGaussianFrailty, H::Real)
-    c = (m.mean_a * m.mean_a) / m.σ2
     r = sqrt(one(H) + 2 * m.σ2 * H / m.mean_a)
-    return exp(c * (one(r) - r))
+    return exp(-2 * m.mean_a * H / (one(r) + r))
 end
 survival_laplace(m::TweedieFrailty, H::Real) =
-    m.p_immune + (one(m.p_immune) - m.p_immune) * (one(H) + m.mean_active * H / m.k)^(-m.k)
+    m.p_immune + (one(m.p_immune) - m.p_immune) * exp(-m.k * log1p(m.mean_active * H / m.k))
 function survival_laplace(m::AllOrNothingVaccine, H::Real)
     p0 = m.coverage * m.efficacy
     return p0 + (one(p0) - p0) * exp(-H)
@@ -349,13 +348,13 @@ First derivative `L'(H) = d/dH survival_laplace(m, H) <= 0`.
 """
 survival_laplace_deriv(::HomogeneousSusceptibility, H::Real) = -exp(-H)
 survival_laplace_deriv(m::GammaFrailty, H::Real) =
-    -m.mean_a * (one(H) + m.mean_a * H / m.k)^(-(m.k + one(m.k)))
+    -m.mean_a * exp(-(m.k + one(m.k)) * log1p(m.mean_a * H / m.k))
 function survival_laplace_deriv(m::InverseGaussianFrailty, H::Real)
     r = sqrt(one(H) + 2 * m.σ2 * H / m.mean_a)
     return -(m.mean_a / r) * survival_laplace(m, H)
 end
 survival_laplace_deriv(m::TweedieFrailty, H::Real) =
-    -(one(m.p_immune) - m.p_immune) * m.mean_active * (one(H) + m.mean_active * H / m.k)^(-(m.k + one(m.k)))
+    -(one(m.p_immune) - m.p_immune) * m.mean_active * exp(-(m.k + one(m.k)) * log1p(m.mean_active * H / m.k))
 function survival_laplace_deriv(m::AllOrNothingVaccine, H::Real)
     p0 = m.coverage * m.efficacy
     return -(one(p0) - p0) * exp(-H)
@@ -589,8 +588,39 @@ function effective_hazard(m::MultiHitThreshold, H::Real)
         end
         return (α / θ) * (Hf / θ)^(α - 1.0)
     end
+    # Log-domain hazard pdf / ccdf avoids underflow in deep survival tails (e.g. H = 800)
+    lp = Float64(Distributions.logpdf(d, Hf))
+    lc = Float64(Distributions.logccdf(d, Hf))
+    if isfinite(lp) && isfinite(lc)
+        return exp(lp - lc)
+    end
     L = survival_laplace(m, Hf)
     return L > 0.0 ? -survival_laplace_deriv(m, Hf) / L : 0.0
+end
+function effective_hazard(m::LeakyVaccine, H::Real)
+    Hf = Float64(H)
+    c = Float64(m.coverage)
+    av = 1.0 - Float64(m.efficacy)
+    c <= 0.0 && return 1.0
+    c >= 1.0 && return av
+    lw1 = log(1.0 - c) - Hf
+    lw2 = log(c) - av * Hf
+    m_max = max(lw1, lw2)
+    w1 = exp(lw1 - m_max)
+    w2 = exp(lw2 - m_max)
+    return (w1 + w2 * av) / (w1 + w2)
+end
+function effective_hazard(m::AllOrNothingVaccine, H::Real)
+    Hf = Float64(H)
+    p0 = Float64(m.coverage) * Float64(m.efficacy)
+    p0 <= 0.0 && return 1.0
+    p0 >= 1.0 && return 0.0
+    lw1 = log(1.0 - p0) - Hf
+    lw2 = log(p0)
+    m_max = max(lw1, lw2)
+    w1 = exp(lw1 - m_max)
+    w2 = exp(lw2 - m_max)
+    return w1 / (w1 + w2)
 end
 
 """
@@ -613,6 +643,31 @@ remaining_susceptibility_var(m::GammaFrailty, H::Real) =
     (m.mean_a^2 / m.k) / (one(H) + m.mean_a * H / m.k)^2
 remaining_susceptibility_var(m::InverseGaussianFrailty, H::Real) =
     m.σ2 / (one(H) + 2 * m.σ2 * H / m.mean_a)^(1.5)
+function remaining_susceptibility_var(m::LeakyVaccine, H::Real)
+    Hf = Float64(H)
+    c = Float64(m.coverage)
+    av = 1.0 - Float64(m.efficacy)
+    (c <= 0.0 || c >= 1.0) && return 0.0
+    lw1 = log(1.0 - c) - Hf
+    lw2 = log(c) - av * Hf
+    m_max = max(lw1, lw2)
+    w1 = exp(lw1 - m_max)
+    w2 = exp(lw2 - m_max)
+    q = w1 / (w1 + w2)
+    return q * (1.0 - q) * (1.0 - av)^2
+end
+function remaining_susceptibility_var(m::AllOrNothingVaccine, H::Real)
+    Hf = Float64(H)
+    p0 = Float64(m.coverage) * Float64(m.efficacy)
+    (p0 <= 0.0 || p0 >= 1.0) && return 0.0
+    lw1 = log(1.0 - p0) - Hf
+    lw2 = log(p0)
+    m_max = max(lw1, lw2)
+    w1 = exp(lw1 - m_max)
+    w2 = exp(lw2 - m_max)
+    q = w1 / (w1 + w2)
+    return q * (1.0 - q)
+end
 function remaining_susceptibility_var(m::MultiHitThreshold, H::Real)
     d = m.dist
     Hf = Float64(H)
@@ -663,12 +718,15 @@ function herd_immunity_threshold(m::AbstractSusceptibilityMap, R0::Real)::Float6
     end
     r0 <= 1.0 && return 0.0
     f(H) = r0 * (-infectivity_laplace_deriv(m, H) / d0) - 1.0
-    # Bracket root H_crit > 0
-    hi = 1.0
-    while f(hi) > 0.0 && hi < 1e12
+    # Bracket root H_crit > 0 using the natural 1/d0 hazard scale
+    hi = max(1.0, 1.0 / d0)
+    hi_cap = min(1e300, max(1e12, 1e12 / d0))
+    while f(hi) > 0.0 && hi < hi_cap
         hi *= 2.0
     end
-    f(hi) > 0.0 && return 1.0 - Float64(survival_laplace(m, hi))
+    if f(hi) > 0.0
+        throw(ErrorException("`herd_immunity_threshold` failed to bracket critical cumulative hazard H_crit for `$(typeof(m))` at R0=$r0 (f($hi) = $(f(hi)))."))
+    end
     H_crit = Roots.find_zero(f, (0.0, hi), Roots.Brent())
     return clamp(1.0 - Float64(survival_laplace(m, H_crit)), 0.0, 1.0)
 end
@@ -1043,7 +1101,7 @@ function laplace_renewal_trajectory(m::AbstractSusceptibilityMap, β::Real,
 
     # Precompute survival kernel F̄_τ(a) and infectivity-weighted kernel K(a) at grid & half-grid lags
     @inline function surv_at(a::Float64)::Float64
-        a <= 0.0 && return 1.0
+        a < 0.0 && return 1.0
         if dwell_dist isa Dirac
             return a < Float64(dwell_dist.value) ? 1.0 : 0.0
         end
@@ -1152,21 +1210,65 @@ function dwell_laplace(d::UnivariateDistribution, s::Real)::Float64
         θ = Float64(Distributions.scale(d))
         (1.0 + sf * θ) > 0.0 || return Inf
         return 1.0 / (1.0 + sf * θ)
-    elseif d isa Gamma
+    elseif d isa Gamma || d isa Erlang
         α, θ = Float64(Distributions.shape(d)), Float64(Distributions.scale(d))
-        (1.0 + sf * θ) > 0.0 || return Inf
-        return exp(-α * log1p(sf * θ))
-    elseif d isa Erlang
-        α, θ = Float64(Distributions.shape(d)), Float64(Distributions.scale(d))
-        (1.0 + sf * θ) > 0.0 || return Inf
-        return exp(-α * log1p(sf * θ))
+        if sf > 0.0
+            log_sθ = log(sf) + log(θ)
+            l1p = log_sθ > 40.0 ? log_sθ : log1p(exp(log_sθ))
+            return exp(-α * l1p)
+        else
+            sθ = sf * θ
+            (1.0 + sθ) > 0.0 || return Inf
+            return exp(-α * log1p(sθ))
+        end
     elseif d isa Dirac
         return exp(-sf * Float64(d.value))
     elseif d isa InverseGaussian
         μ, λ = Float64(Distributions.mean(d)), Float64(Distributions.shape(d))
-        u = 2.0 * μ * μ * sf / λ
+        # Reorder products to avoid premature μ^2 overflow at extreme scales (e.g. μ=1e200, λ=1e200, s=1e-200)
+        sμ = sf * μ
+        if !isfinite(sμ)
+            sμ = sign(sf) * exp(log(abs(sf)) + log(μ))
+        end
+        r_μλ = μ / λ
+        u = 2.0 * r_μλ * sμ
+        if !isfinite(u)
+            log_u = log(2.0) + 2.0 * log(μ) + log(abs(sf)) - log(λ)
+            u = sign(sf) * (log_u > 709.78 ? Inf : exp(log_u))
+        end
         (1.0 + u) >= 0.0 || return Inf
-        return exp(-2.0 * μ * sf / (1.0 + sqrt(1.0 + u)))
+        return exp(-2.0 * sμ / (1.0 + sqrt(1.0 + u)))
+    elseif d isa Poisson
+        λ = Float64(Distributions.rate(d))
+        return exp(λ * expm1(-sf))
+    elseif d isa Bernoulli
+        p = Float64(Distributions.succprob(d))
+        return (1.0 - p) + p * exp(-sf)
+    elseif d isa Binomial
+        n = Distributions.ntrials(d)
+        p = Float64(Distributions.succprob(d))
+        return ((1.0 - p) + p * exp(-sf))^n
+    elseif d isa Geometric
+        p = Float64(Distributions.succprob(d))
+        q = (1.0 - p) * exp(-sf)
+        return q < 1.0 ? (p / (1.0 - q)) : Inf
+    elseif d isa NegativeBinomial
+        r = Float64(Distributions.params(d)[1])
+        p = Float64(Distributions.succprob(d))
+        q = (1.0 - p) * exp(-sf)
+        return q < 1.0 ? exp(r * (log(p) - log1p(-q))) : Inf
+    elseif d isa Uniform
+        a, b = Float64(Distributions.minimum(d)), Float64(Distributions.maximum(d))
+        Δ = b - a
+        Δ == 0.0 && return exp(-sf * a)
+        x = sf * Δ
+        if abs(x) < 1e-7
+            return exp(-sf * (a + 0.5 * Δ))
+        elseif sf > 0.0
+            return exp(-sf * a) * (-expm1(-x)) / x
+        else
+            return exp(-sf * b) * (-expm1(x)) / (-x)
+        end
     elseif d isa DiscreteNonParametric
         xs = Distributions.support(d)
         ps = Distributions.probs(d)
@@ -1178,23 +1280,28 @@ function dwell_laplace(d::UnivariateDistribution, s::Real)::Float64
     elseif d isa Weibull
         α, θ = Float64(Distributions.shape(d)), Float64(Distributions.scale(d))
         if α == 1.0
-            return (1.0 + sf * θ) > 0.0 ? 1.0 / (1.0 + sf * θ) : Inf
+            if sf > 0.0
+                log_sθ = log(sf) + log(θ)
+                return log_sθ > 40.0 ? exp(-log_sθ) : (1.0 / (1.0 + exp(log_sθ)))
+            else
+                return (1.0 + sf * θ) > 0.0 ? 1.0 / (1.0 + sf * θ) : Inf
+            end
         elseif sf < 0.0 && α < 1.0
             return Inf
         end
-        sθ = sf * θ
+        log_abs_sθ = log(abs(sf)) + log(θ)
         inv_α = 1.0 / α
         if sf > 0.0 && α < 0.5
             # Stretched-exponential regime (0 < α < 0.5, s > 0):
             # Substitute t = (T / θ)^α ~ Exp(1) => E[exp(-s T)] = ∫_0^∞ exp(-t - sθ * t^(1/α)) dt.
-            # Split at crossover t_c = (sθ)^(-α) so both [0, t_c] and [t_c, ∞) are smooth and overflow-free.
-            log_tc = -α * log(sθ)
+            # Split at crossover t_c = (sθ)^(-α) computed in log-domain so s=1e200, θ=1e200 never overflows!
+            log_tc = -α * log_abs_sθ
             if log_tc < -705.0
                 return 0.0
             end
             t_c = exp(log_tc)
             if t_c >= 50.0
-                val = _adapt_gl_quad(t -> exp(-t - exp(log(sθ) + inv_α * log(max(t, 1e-300)))),
+                val = _adapt_gl_quad(t -> exp(-t - exp(log_abs_sθ + inv_α * log(max(t, 1e-300)))),
                                      0.0, 50.0; rtol = 1e-13, atol = 1e-15, maxdepth = 14)
                 return clamp(val, 0.0, 1.0)
             end
@@ -1225,7 +1332,7 @@ function dwell_laplace(d::UnivariateDistribution, s::Real)::Float64
         z_star = 0.0
         local ϕ, dϕ, d2ϕ
         if sf > 0.0
-            log_sθ = log(sθ)
+            log_sθ = log_abs_sθ
             log_sθ_α = log_sθ - log(α)
             ϕ = z -> z - exp(z) - exp(log_sθ + z * inv_α)
             dϕ = z -> 1.0 - exp(z) - exp(log_sθ_α + z * inv_α)
@@ -1257,7 +1364,7 @@ function dwell_laplace(d::UnivariateDistribution, s::Real)::Float64
             end
         else
             # sf < 0 and α > 1: unique root of 1 - exp(z) + exp(log_c_α + z / α) = 0 on [z_lo, ∞)
-            log_c = log(-sθ)
+            log_c = log_abs_sθ
             log_c_α = log_c - log(α)
             ϕ = z -> z - exp(z) + exp(log_c + z * inv_α)
             dϕ = z -> 1.0 - exp(z) + exp(log_c_α + z * inv_α)
@@ -1317,40 +1424,40 @@ function dwell_laplace(d::UnivariateDistribution, s::Real)::Float64
         res = log_res > 709.782712893384 ? Inf : exp(log_res)
         return sf >= 0.0 ? min(1.0, res) : res
     else
-        # Check known MGF divergence for s < 0 (heavy-tailed distributions)
-        if sf < 0.0
-            if d isa LogNormal || d isa Pareto || d isa Cauchy
-                return Inf
-            elseif !isfinite(Float64(Distributions.maximum(d)))
-                # Conservative divergence check in upper tail: if -s * Q(1 - 10^-k) - k*log(10) grows, MGF diverges
-                q6 = Float64(Distributions.quantile(d, 1.0 - 1e-6))
-                q9 = Float64(Distributions.quantile(d, 1.0 - 1e-9))
-                if (-sf * q9 - 9.0 * log(10.0)) > (-sf * q6 - 6.0 * log(10.0)) + 2.0
-                    return Inf
+        # Exact finite summation for bounded integer-valued discrete distributions
+        if d isa DiscreteUnivariateDistribution
+            lo_d = try Float64(Distributions.minimum(d)) catch; -Inf end
+            hi_d = try Float64(Distributions.maximum(d)) catch; Inf end
+            if isfinite(lo_d) && isfinite(hi_d) && isinteger(lo_d) && isinteger(hi_d) && (hi_d - lo_d) <= 10_000
+                acc_d = 0.0
+                for k in Int(lo_d):Int(hi_d)
+                    pk = Float64(Distributions.pdf(d, k))
+                    pk > 0.0 && (acc_d += pk * exp(-sf * Float64(k)))
                 end
+                return acc_d
             end
         end
-        # High-accuracy composite 4-point Gauss-Legendre on u ∈ [0, 1 - 1e-12]
-        # splitting bulk [0, 0.99] and upper tail [0.99, 1 - 1e-12] in log-survival coordinates
+        # Check known MGF divergence for s < 0 (heavy-tailed distributions)
+        if sf < 0.0 && (d isa LogNormal || d isa Pareto || d isa Cauchy)
+            return Inf
+        end
+        # Adaptive quadrature on bulk [0, 0.99] (resolves sharp lower-tail boundary layers at large s > 0)
+        # plus log-survival tail [0.99, 1 - exp(-36)]
+        u_split = 0.99
+        f_u(u::Float64) = begin
+            val = exp(-sf * Float64(Distributions.quantile(d, u)))
+            isfinite(val) ? val : Inf
+        end
+        acc = _adapt_gl_quad(f_u, 0.0, 1e-4; rtol = 1e-12, atol = 1e-15, maxdepth = 12) +
+              _adapt_gl_quad(f_u, 1e-4, 0.05; rtol = 1e-12, atol = 1e-15, maxdepth = 12) +
+              _adapt_gl_quad(f_u, 0.05, u_split; rtol = 1e-12, atol = 1e-15, maxdepth = 12)
+        isfinite(acc) || return Inf
         gl_x = (-0.8611363115940526, -0.3399810435848563, 0.3399810435848563, 0.8611363115940526)
         gl_w = ( 0.3478548451374538,  0.6521451548625461, 0.6521451548625461, 0.3478548451374538)
-        acc = 0.0
-        n_bulk = 32
-        u_split = 0.99
-        du = u_split / n_bulk
-        @inbounds for j in 1:n_bulk
-            a = (j - 1) * du
-            mid = a + 0.5 * du
-            half = 0.5 * du
-            for q in 1:4
-                u = mid + half * gl_x[q]
-                acc += half * gl_w[q] * exp(-sf * Float64(Distributions.quantile(d, u)))
-            end
-        end
-        # Tail integral via t = -log(1 - u) ∈ [-log(0.01), 28]: ∫ exp(-s Q(1 - e^-t) - t) dt
+        # Tail integral via t = -log(1 - u) ∈ [-log(0.01), 36]: ∫ exp(-s Q(1 - e^-t) - t) dt
         t_lo = -log(1.0 - u_split)
-        t_hi = 28.0
-        n_tail = 16
+        t_hi = 36.0
+        n_tail = 24
         dt_t = (t_hi - t_lo) / n_tail
         last_panel = 0.0
         @inbounds for j in 1:n_tail
@@ -1415,9 +1522,27 @@ function euler_lotka_r(dwell_dist::UnivariateDistribution, R0::Real)::Float64
     μ > 0.0 || throw(DomainError(μ, "dwell_dist must have positive mean."))
     # Solve in dimensionless variable x = r * μ so brackets, thresholds, and tolerances
     # are completely invariant under rescaling time units.
-    # L_g(x / μ) = (1 - L_τ(x / μ)) / x for x != 0
+    # Use cancellation-free closed forms and smooth small-x Taylor expansion near x = 0 (R0 ≈ 1).
+    cv2_opt = try
+        v = Float64(Distributions.var(dwell_dist))
+        isfinite(v) ? (v / (μ * μ)) : NaN
+    catch
+        NaN
+    end
     @inline function Lg_x(x::Float64)::Float64
-        abs(x) < 1e-10 && return 1.0
+        x == 0.0 && return 1.0
+        if dwell_dist isa Exponential
+            (1.0 + x) > 0.0 || return Inf
+            return 1.0 / (1.0 + x)
+        elseif dwell_dist isa Dirac
+            return -expm1(-x) / x
+        elseif dwell_dist isa Gamma || dwell_dist isa Erlang
+            α = Float64(Distributions.shape(dwell_dist))
+            (1.0 + x / α) > 0.0 || return Inf
+            return -expm1(-α * log1p(x / α)) / x
+        elseif abs(x) < 1e-5 && isfinite(cv2_opt)
+            return 1.0 - 0.5 * (1.0 + cv2_opt) * x
+        end
         return (1.0 - dwell_laplace(dwell_dist, x / μ)) / x
     end
     fx(x) = r0 * Lg_x(x) - 1.0

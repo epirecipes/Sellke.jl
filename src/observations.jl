@@ -176,7 +176,7 @@ function _eval_solution_states_exact(sol::SellkeSolution, ts::Vector{Float64})::
         idx = searchsortedlast(t_saved, tk)
         d_l = idx >= 1 ? abs(t_saved[idx] - tk) : Inf
         d_r = (idx + 1) <= n_saved ? abs(t_saved[idx + 1] - tk) : Inf
-        tol_base = 1e-12 * max(1.0, abs(tk))
+        tol_base = max(1e-12, 8.0 * eps(max(1.0, abs(tk))))
         tol_l = if idx >= 1
             gap = Inf
             if idx + 1 <= n_saved
@@ -286,6 +286,18 @@ function _extract_signal_from_solution(sol::SellkeSolution,
             end
         end
         isempty(matching_rxs) && throw(ArgumentError("No reaction matching `$species` found in system."))
+        t_start = sol.prob.tspan[1]
+        t_end = sol.prob.tspan[2]
+        tol_lo = max(1e-12, 8.0 * eps(max(1.0, abs(t_start))))
+        if ts[1] < t_start - tol_lo
+            throw(DomainError(ts[1], "Observation time $(ts[1]) precedes simulation start $t_start."))
+        end
+        if isfinite(t_end)
+            tol_hi = max(1e-12, 8.0 * eps(max(1.0, abs(t_end))))
+            if ts[end] > t_end + tol_hi
+                throw(DomainError(ts[end], "Observation time $(ts[end]) exceeds simulation horizon $t_end."))
+            end
+        end
         counts = zeros(Float64, length(ts) - 1)
         evs = sol.events
         for k in eachindex(evs.times)
@@ -445,10 +457,26 @@ end
     end
     μf <= zero(T) && return convert(T, -Inf)
     # NB(r = ϕ, p = ϕ / (ϕ + μ))
+    # Avoid catastrophic cancellation in loggamma(y + ϕ) - loggamma(ϕ) when ϕ >> y
+    yp = _primal_f64(yf)
+    ϕp = _primal_f64(ϕf)
+    μp = _primal_f64(μf)
+    if isinteger(yp) && yp <= 1024.0 && ϕp > 1e5 * max(1.0, yp, μp)
+        yi = Int(yp)
+        acc = yf * log(μf) - SpecialFunctions.loggamma(yf + one(T)) - ϕf * log1p(μf / ϕf)
+        denom = ϕf + μf
+        for j in 0:(yi - 1)
+            acc += log1p((T(j) - μf) / denom)
+        end
+        return acc
+    elseif ϕp > 1e12 * max(1.0, yp * yp, μp * μp)
+        # Exact Poisson limit (correction O((y - μ)^2 / ϕ) < 1e-12)
+        return yf * log(μf) - μf - SpecialFunctions.loggamma(yf + one(T))
+    end
     return SpecialFunctions.loggamma(yf + ϕf) -
            SpecialFunctions.loggamma(ϕf) -
-           SpecialFunctions.loggamma(yf + one(T)) +
-           ϕf * (log(ϕf) - log(ϕf + μf)) +
+           SpecialFunctions.loggamma(yf + one(T)) -
+           ϕf * log1p(μf / ϕf) +
            yf * (log(μf) - log(ϕf + μf))
 end
 
@@ -495,9 +523,13 @@ function _draw_from_base(obs::NegativeBinomialReporting, sig::Vector{Float64}, r
         expected[k] = μ
         if μ == 0.0
             counts[k] = 0
+        elseif ϕ >= 1e12 * max(1.0, μ)
+            # Exact Poisson limit when ϕ / (ϕ + μ) rounds near 1.0
+            counts[k] = rand(rng, Poisson(μ))
         else
-            p_nb = clamp(ϕ / (ϕ + μ), eps(Float64), 1.0)
-            counts[k] = rand(rng, NegativeBinomial(ϕ, p_nb))
+            # Gamma-Poisson mixture is exact and numerically stable across all finite ϕ > 0
+            λ_g = rand(rng, Gamma(ϕ, μ / ϕ))
+            counts[k] = λ_g == 0.0 ? 0 : rand(rng, Poisson(λ_g))
         end
     end
     return counts, expected

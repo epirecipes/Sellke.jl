@@ -327,8 +327,71 @@ function _summarize_rare_estimates(log_est::Vector{Float64}, method::Symbol,
     return RareEventResult(prob, se, ci, rel_err, ess, M, method, tilt_param, vrf, k)
 end
 
-function _verify_linear_sir_hazard(plan, s_idx::Int, i_idx::Int, abs_sp::Union{Nothing, Int},
+function _verify_symbolic_sir_linearity(prob::SellkeProblem, plan, s_idx::Int, i_idx::Int,
+                                        abs_sp::Union{Nothing, Int}, N::Float64, fname::String;
+                                        keep_param::Union{Nothing, Int} = nothing)
+    ad = prob.report.structural.adapted
+    sc = prob.report.structural
+    n_sp = length(ad.species)
+    counter_set = Set(sc.counter_indices)
+    grp_rxs = plan.groups[1].rx_idxs
+    Base.@lock _SYMBOLICS_LOCK begin
+        prop_sum = sum(ad.reactions[r].propensity_expr for r in grp_rxs)
+        sub_dict = Dict{Any, Any}()
+        for (pi, p_sym) in enumerate(ad.parameters)
+            pi == keep_param && continue
+            sub_dict[p_sym] = prob.report.param_values[p_sym]
+        end
+        # Substitute strictly invariant passive species (net == 0 across all active reactions) to their u0
+        passive_sps = Set{Int}()
+        for sp in 1:n_sp
+            (sp == s_idx || sp == i_idx || sp == abs_sp || sp in counter_set) && continue
+            if all(r -> all(pr -> pr[1] != sp || pr[2] == 0, ad.reactions[r].net), prob.report.active_reactions)
+                sub_dict[ad.species[sp]] = Float64(prob.u0[sp])
+                push!(passive_sps, sp)
+            end
+        end
+        # Substitute conserved total population when every active reaction preserves sum over non-counter species
+        cons_sps = Int[sp for sp in 1:n_sp if !(sp in counter_set)]
+        is_conserved = !isempty(cons_sps) &&
+                       all(r -> sum(dn for (si, dn) in ad.reactions[r].net if si in cons_sps; init = 0) == 0,
+                           prob.report.active_reactions)
+        if is_conserved && abs_sp !== nothing && abs_sp in cons_sps
+            rem_sum = N - sum(Float64(prob.u0[sp]) for sp in passive_sps; init = 0.0)
+            other_expr = sum(ad.species[sp] for sp in cons_sps if sp != abs_sp && !(sp in passive_sps); init = 0)
+            sub_dict[ad.species[abs_sp]] = rem_sum - other_expr
+        end
+        prop_sub = Symbolics.substitute(prop_sum, sub_dict)
+        coeff_expr = try
+            Symbolics.simplify(prop_sub / (ad.species[s_idx] * ad.species[i_idx]); expand = true)
+        catch
+            throw(ArgumentError("`$fname` could not symbolically certify that infection propensity is bilinear in `$(ad.species_names[s_idx]) * $(ad.species_names[i_idx])`."))
+        end
+        vars = Symbolics.get_variables(coeff_expr)
+        for v in vars
+            if _find_species_index(Symbolics.unwrap(v), ad.species) !== nothing
+                throw(ArgumentError("`$fname` requires infection propensity strictly bilinear in `$(ad.species_names[s_idx]) * $(ad.species_names[i_idx])` modulo conserved population; residual still depends on species `$v`."))
+            end
+        end
+        if keep_param !== nothing
+            p_sym = ad.parameters[keep_param]
+            lin_expr = try
+                Symbolics.simplify(coeff_expr / p_sym; expand = true)
+            catch
+                throw(ArgumentError("`$fname` could not symbolically certify linearity in parameter `:$(ad.parameter_names[keep_param])`."))
+            end
+            p_vars = Symbolics.get_variables(lin_expr)
+            if any(v -> isequal(Symbolics.unwrap(v), Symbolics.unwrap(p_sym)), p_vars)
+                throw(ArgumentError("`$fname` requires per-susceptible infection hazard strictly linear in parameter `:$(ad.parameter_names[keep_param])`; symbolic coefficient still depends on it."))
+            end
+        end
+    end
+    return nothing
+end
+
+function _verify_linear_sir_hazard(prob::SellkeProblem, plan, s_idx::Int, i_idx::Int, abs_sp::Union{Nothing, Int},
                                    N::Float64, t0::Float64, h_at_I1::Float64, u0_vec, fname::String)
+    _verify_symbolic_sir_linearity(prob, plan, s_idx, i_idx, abs_sp, N, fname)
     n_sp = length(u0_vec)
     h_buf = zeros(Float64, length(plan.driven_rx_list))
     @inline function eval_h(u_p::Vector{Float64})::Float64
@@ -503,7 +566,7 @@ function _extract_single_sir_params(prob::SellkeProblem;
             push!(inf_species, a_idx)
             h_at_I1 = h_tot
             β_unit = h_tot * Float64(N)
-            _verify_linear_sir_hazard(plan, s_idx, a_idx, abs_sp, Float64(N),
+            _verify_linear_sir_hazard(prob, plan, s_idx, a_idx, abs_sp, Float64(N),
                                       Float64(prob.tspan[1]), h_tot, prob.u0,
                                       "_extract_single_sir_params")
         end
@@ -819,7 +882,38 @@ function rare_event_exceedance_posterior(prob::SellkeProblem, k::Integer,
     p_val = prob.report.param_values[ad.parameters[pidx]]
     (isfinite(p_val) && p_val > 0.0 && p.h_at_I1 > 0.0) ||
         throw(ArgumentError("`rare_event_exceedance_posterior` requires positive baseline value for `:$param` and positive infection hazard."))
-    # Verify infection hazard scales linearly in `param` and `param` does not alter `dwell_dist`
+    # Symbolically verify infection hazard is strictly linear in `param` and `param` does not enter the dwell law
+    sc = prob.report.structural
+    s_idx = sc.driven[1]
+    plan = _get_cached_driven_plan(prob.report, prob.exit_grouping)
+    auto_specs = compile_autonomous_exits(prob.report)
+    counter_set = Set(sc.counter_indices)
+    abs_sp = findfirst(k -> k != s_idx && k != p.i_idx && !(k in counter_set) &&
+                            (!haskey(auto_specs, k) || !_is_active_auto_spec(auto_specs[k])),
+                       1:length(ad.species))
+    _verify_symbolic_sir_linearity(prob, plan, s_idx, p.i_idx, abs_sp, Float64(p.N),
+                                   "rare_event_exceedance_posterior"; keep_param = pidx)
+    # Structural check that `param` does not appear in any autonomous dwell spec or rate leaving `p.i_idx`
+    p_sym_obj = ad.parameters[pidx]
+    i_spec = auto_specs[p.i_idx]
+    meta = ad.system_metadata
+    if meta !== nothing
+        for (_, v) in meta.reaction_specs
+            if v isa PassageSpec && v.source === ad.species_names[p.i_idx] && (param in v.param_syms)
+                throw(ArgumentError("`rare_event_exceedance_posterior` requires `:$param` not to enter the infectious dwell specification."))
+            elseif v isa BranchSpec && v.source === ad.species_names[p.i_idx] && (param in v.param_syms)
+                throw(ArgumentError("`rare_event_exceedance_posterior` requires `:$param` not to enter the infectious `@branch` specification."))
+            end
+        end
+    end
+    Base.@lock _SYMBOLICS_LOCK begin
+        for r_idx in i_spec.rx_idxs
+            rvars = Symbolics.get_variables(ad.reactions[r_idx].rate_expr)
+            if any(v -> isequal(Symbolics.unwrap(v), Symbolics.unwrap(p_sym_obj)), rvars)
+                throw(ArgumentError("`rare_event_exceedance_posterior` requires `:$param` not to enter the infectious exit rate."))
+            end
+        end
+    end
     prob_half = SciMLBase.remake(prob; p = [param => 0.5 * p_val])
     p_half = _extract_single_sir_params(prob_half)
     if p_half.dwell_dist != p.dwell_dist

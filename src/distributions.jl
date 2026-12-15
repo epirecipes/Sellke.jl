@@ -573,18 +573,52 @@ function _collect_discrete_atoms!(atoms::Vector{Float64}, dists::AbstractVector{
     if has_int_disc
         # Enumerate non-negative integer atoms while joint survival > 1e-15 (bounded for safety)
         k_cap = isfinite(t_cap) ? floor(Int, t_cap) : typemax(Int)
-        k = 0
-        max_steps = 100_000
-        while k <= k_cap && k <= max_steps
-            tf = Float64(k)
-            push!(atoms, tf)
-            surv = 1.0
-            for d in dists
-                surv *= _surv_strict_comp(d, tf)
-                surv == 0.0 && break
+        # Fast-path degenerate Binomial(n, 0|1) and skip zero-mass lower tails via quantile/minimum
+        k_start = typemax(Int)
+        for d in dists
+            if d isa Distributions.Binomial
+                p_b = Float64(Distributions.succprob(d))
+                if p_b == 0.0
+                    0.0 <= t_cap && push!(atoms, 0.0)
+                    continue
+                elseif p_b == 1.0
+                    nf = Float64(Distributions.ntrials(d))
+                    nf <= t_cap && push!(atoms, nf)
+                    continue
+                end
             end
-            surv < 1e-15 && break
-            k += 1
+            if d isa DiscreteUnivariateDistribution && !(d isa Distributions.DiscreteNonParametric)
+                d_lo = try
+                    ql = Float64(Distributions.quantile(d, 1e-15))
+                    isfinite(ql) ? max(0, floor(Int, ql) - 1) : 0
+                catch
+                    ml = try Float64(Distributions.minimum(d)) catch; 0.0 end
+                    isfinite(ml) ? max(0, floor(Int, ml)) : 0
+                end
+                k_start = min(k_start, d_lo)
+            end
+        end
+        if k_start <= k_cap && k_start < typemax(Int)
+            k = k_start
+            steps = 0
+            max_steps = 100_000
+            surv_last = 1.0
+            while k <= k_cap && steps <= max_steps
+                tf = Float64(k)
+                push!(atoms, tf)
+                surv = 1.0
+                for d in dists
+                    surv *= _surv_strict_comp(d, tf)
+                    surv == 0.0 && break
+                end
+                surv_last = surv
+                surv < 1e-15 && break
+                k += 1
+                steps += 1
+            end
+            if k <= k_cap && steps > max_steps && surv_last > 1e-12
+                throw(DomainError(k, "Competing discrete clock support enumeration exceeded $max_steps integer atoms with remaining joint survival $surv_last; use continuous or `DiscreteNonParametric` distributions for extreme-support clocks."))
+            end
         end
     end
     return atoms
@@ -648,6 +682,8 @@ function surrogate_rates_competing(dists::AbstractVector{<:UnivariateDistributio
         ps = sum(probs)
         if ps > 0.0
             probs ./= ps
+        elseif t_cap > 0.0
+            throw(ErrorException("surrogate_rates_competing: competing discrete distributions produced zero total exit mass on [0, $t_cap]."))
         end
         rates = Float64[p > 0.0 ? Inf : 0.0 for p in probs]
         return (rates = rates, probs = probs, mean_min = 0.0)
@@ -701,6 +737,8 @@ function surrogate_rates_competing(dists::AbstractVector{<:UnivariateDistributio
         ps = sum(probs)
         if ps > 0.0
             probs ./= ps
+        elseif t_cap > 0.0
+            throw(ErrorException("surrogate_rates_competing: competing discrete distributions produced zero total exit mass on [0, $t_cap]."))
         end
         rates = mean_min == 0.0 ? Float64[p > 0.0 ? Inf : 0.0 for p in probs] :
                 (isinf(mean_min) ? zeros(Float64, K) : probs ./ mean_min)
@@ -1344,7 +1382,7 @@ function _build_age_density_table(density_fn::Function, t_cap::Float64, scale_hi
     panel_mass = Vector{Float64}(undef, n_panels)
     cum = Vector{Float64}(undef, n_panels + 1)
     cum[1] = 0.0
-    s_eff = max(1e-6, scale_hint)
+    s_eff = (isfinite(scale_hint) && scale_hint > 0.0) ? scale_hint : 1.0
 
     integrand_u = if isfinite(t_cap)
         u -> t_cap * density_fn(t_cap * u)
@@ -1474,6 +1512,66 @@ function _sample_euler_lotka_single(noise::AbstractSellkeNoise, d::UnivariateDis
             -log1p(-u * (-expm1(-r * tau))) / r
         end
         return age >= tau ? prevfloat(tau) : age
+    elseif d isa Distributions.DiscreteNonParametric
+        # Exact piecewise-exponential density f_A(a) ∝ exp(-r*a) * P(D > a) across sorted support atoms
+        xs_raw = Distributions.support(d)
+        ps_raw = Distributions.probs(d)
+        n_a = length(xs_raw)
+        ord = sortperm(xs_raw)
+        xs = Float64[Float64(xs_raw[i]) for i in ord]
+        ps = Float64[Float64(ps_raw[i]) for i in ord]
+        # Build intervals [a_k, b_k) with constant survival S_k = P(D > a_k)
+        lo_v = Float64[]
+        hi_v = Float64[]
+        w_v  = Float64[]
+        surv = 1.0
+        prev_x = 0.0
+        for i in 1:n_a
+            xi = xs[i]
+            pi = ps[i]
+            if xi > prev_x && surv > 0.0
+                Δ = xi - prev_x
+                wk = if r == 0.0
+                    surv * Δ
+                else
+                    # surv * exp(-r * prev_x) * (1 - exp(-r * Δ)) / r
+                    surv * exp(-r * prev_x) * (-expm1(-r * Δ)) / r
+                end
+                if wk > 0.0 && isfinite(wk)
+                    push!(lo_v, prev_x)
+                    push!(hi_v, xi)
+                    push!(w_v, wk)
+                end
+            end
+            if xi >= 0.0
+                surv = max(0.0, surv - pi)
+                prev_x = max(prev_x, xi)
+            end
+        end
+        tot_w = sum(w_v)
+        (isfinite(tot_w) && tot_w > 0.0) ||
+            throw(ArgumentError("Initial age density has zero or non-finite normalizing integral ($tot_w) for $d."))
+        u = draw_uniform(noise, LANE_INIT, entity_id, sub_id, 1)
+        target = u * tot_w
+        acc = 0.0
+        idx = length(w_v)
+        for k in eachindex(w_v)
+            acc += w_v[k]
+            if acc >= target
+                idx = k
+                break
+            end
+        end
+        prev_acc = acc - w_v[idx]
+        v_loc = clamp((target - prev_acc) / w_v[idx], 0.0, 1.0)
+        a_lo = lo_v[idx]
+        a_hi = hi_v[idx]
+        age = if r == 0.0
+            a_lo + v_loc * (a_hi - a_lo)
+        else
+            a_lo - log1p(v_loc * expm1(-r * (a_hi - a_lo))) / r
+        end
+        return age >= a_hi ? prevfloat(a_hi) : max(a_lo, age)
     else
         if r == 0.0
             m = Float64(mean(d))

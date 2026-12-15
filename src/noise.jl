@@ -125,7 +125,7 @@ end
     draw_uniform(noise::AbstractSellkeNoise, lane::UInt64, entity_id::Integer,
                  sub_id::Integer, step::Integer) -> Float64
 
-Draw a deterministic 53-bit open-interval uniform `U ∈ (0, 1)`.
+Draw a deterministic 52-bit midpoint open-interval uniform `U ∈ [2^-53, 1 - 2^-53]`.
 """
 @inline function draw_uniform(noise::AbstractSellkeNoise, lane::UInt64,
                               entity_id::Integer, sub_id::Integer, step::Integer)::Float64
@@ -639,9 +639,8 @@ end
 
     # Separate sequence index (unbounded Int >= 1) from low-discrepancy coordinate so:
     # (1) primary single-dwell SIR (LANE_DWELL, sub=0, stage=0) keeps exact base-2 van der Corput;
-    # (2) all other coordinates (competing clocks, multi-stage hops, branching, frailty, secondary
-    #     exit groups) use Besicovitch-independent Farey-safe √p Weyl sequences — stratified even
-    #     for small N and provably independent across coordinates with zero >256-step cap.
+    # (2) other coordinates cycle through 64 Farey-safe √p Weyl generators (stratified even for
+    #     small N and jointly independent across distinct generator slots, with zero >256-step cap).
     seq_idx = 1
     dim = 1
     shift = 0.0
@@ -672,9 +671,9 @@ end
         dim = 53 + ((sub_slot + stage_idx) % 4)
         shift = _det_cp_shift(UInt64(cls), UInt64(sub_slot), UInt64(stage_idx), noise.seed_offset ⊻ UInt64(5))
     elseif lane == LANE_Q_IND
-        # Legacy single-class callers (waning/lowrank) pass agent index in `lo` with `s == 1, sub == 0`
-        # and empty `class_n_sus`; per-agent multi-class pools always pass `entity_id = c_idx, step = ag`.
-        is_legacy_lo = isempty(noise.class_n_sus) && sub == 0 && s == 1 && lo > 1
+        # Single-population callers (waning/lowrank) pass agent index in `lo >= 1` with `s == 1`
+        # and empty `class_n_sus`; per-agent multi-class pools supply non-empty `class_n_sus`.
+        is_legacy_lo = isempty(noise.class_n_sus) && s == 1 && lo >= 1
         seq_idx = is_legacy_lo ? lo : max(1, s)
         dim = 1 + ((8 + sub_slot) % n_a)
         shift_tag = is_legacy_lo ? UInt64(cls) : u_eid
@@ -684,7 +683,7 @@ end
         dim = 1 + ((16 + sub_slot) % n_a)
         shift = _det_cp_shift(u_eid, UInt64(sub_slot), lane, noise.seed_offset)
     elseif lane == LANE_HET_SUS
-        is_legacy_lo = isempty(noise.class_n_sus) && sub == 0 && s == 1 && lo > 1
+        is_legacy_lo = isempty(noise.class_n_sus) && sub == 0 && s == 1 && lo >= 1
         seq_idx = is_legacy_lo ? lo : max(1, s)
         dim = 57 + (sub_slot % 2)
         shift_tag = is_legacy_lo ? UInt64(cls) : u_eid
@@ -694,7 +693,7 @@ end
         dim = 59
         shift = _det_cp_shift(u_eid, UInt64(sub_slot), lane, noise.seed_offset)
     elseif lane == LANE_REENTRY
-        is_legacy_lo = isempty(noise.class_n_sus) && s == 1 && lo > 1
+        is_legacy_lo = isempty(noise.class_n_sus) && s == 1 && lo >= 1
         seq_idx = is_legacy_lo ? lo : max(1, s)
         dim = 60
         shift_tag = is_legacy_lo ? UInt64(cls) : u_eid

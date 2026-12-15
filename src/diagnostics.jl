@@ -284,6 +284,9 @@ non-well-mixed engines, or `saveat`-coarsened trajectories.
 """
 function loglikelihood_jump_path(sol::SellkeSolution, pmap = nothing; net_jump::Bool = false)::Float64
     _validate_wellmixed_continuous_solution(sol, "loglikelihood_jump_path")
+    if sol.retcode === SciMLBase.ReturnCode.Failure
+        throw(ArgumentError("`loglikelihood_jump_path` cannot evaluate a failed simulation (retcode = $(sol.retcode))."))
+    end
     adapted = sol.report.structural.adapted
     if _get_cached_has_nonexp(sol.report)
         throw(ArgumentError("`loglikelihood_jump_path` applies to pure-jump Markov models only (not non-exponential dwell metadata)."))
@@ -340,7 +343,7 @@ function loglikelihood_jump_path(sol::SellkeSolution, pmap = nothing; net_jump::
                         sc.reaction_sources[r_all] == d_sp || continue
                         adapted.reactions[r_all].net == net_o || continue
                         if sol.prob.exit_grouping === :combined ||
-                           (_is_driven_rx_infection(sc, adapted, r_all) == grp.is_infection_group)
+                           (grp.is_infection_group && _is_driven_rx_infection(sc, adapted, r_all))
                             push!(rxs_in_grp, r_all)
                         end
                     end
@@ -392,20 +395,26 @@ function loglikelihood_jump_path(sol::SellkeSolution, pmap = nothing; net_jump::
             throw(ArgumentError("`loglikelihood_jump_path(sol; net_jump = true)` requires an uncoarsened full-event trajectory (`saveat = nothing`); got `observation_mode = :$(sol.observation_mode)`."))
         end
         isempty(ts) && return 0.0
-        # Net-jump mode: sum propensities of all reactions matching observed Δu = u[k+1] - u[k]
+        # Net-jump mode: sum propensities of all reactions matching observed Δu = u[k+1] - u[k],
+        # excluding invisible zero-net self-transitions (e.g. A --> A) from observable exit rates.
+        obs_rxs = Int[j for j in 1:n_rx if !isempty(adapted.reactions[j].net)]
         for k in 1:(length(ts) - 1)
             dt = ts[k + 1] - ts[k]
             u_pre = us[k]
             u_post = us[k + 1]
             cp(rates, u_pre, ts[k])
             if dt > 0.0
-                ll -= sum(max(0.0, r) for r in rates) * dt
+                a_obs = 0.0
+                for j in obs_rxs
+                    a_obs += max(0.0, rates[j])
+                end
+                ll -= a_obs * dt
             end
             if u_post != u_pre
                 # Build canonical sparse net diff
                 du = Pair{Int, Int}[i => (u_post[i] - u_pre[i]) for i in eachindex(u_pre) if u_post[i] != u_pre[i]]
                 a_match = 0.0
-                for j in 1:n_rx
+                for j in obs_rxs
                     if adapted.reactions[j].net == du
                         a_match += max(0.0, rates[j])
                     end
@@ -416,7 +425,11 @@ function loglikelihood_jump_path(sol::SellkeSolution, pmap = nothing; net_jump::
         end
         if sol.retcode === SciMLBase.ReturnCode.Success && isinf(sol.prob.tspan[2])
             cp(rates, us[end], ts[end])
-            if sum(max(0.0, r) for r in rates) > 0.0
+            a_obs = 0.0
+            for j in obs_rxs
+                a_obs += max(0.0, rates[j])
+            end
+            if a_obs > 0.0
                 return -Inf
             end
         end
@@ -607,24 +620,47 @@ struct _ExpRateExit{T <: Real}
     rate::T
 end
 
-@inline _logpdf_ad(::Nothing, ::Float64) = -Inf
-@inline _logccdf_ad(::Nothing, ::Float64) = 0.0
-@inline _logsurv_ge_ad(::Nothing, ::Float64) = 0.0
+@inline _logpdf_ad(::Nothing, ::Float64, ::Float64 = 0.0) = -Inf
+@inline _logccdf_ad(::Nothing, ::Float64, ::Float64 = 0.0) = 0.0
+@inline _logsurv_ge_ad(::Nothing, ::Float64, ::Float64 = 0.0) = 0.0
 
-@inline function _logpdf_ad(d::_ExpRateExit{T}, x::Float64) where {T <: Real}
+@inline function _logpdf_ad(d::_ExpRateExit{T}, x::Float64, ::Float64 = 0.0) where {T <: Real}
     (x < 0.0 || _primal_f64(d.rate) <= 0.0) && return T(-Inf)
     return log(d.rate) - d.rate * x
 end
 
-@inline function _logccdf_ad(d::_ExpRateExit{T}, x::Float64) where {T <: Real}
-    return x <= 0.0 ? zero(T) : (-d.rate * x)
+@inline function _logccdf_ad(d::_ExpRateExit{T}, x::Float64, ::Float64 = 0.0) where {T <: Real}
+    x <= 0.0 && return zero(T)
+    isinf(x) && return _primal_f64(d.rate) > 0.0 ? T(-Inf) : zero(T)
+    return -d.rate * x
 end
 
-@inline function _logsurv_ge_ad(d::_ExpRateExit{T}, x::Float64) where {T <: Real}
-    return x <= 0.0 ? zero(T) : (-d.rate * x)
+@inline _logsurv_ge_ad(d::_ExpRateExit{T}, x::Float64, tol::Float64 = 0.0) where {T <: Real} = _logccdf_ad(d, x, tol)
+
+@inline function _snap_discrete_x(d::UnivariateDistribution, x::Float64, tol::Float64)::Float64
+    isfinite(x) || return x
+    t_use = tol > 0.0 ? tol : 8.0 * eps(max(abs(x), 0.0))
+    if d isa Distributions.DiscreteNonParametric
+        xs = Distributions.support(d)
+        best_x = x
+        best_d = t_use
+        @inbounds for xi in xs
+            xf = Float64(xi)
+            diff = abs(xf - x)
+            if diff <= best_d
+                best_d = diff
+                best_x = xf
+            end
+        end
+        return best_x
+    elseif d isa DiscreteUnivariateDistribution
+        rx = round(x)
+        return abs(x - rx) <= t_use ? rx : x
+    end
+    return x
 end
 
-@inline function _logpdf_ad(d::UnivariateDistribution, x::Float64)
+@inline function _logpdf_ad(d::UnivariateDistribution, x::Float64, tol::Float64 = 0.0)
     if d isa Exponential
         θ = Distributions.scale(d)
         return x < 0.0 ? oftype(float(θ), -Inf) : (-log(θ) - x / θ)
@@ -666,14 +702,16 @@ end
         if !isfinite(vp)
             return (isinf(vp) && isinf(x) && sign(vp) == sign(x)) ? zero(T) : T(-Inf)
         end
-        tol = max(1e-10, 1e-10 * abs(vp))
-        return abs(vp - x) <= tol ? zero(T) : T(-Inf)
+        t_use = tol > 0.0 ? tol : 8.0 * eps(max(abs(vp), abs(x), 0.0))
+        return abs(vp - x) <= t_use ? zero(T) : T(-Inf)
+    elseif d isa DiscreteUnivariateDistribution
+        return Distributions.logpdf(d, _snap_discrete_x(d, x, tol))
     else
         return Distributions.logpdf(d, x)
     end
 end
 
-@inline function _logccdf_ad(d::UnivariateDistribution, x::Float64)
+@inline function _logccdf_ad(d::UnivariateDistribution, x::Float64, tol::Float64 = 0.0)
     if d isa Dirac
         v = d.value
         T = promote_type(typeof(v), Float64)
@@ -683,22 +721,28 @@ end
         elseif isnan(vp)
             return T(-Inf)
         end
-        tol = max(1e-12, 1e-12 * abs(vp))
-        return x < vp - tol ? zero(T) : T(-Inf)
+        t_use = tol > 0.0 ? tol : 8.0 * eps(max(abs(vp), abs(x), 0.0))
+        return x < vp - t_use ? zero(T) : T(-Inf)
     end
     if x < 0.0 || (x == 0.0 && d isa ContinuousUnivariateDistribution)
         return zero(float(eltype(typeof(d))))
     end
     if d isa Exponential
         θ = Distributions.scale(d)
+        T = promote_type(typeof(θ), Float64)
+        isinf(x) && return T(-Inf)
         return -x / θ
     elseif d isa Weibull
         k = Distributions.shape(d)
         λ = Distributions.scale(d)
+        T = promote_type(typeof(k), typeof(λ), Float64)
+        isinf(x) && return T(-Inf)
         return -(x / λ)^k
     elseif d isa Gamma || d isa Erlang
         k = Distributions.shape(d)
         θ = Distributions.scale(d)
+        T = promote_type(typeof(k), typeof(θ), Float64)
+        isinf(x) && return T(-Inf)
         if (k isa Float64 || k isa Int) && θ isa Float64
             return Distributions.logccdf(d, x)
         end
@@ -706,10 +750,11 @@ end
     elseif d isa LogNormal
         μ = d.μ
         σ = d.σ
+        T = promote_type(typeof(μ), typeof(σ), Float64)
+        isinf(x) && return T(-Inf)
         if μ isa Float64 && σ isa Float64
             return Distributions.logccdf(d, x)
         end
-        T = promote_type(typeof(μ), typeof(σ), Float64)
         z = (log(T(x)) - μ) / (σ * T(sqrt(2.0)))
         if _primal_f64(z) > 20.0
             # Asymptotic expansion of log(0.5 * erfc(z)) for z > 20: accurate to < 1e-17
@@ -730,13 +775,15 @@ end
             end
         end
         return log(T(0.5) * SpecialFunctions.erfc(z))
+    elseif d isa DiscreteUnivariateDistribution
+        return Distributions.logccdf(d, _snap_discrete_x(d, x, tol))
     else
         return Distributions.logccdf(d, x)
     end
 end
 
 # Inclusive log-survival `log P(D >= x)` for lower-priority competing clocks under first-index tie-breaking
-@inline function _logsurv_ge_ad(d::UnivariateDistribution, x::Float64)
+@inline function _logsurv_ge_ad(d::UnivariateDistribution, x::Float64, tol::Float64 = 0.0)
     if d isa Dirac
         v = d.value
         T = promote_type(typeof(v), Float64)
@@ -746,11 +793,11 @@ end
         elseif isnan(vp)
             return T(-Inf)
         end
-        tol = max(1e-10, 1e-10 * abs(vp))
-        return x <= vp + tol ? zero(T) : T(-Inf)
+        t_use = tol > 0.0 ? tol : 8.0 * eps(max(abs(vp), abs(x), 0.0))
+        return x <= vp + t_use ? zero(T) : T(-Inf)
     elseif d isa DiscreteUnivariateDistribution
-        lc = _logccdf_ad(d, x)
-        lp = _logpdf_ad(d, x)
+        lc = _logccdf_ad(d, x, tol)
+        lp = _logpdf_ad(d, x, tol)
         T = promote_type(typeof(lc), typeof(lp), Float64)
         lcp, lpp = _primal_f64(lc), _primal_f64(lp)
         if isfinite(lcp) && isfinite(lpp)
@@ -1041,21 +1088,22 @@ function _eval_auto_spec_generic(adapted::AdaptedSystem, sc::StructuralClassific
             ext_rx_idxs = Int[], ext_dists = Any[])
 end
 
-function _score_autonomous_exit(gspec, rx_idx::Int, τ::Float64, init_age::Float64, ::Type{T}) where {T <: Real}
+function _score_autonomous_exit(gspec, rx_idx::Int, τ::Float64, init_age::Float64, ::Type{T};
+                                τ_tol::Float64 = 0.0) where {T <: Real}
     pol = gspec.policy
     if pol === :invalid
         return T(-Inf)
     elseif pol === :competing
         m = findfirst(==(rx_idx), gspec.rx_idxs)
         m === nothing && return T(-Inf)
-        ll = T(_logpdf_ad(gspec.dists[m], τ))
+        ll = T(_logpdf_ad(gspec.dists[m], τ, τ_tol))
         for j in eachindex(gspec.dists)
             if j < m
                 # Higher-priority competitor must survive strictly past τ
-                ll += T(_logccdf_ad(gspec.dists[j], τ))
+                ll += T(_logccdf_ad(gspec.dists[j], τ, τ_tol))
             elseif j > m
                 # Lower-priority competitor only needs inclusive survival (>= τ) under first-index tie-breaking
-                ll += T(_logsurv_ge_ad(gspec.dists[j], τ))
+                ll += T(_logsurv_ge_ad(gspec.dists[j], τ, τ_tol))
             end
             if init_age > 0.0
                 ll -= T(_logccdf_ad(gspec.dists[j], init_age))
@@ -1066,7 +1114,7 @@ function _score_autonomous_exit(gspec, rx_idx::Int, τ::Float64, init_age::Float
         k = findfirst(==(rx_idx), gspec.branch_rx_idxs)
         k === nothing && return T(-Inf)
         _primal_f64(gspec.branch_probs[k]) > 0.0 || return T(-Inf)
-        ll = log(gspec.branch_probs[k]) + T(_logpdf_ad(gspec.branch_dists[k], τ))
+        ll = log(gspec.branch_probs[k]) + T(_logpdf_ad(gspec.branch_dists[k], τ, τ_tol))
         if init_age > 0.0
             lcs_a = T[T(_logccdf_ad(d, init_age)) for d in gspec.branch_dists]
             ll -= _logsumexp_weighted(gspec.branch_probs, lcs_a, T)
@@ -1077,24 +1125,24 @@ function _score_autonomous_exit(gspec, rx_idx::Int, τ::Float64, init_age::Float
         ll = zero(T)
         if k_int !== nothing
             _primal_f64(gspec.branch_probs[k_int]) > 0.0 || return T(-Inf)
-            ll += log(gspec.branch_probs[k_int]) + T(_logpdf_ad(gspec.branch_dists[k_int], τ))
+            ll += log(gspec.branch_probs[k_int]) + T(_logpdf_ad(gspec.branch_dists[k_int], τ, τ_tol))
             # Internal @branch has higher priority than all external clocks -> inclusive survival (>= τ)
             for e in eachindex(gspec.ext_dists)
-                ll += T(_logsurv_ge_ad(gspec.ext_dists[e], τ))
+                ll += T(_logsurv_ge_ad(gspec.ext_dists[e], τ, τ_tol))
             end
         else
             e_hit = findfirst(==(rx_idx), gspec.ext_rx_idxs)
             e_hit === nothing && return T(-Inf)
-            ll += T(_logpdf_ad(gspec.ext_dists[e_hit], τ))
+            ll += T(_logpdf_ad(gspec.ext_dists[e_hit], τ, τ_tol))
             for e in eachindex(gspec.ext_dists)
                 if e < e_hit
-                    ll += T(_logccdf_ad(gspec.ext_dists[e], τ))
+                    ll += T(_logccdf_ad(gspec.ext_dists[e], τ, τ_tol))
                 elseif e > e_hit
-                    ll += T(_logsurv_ge_ad(gspec.ext_dists[e], τ))
+                    ll += T(_logsurv_ge_ad(gspec.ext_dists[e], τ, τ_tol))
                 end
             end
             # Internal @branch has higher priority than external clocks -> strict survival (> τ)
-            lcs_t = T[T(_logccdf_ad(d, τ)) for d in gspec.branch_dists]
+            lcs_t = T[T(_logccdf_ad(d, τ, τ_tol)) for d in gspec.branch_dists]
             ll += _logsumexp_weighted(gspec.branch_probs, lcs_t, T)
         end
         if init_age > 0.0
@@ -1170,6 +1218,9 @@ exits, so all log-likelihood ratios and gradients `∇_θ ℓ(θ)` match identic
 """
 function loglikelihood_sellke_path(sol::SellkeSolution, pmap = nothing)
     _validate_wellmixed_continuous_solution(sol, "loglikelihood_sellke_path")
+    if sol.retcode === SciMLBase.ReturnCode.Failure
+        throw(ArgumentError("`loglikelihood_sellke_path` cannot evaluate a failed simulation (retcode = $(sol.retcode))."))
+    end
     if !(sol.alg isa SellkeIndividual || sol.alg isa SellkeHybrid)
         throw(ArgumentError("`loglikelihood_sellke_path` requires a trajectory simulated with `SellkeIndividual()` or `SellkeHybrid()` and `save_events = true`."))
     end
@@ -1378,13 +1429,14 @@ function loglikelihood_sellke_path(sol::SellkeSolution, pmap = nothing)
             t_ent = ev_enter[k]   # true birth/entry time (`t0 - init_age` for pre-existing founders)
             init_a = ev_age[k]
             τ = tk - t_ent
+            τ_tol = 8.0 * eps(max(abs(tk), abs(t_ent), abs(τ), 0.0))
             gspec = if auto_has_td[src]
                 _eval_auto_spec_generic(adapted, sc, src, p_sym, p_vec, rgf!, has_params,
                                         u_unit, r_unit, t_ent, meta_idx, auto_out_rxs[src])
             else
                 generic_auto_specs[src]
             end
-            ll += _score_autonomous_exit(gspec, rk, τ, init_a, T)
+            ll += _score_autonomous_exit(gspec, rk, τ, init_a, T; τ_tol = τ_tol)
         end
 
         for (si, dn) in adapted.reactions[rk].net
@@ -1394,6 +1446,7 @@ function loglikelihood_sellke_path(sol::SellkeSolution, pmap = nothing)
     end
 
     # Final survival of non-autonomous channels on [t_cur, t_end]
+    is_inf_success = (sol.retcode === SciMLBase.ReturnCode.Success && isinf(sol.prob.tspan[2]))
     if isfinite(t_end) && t_end > t_cur && !isempty(non_auto_rxs)
         @inbounds for j in 1:n_sp
             u_T[j] = T(u_cur[j])
@@ -1415,10 +1468,29 @@ function loglikelihood_sellke_path(sol::SellkeSolution, pmap = nothing)
         ll -= r_sum * (t_end - t_cur)
     end
 
-    # Right-censored autonomous occupants still active at t_end
-    if isfinite(t_end)
+    # Infinite-horizon non-absorption check: surviving on [t_end, ∞) with positive exit hazard has probability 0
+    if is_inf_success && !isempty(non_auto_rxs)
+        @inbounds for j in 1:n_sp
+            u_T[j] = T(u_cur[j])
+        end
+        t_chk = isfinite(t_end) ? t_end : t_cur
+        if has_params
+            rgf!(rates, u_T, p_vec, t_chk)
+        else
+            rgf!(rates, u_T, t_chk)
+        end
+        @inbounds for r in non_auto_rxs
+            rp = _primal_f64(rates[r])
+            if !isfinite(rp) || rp != 0.0
+                return T(-Inf)
+            end
+        end
+    end
+
+    # Right-censored autonomous occupants still active at t_end (or surviving to Inf on infinite horizon)
+    if isfinite(t_end) || is_inf_success
         for (src_u, t_ent, init_a) in ledger.censored_sojourns
-            τ_c = t_end - t_ent
+            τ_c = is_inf_success ? Inf : (t_end - t_ent)
             gspec = if auto_has_td[src_u]
                 _eval_auto_spec_generic(adapted, sc, src_u, p_sym, p_vec, rgf!, has_params,
                                         u_unit, r_unit, t_ent, meta_idx, auto_out_rxs[src_u])
