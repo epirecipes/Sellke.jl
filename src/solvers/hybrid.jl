@@ -705,11 +705,39 @@ end
     spec === nothing && return true
     spec.policy === :absorbing && return true
     spec.policy === :markov && spec.total_rate <= 0.0 && return true
+    if !spec.has_time_dep
+        if spec.policy === :branching && !isempty(spec.branch_dists) &&
+           all(d -> !_dist_has_finite_mass_strict(d), spec.branch_dists)
+            return true
+        end
+    end
     return false
 end
 
+function _sample_inactive_initial_age(noise::AbstractSellkeNoise, ic, sp_name::Symbol,
+                                      occ_idx::Int, entity_id::UInt64)::Float64
+    if ic === :fresh
+        return 0.0
+    elseif ic isa InitialHistory
+        ages = get(ic.ages, sp_name, nothing)
+        return (ages !== nothing && occ_idx <= length(ages)) ? Float64(ages[occ_idx]) : 0.0
+    elseif ic isa AgeDensity
+        if ic.source isa UnivariateDistribution
+            d_age = isfinite(ic.max_age) ? Distributions.truncated(ic.source, 0.0, ic.max_age) : ic.source
+            return draw_from_dist(noise, LANE_INIT, d_age, entity_id, 0, 1)
+        else
+            return _sample_age_from_density(noise, x -> Float64(ic.source(x)), ic.max_age, 1.0, entity_id, 0;
+                                            cache_key = (:age_fn, ic.source, ic.max_age, 1.0))
+        end
+    elseif ic isa GrowthAge
+        return ic.r > 0.0 ? (draw_exp(noise, LANE_INIT, entity_id, 0, 1) / ic.r) : 0.0
+    else
+        return 0.0
+    end
+end
+
 function _remove_auto_occupants_random!(event_heap::BinaryMinHeap{_AutoEvent},
-                                        absorbing_list::Vector{Tuple{UInt64, Float64, Float64, Float64, Int, Bool}},
+                                        absorbing_list::Vector{Tuple{UInt64, Float64, Float64, Float64, Int, Int}},
                                         src::Int, n_remove::Int,
                                         noise::AbstractSellkeNoise, seq_base::Int)
     vals = event_heap.valtree
@@ -763,7 +791,7 @@ function _apply_hybrid_state_pulses!(pulses::Vector{StatePulse}, t::Float64,
                                      has_het_inf::Bool, kernel_vec, active_inf_pool,
                                      pools::Vector{_DrivenClassPool}, use_pools::Bool,
                                      Λ::Vector{Float64}, event_heap::BinaryMinHeap{_AutoEvent},
-                                     absorbing_occ::Vector{Vector{Tuple{UInt64, Float64, Float64, Float64, Int, Bool}}},
+                                     absorbing_occ::Vector{Vector{Tuple{UInt64, Float64, Float64, Float64, Int, Int}}},
                                      track_absorbing::BitVector,
                                      u::Vector{Int}, u_counts::Vector{Float64}, u_eff::Vector{Float64},
                                      noise::AbstractSellkeNoise, st)
@@ -860,10 +888,10 @@ function _apply_hybrid_state_pulses!(pulses::Vector{StatePulse}, t::Float64,
                             st.ev_seq += 1
                             push!(event_heap, _AutoEvent(t + τ, st.ev_seq, eid, dst, u_next, rx_next, next_hop, ι, t, 0.0, t + τ, st.cur_epoch))
                         elseif track_absorbing[dst]
-                            push!(absorbing_occ[dst], (eid, ι, t, 0.0, next_hop, false))
+                            push!(absorbing_occ[dst], (eid, ι, t, 0.0, next_hop, st.cur_epoch))
                         end
                     elseif track_absorbing[dst]
-                        push!(absorbing_occ[dst], (eid, ι, t, 0.0, next_hop, true))
+                        push!(absorbing_occ[dst], (eid, ι, t, 0.0, next_hop, st.cur_epoch))
                     end
                 end
             else
@@ -906,10 +934,10 @@ function _apply_hybrid_state_pulses!(pulses::Vector{StatePulse}, t::Float64,
                             st.ev_seq += 1
                             push!(event_heap, _AutoEvent(t + τ, st.ev_seq, eid, dst, u_next, rx_next, 1, ι, t, 0.0, t + τ, st.cur_epoch))
                         elseif track_absorbing[dst]
-                            push!(absorbing_occ[dst], (eid, ι, t, 0.0, 1, false))
+                            push!(absorbing_occ[dst], (eid, ι, t, 0.0, 1, st.cur_epoch))
                         end
                     elseif track_absorbing[dst]
-                        push!(absorbing_occ[dst], (eid, ι, t, 0.0, 1, true))
+                        push!(absorbing_occ[dst], (eid, ι, t, 0.0, 1, st.cur_epoch))
                     end
                 end
             else
@@ -1438,6 +1466,9 @@ function (f::_CalTimeRHS{FH, FB, FE, CF, K, AM})(dy::AbstractVector, y::Abstract
                     h_T[k] = h_eff[k]
                 end
             end
+            if f.driven_het_base_eval.eval! isa _DualHetBaseEval
+                _eval_dual_het_entries!(f.driven_het_base_eval.eval!, h_T, uc_T, ue_T, tau)
+            end
         end
     end
     hm = (CF !== Nothing) ? f.cflow.hazard_multiplier : nothing
@@ -1645,6 +1676,9 @@ function (f::_CHVRHS{FH, FB, FE, CF, K, AM})(dy::AbstractVector, y::AbstractVect
                 elseif m == -1
                     h_T[k] = h_eff[k]
                 end
+            end
+            if f.driven_het_base_eval.eval! isa _DualHetBaseEval
+                _eval_dual_het_entries!(f.driven_het_base_eval.eval!, h_T, uc_T, ue_T, t_cal)
             end
         end
     end
@@ -2399,7 +2433,7 @@ function _hybrid_inner_loop!(
     has_time_dep::Bool,
     pools::Vector{_DrivenClassPool},
     event_heap::BinaryMinHeap{_AutoEvent},
-    absorbing_occ::Vector{Vector{Tuple{UInt64, Float64, Float64, Float64, Int, Bool}}},
+    absorbing_occ::Vector{Vector{Tuple{UInt64, Float64, Float64, Float64, Int, Int}}},
     track_absorbing::BitVector,
     noise::AbstractSellkeNoise,
     u::Vector{Int},
@@ -2776,10 +2810,10 @@ function _hybrid_inner_loop!(
                             st.ev_seq += 1
                             push!(event_heap, _AutoEvent(t + τ, st.ev_seq, eid, dest, u_next, rx_next, 1, ι, t, 0.0, t + τ, st.cur_epoch))
                         elseif track_absorbing[dest]
-                            push!(absorbing_occ[dest], (eid, ι, t, 0.0, 1, false))
+                            push!(absorbing_occ[dest], (eid, ι, t, 0.0, 1, st.cur_epoch))
                         end
                     elseif track_absorbing[dest]
-                        push!(absorbing_occ[dest], (eid, ι, t, 0.0, 1, true))
+                        push!(absorbing_occ[dest], (eid, ι, t, 0.0, 1, st.cur_epoch))
                     end
                 elseif use_pools
                     dest_c = driven_to_class_vec[dest]
@@ -2843,10 +2877,10 @@ function _hybrid_inner_loop!(
                             st.ev_seq += 1
                             push!(event_heap, _AutoEvent(t + τ, st.ev_seq, eid, dest, u_next, rx_next, 1, ι, t, 0.0, t + τ, st.cur_epoch))
                         elseif track_absorbing[dest]
-                            push!(absorbing_occ[dest], (eid, ι, t, 0.0, 1, false))
+                            push!(absorbing_occ[dest], (eid, ι, t, 0.0, 1, st.cur_epoch))
                         end
                     elseif track_absorbing[dest]
-                        push!(absorbing_occ[dest], (eid, ι, t, 0.0, 1, true))
+                        push!(absorbing_occ[dest], (eid, ι, t, 0.0, 1, st.cur_epoch))
                     end
                 end
             end
@@ -2907,10 +2941,10 @@ function _hybrid_inner_loop!(
                                 st.ev_seq += 1
                                 push!(event_heap, _AutoEvent(t + τ, st.ev_seq, ev.entity_id, dest, u_next, rx_next, next_hop, ι, t, 0.0, t + τ, st.cur_epoch))
                             elseif track_absorbing[dest]
-                                push!(absorbing_occ[dest], (ev.entity_id, ι, t, 0.0, next_hop, false))
+                                push!(absorbing_occ[dest], (ev.entity_id, ι, t, 0.0, next_hop, st.cur_epoch))
                             end
                         elseif track_absorbing[dest]
-                            push!(absorbing_occ[dest], (ev.entity_id, ι, t, 0.0, ev.hop_step + 1, true))
+                            push!(absorbing_occ[dest], (ev.entity_id, ι, t, 0.0, ev.hop_step + 1, st.cur_epoch))
                         end
                     elseif use_pools
                         dest_c = driven_to_class_vec[dest]
@@ -3231,7 +3265,7 @@ function _carry_event_heap(event_heap::BinaryMinHeap{_AutoEvent},
     new_specs = epoch_specs[cur_epoch]
     vt = event_heap.valtree
     out = _AutoEvent[]
-    dropped_occ = Tuple{Int, UInt64, Float64, Float64, Float64, Int, Bool}[]
+    dropped_occ = Tuple{Int, UInt64, Float64, Float64, Float64, Int, Int}[]
     sizehint!(out, length(vt))
 
     # Precompute Markov :probability carry weights once per compartment / (epoch, compartment)
@@ -3247,7 +3281,7 @@ function _carry_event_heap(event_heap::BinaryMinHeap{_AutoEvent},
         new_sp = new_specs[ev.src_u]
         if new_sp === nothing || new_sp.policy === :absorbing
             # All autonomous exits for this compartment were switched off -> move to absorbing pool
-            push!(dropped_occ, (ev.src_u, ev.entity_id, ev.infectivity, ev.enter_time, ev.init_age, ev.hop_step, true))
+            push!(dropped_occ, (ev.src_u, ev.entity_id, ev.infectivity, ev.enter_time, ev.init_age, ev.hop_step, cur_epoch))
             continue
         end
         if old_sp !== nothing && _auto_specs_equal(old_sp, new_sp)
@@ -3308,7 +3342,7 @@ function _carry_event_heap(event_heap::BinaryMinHeap{_AutoEvent},
                                           ev.hop_step, ev.infectivity, ev.enter_time, ev.init_age, t_iv + dt, cur_epoch))
                     continue
                 elseif new_λ_tot <= 0.0
-                    push!(dropped_occ, (ev.src_u, ev.entity_id, ev.infectivity, ev.enter_time, ev.init_age, ev.hop_step, true))
+                    push!(dropped_occ, (ev.src_u, ev.entity_id, ev.infectivity, ev.enter_time, ev.init_age, ev.hop_step, cur_epoch))
                     continue
                 end
                 oc = get!(prob_old_cache::Dict{Tuple{Int, Int}, Tuple{Float64, Bool}}, (ev_ep, ev.src_u)) do
@@ -3346,7 +3380,7 @@ function _carry_event_heap(event_heap::BinaryMinHeap{_AutoEvent},
                                       ev.hop_step, ev.infectivity, ev.enter_time, ev.init_age, t_new_raw, cur_epoch))
             else
                 if new_sp.total_rate <= 0.0
-                    push!(dropped_occ, (ev.src_u, ev.entity_id, ev.infectivity, ev.enter_time, ev.init_age, ev.hop_step, true))
+                    push!(dropped_occ, (ev.src_u, ev.entity_id, ev.infectivity, ev.enter_time, ev.init_age, ev.hop_step, cur_epoch))
                     continue
                 end
                 rem_cont = if dt === nothing
@@ -3432,7 +3466,7 @@ function _carry_event_heap(event_heap::BinaryMinHeap{_AutoEvent},
                 push!(out, _AutoEvent(t_new, ev.seq, ev.entity_id, ev.src_u, best_dest,
                                       best_rx, ev.hop_step, ev.infectivity, ev.enter_time, ev.init_age, t_birth + best_τ, cur_epoch))
             else
-                push!(dropped_occ, (ev.src_u, ev.entity_id, ev.infectivity, ev.enter_time, ev.init_age, ev.hop_step, false))
+                push!(dropped_occ, (ev.src_u, ev.entity_id, ev.infectivity, ev.enter_time, ev.init_age, ev.hop_step, cur_epoch))
             end
 
         elseif new_sp.policy === :branching || new_sp.policy === :composite
@@ -3529,13 +3563,112 @@ function _carry_event_heap(event_heap::BinaryMinHeap{_AutoEvent},
                 push!(out, _AutoEvent(t_new, ev.seq, ev.entity_id, ev.src_u, best_dest,
                                       best_rx, ev.hop_step, ev.infectivity, ev.enter_time, ev.init_age, t_birth + best_τ, cur_epoch))
             else
-                push!(dropped_occ, (ev.src_u, ev.entity_id, ev.infectivity, ev.enter_time, ev.init_age, ev.hop_step, false))
+                push!(dropped_occ, (ev.src_u, ev.entity_id, ev.infectivity, ev.enter_time, ev.init_age, ev.hop_step, cur_epoch))
             end
         else
-            push!(dropped_occ, (ev.src_u, ev.entity_id, ev.infectivity, ev.enter_time, ev.init_age, ev.hop_step, true))
+            push!(dropped_occ, (ev.src_u, ev.entity_id, ev.infectivity, ev.enter_time, ev.init_age, ev.hop_step, cur_epoch))
         end
     end
     return (BinaryMinHeap(out), dropped_occ)
+end
+
+function _reactivate_or_carry_absorbing_occ!(
+    absorbing_occ::Vector{Vector{Tuple{UInt64, Float64, Float64, Float64, Int, Int}}},
+    event_heap::BinaryMinHeap{_AutoEvent},
+    epoch_specs::Vector{Vector{Union{Nothing, CompiledAutonomousExit}}},
+    active_auto::Vector{Int},
+    cur_epoch::Int,
+    t_cur::Float64,
+    carry_autonomous::Bool,
+    noise::AbstractSellkeNoise,
+    iv_seq::Int,
+    st;
+    dt::Union{Nothing, Float64} = nothing,
+    dwell_rounding::Symbol = :ceil,
+    hazard_mode::Symbol = :exp_survival
+)
+    new_specs = epoch_specs[cur_epoch]
+    for u_idx in active_auto
+        new_sp = new_specs[u_idx]
+        (!_is_auto_spec_inactive(new_sp) && !isempty(absorbing_occ[u_idx])) || continue
+        still_abs = Tuple{UInt64, Float64, Float64, Float64, Int, Int}[]
+        for (eid_a, ι_a, t_ent_a, init_a, hop_a, occ_ep) in absorbing_occ[u_idx]
+            old_sp = epoch_specs[clamp(occ_ep, 1, length(epoch_specs))][u_idx]
+            if _auto_specs_equal(old_sp, new_sp)
+                push!(still_abs, (eid_a, ι_a, t_ent_a, init_a, hop_a, occ_ep))
+                continue
+            end
+            if _is_auto_spec_inactive(old_sp)
+                next_hop = hop_a + 1
+                if dt === nothing
+                    τ_act, u_next, rx_next = _sample_autonomous_hop_at(noise, new_sp, eid_a, next_hop, t_cur)
+                    if isfinite(τ_act)
+                        st.ev_seq += 1
+                        push!(event_heap, _AutoEvent(t_cur + τ_act, st.ev_seq, eid_a, u_idx, u_next, rx_next, next_hop, ι_a, t_ent_a, init_a, t_cur + τ_act, cur_epoch))
+                    else
+                        push!(still_abs, (eid_a, ι_a, t_ent_a, init_a, hop_a, cur_epoch))
+                    end
+                else
+                    τ_d, τ_raw, u_next, rx_next = _sample_discrete_hop_with_raw(noise, new_sp, eid_a, next_hop, dt, hazard_mode, dwell_rounding, t_cur)
+                    if isfinite(τ_d)
+                        st.ev_seq += 1
+                        push!(event_heap, _AutoEvent(t_cur + τ_d, st.ev_seq, eid_a, u_idx, u_next, rx_next, next_hop, ι_a, t_ent_a, init_a, t_cur + τ_raw, cur_epoch))
+                    else
+                        push!(still_abs, (eid_a, ι_a, t_ent_a, init_a, hop_a, cur_epoch))
+                    end
+                end
+            elseif carry_autonomous
+                # Occupant drew chronic τ == Inf from active `old_sp`, and `new_sp != old_sp` under `carry_autonomous = true`.
+                # Preserve existing chronic clocks/branches while racing any newly enabled independent competing clocks!
+                t_birth = t_ent_a - init_a
+                best_τ = Inf
+                best_dest = 0
+                best_rx = 0
+                cand_rxs = new_sp.policy === :composite ? new_sp.ext_rx_idxs :
+                           (new_sp.policy === :competing || new_sp.policy === :markov ? new_sp.rx_idxs : Int[])
+                cand_dests = new_sp.policy === :composite ? new_sp.ext_dest_idxs : new_sp.dest_idxs
+                cand_dists = new_sp.policy === :composite ? new_sp.ext_dists : new_sp.dists
+                cand_td = new_sp.policy === :composite ? new_sp.ext_time_dep : new_sp.dist_time_dep
+                cand_fns = new_sp.policy === :composite ? new_sp.ext_dist_fns : new_sp.dist_fns
+                for (kn, rx_k) in enumerate(cand_rxs)
+                    d_old_k = _find_rx_dist_at(old_sp, rx_k, t_birth)
+                    if d_old_k === nothing || !_dist_has_finite_mass_strict(d_old_k)
+                        d_new_k = (new_sp.has_time_dep && kn <= length(cand_td) && cand_td[kn]) ?
+                                  _eval_dist_at(cand_fns[kn], new_sp.p_sym, t_cur, true) :
+                                  cand_dists[kn]
+                        τ_cand = if dt !== nothing && hazard_mode === :probability && new_sp.policy === :markov
+                            pk = new_sp.rates[kn]
+                            (0.0 <= pk <= 1.0) || throw(DomainError(pk, "SellkeDiscrete(hazard_mode=:probability): exit probability must lie in [0, 1]; got $pk."))
+                            pk <= 0.0 ? Inf : (pk == 1.0 ? dt : (draw_exp(noise, LANE_CARRY, eid_a, 100 + kn, iv_seq) / (-log1p(-pk)) * dt))
+                        else
+                            draw_from_dist(noise, LANE_CARRY, d_new_k, eid_a, 100 + kn, iv_seq)
+                        end
+                        if τ_cand < best_τ
+                            best_τ = τ_cand
+                            best_dest = _dest_to_int(cand_dests[kn])
+                            best_rx = rx_k
+                        end
+                    end
+                end
+                if isfinite(best_τ)
+                    st.ev_seq += 1
+                    t_sched = if dt === nothing
+                        t_cur + best_τ
+                    else
+                        eff_r = new_sp.policy === :markov ? :ceil : dwell_rounding
+                        t_cur + (best_τ == 0.0 ? (new_sp.policy === :markov ? dt : 0.0) : _quantize_dwell_to_grid(best_τ, dt, eff_r))
+                    end
+                    push!(event_heap, _AutoEvent(t_sched, st.ev_seq, eid_a, u_idx, best_dest, best_rx, hop_a + 1, ι_a, t_ent_a, init_a, t_cur + best_τ, cur_epoch))
+                else
+                    push!(still_abs, (eid_a, ι_a, t_ent_a, init_a, hop_a, cur_epoch))
+                end
+            else
+                push!(still_abs, (eid_a, ι_a, t_ent_a, init_a, hop_a, occ_ep))
+            end
+        end
+        absorbing_occ[u_idx] = still_abs
+    end
+    return nothing
 end
 
 function _get_cached_iv_epoch_report(base_report::CompilationReport,
@@ -3756,7 +3889,7 @@ function _simulate_hybrid(report::CompilationReport,
 
     # Initialize autonomous founders (preserving sampled initial age for @infectivity kernels!)
     event_heap = BinaryMinHeap{_AutoEvent}()
-    absorbing_occ = [Tuple{UInt64, Float64, Float64, Float64, Int, Bool}[] for _ in 1:n_sp]
+    absorbing_occ = [Tuple{UInt64, Float64, Float64, Float64, Int, Int}[] for _ in 1:n_sp]
     ev_seq = 0
     founder_seq = 0
     auto_init_order = plan.active_auto
@@ -3780,16 +3913,12 @@ function _simulate_hybrid(report::CompilationReport,
                     ev_seq += 1
                     push!(event_heap, _AutoEvent(t0 + τ, ev_seq, eid, u_idx, _dest_to_int(u_next), rx_idx, 1, ι, t0, sampled_age))
                 elseif track_absorbing[u_idx]
-                    push!(absorbing_occ[u_idx], (eid, ι, t0, sampled_age, 1, false))
+                    push!(absorbing_occ[u_idx], (eid, ι, t0, sampled_age, 1, 1))
                 end
             else
-                if initial_condition isa InitialHistory &&
-                   haskey(initial_condition.ages, adapted.species_names[u_idx]) &&
-                   occ_idx <= length(initial_condition.ages[adapted.species_names[u_idx]])
-                    sampled_age = initial_condition.ages[adapted.species_names[u_idx]][occ_idx]
-                end
+                sampled_age = _sample_inactive_initial_age(noise, initial_condition, adapted.species_names[u_idx], occ_idx, eid)
                 if track_absorbing[u_idx]
-                    push!(absorbing_occ[u_idx], (eid, ι, t0, sampled_age, 1, true))
+                    push!(absorbing_occ[u_idx], (eid, ι, t0, sampled_age, 1, 1))
                 end
             end
             if has_k
@@ -3872,8 +4001,8 @@ function _simulate_hybrid(report::CompilationReport,
         )
         paused_iv || break
 
-        # Drain ALL ScheduledInterventions at st.t (handles multiple simultaneous interventions, including at t_end)
-        while st.iv_cursor <= length(ivs) && ivs[st.iv_cursor].time <= st.t + 1e-13
+        # Drain ALL ScheduledInterventions whose scheduled time has been reached at st.t
+        while st.iv_cursor <= length(ivs) && ivs[st.iv_cursor].time <= st.t
             iv = ivs[st.iv_cursor]
             st.iv_cursor += 1
             n_ivs_applied += 1
@@ -3921,34 +4050,17 @@ function _simulate_hybrid(report::CompilationReport,
                 end
                 if iv.carry_autonomous && !isempty(event_heap)
                     event_heap, dropped_occ = _carry_event_heap(event_heap, epoch_specs, st.cur_epoch, st.t, noise, n_ivs_applied)
-                    for (src_u, eid_d, ι_d, t_ent_d, init_a_d, hop_d, from_inact_d) in dropped_occ
+                    for (src_u, eid_d, ι_d, t_ent_d, init_a_d, hop_d, occ_ep_d) in dropped_occ
                         if track_absorbing[src_u]
-                            push!(absorbing_occ[src_u], (eid_d, ι_d, t_ent_d, init_a_d, hop_d, from_inact_d))
+                            push!(absorbing_occ[src_u], (eid_d, ι_d, t_ent_d, init_a_d, hop_d, occ_ep_d))
                         end
                     end
                 end
-                # Schedule exits ONLY for occupants who entered/were paused while inactive (never resample chronic τ == Inf draws!)
-                for u_idx in plan.active_auto
-                    new_sp = auto_exits_vec[u_idx]
-                    if !_is_auto_spec_inactive(new_sp) && !isempty(absorbing_occ[u_idx])
-                        still_abs = Tuple{UInt64, Float64, Float64, Float64, Int, Bool}[]
-                        for (eid_a, ι_a, t_ent_a, init_a, hop_a, from_inact) in absorbing_occ[u_idx]
-                            if !from_inact
-                                push!(still_abs, (eid_a, ι_a, t_ent_a, init_a, hop_a, false))
-                                continue
-                            end
-                            next_hop = hop_a + 1
-                            τ_act, u_next, rx_next = _sample_autonomous_hop_at(noise, new_sp, eid_a, next_hop, st.t)
-                            if isfinite(τ_act)
-                                st.ev_seq += 1
-                                push!(event_heap, _AutoEvent(st.t + τ_act, st.ev_seq, eid_a, u_idx, u_next, rx_next, next_hop, ι_a, t_ent_a, init_a, st.t + τ_act, st.cur_epoch))
-                            else
-                                push!(still_abs, (eid_a, ι_a, t_ent_a, init_a, hop_a, false))
-                            end
-                        end
-                        absorbing_occ[u_idx] = still_abs
-                    end
-                end
+                # Activate inactive-origin occupants or race newly enabled competing exits under carry_autonomous
+                _reactivate_or_carry_absorbing_occ!(
+                    absorbing_occ, event_heap, epoch_specs, plan.active_auto,
+                    st.cur_epoch, st.t, iv.carry_autonomous, noise, n_ivs_applied, st
+                )
                 k_new = _get_cached_infectivity_kernels(iv_rep)
                 kernel_vec = _kernels_to_vec(k_new, n_sp)
                 if kernel_vec !== nothing && active_inf_pool === nothing

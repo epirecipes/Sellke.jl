@@ -44,7 +44,7 @@ println("Mean offspring         : ", round(mean(offspring); digits = 2))
 
 ## Dated Newick Export & `Phylodynamics.jl` Bridge
 
-`to_newick(tree)` serializes the transmission tree into a dated binary Newick phylogeny (internal splits at exact transmission times, tips at recovery or censoring times). When `Phylodynamics.jl` is loaded, `to_phylotree(tree)` converts directly to a `Phylodynamics.PhyloTree`:
+`to_newick(tree)` serializes the transmission tree into a dated Newick phylogeny (binary internal splits at exact transmission times, tips at recovery or censoring times; when a simulation starts with multiple founders, their lineages are joined under a single artificial root, which is multifurcating when there are three or more founders). When `Phylodynamics.jl` is loaded, `to_phylotree(tree)` converts directly to a `Phylodynamics.PhyloTree`:
 
 ```{julia}
 nwk = to_newick(tree; prefix = "host_")

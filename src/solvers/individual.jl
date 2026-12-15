@@ -91,6 +91,77 @@ end
 
 @inline (ch::_CompiledHazards)(out, u, t) = ch.eval!(out, u, t)
 
+struct _DualHetBaseEval{FB, FD}
+    base_eval!::FB
+    dual_eval!::FD
+    dual_idxs::Vector{Int}
+    p_vec::Vector{Float64}
+    has_params::Bool
+end
+
+@inline (d::_DualHetBaseEval)(out, u_counts, t) = d.base_eval!(out, u_counts, t)
+
+function _eval_dual_het_entries!(d::_DualHetBaseEval, out, u_counts, u_eff, t)
+    buf = Vector{eltype(out)}(undef, length(d.dual_idxs))
+    if d.has_params
+        d.dual_eval!(buf, u_counts, u_eff, d.p_vec, t)
+    else
+        d.dual_eval!(buf, u_counts, u_eff, t)
+    end
+    @inbounds for (j, k) in enumerate(d.dual_idxs)
+        out[k] = buf[j]
+    end
+    return nothing
+end
+
+function _is_inv_additive_sum_any(ex)::Bool
+    ex_u = Symbolics.unwrap(ex)
+    Symbolics.iscall(ex_u) || return false
+    op = Symbolics.operation(ex_u)
+    args = Symbolics.arguments(ex_u)
+    if op === (^) && length(args) == 2 && _extract_const_float(args[2]) == -1.0
+        base_u = Symbolics.unwrap(args[1])
+        return Symbolics.iscall(base_u) && Symbolics.operation(base_u) === (+)
+    elseif op === (inv) && length(args) == 1
+        base_u = Symbolics.unwrap(args[1])
+        return Symbolics.iscall(base_u) && Symbolics.operation(base_u) === (+)
+    end
+    return false
+end
+
+function _rewrite_het_numerator_only(ex, sub_map::Dict{Any, Any})
+    ex_u = Symbolics.unwrap(ex)
+    if Symbolics.iscall(ex_u)
+        op = Symbolics.operation(ex_u)
+        args = Symbolics.arguments(ex_u)
+        if op === (/) && length(args) == 2
+            den_u = Symbolics.unwrap(args[2])
+            if Symbolics.iscall(den_u) && Symbolics.operation(den_u) === (+)
+                return _rewrite_het_numerator_only(args[1], sub_map) / args[2]
+            end
+        elseif op === (*)
+            has_inv_den = any(_is_inv_additive_sum_any, args)
+            if has_inv_den
+                acc = Any(1)
+                first_f = true
+                for aj in args
+                    rj = _is_inv_additive_sum_any(aj) ? aj : _rewrite_het_numerator_only(aj, sub_map)
+                    acc = first_f ? rj : (acc * rj)
+                    first_f = false
+                end
+                return acc
+            end
+        elseif op === (+)
+            acc = _rewrite_het_numerator_only(args[1], sub_map)
+            for j in 2:length(args)
+                acc = acc + _rewrite_het_numerator_only(args[j], sub_map)
+            end
+            return acc
+        end
+    end
+    return Symbolics.substitute(ex, sub_map)
+end
+
 function _compile_hazard_functions(adapted::AdaptedSystem, exprs::Vector{Any},
                                    param_values::Dict{Any, Float64};
                                    cache_key::Union{Nothing, Vector{Int}} = nothing)
@@ -479,6 +550,10 @@ function _build_driven_plan(report::CompilationReport, exit_grouping::Symbol)::_
     if has_weighted_donor && n_drx > 0
         het_base_exprs = Vector{Any}(undef, n_drx)
         need_base = false
+        dual_idxs = Int[]
+        dual_exprs = Any[]
+        eff_syms = nothing
+        sub_eff_map = nothing
         for k in 1:n_drx
             r_idx = driven_rx_list[k]
             if !driven_rx_is_inf[k]
@@ -517,6 +592,7 @@ function _build_driven_plan(report::CompilationReport, exit_grouping::Symbol)::_
                     need_base = true
                 else
                     # Also check single-substrate linear-in-donor rate expressions (e.g. `β * I / (S + I + R), S --> I`)
+                    # and multi-donor frequency-dependent expressions (e.g. `(β1 * I1 + β2 * I2) / (S + I1 + I2 + R), S --> I`).
                     h_ex = sc.per_capita_hazards[r_idx]
                     h_vars = Symbolics.get_variables(h_ex)
                     w_in_h = [si for si in 1:n_sp if weighted_donor[si] && any(v -> isequal(v, adapted.species[si]), h_vars)]
@@ -526,6 +602,37 @@ function _build_driven_plan(report::CompilationReport, exit_grouping::Symbol)::_
                         if ok_lin
                             het_rx_mode[k] = c_sp
                             het_base_exprs[k] = coeff_ex
+                            need_base = true
+                        else
+                            if eff_syms === nothing
+                                eff_syms = collect(Symbolics.variables(:__sellke_eff_, 1:n_sp))
+                                sub_eff_map = Dict{Any, Any}(adapted.species[si] => eff_syms[si] for si in 1:n_sp if weighted_donor[si])
+                            end
+                            rew = _rewrite_het_numerator_only(h_ex, sub_eff_map)
+                            naive = Symbolics.substitute(h_ex, sub_eff_map)
+                            if !isequal(rew, naive)
+                                het_rx_mode[k] = -2
+                                het_base_exprs[k] = h_ex
+                                push!(dual_idxs, k)
+                                push!(dual_exprs, rew)
+                                need_base = true
+                            else
+                                het_rx_mode[k] = -1
+                                het_base_exprs[k] = h_ex
+                            end
+                        end
+                    elseif length(w_in_h) >= 2
+                        if eff_syms === nothing
+                            eff_syms = collect(Symbolics.variables(:__sellke_eff_, 1:n_sp))
+                            sub_eff_map = Dict{Any, Any}(adapted.species[si] => eff_syms[si] for si in 1:n_sp if weighted_donor[si])
+                        end
+                        rew = _rewrite_het_numerator_only(h_ex, sub_eff_map)
+                        naive = Symbolics.substitute(h_ex, sub_eff_map)
+                        if !isequal(rew, naive)
+                            het_rx_mode[k] = -2
+                            het_base_exprs[k] = h_ex
+                            push!(dual_idxs, k)
+                            push!(dual_exprs, rew)
                             need_base = true
                         else
                             het_rx_mode[k] = -1
@@ -541,8 +648,23 @@ function _build_driven_plan(report::CompilationReport, exit_grouping::Symbol)::_
         if need_base
             # Offset cache key distinctly from standard driven_rx_list
             base_key = vcat(Int[0], driven_rx_list, het_rx_mode)
-            driven_het_base_eval = _compile_hazard_functions(adapted, het_base_exprs, report.param_values;
-                                                             cache_key = base_key)
+            base_compiled = _compile_hazard_functions(adapted, het_base_exprs, report.param_values;
+                                                      cache_key = base_key)
+            if !isempty(dual_idxs)
+                p_vec = Float64[report.param_values[p] for p in adapted.parameters]
+                dual_fn!, has_p_d = if isempty(adapted.parameters)
+                    _, fn! = Symbolics.build_function(dual_exprs, adapted.species, eff_syms, adapted.iv;
+                                                      expression = Val(false))
+                    (fn!, false)
+                else
+                    _, fn! = Symbolics.build_function(dual_exprs, adapted.species, eff_syms, adapted.parameters, adapted.iv;
+                                                      expression = Val(false))
+                    (fn!, true)
+                end
+                driven_het_base_eval = _CompiledHazards(_DualHetBaseEval(base_compiled.eval!, dual_fn!, dual_idxs, p_vec, has_p_d))
+            else
+                driven_het_base_eval = base_compiled
+            end
         end
     end
 
@@ -982,17 +1104,20 @@ function _eval_driven_hazards_het!(h_buf::Vector{Float64},
         m = het_rx_mode[k]
         if m > 0
             h_buf[k] *= u_eff[m]
-        elseif m < 0
+        elseif m == -1
             need_eff = true
         end
     end
     if need_eff
         driven_h_eval.eval!(h_alt_buf, u_eff, t)
         @inbounds for k in eachindex(het_rx_mode)
-            if het_rx_mode[k] < 0
+            if het_rx_mode[k] == -1
                 h_buf[k] = h_alt_buf[k]
             end
         end
+    end
+    if driven_het_base_eval.eval! isa _DualHetBaseEval
+        _eval_dual_het_entries!(driven_het_base_eval.eval!, h_buf, u_counts, u_eff, t)
     end
     return h_buf
 end

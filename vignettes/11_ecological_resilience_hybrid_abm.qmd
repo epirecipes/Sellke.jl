@@ -116,7 +116,7 @@ println("  Midpoint-ODE ∂E[Alive]/∂η_s         = ", round(exact_hw.d_alive_
 Now couple individual survival back into a **shared logistic resource** $R(t)$:
 $$\dot{R} = r R(1 - R / K) - c_{\mathrm{cons}} \cdot N_{\mathrm{alive}}(t) \cdot R, \qquad \lambda_{\mathrm{death}}(R) = \mu_0 \exp(-\eta_R R).$$
 
-Because mortality hazard $\mu_0 e^{-\eta_R R}$ is convex in $R$ and resource exhaustion creates strong positive feedback in small populations ($N_0 = 12$), replacing the stochastic count $N_{\mathrm{alive}}(t)$ with its deterministic expectation inside $\dot{R}$ produces a **biased mean-field closure**—whereas `SellkeHybrid` with `ContinuousFlow` simulates the exact coupled PDMP:
+Because mortality hazard $\mu_0 e^{-\eta_R R}$ is convex in $R$ and resource depletion creates nonlinear negative feedback between population size and survival in small populations ($N_0 = 12$, where stochastic deaths relieve grazing pressure on $R$), replacing the stochastic count $N_{\mathrm{alive}}(t)$ with its deterministic expectation inside $\dot{R}$ produces a **biased mean-field closure**—whereas `SellkeHybrid` with `ContinuousFlow` simulates the exact coupled PDMP:
 
 ```{julia}
 eco_res = @sellke_network begin

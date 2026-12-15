@@ -778,8 +778,9 @@ function convertible_types(prob::SellkeProblem;
             (:exact, nothing,
              "Exact O(1)-in-N chain-binomial matching `SellkeDiscrete(; dt, hazard_mode)` (and discrete-time approx of continuous CTMC); solve with `SellkeChainBinomial()` or `FunctionMap()`.")
         else
-            (:exact_erlang, "expand_erlang = true",
-             "Exact Erlang-expanded O(1)-in-N chain-binomial matching `SellkeDiscrete`; solve with `SellkeChainBinomial()` or `FunctionMap()`.")
+            push!(caveats, "Erlang-expanded `DiscreteProblem` discretizes each linear-chain stage at step `dt`, producing an `O(dt)` negative-binomial dwell approximation rather than quantized continuous `Gamma(k, θ)`.")
+            (:approximate, "expand_erlang = true",
+             "Erlang-expanded O(1)-in-N chain-binomial (`O(dt)` multi-stage discretization approximation of `Gamma(k, θ)`); solve with `SellkeChainBinomial()` or `FunctionMap()`.")
         end
         if status !== :unsupported && eq_caveat !== nothing
             push!(caveats, eq_caveat)
@@ -995,18 +996,6 @@ function _validate_conversion_common(prob::SellkeProblem, tr, target_name::Strin
     return nothing
 end
 
-"""
-    _lower_to_markov_system(prob::SellkeProblem;
-                            expand_erlang = false,
-                            approximate = :none,
-                            max_stages = 50,
-                            for_fluid = false)
-
-Lower `prob` into a pure-Markov Catalyst `ReactionSystem` (without non-exponential
-Sellke metadata), expanding integer `Gamma`/`Erlang` dwells into exact linear chains
-when `expand_erlang = true` or replacing general non-exponential dwells when
-`approximate ∈ (:markov_surrogate, :erlang)`.
-"""
 function _het_mean_scale_for_rx(ad::AdaptedSystem, sc::StructuralClassification,
                                 r_idx::Int, sus_means::Vector{Float64},
                                 inf_means::Vector{Float64},
@@ -1066,6 +1055,18 @@ function _het_mean_scale_for_rx(ad::AdaptedSystem, sc::StructuralClassification,
     return (scale = scale, subs = subs_needed)
 end
 
+"""
+    _lower_to_markov_system(prob::SellkeProblem;
+                            expand_erlang = false,
+                            approximate = :none,
+                            max_stages = 50,
+                            for_fluid = false)
+
+Lower `prob` into a pure-Markov Catalyst `ReactionSystem` (without non-exponential
+Sellke metadata), expanding integer `Gamma`/`Erlang` dwells into exact linear chains
+when `expand_erlang = true` or replacing general non-exponential dwells when
+`approximate ∈ (:markov_surrogate, :erlang)`.
+"""
 function _lower_to_markov_system(prob::SellkeProblem;
                                  expand_erlang::Bool = false,
                                  approximate::Symbol = :none,
@@ -1350,7 +1351,14 @@ function _lower_to_markov_system_impl(prob::SellkeProblem;
     end
 
     # Track which original reaction indices are replaced by autonomous chain/surrogate reactions
+    # (and suppress any zero-weight @branch reactions even when the remaining compartment is :unchanged)
     replaced_rx_idxs = Set{Int}()
+    for spec in auto_exits
+        spec === nothing && continue
+        for r in spec.zero_branch_rx_idxs
+            push!(replaced_rx_idxs, r)
+        end
+    end
     for (u, pl) in plans
         if pl.mode !== :unchanged
             spec = auto_exits[u]

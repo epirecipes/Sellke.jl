@@ -274,10 +274,41 @@ function SpatialKernel(coords::AbstractMatrix{<:Real}, kernel::Function;
     all(isfinite, C) || throw(ArgumentError("SpatialKernel coordinates must be finite."))
     cut = Float64(cutoff)
     (!isnan(cut) && cut >= 0.0) || throw(ArgumentError("SpatialKernel cutoff must be >= 0 (or Inf); got $cutoff."))
-    cut2 = cut * cut
+    @inline function _scaled_dist(j::Int, i::Int)::Float64
+        m_abs = 0.0
+        @inbounds for dim in 1:d
+            ad = abs(C[dim, j] - C[dim, i])
+            ad > m_abs && (m_abs = ad)
+        end
+        m_abs == 0.0 && return 0.0
+        !isfinite(m_abs) && return Inf
+        s2 = 0.0
+        @inbounds for dim in 1:d
+            q = (C[dim, j] - C[dim, i]) / m_abs
+            s2 += q * q
+        end
+        return m_abs * sqrt(s2)
+    end
+
+    @inline function _normalize_row!(row::Vector{Tuple{Int, Float64}}, row_max::Float64)
+        row_max > 0.0 || return
+        scaled_sum = 0.0
+        @inbounds for (_, w) in row
+            scaled_sum += w / row_max
+        end
+        scaled_sum > 0.0 || return
+        @inbounds for k in eachindex(row)
+            i_k, w_k = row[k]
+            row[k] = (i_k, (w_k / row_max) / scaled_sum)
+        end
+        return
+    end
+
     out_nb = [Tuple{Int, Float64}[] for _ in 1:N]
 
-    inv_c = (isfinite(cut) && cut > 0.0) ? (1.0 / cut) : NaN
+    # Slightly inflate cell width by (1 + 1e-12) so points at distance <= cut never land >1 cell apart
+    cell_w = (isfinite(cut) && cut > 0.0) ? (cut * (1.0 + 1e-12)) : NaN
+    inv_c = (isfinite(cell_w) && cell_w > 0.0) ? (1.0 / cell_w) : NaN
     use_cell_list = isfinite(inv_c) && d <= 3 && N > 64 &&
                     all(x -> isfinite(x * inv_c) && abs(x * inv_c) < 1e15, C)
     if use_cell_list
@@ -296,52 +327,44 @@ function SpatialKernel(coords::AbstractMatrix{<:Real}, kernel::Function;
         dz_rng = d >= 3 ? (-1:1) : (0:0)
         for j in 1:N
             cx, cy, cz = node_cell[j]
-            row_sum = 0.0
+            row_max = 0.0
             for dx in -1:1, dy in dy_rng, dz in dz_rng
                 bucket = get(cells, (cx + dx, cy + dy, cz + dz), nothing)
                 bucket === nothing && continue
                 for i in bucket
                     i == j && continue
-                    dist2 = 0.0
-                    @inbounds for dim in 1:d
-                        diff = C[dim, j] - C[dim, i]
-                        dist2 += diff * diff
-                    end
-                    dist2 <= cut2 || continue
-                    w = Float64(kernel(sqrt(dist2)))
+                    dist = _scaled_dist(j, i)
+                    dist <= cut || continue
+                    w = Float64(kernel(dist))
                     (isfinite(w) && w >= 0.0) ||
-                        throw(ArgumentError("SpatialKernel returned invalid weight $w at distance $(sqrt(dist2))."))
+                        throw(ArgumentError("SpatialKernel returned invalid weight $w at distance $dist."))
                     if w > 0.0
                         push!(out_nb[j], (i, w))
-                        row_sum += w
+                        w > row_max && (row_max = w)
                     end
                 end
             end
-            if normalize && row_sum > 0.0
-                out_nb[j] = [(i, w / row_sum) for (i, w) in out_nb[j]]
+            if normalize && row_max > 0.0
+                _normalize_row!(out_nb[j], row_max)
             end
         end
     else
         for j in 1:N
-            row_sum = 0.0
+            row_max = 0.0
             for i in 1:N
                 i == j && continue
-                dist2 = 0.0
-                @inbounds for dim in 1:d
-                    diff = C[dim, j] - C[dim, i]
-                    dist2 += diff * diff
-                end
-                dist2 <= cut2 || continue
-                w = Float64(kernel(sqrt(dist2)))
+                dist = _scaled_dist(j, i)
+                dist <= cut || continue
+                w = Float64(kernel(dist))
                 (isfinite(w) && w >= 0.0) ||
-                    throw(ArgumentError("SpatialKernel returned invalid weight $w at distance $(sqrt(dist2))."))
+                    throw(ArgumentError("SpatialKernel returned invalid weight $w at distance $dist."))
                 if w > 0.0
                     push!(out_nb[j], (i, w))
-                    row_sum += w
+                    w > row_max && (row_max = w)
                 end
             end
-            if normalize && row_sum > 0.0
-                out_nb[j] = [(i, w / row_sum) for (i, w) in out_nb[j]]
+            if normalize && row_max > 0.0
+                _normalize_row!(out_nb[j], row_max)
             end
         end
     end

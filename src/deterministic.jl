@@ -194,6 +194,9 @@ function continuum_sellke(prob::SellkeProblem;
     if any(r -> sc.reaction_kinds[r] === :entry, prob.report.active_reactions)
         throw(ArgumentError("`continuum_sellke(prob)` requires a closed population without entry/birth reactions."))
     end
+    if any(r -> sc.reaction_kinds[r] === :general_rtc, prob.report.active_reactions)
+        throw(ArgumentError("`continuum_sellke(prob)` does not support general multi-reactant/higher-order `:general_rtc` reactions."))
+    end
     if _has_susceptibility_kernels(ad)
         throw(ArgumentError("`continuum_sellke(prob)` does not support `@susceptibility` waning immunity models; use `waning_flln`."))
     end

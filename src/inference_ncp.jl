@@ -583,16 +583,34 @@ end
 
 @inline function _to_unconstrained(b::_PriorBijection, x::Float64)::Float64
     if isfinite(b.lo) && isfinite(b.hi)
-        dx_lo = max(1e-300, x - b.lo)
-        dx_hi = max(1e-300, b.hi - x)
+        dx_lo = x - b.lo
+        dx_hi = b.hi - x
+        dx_lo = dx_lo > 0.0 ? dx_lo : nextfloat(0.0)
+        dx_hi = dx_hi > 0.0 ? dx_hi : nextfloat(0.0)
         return log(dx_lo) - log(dx_hi)
     elseif isfinite(b.lo)
-        return log(max(1e-300, x - b.lo))
+        dx = x - b.lo
+        return log(dx > 0.0 ? dx : nextfloat(0.0))
     elseif isfinite(b.hi)
-        return log(max(1e-300, b.hi - x))
+        dx = b.hi - x
+        return log(dx > 0.0 ? dx : nextfloat(0.0))
     else
         return x
     end
+end
+
+function _prior_init_point(d::UnivariateDistribution)::Float64
+    m = try Float64(Distributions.mean(d)) catch; NaN end
+    lo = Float64(Distributions.minimum(d))
+    hi = Float64(Distributions.maximum(d))
+    if isfinite(m) && m > lo && m < hi
+        return m
+    end
+    q = try Float64(Distributions.quantile(d, 0.5)) catch; NaN end
+    if isfinite(q)
+        return q
+    end
+    return (isfinite(lo) && isfinite(hi)) ? 0.5 * (lo + hi) : (isfinite(lo) ? lo + 1.0 : (isfinite(hi) ? hi - 1.0 : 0.0))
 end
 
 @inline function _from_unconstrained(b::_PriorBijection, η::Float64)::Tuple{Float64, Float64}
@@ -763,7 +781,7 @@ function ncp_elliptical_slice(prob::SellkeProblem,
     θ_cur = if init_params !== nothing
         Float64[Float64(init_params[j]) for j in 1:np]
     else
-        Float64[Float64(Distributions.mean(p_dists[j])) for j in 1:np]
+        Float64[_prior_init_point(p_dists[j]) for j in 1:np]
     end
     η_cur = Float64[_to_unconstrained(bijs[j], θ_cur[j]) for j in 1:np]
     z_cur = randn(rng, D)
@@ -979,25 +997,78 @@ function ncp_smc(prob::SellkeProblem,
         return (θ, lp, lj)
     end
 
-    # Initialize particles from exact prior p(θ) * N(z; 0, I_D)
-    θs = [Float64[Float64(rand(rng, p_dists[j])) for j in 1:np] for _ in 1:P]
-    ηs = [Float64[_to_unconstrained(bijs[j], θs[p][j]) for j in 1:np] for p in 1:P]
+    # Initialize particles from exact prior p(θ) * N(z; 0, I_D), ensuring finite transformed log-prior
+    θs = Vector{Vector{Float64}}(undef, P)
+    ηs = Vector{Vector{Float64}}(undef, P)
     zs = [randn(rng, D) for _ in 1:P]
     lps = Vector{Float64}(undef, P)
     ljs = Vector{Float64}(undef, P)
     lls = Vector{Float64}(undef, P)
     for p in 1:P
-        # Preserve exact representable prior draws in θs[p] while computing (lp, lj)
-        θ_rt, lp_rt, lj_rt = eval_lp_jac(ηs[p])
+        θ_p = Float64[Float64(rand(rng, p_dists[j])) for j in 1:np]
+        η_p = Float64[_to_unconstrained(bijs[j], θ_p[j]) for j in 1:np]
+        θ_rt, lp_rt, lj_rt = eval_lp_jac(η_p)
         lp_exact = 0.0
         for j in 1:np
-            lp_exact += Float64(Distributions.logpdf(p_dists[j], θs[p][j]))
+            lp_exact += Float64(Distributions.logpdf(p_dists[j], θ_p[j]))
         end
-        if isfinite(lp_exact) && all(j -> isapprox(θ_rt[j], θs[p][j]; rtol = 1e-12, atol = 0.0), 1:np)
+        ok_p = (isfinite(lp_exact) && isfinite(lj_rt) &&
+                all(j -> isapprox(θ_rt[j], θ_p[j]; rtol = 1e-12, atol = 0.0), 1:np)) ||
+               (isfinite(lp_rt) && isfinite(lj_rt))
+        if !ok_p
+            for attempt in 1:64
+                for j in 1:np
+                    xj = Float64(rand(rng, p_dists[j]))
+                    if !isfinite(Float64(Distributions.logpdf(p_dists[j], xj)))
+                        bj = bijs[j]
+                        if isfinite(bj.hi) && xj >= bj.hi
+                            xj = prevfloat(bj.hi)
+                        elseif isfinite(bj.lo) && xj <= bj.lo
+                            xj = nextfloat(bj.lo)
+                        end
+                    end
+                    θ_p[j] = xj
+                    η_p[j] = _to_unconstrained(bijs[j], xj)
+                end
+                θ_rt, lp_rt, lj_rt = eval_lp_jac(η_p)
+                lp_exact = 0.0
+                for j in 1:np
+                    lp_exact += Float64(Distributions.logpdf(p_dists[j], θ_p[j]))
+                end
+                if (isfinite(lp_exact) && isfinite(lj_rt) &&
+                    all(j -> isapprox(θ_rt[j], θ_p[j]; rtol = 1e-12, atol = 0.0), 1:np)) ||
+                   (isfinite(lp_rt) && isfinite(lj_rt))
+                    ok_p = true
+                    break
+                end
+            end
+            if !ok_p
+                for j in 1:np
+                    bj = bijs[j]
+                    xj = θ_p[j]
+                    if isfinite(bj.hi) && xj >= bj.hi
+                        xj = prevfloat(bj.hi)
+                    elseif isfinite(bj.lo) && xj <= bj.lo
+                        xj = nextfloat(bj.lo)
+                    end
+                    if !isfinite(Float64(Distributions.logpdf(p_dists[j], xj)))
+                        xj = _prior_init_point(p_dists[j])
+                    end
+                    θ_p[j] = xj
+                    η_p[j] = _to_unconstrained(bijs[j], xj)
+                end
+                θ_rt, lp_rt, lj_rt = eval_lp_jac(η_p)
+                lp_exact = sum(Float64(Distributions.logpdf(p_dists[j], θ_p[j])) for j in 1:np)
+            end
+        end
+        if isfinite(lp_exact) && isfinite(lj_rt) && all(j -> isapprox(θ_rt[j], θ_p[j]; rtol = 1e-12, atol = 0.0), 1:np)
+            θs[p] = θ_p
+            ηs[p] = η_p
             lps[p] = lp_exact
             ljs[p] = lj_rt
         else
             θs[p] = θ_rt
+            ηs[p] = η_p
             lps[p] = lp_rt
             ljs[p] = lj_rt
         end
@@ -1417,7 +1488,7 @@ function _centered_or_asis_mcmc(prob::SellkeProblem,
 
     # Initialize
     θ_cur = init_params !== nothing ? Float64[Float64(init_params[j]) for j in 1:np] :
-            Float64[Float64(mean(d)) for d in p_dists]
+            Float64[_prior_init_point(d) for d in p_dists]
     η_cur = [_to_unconstrained(bijs[j], θ_cur[j]) for j in 1:np]
     θ_cur, lp_cur, lj_cur = eval_lp_jac(η_cur)
     z_cur = randn(rng, D)

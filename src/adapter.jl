@@ -75,13 +75,6 @@ AdaptedSystem(system, iv, species, species_names, parameters, parameter_names,
                   combinatoric_ratelaws, reactions, conservation_laws, is_autonomous,
                   system_metadata, _AdaptedRGFCache())
 
-"""
-    CompiledPropensities{F}
-
-Parameter-bound stochastic propensity evaluator backed by a single Pass-1
-runtime-parameter `RuntimeGeneratedFunction` (zero LLVM recompilation across
-`remake` and parameter sweeps).
-"""
 struct _ParamBoundPropEval{F}
     rgf!::F
     p_vec::Vector{Float64}
@@ -97,6 +90,13 @@ end
     return out
 end
 
+"""
+    CompiledPropensities{F}
+
+Parameter-bound stochastic propensity evaluator backed by a single Pass-1
+runtime-parameter `RuntimeGeneratedFunction` (zero LLVM recompilation across
+`remake` and parameter sweeps).
+"""
 struct CompiledPropensities{F}
     adapted::AdaptedSystem
     param_values::Dict{Any, Float64}
@@ -187,6 +187,8 @@ function _check_boundary_vanishing!(reasons::Vector{String}, rx_label::String,
     end
 end
 
+const _SYMBOLICS_LOCK = ReentrantLock()
+
 """
     adapt_reaction_system(rn::ReactionSystem) -> AdaptedSystem
 
@@ -202,8 +204,6 @@ Performs:
 
 Throws `AdapterError` with all collected reasons if any check fails.
 """
-const _SYMBOLICS_LOCK = ReentrantLock()
-
 function adapt_reaction_system(rn::ReactionSystem)
     return Base.@lock _SYMBOLICS_LOCK _adapt_reaction_system_impl(rn)
 end

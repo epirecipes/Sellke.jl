@@ -36,8 +36,12 @@ end
 Under peaked or deterministic infectious periods, `:fresh` initialization of a large initial cohort (`I0 >> 1`) induces cohort synchronization. For ongoing outbreaks, pass an explicit ADR-006 policy:
 
 ```julia
+u0 = [:S => 90, :E => 5, :I => 5, :H => 0, :R => 0, :D => 0]
+p  = [:β => 0.5, :N => 100.0, :p_hosp => 0.2, :k_E => 3.0, :θ_E => 1.0,
+      :μ_I => 1.5, :σ_I => 0.4, :γ_R => 0.2, :μ_H => 0.1]
 prob_grow = SellkeProblem(hosp_seir, u0, (0.0, 100.0), p;
                           initial_condition = GrowthAge(0.15))
-prob_hist = SellkeProblem(hosp_seir, u0, (0.0, 100.0), p;
+prob_hist = SellkeProblem(hosp_seir, [:S => 90, :E => 0, :I => 2, :H => 0, :R => 0, :D => 0],
+                          (0.0, 100.0), p;
                           initial_condition = InitialHistory([:I => [1.0, 2.5]]))
 ```

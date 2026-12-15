@@ -591,7 +591,7 @@ function discrete_episode_mcmc(prob::SellkeProblem,
     end
 
     θ_cur = init_params !== nothing ? Float64[Float64(init_params[j]) for j in 1:np] :
-            Float64[Float64(mean(d)) for d in p_dists]
+            Float64[_prior_init_point(d) for d in p_dists]
     η_cur = [_to_unconstrained(bijs[j], θ_cur[j]) for j in 1:np]
     θ_cur, lp_cur, lj_cur = eval_lp_jac(η_cur)
     z_cur = randn(rng, D)

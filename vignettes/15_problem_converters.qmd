@@ -13,7 +13,7 @@ However, in several important regimes an alternative SciML representation can be
 | :--- | :--- | :--- |
 | Well-mixed Markov CTMC full trajectories | `JumpProcesses.JumpProblem` (`SortingDirect`, `Direct`, `RSSA`) | **Exact** (`:counts` law) |
 | Integer-shape `Gamma(k, θ)` / `Erlang(k, θ)` dwells ($k \lesssim 8$) | `JumpProblem` (`expand_erlang = true`) | **Exact** linear-chain expansion |
-| Large-$N$ discrete-time well-mixed Markov / Reed–Frost ($N \sim 10^5\text{--}10^8$) | `SciMLBase.DiscreteProblem` + `SellkeChainBinomial()` | **Exact** match to `SellkeDiscrete` ($O(1)$ in $N$) |
+| Large-$N$ discrete-time well-mixed Markov / Reed–Frost ($N \sim 10^5\text{--}10^8$) | `SciMLBase.DiscreteProblem` + `SellkeChainBinomial()` | **Exact** match to `SellkeDiscrete` ($O(1)$ in $N$; `expand_erlang` is an $O(\Delta t)$ approximation) |
 | Very large $N$ deterministic / diffusion limit | `ODEProblem` / `SDEProblem` | **Approximate** (mean-field / Langevin) |
 | Coupled continuous ODE + Markov jumps | `JumpProblem(prob; continuous_flow)` or `to_pdmp_problem` | **Exact** (`:counts` PDMP law) |
 
@@ -280,7 +280,7 @@ println("Weibull moment-matched Erlang ODE dim: ", length(oprob_wb_erl.u0),
 
 ## 5. $O(1)$-in-$N$ Vectorized Chain-Binomial `DiscreteProblem` & `SellkeChainBinomial`
 
-While `SellkeDiscrete()` tracks individual thresholds (giving exact coupling, individual heterogeneity, discrete renewal, and transmission trees), for large well-mixed Markov / Reed–Frost / Erlang populations you can convert directly to an **$O(1)$-in-$N$ vectorized chain-binomial `SciMLBase.DiscreteProblem`** and solve it with the built-in `SellkeChainBinomial()` solver (or `FunctionMap()` from `OrdinaryDiffEq`):
+While `SellkeDiscrete()` tracks individual thresholds (giving exact coupling, individual heterogeneity, discrete renewal, and transmission trees), for large well-mixed Markov / Reed–Frost populations (or $O(\Delta t)$ Erlang-expanded approximations) you can convert directly to an **$O(1)$-in-$N$ vectorized chain-binomial `SciMLBase.DiscreteProblem`** and solve it with the built-in `SellkeChainBinomial()` solver (or `FunctionMap()` from `OrdinaryDiffEq`):
 
 ```{julia}
 # 5a. Exact Reed–Frost (:probability mode) parity with SellkeDiscrete

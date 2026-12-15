@@ -122,8 +122,30 @@ function _is_pure_markov(prob::SellkeProblem)::Bool
         return false
     end
     auto_specs = compile_autonomous_exits(prob.report)
-    return all(sp -> (sp.policy === :markov || sp.policy === :absorbing), values(auto_specs)) &&
-           isempty(_compile_driven_thresholds(prob.report))
+    isempty(_compile_driven_thresholds(prob.report)) || return false
+    sc = prob.report.structural
+    for (u_idx, sp) in auto_specs
+        (sp.policy === :markov || sp.policy === :absorbing) || return false
+        kept = Set{Int}(sp.rx_idxs)
+        for r_idx in prob.report.active_reactions
+            sc.reaction_sources[r_idx] == u_idx || continue
+            r_idx in kept && continue
+            cat_r = Base.@lock _SYMBOLICS_LOCK begin
+                _extract_const_float(Symbolics.substitute(sc.per_capita_hazards[r_idx], prob.report.param_values))
+            end
+            (cat_r !== nothing && cat_r == 0.0) || return false
+        end
+        if sp.policy === :markov
+            for k in eachindex(sp.rx_idxs)
+                cat_r = Base.@lock _SYMBOLICS_LOCK begin
+                    _extract_const_float(Symbolics.substitute(sc.per_capita_hazards[sp.rx_idxs[k]], prob.report.param_values))
+                end
+                exp_r = sp.rates[k]
+                (cat_r !== nothing && (exp_r > 0.0 ? isapprox(cat_r, exp_r; rtol = 1e-6, atol = 0.0) : cat_r == 0.0)) || return false
+            end
+        end
+    end
+    return true
 end
 
 """
@@ -291,8 +313,13 @@ function build_network_sir_ctmc_oracle(W::AbstractMatrix{<:Real},
     N = size(W, 1)
     size(W, 2) == N || throw(ArgumentError("W must be square; got $(size(W))."))
     length(γ) == N || throw(ArgumentError("γ length $(length(γ)) != N=$N."))
+    max_states >= 1 || throw(ArgumentError("max_states must be >= 1; got $max_states."))
     Wf = Float64.(W)
     γf = Float64.(γ)
+    all(w -> isfinite(w) && w >= 0.0, Wf) ||
+        throw(ArgumentError("build_network_sir_ctmc_oracle requires finite non-negative contact matrix W."))
+    all(g -> isfinite(g) && g >= 0.0, γf) ||
+        throw(ArgumentError("build_network_sir_ctmc_oracle requires finite non-negative recovery rates γ."))
 
     u0 = zeros(Int, N)
     for j in init_infected
@@ -402,7 +429,7 @@ function ctmc_transient(oracle::ExactCTMCOracle, t::Real;
                         method::Symbol = :expm,
                         tol::Float64 = 1e-14)::Vector{Float64}
     tf = Float64(t)
-    tf >= 0.0 || throw(ArgumentError("t must be >= 0; got $t."))
+    (isfinite(tf) && tf >= 0.0) || throw(ArgumentError("t must be finite and >= 0; got $t."))
     n = size(oracle.Q, 1)
     p0 = zeros(Float64, n)
     p0[oracle.initial_index] = 1.0
@@ -528,7 +555,7 @@ and `gradient = dot(D_k(t), fv)`.
 """
 function ctmc_sensitivity(oracle::ExactCTMCOracle, t::Real, param::Symbol; f = nothing)
     tf = Float64(t)
-    tf >= 0.0 || throw(ArgumentError("t must be >= 0; got $t."))
+    (isfinite(tf) && tf >= 0.0) || throw(ArgumentError("t must be finite and >= 0; got $t."))
     haskey(oracle.dQ, param) || throw(ArgumentError("No generator derivative stored for :$param; available: $(collect(keys(oracle.dQ)))."))
 
     Q = oracle.Q

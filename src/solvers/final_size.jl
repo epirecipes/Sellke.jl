@@ -137,12 +137,6 @@ function _choose_entry_compartment(noise::AbstractSellkeNoise, P_row::AbstractVe
     return col > nU ? nothing : @inbounds autonomous[col]
 end
 
-"""
-Simulate one individual's complete autonomous sojourn through `U` starting from
-`u_start`, accumulating raw and infectivity-weighted severity into `raw_sev` and
-`eff_sev` (indexed by global species index), and returning its pressure contribution
-vector `ΔΛ` (length `nD`) via `B`.
-"""
 function _build_l1_auto_pos(n_sp::Int, l1::Level1Data)::Vector{Int}
     ap = zeros(Int, n_sp)
     for (idx, u_sp) in enumerate(l1.autonomous)
@@ -151,6 +145,12 @@ function _build_l1_auto_pos(n_sp::Int, l1::Level1Data)::Vector{Int}
     return ap
 end
 
+"""
+Simulate one individual's complete autonomous sojourn through `U` starting from
+`u_start`, accumulating raw and infectivity-weighted severity into `raw_sev` and
+`eff_sev` (indexed by global species index), and returning its pressure contribution
+vector `ΔΛ` (length `nD`) via `B`.
+"""
 function _accumulate_autonomous_case!(ΔΛ::Vector{Float64},
                                       raw_sev::Vector{Float64},
                                       eff_sev::Vector{Float64},
@@ -183,21 +183,25 @@ function _accumulate_autonomous_case!(ΔΛ::Vector{Float64},
         d_inf = @inbounds inf_dists[u]
         ι = d_inf === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_INF, d_inf, entity_id, u, 1)
         @inbounds raw_sev[u] += τ
-        @inbounds eff_sev[u] += ι * τ
+        eff_val = (ι == 0.0 || τ == 0.0) ? 0.0 : (ι * τ)
+        @inbounds eff_sev[u] += eff_val
         c_col = @inbounds inf_pos[u]
-        if c_col > 0
-            eff_τ = B_scale * ι * τ
+        if c_col > 0 && eff_val > 0.0
+            eff_τ = B_scale == 0.0 ? 0.0 : (B_scale * eff_val)
             @inbounds for b in 1:nD
-                ΔΛ[b] += B[b, c_col] * eff_τ
+                B_bc = B[b, c_col]
+                if B_bc > 0.0
+                    ΔΛ[b] += B_bc * eff_τ
+                end
             end
         end
-        if sh !== nothing
+        if sh !== nothing && eff_val > 0.0
             u_loc = auto_pos === nothing ? something(findfirst(==(u), l1.autonomous), 0) : @inbounds auto_pos[u]
             if u_loc > 0
                 for (w_loc, w_sp) in enumerate(sh.shed_species)
                     ρ = sh.shed_rates[u_loc, w_loc]
                     ρ > 0.0 || continue
-                    λ_shed = ρ * ι * τ
+                    λ_shed = ρ * eff_val
                     k_quanta = round(Int, draw_from_dist(noise, LANE_DWELL, Poisson(λ_shed),
                                                          entity_id, 5000 + w_loc, hop))
                     if k_quanta > 0
@@ -206,16 +210,20 @@ function _accumulate_autonomous_case!(ΔΛ::Vector{Float64},
                         @inbounds raw_sev[w_sp] += L_tot
                         @inbounds eff_sev[w_sp] += L_tot
                         w_col = @inbounds inf_pos[w_sp]
-                        if w_col > 0
+                        if w_col > 0 && B_scale > 0.0
                             scaled_L = B_scale * L_tot
                             @inbounds for b in 1:nD
-                                ΔΛ[b] += B[b, w_col] * scaled_L
+                                B_bw = B[b, w_col]
+                                if B_bw > 0.0
+                                    ΔΛ[b] += B_bw * scaled_L
+                                end
                             end
                         end
                     end
                 end
             end
         end
+        isfinite(τ) || break
         u = u_next
         hop += 1
         hop > max_hops && error("Autonomous progression exceeded $max_hops hops (possible zero-sojourn cycle in U).")
@@ -409,6 +417,20 @@ end
 # Closed-Form Single-Type `beta_interval` & Multitype Monotone Bisection (ADR-004)
 # ---------------------------------------------------------------------------
 
+struct _ParamReadTracker <: AbstractDict{Symbol, Float64}
+    d::Dict{Symbol, Float64}
+    accessed::Set{Symbol}
+    inspected_all::Base.RefValue{Bool}
+end
+Base.length(t::_ParamReadTracker) = (t.inspected_all[] = true; length(t.d))
+Base.getindex(t::_ParamReadTracker, k::Symbol) = (push!(t.accessed, k); t.d[k])
+Base.get(t::_ParamReadTracker, k::Symbol, default) = (push!(t.accessed, k); get(t.d, k, default))
+Base.get(f::Union{Function, Type}, t::_ParamReadTracker, k::Symbol) = (push!(t.accessed, k); get(f, t.d, k))
+Base.haskey(t::_ParamReadTracker, k::Symbol) = (push!(t.accessed, k); haskey(t.d, k))
+Base.iterate(t::_ParamReadTracker, s...) = (t.inspected_all[] = true; iterate(t.d, s...))
+Base.keys(t::_ParamReadTracker) = (t.inspected_all[] = true; keys(t.d))
+Base.values(t::_ParamReadTracker) = (t.inspected_all[] = true; values(t.d))
+
 function _extract_unit_beta_scale(rn::ReactionSystem, pmap, param::Symbol;
                                   counter_species::AbstractVector{Symbol} = Symbol[],
                                   allow_shed_species::Bool = false)
@@ -421,14 +443,41 @@ function _extract_unit_beta_scale(rn::ReactionSystem, pmap, param::Symbol;
 
     meta = get_sellke_metadata(rn)
     if meta !== nothing
+        tracker_d = Dict{Symbol, Float64}(k => Float64(v) for (k, v) in p_dict)
+        @inline function _closure_reads_param(fn, time_dep::Bool = false)::Bool
+            (fn === nothing || fn isa Number || fn isa UnivariateDistribution) && return false
+            tr = _ParamReadTracker(tracker_d, Set{Symbol}(), Ref(false))
+            try
+                time_dep ? fn(tr, 0.0) : fn(tr)
+            catch
+                return true
+            end
+            return tr.inspected_all[] || (param in tr.accessed)
+        end
         for (k, v) in meta.reaction_specs
-            if (v isa PassageSpec || v isa BranchSpec) && (param in v.param_syms)
-                throw(ArgumentError("beta_interval requires parameter `:$param` to scale only the infection matrix B, not dwell/branch specification `$k`."))
+            if v isa PassageSpec
+                if (param in v.param_syms) || _closure_reads_param(v.dist_fn, v.time_dependent)
+                    throw(ArgumentError("beta_interval requires parameter `:$param` to scale only the infection matrix B, not dwell/branch specification `$k`."))
+                end
+            elseif v isa BranchSpec
+                if (param in v.param_syms) ||
+                   any(fn -> _closure_reads_param(fn, false), v.weight_fns) ||
+                   any(fn -> _closure_reads_param(fn, false), v.dist_fns)
+                    throw(ArgumentError("beta_interval requires parameter `:$param` to scale only the infection matrix B, not dwell/branch specification `$k`."))
+                end
+            elseif v isa ThresholdSpec
+                if (param in v.param_syms) || _closure_reads_param(v.dist_fn, false)
+                    throw(ArgumentError("beta_interval requires parameter `:$param` to scale only the infection matrix B, not driven threshold specification `$k`."))
+                end
             end
         end
         for (k, v) in meta.species_specs
-            if v isa SpeciesSellkeSpec && (param in v.param_syms)
-                throw(ArgumentError("beta_interval requires parameter `:$param` to scale only the infection matrix B, not species heterogeneity `$k`."))
+            if v isa SpeciesSellkeSpec
+                if (param in v.param_syms) ||
+                   _closure_reads_param(v.susceptibility, false) ||
+                   _closure_reads_param(v.infectivity, false)
+                    throw(ArgumentError("beta_interval requires parameter `:$param` to scale only the infection matrix B, not species heterogeneity `$k`."))
+                end
             end
         end
     end
@@ -578,6 +627,10 @@ function beta_interval(rn::ReactionSystem, u0map, pmap, z_obs::Int, noise::Abstr
                        allow_shed_species::Bool = false,
                        tol::Float64 = 1e-12,
                        max_beta::Float64 = 1e6)
+    (isfinite(tol) && tol >= 0.0) ||
+        throw(ArgumentError("beta_interval requires finite tol >= 0; got $tol."))
+    (!isnan(max_beta) && max_beta > 0.0) ||
+        throw(ArgumentError("beta_interval requires max_beta > 0; got $max_beta."))
     validate_initial_condition(initial_condition)
     r1 = _extract_unit_beta_scale(rn, pmap, param;
                                   counter_species = counter_species,
@@ -596,6 +649,10 @@ Fast path when `unit_beta_report` is already classified with `param => 1.0`.
 function beta_interval(unit_report::CompilationReport, u0map, z_obs::Int, noise::AbstractSellkeNoise;
                        initial_condition = :fresh,
                        tol::Float64 = 1e-12, max_beta::Float64 = 1e6)
+    (isfinite(tol) && tol >= 0.0) ||
+        throw(ArgumentError("beta_interval requires finite tol >= 0; got $tol."))
+    (!isnan(max_beta) && max_beta > 0.0) ||
+        throw(ArgumentError("beta_interval requires max_beta > 0; got $max_beta."))
     validate_initial_condition(initial_condition)
     (unit_report.level === :final_size && unit_report.level1 !== nothing) ||
         throw(ArgumentError("beta_interval requires a Level-1 `:final_size` CompilationReport."))
@@ -816,6 +873,63 @@ function beta_interval(unit_report::CompilationReport, u0map, z_obs::Int, noise:
             return sum(Z_buf)
         end
 
+        function _bisect_beta_crossing(a_init::Float64, b_init::Float64, pred::Function)::Float64
+            a_b, b_b = a_init, b_init
+            pred(a_b) && return a_b
+            # Exponent bracketing handles arbitrarily small or wide crossing brackets in <= 12 evaluations
+            if a_b == 0.0 && b_b > 0.0
+                c_min = nextfloat(0.0)
+                if pred(c_min)
+                    return c_min
+                end
+                e_lo = -1074
+                e_hi = exponent(b_b)
+                if e_hi > e_lo + 1
+                    while e_hi - e_lo > 1
+                        e_mid = (e_lo + e_hi) >> 1
+                        c_mid = ldexp(1.0, e_mid)
+                        if pred(c_mid)
+                            e_hi = e_mid
+                            b_b = c_mid
+                        else
+                            e_lo = e_mid
+                            a_b = c_mid
+                        end
+                    end
+                    a_b = max(a_b, ldexp(1.0, e_lo))
+                end
+            elseif a_b > 0.0 && b_b > 4.0 * a_b
+                e_lo = exponent(a_b)
+                e_hi = exponent(b_b)
+                while e_hi - e_lo > 1
+                    e_mid = (e_lo + e_hi) >> 1
+                    c_mid = ldexp(1.0, e_mid)
+                    if c_mid <= a_b
+                        e_lo = e_mid
+                    elseif c_mid >= b_b
+                        e_hi = e_mid
+                    elseif pred(c_mid)
+                        e_hi = e_mid
+                        b_b = c_mid
+                    else
+                        e_lo = e_mid
+                        a_b = c_mid
+                    end
+                end
+            end
+            for _ in 1:120
+                (b_b - a_b <= tol * b_b) && break
+                mid = a_b + 0.5 * (b_b - a_b)
+                (mid == a_b || mid == b_b) && break
+                if pred(mid)
+                    b_b = mid
+                else
+                    a_b = mid
+                end
+            end
+            return b_b
+        end
+
         lo = if z_obs == 0
             0.0
         else
@@ -838,18 +952,7 @@ function beta_interval(unit_report::CompilationReport, u0map, z_obs::Int, noise:
                     return BetaInterval(Inf, 0.0, false, z_obs, noise)
                 end
             end
-            a_b, b_b = 0.0, hi_search
-            for _ in 1:120
-                (b_b - a_b <= tol * max(1e-300, b_b)) && break
-                mid = 0.5 * (a_b + b_b)
-                (mid == a_b || mid == b_b) && break
-                if z_of_c(mid) >= z_obs
-                    b_b = mid
-                else
-                    a_b = mid
-                end
-            end
-            b_b
+            _bisect_beta_crossing(0.0, hi_search, c -> z_of_c(c) >= z_obs)
         end
 
         hi = if z_obs == n_total
@@ -874,33 +977,11 @@ function beta_interval(unit_report::CompilationReport, u0map, z_obs::Int, noise:
                     if z_of_c(hi_search) <= z_obs
                         Inf
                     else
-                        a_b, b_b = lo, hi_search
-                        for _ in 1:120
-                            (b_b - a_b <= tol * max(1e-300, b_b)) && break
-                            mid = 0.5 * (a_b + b_b)
-                            (mid == a_b || mid == b_b) && break
-                            if z_of_c(mid) > z_obs
-                                b_b = mid
-                            else
-                                a_b = mid
-                            end
-                        end
-                        b_b
+                        _bisect_beta_crossing(lo, hi_search, c -> z_of_c(c) > z_obs)
                     end
                 end
             else
-                a_b, b_b = lo, hi_search
-                for _ in 1:120
-                    (b_b - a_b <= tol * max(1e-300, b_b)) && break
-                    mid = 0.5 * (a_b + b_b)
-                    (mid == a_b || mid == b_b) && break
-                    if z_of_c(mid) > z_obs
-                        b_b = mid
-                    else
-                        a_b = mid
-                    end
-                end
-                b_b
+                _bisect_beta_crossing(lo, hi_search, c -> z_of_c(c) > z_obs)
             end
         end
 

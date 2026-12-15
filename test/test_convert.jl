@@ -148,7 +148,8 @@ using Statistics
         rep_g3 = convertible_types(prob_g3)
         @test rep_g3[JumpProblem].status === :exact_erlang
         @test rep_g3[JumpProblem].requires_option == "expand_erlang = true"
-        @test rep_g3[DiscreteProblem].status === :exact_erlang
+        @test rep_g3[DiscreteProblem].status === :approximate
+        @test rep_g3[DiscreteProblem].requires_option == "expand_erlang = true"
         @test rep_g3[ODEProblem].status === :approximate
         @test rep_g3[ODEProblem].requires_option == "expand_erlang = true"
         @test can_convert(prob_g3, JumpProblem; allow_approximate = false)

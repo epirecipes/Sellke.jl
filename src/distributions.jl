@@ -957,6 +957,8 @@ struct CompiledAutonomousExit
     ext_dist_fns::Vector{Any}
     ext_time_dep::Vector{Bool}
     p_sym::Dict{Symbol, Float64}
+    # Matched @branch reaction indices whose evaluated weight was <= 0 (must still be suppressed in lowering/NGM)
+    zero_branch_rx_idxs::Vector{Int}
 end
 
 @inline _is_active_auto_spec(spec::CompiledAutonomousExit)::Bool = spec.policy !== :absorbing
@@ -971,7 +973,21 @@ CompiledAutonomousExit(species_idx::Int, policy::Symbol,
     CompiledAutonomousExit(species_idx, policy, rx_idxs, dest_idxs, rates, dists, total_rate,
                            branch_rx_idxs, branch_dest_idxs, branch_probs, branch_dists,
                            ext_rx_idxs, ext_dest_idxs, ext_dists,
-                           false, Any[], Bool[], Any[], Bool[], Dict{Symbol, Float64}())
+                           false, Any[], Bool[], Any[], Bool[], Dict{Symbol, Float64}(), Int[])
+
+CompiledAutonomousExit(species_idx::Int, policy::Symbol,
+                       rx_idxs::Vector{Int}, dest_idxs::Vector{Union{Int, Nothing}},
+                       rates::Vector{Float64}, dists::Vector{UnivariateDistribution}, total_rate::Float64,
+                       branch_rx_idxs::Vector{Int}, branch_dest_idxs::Vector{Union{Int, Nothing}},
+                       branch_probs::Vector{Float64}, branch_dists::Vector{UnivariateDistribution},
+                       ext_rx_idxs::Vector{Int}, ext_dest_idxs::Vector{Union{Int, Nothing}},
+                       ext_dists::Vector{UnivariateDistribution},
+                       has_time_dep::Bool, dist_fns::Vector{Any}, dist_time_dep::Vector{Bool},
+                       ext_dist_fns::Vector{Any}, ext_time_dep::Vector{Bool}, p_sym::Dict{Symbol, Float64}) =
+    CompiledAutonomousExit(species_idx, policy, rx_idxs, dest_idxs, rates, dists, total_rate,
+                           branch_rx_idxs, branch_dest_idxs, branch_probs, branch_dists,
+                           ext_rx_idxs, ext_dest_idxs, ext_dists,
+                           has_time_dep, dist_fns, dist_time_dep, ext_dist_fns, ext_time_dep, p_sym, Int[])
 
 @inline _dest_to_int(d::Nothing)::Int = 0
 @inline _dest_to_int(d::Int)::Int = d
@@ -1363,10 +1379,31 @@ function sample_conditional_residual(noise::AbstractSellkeNoise, d::UnivariateDi
     return max(0.0, val - age)
 end
 
+function _dist_has_finite_mass_strict(d::UnivariateDistribution)::Bool
+    if d isa Dirac
+        return isfinite(Float64(d.value))
+    elseif d isa Distributions.DiscreteNonParametric
+        xs = Distributions.support(d)
+        ps = Distributions.probs(d)
+        @inbounds for i in eachindex(xs)
+            if Float64(ps[i]) > 0.0 && isfinite(Float64(xs[i]))
+                return true
+            end
+        end
+        return false
+    end
+    lo = try Float64(Distributions.minimum(d)) catch; 0.0 end
+    isfinite(lo) || return false
+    c = try Float64(Distributions.cdf(d, floatmax(Float64))) catch; NaN end
+    return isnan(c) || c > 0.0
+end
+
 struct _AgeDensityTable{F}
-    integrand_u::F
+    density_fn::F
     t_cap::Float64
     scale_hint::Float64
+    knots::Vector{Float64}      # sorted finite breakpoints starting at 0.0
+    has_inf_tail::Bool          # true when !isfinite(t_cap) (last panel is rational [knots[end], Inf))
     n_panels::Int
     panel_mass::Vector{Float64}
     cum::Vector{Float64}
@@ -1376,93 +1413,189 @@ end
 const _AGE_TABLE_CACHE_LOCK = ReentrantLock()
 const _AGE_TABLE_CACHE = Dict{Any, _AgeDensityTable}()
 
-function _build_age_density_table(density_fn::Function, t_cap::Float64, scale_hint::Float64)::_AgeDensityTable
-    n_panels = 32
-    h = 1.0 / n_panels
-    panel_mass = Vector{Float64}(undef, n_panels)
-    cum = Vector{Float64}(undef, n_panels + 1)
-    cum[1] = 0.0
-    s_eff = (isfinite(scale_hint) && scale_hint > 0.0) ? scale_hint : 1.0
-
-    integrand_u = if isfinite(t_cap)
-        m_scale = max(t_cap, s_eff)
-        denom_c = (t_cap / m_scale) + (s_eff / m_scale)
-        u_cap = (t_cap / m_scale) / denom_c
-        om_cap = (s_eff / m_scale) / denom_c
-        v -> begin
-            om = (1.0 - v) + v * om_cap
-            t = s_eff * (u_cap * v) / om
-            t >= t_cap && return 0.0
-            density_fn(t) * (s_eff * u_cap) / (om * om)
+function _collect_dist_age_knots!(knots::Vector{Float64}, d::UnivariateDistribution, t_cap::Float64)
+    cap_d = _dist_upper_cap(d)
+    if isfinite(cap_d) && cap_d > 0.0 && cap_d < t_cap
+        push!(knots, cap_d)
+    end
+    s_d = _dist_scale_hint(d)
+    if isfinite(s_d) && s_d > 0.0 && s_d < t_cap
+        push!(knots, s_d)
+    end
+    if d isa Distributions.DiscreteNonParametric
+        xs = Distributions.support(d)
+        if length(xs) <= 64
+            for x in xs
+                xf = Float64(x)
+                if isfinite(xf) && xf > 0.0 && xf < t_cap
+                    push!(knots, xf)
+                end
+            end
         end
-    else
-        u -> begin
-            u >= 1.0 - 1e-13 && return 0.0
-            om = 1.0 - u
-            t = s_eff * u / om
-            density_fn(t) * s_eff / (om * om)
+    end
+    return nothing
+end
+
+function _build_age_density_table(density_fn::Function, t_cap::Float64, scale_hint::Float64;
+                                  extra_knots::Vector{Float64} = Float64[])::_AgeDensityTable
+    s_eff = (isfinite(scale_hint) && scale_hint > 0.0) ? scale_hint : 1.0
+    if isfinite(t_cap) && t_cap <= 0.0
+        throw(ArgumentError("Initial age density has zero or non-finite normalizing integral (0.0)."))
+    end
+
+    has_inf_tail = !isfinite(t_cap)
+    max_extra = 0.0
+    for ek in extra_knots
+        if isfinite(ek) && ek > max_extra && (!isfinite(t_cap) || ek < t_cap)
+            max_extra = ek
+        end
+    end
+    t_hi_fin = isfinite(t_cap) ? t_cap : max(s_eff * (2.0^40), max_extra > 0.0 ? 4.0 * max_extra : 0.0)
+    t_lo_seed = min(s_eff, t_hi_fin) * (2.0^-12)
+    t_lo = (isfinite(t_lo_seed) && t_lo_seed > 0.0) ? t_lo_seed : 1e-12
+
+    raw_knots = Float64[0.0, t_hi_fin]
+    if t_lo < t_hi_fin
+        ratio = 4.0
+        span_log = log(t_hi_fin / t_lo)
+        if isfinite(span_log) && span_log / log(ratio) > 64.0
+            ratio = exp(span_log / 64.0)
+        end
+        tk = t_lo
+        while tk < t_hi_fin * (1.0 - 1e-12)
+            push!(raw_knots, tk)
+            tk_next = tk * ratio
+            tk_next <= tk && break
+            tk = tk_next
+        end
+    end
+    for ek in extra_knots
+        if isfinite(ek) && ek > 0.0 && ek < t_hi_fin
+            push!(raw_knots, ek)
+        end
+    end
+    sort!(raw_knots)
+    knots = Float64[raw_knots[1]]
+    for k in 2:length(raw_knots)
+        xk = raw_knots[k]
+        if xk - knots[end] > 1e-13 * max(1.0, xk)
+            push!(knots, xk)
+        elseif k == length(raw_knots) && xk > knots[end]
+            knots[end] = xk
         end
     end
 
-    for p in 1:n_panels
-        a_p = (p - 1) * h
+    n_fin_panels = length(knots) - 1
+    n_panels = has_inf_tail ? (n_fin_panels + 1) : n_fin_panels
+    panel_mass = Vector{Float64}(undef, n_panels)
+    cum = Vector{Float64}(undef, n_panels + 1)
+    cum[1] = 0.0
+
+    for p in 1:n_fin_panels
+        a_p = knots[p]
+        b_p = knots[p + 1]
+        span = b_p - a_p
         acc = 0.0
         @inbounds for i in eachindex(_GL32_NODES)
-            x = a_p + h * _GL32_NODES[i]
-            acc += _GL32_WEIGHTS[i] * integrand_u(x)
+            t_val = a_p + span * _GL32_NODES[i]
+            v = density_fn(t_val)
+            if isfinite(v) && v > 0.0
+                acc += _GL32_WEIGHTS[i] * v
+            end
         end
-        m_p = max(0.0, acc * h)
+        m_p = max(0.0, acc * span)
         panel_mass[p] = m_p
         cum[p + 1] = cum[p] + m_p
+    end
+
+    if has_inf_tail
+        t_tail = knots[end]
+        acc = 0.0
+        @inbounds for i in eachindex(_GL32_NODES)
+            u_val = _GL32_NODES[i]
+            om = 1.0 - u_val
+            t_val = t_tail + t_tail * u_val / om
+            v = density_fn(t_val)
+            if isfinite(v) && v > 0.0
+                jac = t_tail / (om * om)
+                term = v * jac
+                isfinite(term) && (acc += _GL32_WEIGHTS[i] * term)
+            end
+        end
+        m_tail = max(0.0, acc)
+        panel_mass[n_panels] = m_tail
+        cum[n_panels + 1] = cum[n_panels] + m_tail
     end
 
     total_mass = cum[end]
     (isfinite(total_mass) && total_mass > 0.0) ||
         throw(ArgumentError("Initial age density has zero or non-finite normalizing integral ($total_mass)."))
-    return _AgeDensityTable(integrand_u, t_cap, s_eff, n_panels, panel_mass, cum, total_mass)
+    return _AgeDensityTable(density_fn, t_cap, s_eff, knots, has_inf_tail, n_panels, panel_mass, cum, total_mass)
 end
 
 function _sample_from_age_table(noise::AbstractSellkeNoise, tbl::_AgeDensityTable,
                                 entity_id::UInt64, sub_id::Integer)::Float64
     u_target = draw_uniform(noise, LANE_INIT, entity_id, sub_id, 1)
-    h = 1.0 / tbl.n_panels
     target_mass = u_target * tbl.total_mass
     p_idx = clamp(searchsortedlast(tbl.cum, target_mass), 1, tbl.n_panels)
     rem_mass = target_mass - tbl.cum[p_idx]
-    a_lo = (p_idx - 1) * h
-    a_hi = p_idx * h
-    integrand_u = tbl.integrand_u
+    density_fn = tbl.density_fn
 
-    function sub_cdf(u_val::Float64)
-        span = u_val - a_lo
+    if tbl.has_inf_tail && p_idx == tbl.n_panels
+        t_tail = tbl.knots[end]
+        function sub_cdf_tail(u_val::Float64)
+            u_val <= 0.0 && return -rem_mass
+            acc = 0.0
+            @inbounds for i in eachindex(_GL32_NODES)
+                x = u_val * _GL32_NODES[i]
+                om = 1.0 - x
+                t_val = t_tail + t_tail * x / om
+                v = density_fn(t_val)
+                if isfinite(v) && v > 0.0
+                    term = v * (t_tail / (om * om))
+                    isfinite(term) && (acc += _GL32_WEIGHTS[i] * term)
+                end
+            end
+            return acc * u_val - rem_mass
+        end
+        u_hi = 1.0 - 1e-13
+        u_star = if rem_mass <= 0.0
+            0.0
+        elseif rem_mass >= tbl.panel_mass[p_idx]
+            u_hi
+        else
+            Roots.find_zero(sub_cdf_tail, (0.0, u_hi), Roots.Bisection(); xatol = 1e-13, xrtol = 1e-13)
+        end
+        return t_tail + t_tail * u_star / max(1e-13, 1.0 - u_star)
+    end
+
+    a_lo = tbl.knots[p_idx]
+    a_hi = tbl.knots[p_idx + 1]
+    function sub_cdf_fin(t_val::Float64)
+        span = t_val - a_lo
         span <= 0.0 && return -rem_mass
         acc = 0.0
         @inbounds for i in eachindex(_GL32_NODES)
             x = a_lo + span * _GL32_NODES[i]
-            acc += _GL32_WEIGHTS[i] * integrand_u(x)
+            v = density_fn(x)
+            if isfinite(v) && v > 0.0
+                acc += _GL32_WEIGHTS[i] * v
+            end
         end
         return acc * span - rem_mass
     end
 
-    u_star = if rem_mass <= 0.0
+    age = if rem_mass <= 0.0
         a_lo
     elseif rem_mass >= tbl.panel_mass[p_idx]
         a_hi
     else
-        Roots.find_zero(sub_cdf, (a_lo, a_hi), Roots.Bisection(); xatol = 1e-13, xrtol = 1e-13)
+        Roots.find_zero(sub_cdf_fin, (a_lo, a_hi), Roots.Bisection(); xatol = 0.0, xrtol = 1e-13)
     end
-
-    if isfinite(tbl.t_cap)
-        m_scale = max(tbl.t_cap, tbl.scale_hint)
-        denom_c = (tbl.t_cap / m_scale) + (tbl.scale_hint / m_scale)
-        u_cap = (tbl.t_cap / m_scale) / denom_c
-        om_cap = (tbl.scale_hint / m_scale) / denom_c
-        om = (1.0 - u_star) + u_star * om_cap
-        age = tbl.scale_hint * (u_cap * u_star) / om
-        return age >= tbl.t_cap ? prevfloat(tbl.t_cap) : age
-    else
-        return tbl.scale_hint * u_star / max(1e-13, 1.0 - u_star)
+    if isfinite(tbl.t_cap) && age >= tbl.t_cap
+        return prevfloat(tbl.t_cap)
     end
+    return age
 end
 
 function _get_cached_age_table(key, builder::Function)::_AgeDensityTable
@@ -1489,21 +1622,19 @@ end
 
 function _dist_scale_hint(d::UnivariateDistribution)::Float64
     if d isa Dirac
-        return max(1e-6, Float64(d.value))
+        return max(1e-12, Float64(d.value))
     end
     m = try Float64(mean(d)) catch; NaN end
+    if isfinite(m) && m > 0.0
+        return m
+    end
     q50 = try Float64(Distributions.median(d)) catch; NaN end
     if isfinite(q50) && q50 > 0.0
-        return (isfinite(m) && m > 0.0) ? min(m, q50) : q50
+        return q50
     end
-    return (isfinite(m) && m > 0.0) ? m : 1.0
+    return 1.0
 end
 
-"""
-Sample age `a` from unnormalized density `w(a) = exp(-r * a) * S(a)` on `[0, t_cap]`
-using exact analytic formulas when available or high-precision piecewise Gauss–Legendre
-CDF inversion via `Roots.find_zero`.
-"""
 function _dist_mean_safe(d::UnivariateDistribution)::Float64
     m = try Float64(Distributions.mean(d)) catch; NaN end
     isfinite(m) && return m
@@ -1511,28 +1642,30 @@ function _dist_mean_safe(d::UnivariateDistribution)::Float64
     if isfinite(t_cap)
         t_cap <= 0.0 && return 0.0
         s = _dist_scale_hint(d)
-        m_scale = max(t_cap, s)
-        denom_c = (t_cap / m_scale) + (s / m_scale)
-        u_cap = (t_cap / m_scale) / denom_c
-        om_cap = (s / m_scale) / denom_c
-        return _quad_01(v -> begin
-            om = (1.0 - v) + v * om_cap
-            t = s * (u_cap * v) / om
-            t >= t_cap && return 0.0
-            Float64(Distributions.ccdf(d, t)) * (s * u_cap) / (om * om)
-        end, 12)
+        tbl = try
+            _build_age_density_table(t -> Float64(Distributions.ccdf(d, t)), t_cap, s)
+        catch
+            nothing
+        end
+        tbl !== nothing && return tbl.total_mass
     end
     return m
 end
 
+"""
+Sample age `a` from unnormalized density `w(a) = exp(-r * a) * S(a)` on `[0, t_cap]`
+using exact analytic formulas when available or high-precision piecewise Gauss–Legendre
+CDF inversion via `Roots.find_zero`.
+"""
 function _sample_age_from_density(noise::AbstractSellkeNoise, density_fn::Function,
                                   t_cap::Float64, scale_hint::Float64,
                                   entity_id::UInt64, sub_id::Integer;
-                                  cache_key = nothing)::Float64
+                                  cache_key = nothing,
+                                  extra_knots::Vector{Float64} = Float64[])::Float64
     tbl = if cache_key !== nothing
-        _get_cached_age_table(cache_key, () -> _build_age_density_table(density_fn, t_cap, scale_hint))
+        _get_cached_age_table(cache_key, () -> _build_age_density_table(density_fn, t_cap, scale_hint; extra_knots = extra_knots))
     else
-        _build_age_density_table(density_fn, t_cap, scale_hint)
+        _build_age_density_table(density_fn, t_cap, scale_hint; extra_knots = extra_knots)
     end
     return _sample_from_age_table(noise, tbl, entity_id, sub_id)
 end
@@ -1540,10 +1673,20 @@ end
 function _sample_euler_lotka_single(noise::AbstractSellkeNoise, d::UnivariateDistribution, r::Float64,
                                     entity_id::UInt64, sub_id::Integer)::Float64
     if d isa Exponential
-        rate_eff = r + 1.0 / Float64(Distributions.scale(d))
+        sc_d = Float64(Distributions.scale(d))
+        (sc_d > 0.0) || throw(ArgumentError("Stationary/growth initial age distribution requires positive dwell scale; got $sc_d for $d."))
+        if r == 0.0 && !isfinite(sc_d)
+            throw(ArgumentError("`:equilibrium` initial condition requires finite positive mean sojourn E[D]; got Inf for $d."))
+        end
+        rate_eff = r + (isfinite(sc_d) ? 1.0 / sc_d : 0.0)
         return draw_exp(noise, LANE_INIT, entity_id, sub_id, 1) / rate_eff
     elseif d isa Dirac
         tau = Float64(d.value)
+        tau > 0.0 || throw(ArgumentError("Stationary/growth initial age distribution is undefined for zero-duration dwell `Dirac($tau)` (zero normalizing integral)."))
+        if !isfinite(tau)
+            r > 0.0 || throw(ArgumentError("`:equilibrium` initial condition requires finite positive mean sojourn E[D]; got Inf for $d."))
+            return draw_exp(noise, LANE_INIT, entity_id, sub_id, 1) / r
+        end
         u = draw_uniform(noise, LANE_INIT, entity_id, sub_id, 1)
         age = if r == 0.0
             u * tau
@@ -1559,22 +1702,31 @@ function _sample_euler_lotka_single(noise::AbstractSellkeNoise, d::UnivariateDis
         ord = sortperm(xs_raw)
         xs = Float64[Float64(xs_raw[i]) for i in ord]
         ps = Float64[Float64(ps_raw[i]) for i in ord]
+        if r == 0.0 && any(i -> ps[i] > 0.0 && !isfinite(xs[i]), 1:n_a)
+            throw(ArgumentError("`:equilibrium` initial condition requires finite positive mean sojourn E[D]; got Inf for $d."))
+        end
+        # Reverse cumulative survival suf[i] = ∑_{j >= i} ps[j] avoids catastrophic subtraction of tiny tail mass
+        suf = Vector{Float64}(undef, n_a + 1)
+        suf[n_a + 1] = 0.0
+        @inbounds for i in n_a:-1:1
+            suf[i] = suf[i + 1] + ps[i]
+        end
         # Build intervals [a_k, b_k) with constant survival S_k = P(D > a_k)
         lo_v = Float64[]
         hi_v = Float64[]
         w_v  = Float64[]
-        surv = 1.0
         prev_x = 0.0
         for i in 1:n_a
             xi = xs[i]
-            pi = ps[i]
+            surv = suf[i]
             if xi > prev_x && surv > 0.0
-                Δ = xi - prev_x
-                wk = if r == 0.0
-                    surv * Δ
+                wk = if !isfinite(xi)
+                    # r > 0.0 guaranteed above
+                    surv * exp(-r * prev_x) / r
+                elseif r == 0.0
+                    surv * (xi - prev_x)
                 else
-                    # surv * exp(-r * prev_x) * (1 - exp(-r * Δ)) / r
-                    surv * exp(-r * prev_x) * (-expm1(-r * Δ)) / r
+                    surv * exp(-r * prev_x) * (-expm1(-r * (xi - prev_x))) / r
                 end
                 if wk > 0.0 && isfinite(wk)
                     push!(lo_v, prev_x)
@@ -1583,8 +1735,8 @@ function _sample_euler_lotka_single(noise::AbstractSellkeNoise, d::UnivariateDis
                 end
             end
             if xi >= 0.0
-                surv = max(0.0, surv - pi)
                 prev_x = max(prev_x, xi)
+                !isfinite(prev_x) && break
             end
         end
         tot_w = sum(w_v)
@@ -1605,6 +1757,9 @@ function _sample_euler_lotka_single(noise::AbstractSellkeNoise, d::UnivariateDis
         v_loc = clamp((target - prev_acc) / w_v[idx], 0.0, 1.0)
         a_lo = lo_v[idx]
         a_hi = hi_v[idx]
+        if !isfinite(a_hi)
+            return a_lo - log1p(-min(v_loc, prevfloat(1.0))) / r
+        end
         age = if r == 0.0
             a_lo + v_loc * (a_hi - a_lo)
         else
@@ -1619,9 +1774,13 @@ function _sample_euler_lotka_single(noise::AbstractSellkeNoise, d::UnivariateDis
         end
         t_cap = _dist_upper_cap(d)
         s_hint = r > 0.0 ? min(_dist_scale_hint(d), 1.0 / r) : _dist_scale_hint(d)
+        ek = Float64[]
+        _collect_dist_age_knots!(ek, d, t_cap)
+        r > 0.0 && push!(ek, 1.0 / r)
         return _sample_age_from_density(noise, a -> exp(-r * a) * Float64(Distributions.ccdf(d, a)),
                                         t_cap, s_hint, entity_id, sub_id;
-                                        cache_key = (:el_single, d, r))
+                                        cache_key = (:el_single, d, r),
+                                        extra_knots = ek)
     end
 end
 
@@ -1806,6 +1965,11 @@ function _sample_initial_autonomous_hop_with_age(noise::AbstractSellkeNoise, spe
                 if r > 0.0
                     s_hint = min(s_hint, 1.0 / r)
                 end
+                ek_comp = Float64[]
+                for d in dists_t0
+                    _collect_dist_age_knots!(ek_comp, d, t_cap)
+                end
+                r > 0.0 && push!(ek_comp, 1.0 / r)
                 surv_prod = a -> begin
                     p = exp(-r * a)
                     for d in dists_t0
@@ -1814,7 +1978,8 @@ function _sample_initial_autonomous_hop_with_age(noise::AbstractSellkeNoise, spe
                     p
                 end
                 a = _sample_age_from_density(noise, surv_prod, t_cap, s_hint, entity_id, 0;
-                                             cache_key = (:el_comp, Tuple(dists_t0), r))
+                                             cache_key = (:el_comp, Tuple(dists_t0), r),
+                                             extra_knots = ek_comp)
             end
             τ, dest, rx = _sample_given_age(noise, spec, a, entity_id, t0)
             return (τ, dest, rx, a)
@@ -1837,6 +2002,14 @@ function _sample_initial_autonomous_hop_with_age(noise::AbstractSellkeNoise, spe
             if r > 0.0
                 s_hint = min(s_hint, 1.0 / r)
             end
+            ek_composite = Float64[]
+            for d in ext_t0
+                _collect_dist_age_knots!(ek_composite, d, t_cap)
+            end
+            for d in spec.branch_dists
+                _collect_dist_age_knots!(ek_composite, d, t_cap)
+            end
+            r > 0.0 && push!(ek_composite, 1.0 / r)
             surv_comp = a -> begin
                 s_ext = 1.0
                 for d in ext_t0
@@ -1850,7 +2023,8 @@ function _sample_initial_autonomous_hop_with_age(noise::AbstractSellkeNoise, spe
                 exp(-r * a) * s_ext * s_int
             end
             a = _sample_age_from_density(noise, surv_comp, t_cap, s_hint, entity_id, 0;
-                                         cache_key = (:el_composite, Tuple(ext_t0), Tuple(spec.branch_dists), Tuple(spec.branch_probs), r))
+                                         cache_key = (:el_composite, Tuple(ext_t0), Tuple(spec.branch_dists), Tuple(spec.branch_probs), r),
+                                         extra_knots = ek_composite)
             τ, dest, rx = _sample_given_age(noise, spec, a, entity_id, t0)
             return (τ, dest, rx, a)
         else
@@ -2175,6 +2349,7 @@ function _compile_autonomous_exits_impl(report::CompilationReport)::Dict{Int, Co
             b_dest_idxs = Union{Int, Nothing}[]
             b_weights = Float64[]
             b_dists = UnivariateDistribution[]
+            zero_b_rx_idxs = Int[]
             matched_rxs = Set{Int}()
 
             for (bi, btag) in enumerate(bspec.rx_tags)
@@ -2217,6 +2392,8 @@ function _compile_autonomous_exits_impl(report::CompilationReport)::Dict{Int, Co
                     push!(b_dest_idxs, sc.reaction_dests[r_match])
                     push!(b_weights, w)
                     push!(b_dists, d)
+                else
+                    push!(zero_b_rx_idxs, r_match)
                 end
             end
 
@@ -2237,12 +2414,15 @@ function _compile_autonomous_exits_impl(report::CompilationReport)::Dict{Int, Co
                     pspec = get(passage_by_rx_pair, (u_sym, d_sym), nothing)
                 end
                 if pspec !== nothing
-                    push!(ext_rxs, r_idx)
-                    push!(ext_dests, d_idx)
-                    push!(ext_dists, _eval_dist_at(pspec.dist_fn, p_sym, 0.0, pspec.time_dependent))
-                    push!(ext_fns, pspec.dist_fn)
-                    push!(ext_td, pspec.time_dependent)
-                    any_ext_td |= pspec.time_dependent
+                    d_ext = _eval_dist_at(pspec.dist_fn, p_sym, 0.0, pspec.time_dependent)
+                    if pspec.time_dependent || _dist_has_finite_mass_strict(d_ext)
+                        push!(ext_rxs, r_idx)
+                        push!(ext_dests, d_idx)
+                        push!(ext_dists, d_ext)
+                        push!(ext_fns, pspec.dist_fn)
+                        push!(ext_td, pspec.time_dependent)
+                        any_ext_td |= pspec.time_dependent
+                    end
                 else
                     h_val = _extract_const_float(Symbolics.substitute(sc.per_capita_hazards[r_idx], subs_map))
                     (h_val !== nothing && h_val >= 0.0) ||
@@ -2264,7 +2444,8 @@ function _compile_autonomous_exits_impl(report::CompilationReport)::Dict{Int, Co
                     result[u_idx] = CompiledAutonomousExit(
                         u_idx, :absorbing, Int[], Union{Int,Nothing}[], Float64[], UnivariateDistribution[], 0.0,
                         Int[], Union{Int,Nothing}[], Float64[], UnivariateDistribution[],
-                        Int[], Union{Int,Nothing}[], UnivariateDistribution[]
+                        Int[], Union{Int,Nothing}[], UnivariateDistribution[],
+                        false, Any[], Bool[], Any[], Bool[], Dict{Symbol, Float64}(), zero_b_rx_idxs
                     )
                 else
                     ext_rates = Float64[d isa Exponential ? inv(Float64(Distributions.scale(d))) : 0.0 for d in ext_dists]
@@ -2274,7 +2455,8 @@ function _compile_autonomous_exits_impl(report::CompilationReport)::Dict{Int, Co
                         ext_rxs, ext_dests, ext_rates, ext_dists, sum(ext_rates),
                         Int[], Union{Int,Nothing}[], Float64[], UnivariateDistribution[],
                         Int[], Union{Int,Nothing}[], UnivariateDistribution[],
-                        any_ext_td, ext_fns, ext_td, Any[], Bool[], any_ext_td ? copy(p_sym) : Dict{Symbol, Float64}()
+                        any_ext_td, ext_fns, ext_td, Any[], Bool[], any_ext_td ? copy(p_sym) : Dict{Symbol, Float64}(),
+                        zero_b_rx_idxs
                     )
                 end
             else
@@ -2283,14 +2465,16 @@ function _compile_autonomous_exits_impl(report::CompilationReport)::Dict{Int, Co
                     result[u_idx] = CompiledAutonomousExit(
                         u_idx, :branching, Int[], Union{Int,Nothing}[], Float64[], UnivariateDistribution[], 0.0,
                         b_rx_idxs, b_dest_idxs, b_probs, b_dists,
-                        Int[], Union{Int,Nothing}[], UnivariateDistribution[]
+                        Int[], Union{Int,Nothing}[], UnivariateDistribution[],
+                        false, Any[], Bool[], Any[], Bool[], Dict{Symbol, Float64}(), zero_b_rx_idxs
                     )
                 else
                     result[u_idx] = CompiledAutonomousExit(
                         u_idx, :composite, Int[], Union{Int,Nothing}[], Float64[], UnivariateDistribution[], 0.0,
                         b_rx_idxs, b_dest_idxs, b_probs, b_dists,
                         ext_rxs, ext_dests, ext_dists,
-                        any_ext_td, Any[], Bool[], ext_fns, ext_td, any_ext_td ? copy(p_sym) : Dict{Symbol, Float64}()
+                        any_ext_td, Any[], Bool[], ext_fns, ext_td, any_ext_td ? copy(p_sym) : Dict{Symbol, Float64}(),
+                        zero_b_rx_idxs
                     )
                 end
             end
@@ -2370,15 +2554,19 @@ function _compile_autonomous_exits_impl(report::CompilationReport)::Dict{Int, Co
                     pspec = get(passage_by_rx_pair, (u_sym, d_sym), nothing)
                 end
                 if pspec !== nothing
-                    any_spec = true
-                    any_td |= pspec.time_dependent
                     d = _eval_dist_at(pspec.dist_fn, p_sym, 0.0, pspec.time_dependent)
-                    push!(rx_idxs, r_idx)
-                    push!(dest_idxs, d_idx)
-                    push!(dists, d)
-                    push!(dist_fns, pspec.dist_fn)
-                    push!(dist_td, pspec.time_dependent)
-                    push!(rates, 1.0 / max(1e-300, Float64(mean(d))))
+                    if pspec.time_dependent || _dist_has_finite_mass_strict(d)
+                        any_spec = true
+                        any_td |= pspec.time_dependent
+                        push!(rx_idxs, r_idx)
+                        push!(dest_idxs, d_idx)
+                        push!(dists, d)
+                        push!(dist_fns, pspec.dist_fn)
+                        push!(dist_td, pspec.time_dependent)
+                        m_d = _dist_mean_safe(d)
+                        r_d = (isfinite(m_d) && m_d > 0.0) ? (1.0 / max(1e-300, m_d)) : (m_d == 0.0 ? 1e300 : 0.0)
+                        push!(rates, r_d)
+                    end
                 else
                     h_val = _extract_const_float(Symbolics.substitute(sc.per_capita_hazards[r_idx], subs_map))
                     (h_val !== nothing && h_val >= 0.0) ||
@@ -2471,6 +2659,28 @@ function with_sellke(rn::ReactionSystem;
     end
 
     rn_sp_names = Set{Symbol}(_species_symbol(s) for s in Catalyst.species(rn))
+    rn_rxs = Catalyst.reactions(rn)
+    rn_rx_tags_all = Set{Symbol}()
+    for rx in rn_rxs
+        if Catalyst.hasmisc(rx)
+            tag_r = _extract_rx_sellke_tag(Catalyst.getmisc(rx))
+            tag_r !== nothing && push!(rn_rx_tags_all, tag_r)
+        end
+    end
+    function _has_matching_single_src_rx(src::Symbol, dst::Union{Symbol, Nothing})::Bool
+        for rx in rn_rxs
+            length(rx.substrates) == 1 || continue
+            _species_symbol(rx.substrates[1]) === src || continue
+            if dst === nothing
+                isempty(rx.products) && return true
+                # Also permit sink reactions that only produce counters (not src itself)
+                all(pr -> _species_symbol(pr) !== src, rx.products) && return true
+            else
+                any(pr -> _species_symbol(pr) === dst, rx.products) && return true
+            end
+        end
+        return false
+    end
     new_exit_sources = Set{Symbol}()
 
     if exits !== nothing
@@ -2482,6 +2692,8 @@ function with_sellke(rn::ReactionSystem;
                     throw(ArgumentError("`with_sellke`: unknown source species `$src` (available: $(sort!(collect(rn_sp_names))))."))
                 (dst === nothing || dst in rn_sp_names) ||
                     throw(ArgumentError("`with_sellke`: unknown destination species `$dst` (available: $(sort!(collect(rn_sp_names))))."))
+                _has_matching_single_src_rx(src, dst) ||
+                    throw(ArgumentError("`with_sellke`: no single-substrate reaction `$src --> $(dst === nothing ? :∅ : dst)` found in `rn`."))
                 if src in existing_compartments
                     throw(ArgumentError("Conflicting multi-tier Sellke specification for compartment `$src`: compartment already has `$(existing_policy[src])` metadata attached. Remove duplicate tier specification (ADR-001)."))
                 end
@@ -2525,8 +2737,12 @@ function with_sellke(rn::ReactionSystem;
                         end
                     end
                 end
-                if !(k in rn_rx_tags) && val.source === :_
-                    throw(ArgumentError("`with_sellke`: reaction tag `:$k` not found on any reaction in `rn` (available tags: $(sort!(collect(rn_rx_tags)))). Use `(:Src => :Dest) => dist` for untagged Catalyst systems."))
+                if !(k in rn_rx_tags)
+                    if val.source === :_
+                        throw(ArgumentError("`with_sellke`: reaction tag `:$k` not found on any reaction in `rn` (available tags: $(sort!(collect(rn_rx_tags)))). Use `(:Src => :Dest) => dist` for untagged Catalyst systems."))
+                    elseif !_has_matching_single_src_rx(val.source, val.dest)
+                        throw(ArgumentError("`with_sellke`: reaction tag `:$k` not found and no matching reaction `$(val.source) --> $(val.dest === nothing ? :∅ : val.dest)` exists in `rn`."))
+                    end
                 end
                 eff_src = val.source !== :_ ? val.source : (tag_src === nothing ? :_ : tag_src)
                 if eff_src !== :_ && eff_src in existing_compartments
@@ -2550,6 +2766,15 @@ function with_sellke(rn::ReactionSystem;
     for b in blist
         (b.source in rn_sp_names) ||
             throw(ArgumentError("`with_sellke`: unknown `@branch` source species `$(b.source)`."))
+        for bi in eachindex(b.dests)
+            btag = b.rx_tags[bi]
+            bdest = b.dests[bi]
+            (bdest === nothing || bdest in rn_sp_names) ||
+                throw(ArgumentError("`with_sellke`: unknown `@branch` destination species `$bdest`."))
+            if !(btag in rn_rx_tags_all) && !_has_matching_single_src_rx(b.source, bdest)
+                throw(ArgumentError("`with_sellke`: `@branch` entry `$(b.source) --> $(bdest === nothing ? :∅ : bdest)` (tag `:$btag`) matches no reaction in `rn`."))
+            end
+        end
         if b.source in existing_compartments || b.source in new_exit_sources
             throw(ArgumentError("Conflicting multi-tier Sellke specification for compartment `$(b.source)`: cannot combine `exits` and `branches` for the same compartment (ADR-001)."))
         end

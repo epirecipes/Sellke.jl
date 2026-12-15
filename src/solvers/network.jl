@@ -35,7 +35,11 @@ struct _NetAutoEvent
     rx_idx::Int
     hop_step::Int
     infectivity::Float64
+    raw_time::Float64
 end
+
+_NetAutoEvent(time::Float64, seq::Int, node::Int, src_u::Int, dest_v::Int, rx_idx::Int, hop_step::Int, infectivity::Float64) =
+    _NetAutoEvent(time, seq, node, src_u, dest_v, rx_idx, hop_step, infectivity, time)
 
 Base.isless(a::_NetAutoEvent, b::_NetAutoEvent) =
     a.time != b.time ? (a.time < b.time) : (a.seq < b.seq)

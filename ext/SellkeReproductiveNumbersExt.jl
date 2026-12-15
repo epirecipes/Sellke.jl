@@ -45,7 +45,38 @@ function _validate_ngm_support(prob::Sellke.SellkeProblem, fname::String)
                 throw(ArgumentError("`$fname(prob::SellkeProblem)`: `@branch` on `$u_sym` has all zero branch weights, yielding an undefined (`0/0`) Markovian surrogate in `prob.system`."))
             end
         end
-        spec.policy === :markov && continue
+        # Verify any active outgoing reaction from u_idx that Sellke dropped (e.g. zero-weight @branch
+        # or infinite-scale/Dirac(Inf) exit override) also has zero Catalyst rate in prob.system.
+        kept_rxs = Set{Int}()
+        for r in spec.rx_idxs; push!(kept_rxs, r); end
+        for r in spec.branch_rx_idxs; push!(kept_rxs, r); end
+        for r in spec.ext_rx_idxs; push!(kept_rxs, r); end
+        for r_idx in rep.active_reactions
+            sc.reaction_sources[r_idx] == u_idx || continue
+            r_idx in kept_rxs && continue
+            cat_rate = Base.@lock Sellke._SYMBOLICS_LOCK begin
+                Sellke._extract_const_float(
+                    Sellke.Symbolics.substitute(sc.per_capita_hazards[r_idx], rep.param_values)
+                )
+            end
+            if cat_rate === nothing || cat_rate != 0.0
+                throw(ArgumentError("`$fname(prob::SellkeProblem)`: Catalyst reaction rate ($cat_rate) on `$u_sym` is non-zero for an exit suppressed by Sellke metadata (zero-weight `@branch` or infinite dwell); align the Catalyst rate to 0 or use a matched `ReactionSystem`."))
+            end
+        end
+        if spec.policy === :markov
+            for k in eachindex(spec.rx_idxs)
+                exp_rate = spec.rates[k]
+                cat_rate = Base.@lock Sellke._SYMBOLICS_LOCK begin
+                    Sellke._extract_const_float(
+                        Sellke.Symbolics.substitute(sc.per_capita_hazards[spec.rx_idxs[k]], rep.param_values)
+                    )
+                end
+                if cat_rate === nothing || !(exp_rate > 0.0 ? isapprox(cat_rate, exp_rate; rtol = 1e-6, atol = 0.0) : (cat_rate == 0.0))
+                    throw(ArgumentError("`$fname(prob::SellkeProblem)`: Catalyst reaction rate ($cat_rate) on `$u_sym` does not match the attached Sellke dwell mean rate ($exp_rate) (e.g. via `with_sellke`); declare the dwell in `@sellke_network` or pass a matched `ReactionSystem`."))
+                end
+            end
+            continue
+        end
         spec.policy === :absorbing && continue
         if spec.has_time_dep
             throw(ArgumentError("`$fname(prob::SellkeProblem)` does not support entry-time-dependent `~ Dist(t)` passage times on `$u_sym`."))

@@ -133,7 +133,7 @@ function hybrid_saltation_sensitivity(a::Real, b::Real, β::Real, η::Real,
         # Exact cancellation of rate0 via Q / rate0 == t_star (valid even when rate0 underflows to 0.0)
         dt_star_dβ = -t_star / βf
         dt_star_dη = -(y0f + 0.5 * af * t_star) * t_star
-    elseif isfinite(rate0) && rate0 > 0.0 && abs((k * Qf) / rate0) < 1e-12
+    elseif isfinite(rate0) && rate0 > 0.0 && (log(abs(k)) + log(Qf) - log_rate0) < -27.631021115928547
         t_star = Qf / rate0
         crossed = t_star < Tf
         y_minus = y0f + af * t_star
@@ -142,18 +142,17 @@ function hybrid_saltation_sensitivity(a::Real, b::Real, β::Real, η::Real,
         dt_star_dη = -(y0f + 0.5 * af * t_star) * t_star
     else
         # Solve exp(k * t_star) = 1 + k * Q / exp(log_rate0) via overflow-free softplus / log1mexp
+        L = log(abs(k)) + log(Qf) - log_rate0
         if k > 0.0
-            L = log(k * Qf) - log_rate0
             u = L > 0.0 ? (L + log1p(exp(-L))) : log1p(exp(L))
         else
-            L = log((-k) * Qf) - log_rate0
             if L >= 0.0
                 return (crossed = false, t_star = Inf, y_minus = NaN, y_plus = NaN, y_T = y0f + af * Tf,
                         dt_star_dβ = 0.0, dt_star_dη = 0.0,
                         dyT_dβ = 0.0, dyT_dη = 0.0, dyT_dc = 0.0, dyT_dd = 0.0,
                         saltation_matrix = [1.0 0.0; 0.0 1.0])
             end
-            u = log(-expm1(L))
+            u = L < -log(2.0) ? log1p(-exp(L)) : log(-expm1(L))
         end
         t_star = u / k
         crossed = isfinite(t_star) && t_star < Tf
@@ -1253,16 +1252,34 @@ function network_sir_message_passing(W::AbstractMatrix{<:Real},
     end
 
     record_row!(1, y)
+    # Subdivide RK4 steps whenever stiffness rate * h exceeds safe stability region (h_sub * max_rate <= 0.5)
+    max_rate = 0.0
+    for e in 1:E
+        j, i, wij = edges[e]
+        in_sum = 0.0
+        for ea in in_edges[j]
+            edges[ea][1] == i && continue
+            in_sum += edges[ea][3]
+        end
+        r_e = wij + γf[j] + in_sum
+        r_e > max_rate && (max_rate = r_e)
+    end
+    n_sub = max_rate > 0.0 ? max(1, ceil(Int, h * max_rate / 0.2)) : 1
+    n_sub <= 1_000_000 ||
+        throw(ArgumentError("network_sir_message_passing: step size dt=$dt requires $n_sub RK4 substeps per output step (max_rate=$max_rate); pass a smaller dt."))
+    h_sub = h / n_sub
     k1 = similar(y); k2 = similar(y); k3 = similar(y); k4 = similar(y); yt = similar(y)
     for step in 1:n_steps
-        rhs!(k1, y)
-        @. yt = y + 0.5 * h * k1
-        rhs!(k2, yt)
-        @. yt = y + 0.5 * h * k2
-        rhs!(k3, yt)
-        @. yt = y + h * k3
-        rhs!(k4, yt)
-        @. y = y + (h / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
+        for _ in 1:n_sub
+            rhs!(k1, y)
+            @. yt = y + 0.5 * h_sub * k1
+            rhs!(k2, yt)
+            @. yt = y + 0.5 * h_sub * k2
+            rhs!(k3, yt)
+            @. yt = y + h_sub * k3
+            rhs!(k4, yt)
+            @. y = y + (h_sub / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
+        end
         record_row!(step + 1, y)
     end
 

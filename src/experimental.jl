@@ -245,16 +245,18 @@ function dsa_loglikelihood(spec::DSASpec,
     times = sort(Float64.(infection_times))
     all(t -> isfinite(t) && 0.0 < t <= T, times) ||
         throw(ArgumentError("All infection times must be finite and satisfy 0 < t_i <= T_obs."))
-    grid = isempty(times) ? Float64[T] : vcat(times, Float64[T])
+    isempty(times) && return 0.0
+    grid = vcat(times, Float64[T])
     res = dsa_survival_curve(spec, grid)
     # Use -expm1(-H(T)) to avoid catastrophic cancellation in 1 - S(T) at small T
     τ_T = -expm1(-res.cum_hazard[end])
     τ_T > 0.0 || return -Inf
+    log_τ_T = log(τ_T)
     ll = 0.0
     for i in eachindex(times)
         fi = res.infection_density[i]
         fi > 0.0 || return -Inf
-        ll += log(fi / τ_T)
+        ll += log(fi) - log_τ_T
     end
     return ll
 end

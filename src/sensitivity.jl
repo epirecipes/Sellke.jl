@@ -380,6 +380,18 @@ function _summarize_counterfactual(base_vals::Vector{Float64}, alt_vals::Vector{
                                 corr, vrf, base_vals, alt_vals, diffs, M)
 end
 
+function _has_state_pulse_interventions(prob::SellkeProblem)::Bool
+    ivs = _resolve_problem_interventions(prob, ScheduledIntervention[])
+    return any(iv -> !isempty(iv.state_pulses), ivs)
+end
+
+function _with_force_per_agent(alg::SellkeHybrid)
+    return SellkeHybrid(alg.inversion;
+                        continuous_flow = alg.continuous_flow,
+                        interventions = alg.interventions,
+                        force_per_agent = true)
+end
+
 """
     compare_interventions(prob_base::SellkeProblem, prob_alt::SellkeProblem, summary_fn;
                           alg = SellkeAuto(), n_replicates = 200, seed = 1,
@@ -395,18 +407,6 @@ Automatically uses `SellkeOrderStat` when both models qualify for monotone
 Fréchet–Hoeffding coupling, or entity-keyed `SellkeIndividual`/`SellkeHybrid`/`SellkeNetwork`
 when interventions or structure require individual identity.
 """
-function _has_state_pulse_interventions(prob::SellkeProblem)::Bool
-    ivs = _resolve_problem_interventions(prob, ScheduledIntervention[])
-    return any(iv -> !isempty(iv.state_pulses), ivs)
-end
-
-function _with_force_per_agent(alg::SellkeHybrid)
-    return SellkeHybrid(alg.inversion;
-                        continuous_flow = alg.continuous_flow,
-                        interventions = alg.interventions,
-                        force_per_agent = true)
-end
-
 function compare_interventions(prob_base::SellkeProblem, prob_alt::SellkeProblem, summary_fn;
                                alg = SellkeAuto(),
                                n_replicates::Integer = 200,

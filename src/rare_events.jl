@@ -496,6 +496,9 @@ function _extract_single_sir_params(prob::SellkeProblem;
     if any(r -> sc.reaction_kinds[r] === :entry, prob.report.active_reactions)
         throw(ArgumentError("Requires a closed population without entry/birth reactions."))
     end
+    if any(r -> sc.reaction_kinds[r] === :general_rtc, prob.report.active_reactions)
+        throw(ArgumentError("Does not support general multi-reactant/higher-order `:general_rtc` reactions."))
+    end
     if !allow_susceptibility_kernel && _has_susceptibility_kernels(ad)
         throw(ArgumentError("Does not support `@susceptibility` waning immunity kernels; use `SellkeWaning()`."))
     end
@@ -839,6 +842,9 @@ function rare_event_exceedance_posterior(S0::Integer, I0::Integer,
     kf = Int(k)
     Nf = Float64(N)
     M = Int(n_samples)
+    (s0 >= 0 && i0 >= 0) || throw(ArgumentError("S0 and I0 must be >= 0; got S0=$s0, I0=$i0."))
+    (isfinite(Nf) && Nf > 0.0) || throw(ArgumentError("N must be finite and > 0; got $N."))
+    M >= 1 || throw(ArgumentError("n_samples must be >= 1; got $M."))
     kf <= 0 && return RareEventResult(1.0, 0.0, (1.0, 1.0), 0.0, Float64(M), 1, :beta_rb, 0.0, Inf, kf)
     (kf > s0 || i0 == 0) &&
         return RareEventResult(0.0, 0.0, (0.0, 0.0), 0.0, Float64(M), 1, :beta_rb, 0.0, 1.0, kf)
@@ -864,7 +870,17 @@ function rare_event_exceedance_posterior(S0::Integer, I0::Integer,
                 cum_τ += draw_dwell(noise, dwell_dist, UInt64(i0 + m), 0, 1)
             end
         end
-        log_est[rep] = isfinite(β_crit) ? Float64(Distributions.logccdf(beta_prior, β_crit)) : -Inf
+        log_est[rep] = if !isfinite(β_crit)
+            -Inf
+        elseif beta_prior isa Dirac
+            Float64(beta_prior.value) >= β_crit ? 0.0 : -Inf
+        elseif beta_prior isa DiscreteUnivariateDistribution
+            p_ge = clamp(Float64(Distributions.ccdf(beta_prior, β_crit)) +
+                         Float64(Distributions.pdf(beta_prior, β_crit)), 0.0, 1.0)
+            p_ge > 0.0 ? log(p_ge) : Float64(Distributions.logccdf(beta_prior, β_crit))
+        else
+            Float64(Distributions.logccdf(beta_prior, β_crit))
+        end
     end
     return _summarize_rare_estimates(log_est, :beta_rb, 0.0, kf)
 end

@@ -442,7 +442,44 @@ end
         return λf < zero(T) ? convert(T, -Inf) : -λf
     end
     λf <= zero(T) && return convert(T, -Inf)
+    if _primal_f64(yf) > 1024.0
+        return _logpmf_poisson_stirling(yf, λf)
+    end
     return yf * log(λf) - λf - SpecialFunctions.loggamma(yf + one(T))
+end
+
+@inline function _l1mx(t::T) where {T <: Real}
+    if abs(_primal_f64(t)) < 1e-3
+        return -(t * t) * (T(0.5) + t * (T(-1.0 / 3.0) + t * (T(0.25) + t * (T(-0.2) + t * (T(1.0 / 6.0) - t / T(7.0))))))
+    end
+    return log1p(t) - t
+end
+
+@inline function _stirling_B(w::T) where {T <: Real}
+    iw = one(T) / w
+    iw2 = iw * iw
+    return iw * (T(1.0 / 12.0) + iw2 * (T(-1.0 / 360.0) + iw2 * T(1.0 / 1260.0)))
+end
+
+@inline function _logpmf_poisson_stirling(yf::T, λf::T) where {T <: Real}
+    δ = λf - yf
+    dev = if abs(_primal_f64(δ)) < 1e-3 * _primal_f64(yf)
+        yf * _l1mx(δ / yf)
+    else
+        yf * (log(λf) - log(yf)) - δ
+    end
+    return dev - T(0.5) * log(T(2π) * yf) - _stirling_B(yf)
+end
+
+@inline function _log1p_ratio(μf::T, ϕf::T) where {T <: Real}
+    μp = _primal_f64(μf)
+    ϕp = _primal_f64(ϕf)
+    r_p = μp / ϕp
+    if isfinite(r_p) && r_p < 1e250
+        return log1p(μf / ϕf)
+    end
+    d_log = log(μf) - log(ϕf)
+    return d_log + log1p(exp(-d_log))
 end
 
 @inline function _logpmf_negbin_mean_disp(y::Real, μ::Real, ϕ::Real)
@@ -453,42 +490,54 @@ end
     yf, μf, ϕf = convert(T, y), convert(T, μ), convert(T, ϕ)
     yf < 0 && return convert(T, -Inf)
     if yf == 0
-        return μf < zero(T) ? convert(T, -Inf) : (-ϕf * log1p(μf / ϕf))
+        return μf < zero(T) ? convert(T, -Inf) : (-ϕf * _log1p_ratio(μf, ϕf))
     end
     μf <= zero(T) && return convert(T, -Inf)
     # NB(r = ϕ, p = ϕ / (ϕ + μ))
-    # Avoid catastrophic cancellation in loggamma(y + ϕ) - loggamma(ϕ) when ϕ >> y
     yp = _primal_f64(yf)
     ϕp = _primal_f64(ϕf)
     μp = _primal_f64(μf)
     if isinteger(yp) && yp <= 1024.0 && ϕp > 1e5 * max(1.0, yp, μp)
         yi = Int(yp)
-        acc = yf * log(μf) - SpecialFunctions.loggamma(yf + one(T)) - ϕf * log1p(μf / ϕf)
+        acc = yf * log(μf) - SpecialFunctions.loggamma(yf + one(T)) - ϕf * _log1p_ratio(μf, ϕf)
         denom = ϕf + μf
         for j in 0:(yi - 1)
             acc += log1p((T(j) - μf) / denom)
         end
         return acc
+    elseif yp > 1024.0
+        # Centered Stirling deviance avoids catastrophic loggamma cancellation for all large y
+        if ϕp > 1e12 * max(1.0, yp * yp, μp * μp)
+            return _logpmf_poisson_stirling(yf, μf)
+        elseif ϕp >= 16.0
+            δ = μf - yf
+            yϕ = yf + ϕf
+            dev = if abs(_primal_f64(δ)) < 1e-3 * yp
+                yf * _l1mx(δ / yf) - yϕ * _l1mx(δ / yϕ)
+            else
+                t2 = abs(_primal_f64(δ)) < 0.5 * (yp + ϕp) ?
+                     yϕ * log1p(δ / yϕ) :
+                     yϕ * (log(μf + ϕf) - log(yϕ))
+                yf * (log(μf) - log(yf)) - t2
+            end
+            # Variance at y is y * (y + ϕ) / ϕ => -0.5 * log(2π * y * (y + ϕ) / ϕ)
+            half_log = T(0.5) * (log(T(2π)) + (ϕp >= yp ? (log(yf) + log1p(yf / ϕf)) :
+                                                          (T(2) * log(yf) - log(ϕf) + log1p(ϕf / yf))))
+            return dev - half_log + _stirling_B(yϕ) - _stirling_B(ϕf) - _stirling_B(yf)
+        else
+            # Large y, small ϕ (< 16): Stirling for loggamma(y + ϕ) - loggamma(y + 1), exact loggamma(ϕ)
+            yϕ = yf + ϕf
+            lg_diff = (ϕf - one(T)) * log(yf) + (yϕ - T(0.5)) * log1p(ϕf / yf) - ϕf +
+                      _stirling_B(yϕ) - _stirling_B(yf)
+            return lg_diff - SpecialFunctions.loggamma(ϕf) - ϕf * _log1p_ratio(μf, ϕf) - yf * log1p(ϕf / μf)
+        end
     elseif ϕp > 1e12 * max(1.0, yp * yp, μp * μp)
-        # Exact Poisson limit (correction O((y - μ)^2 / ϕ) < 1e-12)
         return yf * log(μf) - μf - SpecialFunctions.loggamma(yf + one(T))
-    elseif ϕp > 1e5 * max(1.0, yp, μp)
-        # Cancellation-free Stirling difference for loggamma(ϕ + y) - loggamma(ϕ) - y * log(ϕ + μ)
-        # when y > 1024 and ϕ >> max(y, μ) (avoids ulp(loggamma(ϕ)) catastrophe)
-        x = yf / ϕf
-        z = μf / ϕf
-        l1mx = -(x * x) * (T(0.5) + x * (T(-1.0 / 3.0) + x * (T(0.25) + x * (T(-0.2) + x / T(6.0)))))
-        inv_ϕ = one(T) / ϕf
-        inv_ϕy = one(T) / (ϕf + yf)
-        b_diff = (-yf * inv_ϕ * inv_ϕy) / T(12) +
-                 (yf * inv_ϕ * inv_ϕy) * (inv_ϕ * inv_ϕ + inv_ϕ * inv_ϕy + inv_ϕy * inv_ϕy) / T(360)
-        return ϕf * l1mx + (yf - T(0.5)) * log1p(x) - yf * log1p(z) + b_diff +
-               yf * log(μf) - SpecialFunctions.loggamma(yf + one(T)) - ϕf * log1p(z)
     end
     return SpecialFunctions.loggamma(yf + ϕf) -
            SpecialFunctions.loggamma(ϕf) -
            SpecialFunctions.loggamma(yf + one(T)) -
-           ϕf * log1p(μf / ϕf) +
+           ϕf * _log1p_ratio(μf, ϕf) +
            yf * (log(μf) - log(ϕf + μf))
 end
 

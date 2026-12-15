@@ -805,8 +805,14 @@ function waning_flln(β::Real, dwell_dist::UnivariateDistribution,
     h = (t1 - t0) / n_steps
     ts = [t0 + n * h for n in 0:n_steps]
 
-    amax_f = a_max === nothing ? max(t1 - t0 + 2h, 50.0) : Float64(a_max)
-    n_age = max(2, ceil(Int, amax_f / h))
+    amax_f = if a_max === nothing
+        t1 - t0 + 2h
+    else
+        af = Float64(a_max)
+        (isfinite(af) && af > 0.0) || throw(ArgumentError("a_max must be finite and > 0; got $a_max."))
+        af
+    end
+    n_age = max(2, min(n_steps + 2, ceil(Int, min(amax_f, (n_steps + 2) * h) / h)))
     # Age grid midpoints a_k = (k - 0.5) * h for k = 1..n_age; bin n_age acts as absorbing tail bin a >= a_max
     σ_age = [waning_curve((k - 0.5) * h) for k in 1:n_age]
     σ_tail = _waning_asymptotic_sus(waning_curve)
@@ -848,7 +854,7 @@ function waning_flln(β::Real, dwell_dist::UnivariateDistribution,
     S_vec[1] = S_cur
     I_vec[1] = I_cur
     R_vec[1] = R_cur
-    Seff_vec[1] = S_cur + R_cur * σ_age[1]
+    Seff_vec[1] = S_cur + R_cur * waning_curve(0.0)
     foi_vec[1] = βf * (I_cur / N_tot)
 
     for n in 1:n_steps

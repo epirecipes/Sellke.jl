@@ -111,7 +111,8 @@ end
 
 function _competing_interval_weights!(w::Vector{Float64},
                                       dists::Vector{UnivariateDistribution},
-                                      a0::Float64, a1::Float64)
+                                      a0::Float64, a1::Float64;
+                                      include_zero::Bool = true)
     n_routes = length(dists)
     fill!(w, 0.0)
     a1 <= a0 && return nothing
@@ -132,12 +133,12 @@ function _competing_interval_weights!(w::Vector{Float64},
         return nothing
     end
 
-    # Collect all discrete atoms in [a0, a1] (include a0 only when a0 == 0.0; for a0 > 0, atoms at a0 fired in the previous step)
+    # Collect all discrete atoms in [a0, a1] (include 0 only when requested; for initial cohorts, t=0 is routed via p_init0)
     raw_atoms = Float64[]
     _collect_discrete_atoms!(raw_atoms, dists, a1)
     atoms = Float64[]
     for ta in raw_atoms
-        if (a0 == 0.0 ? (ta >= 0.0) : (ta > a0)) && ta <= a1
+        if ((a0 == 0.0 && include_zero) ? (ta >= 0.0) : (ta > a0)) && ta <= a1
             push!(atoms, ta)
         end
     end
@@ -286,9 +287,9 @@ function _build_auto_volterra_kernel(sp_idx::Int, spec::CompiledAutonomousExit,
             s_prev_m = d == 1 ? 1.0 : S_mid[d - 1]
             tot_m = max(0.0, s_prev_m - S_mid[d])
 
-            _competing_interval_weights!(w_i, dists, (d - 1) * h, d * h)
+            _competing_interval_weights!(w_i, dists, (d - 1) * h, d * h; include_zero = false)
             a0_m = d == 1 ? 0.0 : (d - 1.5) * h
-            _competing_interval_weights!(w_m, dists, a0_m, (d - 0.5) * h)
+            _competing_interval_weights!(w_m, dists, a0_m, (d - 0.5) * h; include_zero = true)
             sw_i = sum(w_i); sw_m = sum(w_m)
             if tot_i > 1e-12 && sw_i <= 0.0
                 throw(ErrorException("Volterra competing-clock weights vanished despite positive initial-cohort exit mass ($tot_i) on [$((d - 1) * h), $(d * h)]."))
@@ -450,19 +451,50 @@ function _extract_volterra_setup(prob::SellkeProblem, dt::Real)
             kernels = kernels, auto_list = auto_list, is_active_auto = is_active_auto)
 end
 
-"""
-    to_volterra_flln(prob::SellkeProblem; dt = 0.05) -> VolterraFLLNSolution
+function _apply_volterra_init0(u0_raw::Vector{Float64},
+                               auto_list::Vector{Int},
+                               kernels::Dict{Int, _AutoVolterraKernel},
+                               is_active_auto::BitVector)
+    u0_f = copy(u0_raw)
+    u_cur = copy(u0_raw)
+    any_zero = any(a -> kernels[a].S_init[1] < 1.0, auto_list)
+    any_zero || return (u0_f = u0_f, u_cur = u_cur)
 
-Compile a well-mixed (possibly non-Markovian) `SellkeProblem` directly into its exact
-multi-compartment **Kermack–McKendrick renewal Fluid Law of Large Numbers (FLLN)**
-without Erlang phase-type approximation (Pang & Pardoux 2022).
+    n_auto = length(auto_list)
+    auto_pos = Dict{Int, Int}(a => idx for (idx, a) in enumerate(auto_list))
+    A0 = Matrix{Float64}(I, n_auto, n_auto)
+    for (src_i, a) in enumerate(auto_list)
+        k = kernels[a]
+        for (di, dest) in enumerate(k.dests)
+            if dest > 0 && haskey(auto_pos, dest)
+                A0[auto_pos[dest], src_i] -= k.p_init0[di]
+            end
+        end
+    end
+    abs(det(A0)) > 1e-12 ||
+        throw(ArgumentError("to_volterra_flln: instantaneous t = 0 zero-duration autonomous cycle has singular routing matrix (det=$(det(A0)))."))
+    rhs0 = Float64[u0_raw[a] for a in auto_list]
+    x0 = A0 \ rhs0
+    for (src_i, a) in enumerate(auto_list)
+        k = kernels[a]
+        xa = max(0.0, x0[src_i])
+        u0_f[a] = xa
+        u_cur[a] = xa * k.S_init[1]
+        for (di, dest) in enumerate(k.dests)
+            out0 = xa * k.p_init0[di]
+            out0 > 0.0 || continue
+            if dest > 0 && !is_active_auto[dest]
+                u_cur[dest] += out0
+            end
+            for (c_sp, dn) in k.dest_counters[di]
+                u_cur[c_sp] += Float64(dn) * out0
+            end
+        end
+    end
+    return (u0_f = u0_f, u_cur = u_cur)
+end
 
-Supports arbitrary `Gamma`, `Weibull`, `LogNormal`, `Dirac`, and `Exponential` passage
-times, multi-stage chains (SEIR, SEIAR), `@branch` routing, competing risks, and
-`@infectivity` age-of-infection kernels.
-"""
-function to_volterra_flln(prob::SellkeProblem; dt::Real = 0.05)::VolterraFLLNSolution
-    st = _extract_volterra_setup(prob, dt)
+function _solve_volterra_flln(prob::SellkeProblem, st)
     n_steps, h, ts, n_sp = st.n_steps, st.h, st.ts, st.n_sp
     plan = st.plan
     ad = st.ad
@@ -476,29 +508,9 @@ function to_volterra_flln(prob::SellkeProblem; dt::Real = 0.05)::VolterraFLLNSol
     h_alt_buf = has_wd ? zeros(Float64, n_drx) : Float64[]
 
     u_out = Vector{Vector{Float64}}(undef, n_steps + 1)
-    u0_f = Float64.(prob.u0)
-    u_cur = copy(u0_f)
-    # Apply instantaneous t = 0 zero-atom exits (e.g. Dirac(0.0)) so u(t0+) reflects F̄(0)
-    for a in auto_list
-        k = kernels[a]
-        if k.S_init[1] < 1.0 && u0_f[a] > 0.0
-            u0a = u0_f[a]
-            u_cur[a] = u0a * k.S_init[1]
-            for (di, dest) in enumerate(k.dests)
-                out0 = u0a * k.p_init0[di]
-                out0 > 0.0 || continue
-                if dest > 0
-                    if is_active_auto[dest]
-                        u0_f[dest] += out0
-                    end
-                    u_cur[dest] += out0
-                end
-                for (c_sp, dn) in k.dest_counters[di]
-                    u_cur[c_sp] += Float64(dn) * out0
-                end
-            end
-        end
-    end
+    init0 = _apply_volterra_init0(Float64.(prob.u0), auto_list, kernels, is_active_auto)
+    u0_f = init0.u0_f
+    u_cur = init0.u_cur
     u_eff = copy(u_cur)
     u_out[1] = copy(u_cur)
 
@@ -700,8 +712,25 @@ function to_volterra_flln(prob::SellkeProblem; dt::Real = 0.05)::VolterraFLLNSol
         u_out[n + 1] = copy(u_cur)
     end
 
-    return VolterraFLLNSolution(ts, u_out, copy(ad.species_names),
+    flln = VolterraFLLNSolution(ts, u_out, copy(ad.species_names),
                                 driven_flux, auto_influx, prob, h)
+    return (flln = flln, u0_f = u0_f)
+end
+
+"""
+    to_volterra_flln(prob::SellkeProblem; dt = 0.05) -> VolterraFLLNSolution
+
+Compile a well-mixed (possibly non-Markovian) `SellkeProblem` directly into its exact
+multi-compartment **Kermack–McKendrick renewal Fluid Law of Large Numbers (FLLN)**
+without Erlang phase-type approximation (Pang & Pardoux 2022).
+
+Supports arbitrary `Gamma`, `Weibull`, `LogNormal`, `Dirac`, and `Exponential` passage
+times, multi-stage chains (SEIR, SEIAR), `@branch` routing, competing risks, and
+`@infectivity` age-of-infection kernels.
+"""
+function to_volterra_flln(prob::SellkeProblem; dt::Real = 0.05)::VolterraFLLNSolution
+    st = _extract_volterra_setup(prob, dt)
+    return _solve_volterra_flln(prob, st).flln
 end
 
 """
@@ -726,8 +755,10 @@ function to_volterra_fclt(prob::SellkeProblem;
     M = Int(n_paths)
     M >= 4 || throw(ArgumentError("to_volterra_fclt requires n_paths >= 4; got $M."))
 
-    flln = to_volterra_flln(prob; dt = dt)
-    st = _extract_volterra_setup(prob, flln.dt)
+    st = _extract_volterra_setup(prob, dt)
+    flln_res = _solve_volterra_flln(prob, st)
+    flln = flln_res.flln
+    u0_f = flln_res.u0_f
     n_steps, h, ts, n_sp = st.n_steps, st.h, st.ts, st.n_sp
     plan = st.plan
     ad = st.ad
@@ -743,13 +774,12 @@ function to_volterra_fclt(prob::SellkeProblem;
     end
 
     # Reconstruct effective infectivity-weighted FLLN trajectory u_eff_bar[n] for exact @infectivity linearization
-    u0_f = Float64.(prob.u0)
     u_eff_bar = [copy(flln.u[n]) for n in 1:(n_steps + 1)]
     for a in auto_list
         k = kernels[a]
         k.has_inf_kernel || continue
         u0a = u0_f[a]
-        u_eff_bar[1][a] = u0a * (k.S_init[1] > 0.0 ? k.K_init[1] / k.S_init[1] : 0.0)
+        u_eff_bar[1][a] = u0a * k.K_init[1]
         for n in 1:n_steps
             ue = u0a * k.K_init[n + 1]
             @inbounds for j in 1:n
@@ -899,8 +929,50 @@ function to_volterra_fclt(prob::SellkeProblem;
         δS_init = Dict{Int, Float64}(a => 0.0 for a in auto_list)
         δS_coh  = Dict{Int, Vector{Float64}}(a => zeros(Float64, n_steps) for a in auto_list)
 
+        # Propagate exact t = 0+ zero-atom survival and multinomial routing perturbations across the DAG
+        δ_u0 = zeros(Float64, n_sp)
+        for a in auto_list
+            k = kernels[a]
+            nd = length(k.dests)
+            s0 = k.S_init[1]
+            q0 = clamp(1.0 - s0, 0.0, 1.0)
+            if q0 > 0.0 || δ_u0[a] != 0.0
+                var0 = u0_f[a] * s0 * q0
+                δ_ex0 = q0 * δ_u0[a] + (var0 > 0.0 ? sqrt(var0) * randn(rng) : 0.0)
+                δS_init[a] = δ_u0[a] - δ_ex0
+                δu[a] = δS_init[a]
+                δu_eff[a] = k.has_inf_kernel ? (s0 > 0.0 ? δS_init[a] * (k.K_init[1] / s0) : 0.0) : δS_init[a]
+                tot_δ0 = zeros(Float64, nd)
+                p0_sum = sum(k.p_init0)
+                if nd == 1
+                    tot_δ0[1] = δ_ex0
+                elseif p0_sum > 0.0
+                    share0 = k.p_init0 ./ p0_sum
+                    for di in 1:nd
+                        tot_δ0[di] = share0[di] * δ_ex0
+                    end
+                    _add_cohort_multinomial_noise!(tot_δ0, nd, u0_f[a] * p0_sum, share0, rng)
+                end
+                for (di, dest) in enumerate(k.dests)
+                    d0 = tot_δ0[di]
+                    if dest > 0
+                        if is_active_auto[dest]
+                            δ_u0[dest] += d0
+                        else
+                            δu[dest] += d0
+                            δu_eff[dest] += d0
+                        end
+                    end
+                    for (c_sp, dn) in k.dest_counters[di]
+                        δu[c_sp] += Float64(dn) * d0
+                        δu_eff[c_sp] += Float64(dn) * d0
+                    end
+                end
+            end
+        end
+
         for sp in 1:n_sp
-            paths[1, sp, m_idx] = flln.u[1][sp]
+            paths[1, sp, m_idx] = flln.u[1][sp] + δu[sp]
         end
 
         for n in 1:n_steps

@@ -86,12 +86,6 @@ function set_sellke_metadata(rn::ReactionSystem, meta::SellkeSystemMetadata)
     ModelingToolkitBase.setmetadata(rn, SellkeMetadataKey, meta)
 end
 
-"""
-    sellke_extend(rs1::ReactionSystem, rs2::ReactionSystem)
-
-Extends `rs2` with `rs1` via `ModelingToolkitBase.extend` and merges any system-level
-`SellkeSystemMetadata` from both systems (detecting conflicting keys as hard errors).
-"""
 function _sellke_spec_equal(a, b)::Bool
     a === b && return true
     typeof(a) === typeof(b) || return false
@@ -111,6 +105,12 @@ function _sellke_spec_equal(a, b)::Bool
     return false
 end
 
+"""
+    sellke_extend(rs1::ReactionSystem, rs2::ReactionSystem)
+
+Extends `rs2` with `rs1` via `ModelingToolkitBase.extend` and merges any system-level
+`SellkeSystemMetadata` from both systems (detecting conflicting keys as hard errors).
+"""
 function sellke_extend(rs1::ReactionSystem, rs2::ReactionSystem)
     merged_sys = ModelingToolkitBase.extend(rs1, rs2)
     m1 = get_sellke_metadata(rs1)

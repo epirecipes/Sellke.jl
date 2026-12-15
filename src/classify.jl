@@ -1152,21 +1152,83 @@ function _classify_params_impl(sc::StructuralClassification, pmap;
     shedder_local = [u_pos[u_sh] for (u_sh, _, _) in shed_entry_records if haskey(u_pos, u_sh)]
     check_local = sort!(unique!(vcat(inf_local, shedder_local)))
     if !isempty(check_local)
-        @inline function _dist_has_finite_mass(d::UnivariateDistribution)::Bool
+        @inline function _dist_support_lo(d::UnivariateDistribution)::Float64
             if d isa Dirac
-                return isfinite(Float64(d.value))
+                return Float64(d.value)
             elseif d isa DiscreteNonParametric
                 xs = Distributions.support(d)
                 ps = Distributions.probs(d)
-                for i in eachindex(xs)
-                    if Float64(ps[i]) > 0.0 && isfinite(Float64(xs[i]))
-                        return true
+                lo = Inf
+                @inbounds for i in eachindex(xs)
+                    if Float64(ps[i]) > 0.0
+                        xi = Float64(xs[i])
+                        xi < lo && (lo = xi)
                     end
                 end
-                return false
+                return lo
             else
-                return isfinite(Float64(Distributions.minimum(d)))
+                return try Float64(Distributions.minimum(d)) catch; 0.0 end
             end
+        end
+        @inline function _dist_support_hi(d::UnivariateDistribution)::Float64
+            if d isa Dirac
+                return Float64(d.value)
+            elseif d isa DiscreteNonParametric
+                xs = Distributions.support(d)
+                ps = Distributions.probs(d)
+                hi = -Inf
+                @inbounds for i in eachindex(xs)
+                    if Float64(ps[i]) > 0.0
+                        xi = Float64(xs[i])
+                        xi > hi && (hi = xi)
+                    end
+                end
+                return hi
+            else
+                return try Float64(Distributions.maximum(d)) catch; Inf end
+            end
+        end
+        @inline function _dist_atom_prob_at(d::UnivariateDistribution, x::Float64)::Float64
+            if d isa Dirac
+                return Float64(d.value) == x ? 1.0 : 0.0
+            elseif d isa DiscreteNonParametric
+                xs = Distributions.support(d)
+                ps = Distributions.probs(d)
+                acc = 0.0
+                @inbounds for i in eachindex(xs)
+                    if Float64(xs[i]) == x
+                        acc += Float64(ps[i])
+                    end
+                end
+                return acc
+            elseif d isa DiscreteUnivariateDistribution
+                return try Float64(Distributions.pdf(d, x)) catch; 0.0 end
+            else
+                return 0.0
+            end
+        end
+        @inline function _competing_clock_can_win(dists::Vector{UnivariateDistribution}, idx::Int)::Bool
+            d_i = dists[idx]
+            _dist_has_finite_mass_strict(d_i) || return false
+            lo_i = _dist_support_lo(d_i)
+            isfinite(lo_i) || return false
+            @inbounds for j in eachindex(dists)
+                j == idx && continue
+                d_j = dists[j]
+                hi_j = _dist_support_hi(d_j)
+                if j < idx
+                    # Earlier index wins ties (<), so idx must be strictly smaller with positive probability
+                    lo_i < hi_j || return false
+                else
+                    # Later index loses ties (<=)
+                    if lo_i > hi_j
+                        return false
+                    elseif lo_i == hi_j
+                        (_dist_atom_prob_at(d_i, lo_i) > 0.0 && _dist_atom_prob_at(d_j, lo_i) > 0.0) || return false
+                    end
+                end
+            end
+            return true
         end
         eff_auto_rates = auto_rates
         has_rx_meta_l17 = adapted.system_metadata !== nothing && !isempty(adapted.system_metadata.reaction_specs)
@@ -1182,22 +1244,30 @@ function _classify_params_impl(sc::StructuralClassification, pmap;
                 u_sym = sp_names[u_sp]
                 bspec_u = get(meta_idx_l17.branch_by_src, u_sym, nothing)
                 bspec_tag_bound = bspec_u !== nothing && any(tg -> tg in all_rx_tags, bspec_u.rx_tags)
+                branch_dists_u = UnivariateDistribution[]
+                branch_cols_u = Int[]
+                branch_ws_u = Float64[]
                 if bspec_u !== nothing
                     for bi in eachindex(bspec_u.weight_fns)
                         wv = try Float64(bspec_u.weight_fns[bi] isa Number ? bspec_u.weight_fns[bi] : bspec_u.weight_fns[bi](p_sym_l17)) catch; NaN end
                         if isfinite(wv) && wv > 0.0
                             dv = try (bspec_u.dist_fns[bi] isa UnivariateDistribution ? bspec_u.dist_fns[bi] : bspec_u.dist_fns[bi](p_sym_l17)) catch; nothing end
-                            if dv isa UnivariateDistribution && _dist_has_finite_mass(dv)
+                            if dv isa UnivariateDistribution
                                 d_sym_b = bspec_u.dests[bi]
                                 d_col_b = d_sym_b === nothing ? sink_col : begin
                                     di = findfirst(==(d_sym_b), sp_names)
                                     di === nothing ? sink_col : get(u_pos, di, sink_col)
                                 end
-                                eff_auto_rates[ku, d_col_b] += wv
+                                push!(branch_dists_u, dv)
+                                push!(branch_cols_u, d_col_b)
+                                push!(branch_ws_u, wv)
                             end
                         end
                     end
                 end
+                ext_dists_u = UnivariateDistribution[]
+                ext_cols_u = Int[]
+                ext_weights_u = Float64[]
                 for r in active
                     sc.reaction_sources[r] == u_sp || continue
                     rtag = rx_tags_vec[r]
@@ -1210,7 +1280,7 @@ function _classify_params_impl(sc::StructuralClassification, pmap;
                     dst_col = d_idx === nothing ? sink_col : get(u_pos, d_idx, 0)
                     dst_col > 0 || continue
                     pspec_r = rtag !== nothing ? get(meta_idx_l17.passage_by_tag, rtag, nothing) : nothing
-                    if pspec_r === nothing && rtag === nothing
+                    if pspec_r === nothing
                         cand_p = get(meta_idx_l17.passage_by_pair, (u_sym, d_sym), nothing)
                         if cand_p !== nothing && !(cand_p.rx_tag in all_rx_tags)
                             pspec_r = cand_p
@@ -1219,14 +1289,42 @@ function _classify_params_impl(sc::StructuralClassification, pmap;
                     if pspec_r !== nothing
                         if !pspec_r.time_dependent
                             dv = try (pspec_r.dist_fn isa UnivariateDistribution ? pspec_r.dist_fn : pspec_r.dist_fn(p_sym_l17)) catch; nothing end
-                            if dv isa UnivariateDistribution && _dist_has_finite_mass(dv)
-                                eff_auto_rates[ku, dst_col] += 1.0
+                            if dv isa UnivariateDistribution && _dist_has_finite_mass_strict(dv)
+                                push!(ext_dists_u, dv)
+                                push!(ext_cols_u, dst_col)
+                                push!(ext_weights_u, 1.0)
                             end
                         end
                     else
                         rv = _extract_const_float(sub_hs[r])
                         if rv !== nothing && isfinite(rv) && rv > 0.0
-                            eff_auto_rates[ku, dst_col] += rv
+                            push!(ext_dists_u, Exponential(1.0 / rv))
+                            push!(ext_cols_u, dst_col)
+                            push!(ext_weights_u, rv)
+                        end
+                    end
+                end
+                if isempty(branch_dists_u)
+                    for ei in eachindex(ext_dists_u)
+                        if _competing_clock_can_win(ext_dists_u, ei)
+                            eff_auto_rates[ku, ext_cols_u[ei]] += ext_weights_u[ei]
+                        end
+                    end
+                else
+                    # Composite / branching: internal branch wins ties against external clocks (τ_e < τ_b)
+                    for bi in eachindex(branch_dists_u)
+                        d_b = branch_dists_u[bi]
+                        race_b = isempty(ext_dists_u) ? UnivariateDistribution[d_b] :
+                                 vcat(UnivariateDistribution[d_b], ext_dists_u)
+                        if _competing_clock_can_win(race_b, 1)
+                            eff_auto_rates[ku, branch_cols_u[bi]] += branch_ws_u[bi]
+                        end
+                    end
+                    for ei in eachindex(ext_dists_u)
+                        _competing_clock_can_win(ext_dists_u, ei) || continue
+                        lo_e = _dist_support_lo(ext_dists_u[ei])
+                        if any(d_b -> lo_e < _dist_support_hi(d_b), branch_dists_u)
+                            eff_auto_rates[ku, ext_cols_u[ei]] += ext_weights_u[ei]
                         end
                     end
                 end
@@ -1254,7 +1352,7 @@ function _classify_params_impl(sc::StructuralClassification, pmap;
                         if isfinite(wv) && wv > 0.0
                             any_pos_w = true
                             dv = try (bspec_u.dist_fns[bi] isa UnivariateDistribution ? bspec_u.dist_fns[bi] : bspec_u.dist_fns[bi](p_sym_l17)) catch; nothing end
-                            mv = dv isa UnivariateDistribution ? (try Float64(Distributions.mean(dv)) catch; NaN end) : NaN
+                            mv = dv isa UnivariateDistribution ? _dist_mean_safe(dv) : NaN
                             if !isfinite(mv)
                                 all_branch_fin = false
                             end
@@ -1276,7 +1374,7 @@ function _classify_params_impl(sc::StructuralClassification, pmap;
                         continue
                     end
                     pspec_r = rtag !== nothing ? get(meta_idx_l17.passage_by_tag, rtag, nothing) : nothing
-                    if pspec_r === nothing && rtag === nothing
+                    if pspec_r === nothing
                         cand_p = get(meta_idx_l17.passage_by_pair, (u_sym, d_sym), nothing)
                         if cand_p !== nothing && !(cand_p.rx_tag in all_rx_tags)
                             pspec_r = cand_p
@@ -1286,7 +1384,7 @@ function _classify_params_impl(sc::StructuralClassification, pmap;
                         if !pspec_r.time_dependent
                             has_nonexp_spec = true
                             dv = try (pspec_r.dist_fn isa UnivariateDistribution ? pspec_r.dist_fn : pspec_r.dist_fn(p_sym_l17)) catch; nothing end
-                            mv = dv isa UnivariateDistribution ? (try Float64(Distributions.mean(dv)) catch; NaN end) : NaN
+                            mv = dv isa UnivariateDistribution ? _dist_mean_safe(dv) : NaN
                             if isfinite(mv)
                                 has_finite_exit = true
                             end
