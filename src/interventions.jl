@@ -577,13 +577,13 @@ function compile_interventions(prog::InterventionProgram,
 end
 
 """
-    lift_interventions(prog::InterventionProgram, target_map::AbstractDict{Symbol, <:AbstractVector{Symbol}}) -> InterventionProgram
+    lift_interventions(prog::InterventionProgram, target_map::AbstractDict{Symbol, <:AbstractVector{Symbol}}; split_counts::Bool = true) -> InterventionProgram
 
 Transport an `InterventionProgram` defined on a base model onto a stratified model
 (inspired by `CategoricalInterventions.jl`'s `lift`), expanding each target `k` mapped in
-`target_map` into one atom per stratum target (and splitting integer `TransferEffect` /
-`PulseAddEffect` amounts evenly or proportionally if desired; by default copies the atom per
-mapped stratum).
+`target_map` into one atom per stratum target. By default (`split_counts = true`), integer
+`TransferEffect` (`transfer_pop`) and `PulseAddEffect` (`pulse_pop`) amounts are split evenly
+across the mapped strata; pass `split_counts = false` to copy the full count to each mapped stratum.
 """
 function lift_interventions(prog::InterventionProgram,
                             target_map::AbstractDict{Symbol, <:AbstractVector{Symbol}};

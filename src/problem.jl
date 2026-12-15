@@ -746,6 +746,8 @@ function SciMLBase.solve(prob::SellkeProblem, alg = SellkeAuto();
     end
 
     if resolved_alg isa SellkeWaning
+        (save_events_eff || save_tree_eff) &&
+            throw(ArgumentError("`SellkeWaning` does not support `save_events = true` or `save_transmission_tree = true`."))
         return SciMLBase.solve(prob, resolved_alg;
                                saveat = saveat_eff, maxevents = maxevents_eff, noise = tape, kwargs...)
     end

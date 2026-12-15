@@ -205,8 +205,7 @@ function simulate_lowrank(lr::LowRankContact,
     if save_grid === nothing
         push!(ts_out, t0); push!(S_out, n_S); push!(I_out, n_I); push!(R_out, n_R)
     else
-        tol_sv0 = max(1e-12, 8.0 * eps(max(1.0, abs(t0))))
-        while save_idx <= length(save_grid) && save_grid[save_idx] <= t0 + tol_sv0
+        while save_idx <= length(save_grid) && save_grid[save_idx] <= t0
             push!(ts_out, save_grid[save_idx])
             push!(S_out, n_S); push!(I_out, n_I); push!(R_out, n_R)
             save_idx += 1
@@ -319,7 +318,7 @@ function simulate_lowrank(lr::LowRankContact,
                     push!(ts_out, t); push!(S_out, n_S); push!(I_out, n_I); push!(R_out, n_R)
                 end
             else
-                while save_idx <= length(save_grid) && save_grid[save_idx] <= t + 1e-12
+                while save_idx <= length(save_grid) && save_grid[save_idx] <= t
                     push!(ts_out, save_grid[save_idx])
                     push!(S_out, n_S); push!(I_out, n_I); push!(R_out, n_R)
                     save_idx += 1
@@ -341,7 +340,7 @@ function simulate_lowrank(lr::LowRankContact,
             if save_grid === nothing
                 push!(ts_out, t); push!(S_out, n_S); push!(I_out, n_I); push!(R_out, n_R)
             else
-                while save_idx <= length(save_grid) && save_grid[save_idx] <= t + 1e-12
+                while save_idx <= length(save_grid) && save_grid[save_idx] <= t
                     push!(ts_out, save_grid[save_idx])
                     push!(S_out, n_S); push!(I_out, n_I); push!(R_out, n_R)
                     save_idx += 1
@@ -716,8 +715,12 @@ function build_epn(contact::Households, dwell_dist::UnivariateDistribution;
                    β_local::Real = 1.0, β_global::Real = 1.0,
                    noise::AbstractSellkeNoise = SellkeNoise(1, 1))::EpidemicPercolationNetwork
     N = contact.N
-    bl = Float64(β_local) * contact.β_local
-    bg = Float64(β_global) * contact.β_global / Float64(N)
+    bl_arg = Float64(β_local)
+    bg_arg = Float64(β_global)
+    (isfinite(bl_arg) && bl_arg >= 0.0) || throw(ArgumentError("β_local must be finite and >= 0."))
+    (isfinite(bg_arg) && bg_arg >= 0.0) || throw(ArgumentError("β_global must be finite and >= 0."))
+    bl = bl_arg * contact.β_local
+    bg = bg_arg * contact.β_global / Float64(N)
     dwells = [draw_dwell(noise, dwell_dist, UInt64(j), 0, 1) for j in 1:N]
     src = Int[]
     dst = Int[]

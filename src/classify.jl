@@ -1145,23 +1145,100 @@ function _classify_params_impl(sc::StructuralClassification, pmap;
     end
 
     # L1.7: Finite infectiousness via SCCs on U ∪ {∅} (including sink exits!)
-    # Also check shedders when shed-species extension is active
+    # Also check shedders when shed-species extension is active.
+    # Filter out autonomous transitions whose non-exponential PassageSpec/BranchSpec has zero probability
+    # of finite dwell (e.g. `with_sellke(..., Dirac(Inf))` or zero-weight branch) so cyclic subgraphs cannot bypass L1.7.
     inf_local = [ku for ku in 1:nU if any(>(0.0), @view B_full[:, ku])]
     shedder_local = [u_pos[u_sh] for (u_sh, _, _) in shed_entry_records if haskey(u_pos, u_sh)]
     check_local = sort!(unique!(vcat(inf_local, shedder_local)))
     if !isempty(check_local)
-        bad_inf = _check_l1_7_finite_infectiousness(auto_rates, check_local)
+        @inline function _dist_has_finite_mass(d::UnivariateDistribution)::Bool
+            if d isa Dirac
+                return isfinite(Float64(d.value))
+            elseif d isa DiscreteNonParametric
+                xs = Distributions.support(d)
+                ps = Distributions.probs(d)
+                for i in eachindex(xs)
+                    if Float64(ps[i]) > 0.0 && isfinite(Float64(xs[i]))
+                        return true
+                    end
+                end
+                return false
+            else
+                return isfinite(Float64(Distributions.minimum(d)))
+            end
+        end
+        eff_auto_rates = auto_rates
+        has_rx_meta_l17 = adapted.system_metadata !== nothing && !isempty(adapted.system_metadata.reaction_specs)
+        p_sym_l17 = has_rx_meta_l17 ? Dict{Symbol, Float64}(
+            adapted.parameter_names[i] => pdict[adapted.parameters[i]]
+            for i in eachindex(adapted.parameters)
+        ) : nothing
+        meta_idx_l17 = has_rx_meta_l17 ? _build_auto_spec_indices(adapted) : nothing
+        if has_rx_meta_l17
+            eff_auto_rates = zeros(Float64, nU, nU + 1)
+            for ku in 1:nU
+                u_sp = active_auto[ku]
+                u_sym = sp_names[u_sp]
+                bspec_u = get(meta_idx_l17.branch_by_src, u_sym, nothing)
+                bspec_tag_bound = bspec_u !== nothing && any(tg -> tg in all_rx_tags, bspec_u.rx_tags)
+                if bspec_u !== nothing
+                    for bi in eachindex(bspec_u.weight_fns)
+                        wv = try Float64(bspec_u.weight_fns[bi] isa Number ? bspec_u.weight_fns[bi] : bspec_u.weight_fns[bi](p_sym_l17)) catch; NaN end
+                        if isfinite(wv) && wv > 0.0
+                            dv = try (bspec_u.dist_fns[bi] isa UnivariateDistribution ? bspec_u.dist_fns[bi] : bspec_u.dist_fns[bi](p_sym_l17)) catch; nothing end
+                            if dv isa UnivariateDistribution && _dist_has_finite_mass(dv)
+                                d_sym_b = bspec_u.dests[bi]
+                                d_col_b = d_sym_b === nothing ? sink_col : begin
+                                    di = findfirst(==(d_sym_b), sp_names)
+                                    di === nothing ? sink_col : get(u_pos, di, sink_col)
+                                end
+                                eff_auto_rates[ku, d_col_b] += wv
+                            end
+                        end
+                    end
+                end
+                for r in active
+                    sc.reaction_sources[r] == u_sp || continue
+                    rtag = rx_tags_vec[r]
+                    d_idx = sc.reaction_dests[r]
+                    d_sym = d_idx === nothing ? nothing : sp_names[d_idx]
+                    if bspec_u !== nothing && (bspec_tag_bound ? (rtag !== nothing && (rtag in bspec_u.rx_tags)) :
+                                                                 (rtag === nothing && (d_sym in bspec_u.dests)))
+                        continue
+                    end
+                    dst_col = d_idx === nothing ? sink_col : get(u_pos, d_idx, 0)
+                    dst_col > 0 || continue
+                    pspec_r = rtag !== nothing ? get(meta_idx_l17.passage_by_tag, rtag, nothing) : nothing
+                    if pspec_r === nothing && rtag === nothing
+                        cand_p = get(meta_idx_l17.passage_by_pair, (u_sym, d_sym), nothing)
+                        if cand_p !== nothing && !(cand_p.rx_tag in all_rx_tags)
+                            pspec_r = cand_p
+                        end
+                    end
+                    if pspec_r !== nothing
+                        if !pspec_r.time_dependent
+                            dv = try (pspec_r.dist_fn isa UnivariateDistribution ? pspec_r.dist_fn : pspec_r.dist_fn(p_sym_l17)) catch; nothing end
+                            if dv isa UnivariateDistribution && _dist_has_finite_mass(dv)
+                                eff_auto_rates[ku, dst_col] += 1.0
+                            end
+                        end
+                    else
+                        rv = _extract_const_float(sub_hs[r])
+                        if rv !== nothing && isfinite(rv) && rv > 0.0
+                            eff_auto_rates[ku, dst_col] += rv
+                        end
+                    end
+                end
+            end
+        end
+        bad_inf = _check_l1_7_finite_infectiousness(eff_auto_rates, check_local)
         for ku in bad_inf
             l1_ok = false
             push!(reasons, "L1.7: infectious/shedding compartment `$(sp_names[active_auto[ku]])` lies in a closed communicating class of U ∪ {∅} (infinite lifetime pressure).")
         end
         # Also verify non-exponential PassageSpec / BranchSpec exits on infectious/shedding compartments have finite mean
-        if adapted.system_metadata !== nothing && !isempty(adapted.system_metadata.reaction_specs)
-            p_sym_l17 = Dict{Symbol, Float64}(
-                adapted.parameter_names[i] => pdict[adapted.parameters[i]]
-                for i in eachindex(adapted.parameters)
-            )
-            meta_idx_l17 = _build_auto_spec_indices(adapted)
+        if has_rx_meta_l17
             for ku in check_local
                 u_sp = active_auto[ku]
                 u_sym = sp_names[u_sp]

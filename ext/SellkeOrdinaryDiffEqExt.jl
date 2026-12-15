@@ -32,6 +32,9 @@ function Sellke._integrate_ode_step(rhs!, y0::Vector{Float64}, t0::Float64, t1::
     end
     sol = SciMLBase.solve(prob, ode_alg; callback = cb, abstol = abstol, reltol = reltol,
                           save_everystep = false, save_start = false)
+    if isempty(sol.t) || isempty(sol.u)
+        return (t = t0, y = copy(y0), hit = false, status = :failed)
+    end
     ok = SciMLBase.successful_retcode(sol) || sol.retcode == SciMLBase.ReturnCode.Terminated
     status = !ok ? :failed : (hit_ref[] ? :hit : :endpoint)
     return (t = Float64(sol.t[end]), y = copy(sol.u[end]), hit = hit_ref[], status = status)

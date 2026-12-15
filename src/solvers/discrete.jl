@@ -565,7 +565,7 @@ function _apply_discrete_state_pulses!(
     pools::Vector{_DrivenClassPool},
     Λ::Vector{Float64},
     event_heap::BinaryMinHeap{_AutoEvent},
-    absorbing_occ::Vector{Vector{Tuple{UInt64, Float64, Float64, Float64, Int}}},
+    absorbing_occ::Vector{Vector{Tuple{UInt64, Float64, Float64, Float64, Int, Bool}}},
     track_absorbing::BitVector,
     tree::Union{Nothing, _TreeTracker},
     u::Vector{Int},
@@ -695,16 +695,16 @@ function _apply_discrete_state_pulses!(
                             _fenwick_insert!(tree.fenwick_pools[dst], nid, ι)
                         end
                     end
-                    if spec !== nothing && spec.policy !== :absorbing
+                    if !_is_auto_spec_inactive(spec)
                         τ_d, τ_raw, u_next, rx_next = _sample_discrete_hop_with_raw(noise, spec, eid, next_hop, dt, hazard_mode, dwell_rounding, t_cur)
                         if isfinite(τ_d)
                             st.ev_seq += 1
                             push!(event_heap, _AutoEvent(t_cur + τ_d, st.ev_seq, eid, dst, u_next, rx_next, next_hop, ι, t_cur, 0.0, t_cur + τ_raw, st.cur_epoch))
                         elseif track_absorbing[dst]
-                            push!(absorbing_occ[dst], (eid, ι, t_cur, 0.0, next_hop))
+                            push!(absorbing_occ[dst], (eid, ι, t_cur, 0.0, next_hop, false))
                         end
                     elseif track_absorbing[dst]
-                        push!(absorbing_occ[dst], (eid, ι, t_cur, 0.0, next_hop))
+                        push!(absorbing_occ[dst], (eid, ι, t_cur, 0.0, next_hop, true))
                     end
                 end
             else
@@ -752,16 +752,16 @@ function _apply_discrete_state_pulses!(
                         tree.node_of_eid[eid] = nid
                         _fenwick_insert!(tree.fenwick_pools[dst], nid, ι)
                     end
-                    if spec !== nothing && spec.policy !== :absorbing
+                    if !_is_auto_spec_inactive(spec)
                         τ_d, τ_raw, u_next, rx_next = _sample_discrete_hop_with_raw(noise, spec, eid, 1, dt, hazard_mode, dwell_rounding, t_cur)
                         if isfinite(τ_d)
                             st.ev_seq += 1
                             push!(event_heap, _AutoEvent(t_cur + τ_d, st.ev_seq, eid, dst, u_next, rx_next, 1, ι, t_cur, 0.0, t_cur + τ_raw, st.cur_epoch))
                         elseif track_absorbing[dst]
-                            push!(absorbing_occ[dst], (eid, ι, t_cur, 0.0, 1))
+                            push!(absorbing_occ[dst], (eid, ι, t_cur, 0.0, 1, false))
                         end
                     elseif track_absorbing[dst]
-                        push!(absorbing_occ[dst], (eid, ι, t_cur, 0.0, 1))
+                        push!(absorbing_occ[dst], (eid, ι, t_cur, 0.0, 1, true))
                     end
                 end
             else
@@ -791,7 +791,7 @@ function _rx_has_explicit_dwell(adapted::AdaptedSystem, sc::StructuralClassifica
     for (_, v) in meta.reaction_specs
         if v isa PassageSpec
             if (tag !== nothing && v.rx_tag === tag) ||
-               (v.rx_tag === :direct && v.source === src_nm && v.dest === dst_nm)
+               (tag === nothing && v.source === src_nm && v.dest === dst_nm)
                 return true
             end
         end
@@ -810,7 +810,7 @@ function _validate_discrete_prob_auto_exits(adapted::AdaptedSystem, sc::Structur
             check_rxs = pol === :competing ? spec.rx_idxs : spec.ext_rx_idxs
             for r_idx in check_rxs
                 if !_rx_has_explicit_dwell(adapted, sc, r_idx)
-                    throw(ArgumentError("`SellkeDiscrete(; hazard_mode = :probability)` does not support mixing rate-specified Markovian exits with non-exponential `~ Dist`/`@branch` exits on the same autonomous compartment; specify explicit discrete distributions (e.g. `~ Geometric(...)` or `~ Dirac(...)`) or use `hazard_mode = :hazard`."))
+                    throw(ArgumentError("`SellkeDiscrete(; hazard_mode = :probability)` does not support mixing rate-specified Markovian exits with non-exponential `~ Dist`/`@branch` exits on the same autonomous compartment; specify explicit discrete distributions (e.g. `~ Geometric(...)` or `~ Dirac(...)`) or use `hazard_mode = :exp_survival`."))
                 end
             end
         end
@@ -839,7 +839,7 @@ function _discrete_wellmixed_inner_loop!(
     has_time_dep::Bool,
     pools::Vector{_DrivenClassPool},
     event_heap::BinaryMinHeap{_AutoEvent},
-    absorbing_occ::Vector{Vector{Tuple{UInt64, Float64, Float64, Float64, Int}}},
+    absorbing_occ::Vector{Vector{Tuple{UInt64, Float64, Float64, Float64, Int, Bool}}},
     track_absorbing::BitVector,
     tree::Union{Nothing, _TreeTracker},
     noise::AbstractSellkeNoise,
@@ -1056,16 +1056,16 @@ function _discrete_wellmixed_inner_loop!(
                                 tree.node_of_eid[eid] = nid
                                 push!(pending_tree_inserts, (dest, nid, ι))
                             end
-                            if spec !== nothing && spec.policy !== :absorbing
+                            if !_is_auto_spec_inactive(spec)
                                 τ_d, τ_raw, u_next, rx_next = _sample_discrete_hop_with_raw(noise, spec, eid, 1, dt, hazard_mode, dwell_rounding, t_next)
                                 if isfinite(τ_d)
                                     st.ev_seq += 1
                                     push!(pending_auto_events, _AutoEvent(t_next + τ_d, st.ev_seq, eid, dest, u_next, rx_next, 1, ι, t_next, 0.0, t_next + τ_raw, st.cur_epoch))
                                 elseif track_absorbing[dest]
-                                    push!(absorbing_occ[dest], (eid, ι, t_next, 0.0, 1))
+                                    push!(absorbing_occ[dest], (eid, ι, t_next, 0.0, 1, false))
                                 end
                             elseif track_absorbing[dest]
-                                push!(absorbing_occ[dest], (eid, ι, t_next, 0.0, 1))
+                                push!(absorbing_occ[dest], (eid, ι, t_next, 0.0, 1, true))
                             end
                         else
                             dest_c = driven_to_class_vec[dest]
@@ -1186,16 +1186,16 @@ function _discrete_wellmixed_inner_loop!(
                                     tree.node_of_eid[eid] = nid
                                     push!(pending_tree_inserts, (dest, nid, ι))
                                 end
-                                if spec !== nothing && spec.policy !== :absorbing
+                                if !_is_auto_spec_inactive(spec)
                                     τ_d, τ_raw, u_next, rx_next = _sample_discrete_hop_with_raw(noise, spec, eid, 1, dt, hazard_mode, dwell_rounding, t_next)
                                     if isfinite(τ_d)
                                         st.ev_seq += 1
                                         push!(pending_auto_events, _AutoEvent(t_next + τ_d, st.ev_seq, eid, dest, u_next, rx_next, 1, ι, t_next, 0.0, t_next + τ_raw, st.cur_epoch))
                                     elseif track_absorbing[dest]
-                                        push!(absorbing_occ[dest], (eid, ι, t_next, 0.0, 1))
+                                        push!(absorbing_occ[dest], (eid, ι, t_next, 0.0, 1, false))
                                     end
                                 elseif track_absorbing[dest]
-                                    push!(absorbing_occ[dest], (eid, ι, t_next, 0.0, 1))
+                                    push!(absorbing_occ[dest], (eid, ι, t_next, 0.0, 1, true))
                                 end
                             else
                                 dest_c = driven_to_class_vec[dest]
@@ -1260,17 +1260,17 @@ function _discrete_wellmixed_inner_loop!(
                             delete!(tree.node_of_eid, ev.entity_id)
                         end
                     end
-                    if spec !== nothing && spec.policy !== :absorbing
+                    if !_is_auto_spec_inactive(spec)
                         next_hop = ev.hop_step + 1
                         τ_d, τ_raw, u_next, rx_next = _sample_discrete_hop_with_raw(noise, spec, ev.entity_id, next_hop, dt, hazard_mode, dwell_rounding, t_next)
                         if isfinite(τ_d)
                             st.ev_seq += 1
                             push!(pending_auto_events, _AutoEvent(t_next + τ_d, st.ev_seq, ev.entity_id, dest, u_next, rx_next, next_hop, ι, t_next, 0.0, t_next + τ_raw, st.cur_epoch))
                         elseif track_absorbing[dest]
-                            push!(absorbing_occ[dest], (ev.entity_id, ι, t_next, 0.0, next_hop))
+                            push!(absorbing_occ[dest], (ev.entity_id, ι, t_next, 0.0, next_hop, false))
                         end
                     elseif track_absorbing[dest]
-                        push!(absorbing_occ[dest], (ev.entity_id, ι, t_next, 0.0, ev.hop_step + 1))
+                        push!(absorbing_occ[dest], (ev.entity_id, ι, t_next, 0.0, ev.hop_step + 1, true))
                     end
                 else
                     if tree !== nothing && ev_nid > 0
@@ -1340,16 +1340,16 @@ function _discrete_wellmixed_inner_loop!(
                                 tree.node_of_eid[eid] = nid
                                 push!(pending_tree_inserts, (dest, nid, ι))
                             end
-                            if spec !== nothing && spec.policy !== :absorbing
+                            if !_is_auto_spec_inactive(spec)
                                 τ_d, τ_raw, u_next, rx_next = _sample_discrete_hop_with_raw(noise, spec, eid, 1, dt, hazard_mode, dwell_rounding, t_next)
                                 if isfinite(τ_d)
                                     st.ev_seq += 1
                                     push!(pending_auto_events, _AutoEvent(t_next + τ_d, st.ev_seq, eid, dest, u_next, rx_next, 1, ι, t_next, 0.0, t_next + τ_raw, st.cur_epoch))
                                 elseif track_absorbing[dest]
-                                    push!(absorbing_occ[dest], (eid, ι, t_next, 0.0, 1))
+                                    push!(absorbing_occ[dest], (eid, ι, t_next, 0.0, 1, false))
                                 end
                             elseif track_absorbing[dest]
-                                push!(absorbing_occ[dest], (eid, ι, t_next, 0.0, 1))
+                                push!(absorbing_occ[dest], (eid, ι, t_next, 0.0, 1, true))
                             end
                         end
                     end
@@ -1558,7 +1558,7 @@ function _simulate_discrete_wellmixed(report::CompilationReport,
 
     # Initialize autonomous founders
     event_heap = BinaryMinHeap{_AutoEvent}()
-    absorbing_occ = [Tuple{UInt64, Float64, Float64, Float64, Int}[] for _ in 1:n_sp]
+    absorbing_occ = [Tuple{UInt64, Float64, Float64, Float64, Int, Bool}[] for _ in 1:n_sp]
     ev_seq = 0
     founder_seq = 0
     auto_init_order = plan.active_auto
@@ -1586,7 +1586,7 @@ function _simulate_discrete_wellmixed(report::CompilationReport,
                 tree.node_of_eid[eid] = nid
                 _fenwick_insert!(tree.fenwick_pools[u_idx], nid, ι)
             end
-            if spec !== nothing && spec.policy !== :absorbing
+            if !_is_auto_spec_inactive(spec)
                 τ_disc, τ_raw, d_int, rx_idx, sampled_age = _sample_discrete_initial_hop_with_age_raw(
                     noise, spec, initial_condition, species_names[u_idx], occ_idx, eid,
                     dt, hazard_mode, dwell_rounding, t0
@@ -1595,7 +1595,7 @@ function _simulate_discrete_wellmixed(report::CompilationReport,
                     ev_seq += 1
                     push!(event_heap, _AutoEvent(t0 + τ_disc, ev_seq, eid, u_idx, d_int, rx_idx, 1, ι, t0, sampled_age, t0 + τ_raw))
                 elseif track_absorbing[u_idx]
-                    push!(absorbing_occ[u_idx], (eid, ι, t0, sampled_age, 1))
+                    push!(absorbing_occ[u_idx], (eid, ι, t0, sampled_age, 1, false))
                 end
             else
                 if initial_condition isa InitialHistory &&
@@ -1604,7 +1604,7 @@ function _simulate_discrete_wellmixed(report::CompilationReport,
                     sampled_age = initial_condition.ages[species_names[u_idx]][occ_idx]
                 end
                 if track_absorbing[u_idx]
-                    push!(absorbing_occ[u_idx], (eid, ι, t0, sampled_age, 1))
+                    push!(absorbing_occ[u_idx], (eid, ι, t0, sampled_age, 1, true))
                 end
             end
             if has_k
@@ -1725,24 +1725,28 @@ function _simulate_discrete_wellmixed(report::CompilationReport,
                         event_heap, epoch_specs, st.cur_epoch, t_cur, noise, st.iv_cursor;
                         dt = dt, dwell_rounding = dwell_rounding, hazard_mode = hazard_mode
                     )
-                    for (src_u, eid_d, ι_d, t_ent_d, init_a_d, hop_d) in dropped_occ
+                    for (src_u, eid_d, ι_d, t_ent_d, init_a_d, hop_d, from_inact_d) in dropped_occ
                         if track_absorbing[src_u]
-                            push!(absorbing_occ[src_u], (eid_d, ι_d, t_ent_d, init_a_d, hop_d))
+                            push!(absorbing_occ[src_u], (eid_d, ι_d, t_ent_d, init_a_d, hop_d, from_inact_d))
                         end
                     end
                 end
                 for u_idx in plan.active_auto
                     new_sp = auto_exits_vec[u_idx]
-                    if new_sp !== nothing && new_sp.policy !== :absorbing && !isempty(absorbing_occ[u_idx])
-                        still_abs = Tuple{UInt64, Float64, Float64, Float64, Int}[]
-                        for (eid_a, ι_a, t_ent_a, init_a, hop_a) in absorbing_occ[u_idx]
+                    if !_is_auto_spec_inactive(new_sp) && !isempty(absorbing_occ[u_idx])
+                        still_abs = Tuple{UInt64, Float64, Float64, Float64, Int, Bool}[]
+                        for (eid_a, ι_a, t_ent_a, init_a, hop_a, from_inact) in absorbing_occ[u_idx]
+                            if !from_inact
+                                push!(still_abs, (eid_a, ι_a, t_ent_a, init_a, hop_a, false))
+                                continue
+                            end
                             next_hop = hop_a + 1
                             τ_d, τ_raw, u_next, rx_next = _sample_discrete_hop_with_raw(noise, new_sp, eid_a, next_hop, dt, hazard_mode, dwell_rounding, t_cur)
                             if isfinite(τ_d)
                                 st.ev_seq += 1
                                 push!(event_heap, _AutoEvent(t_cur + τ_d, st.ev_seq, eid_a, u_idx, u_next, rx_next, next_hop, ι_a, t_ent_a, init_a, t_cur + τ_raw, st.cur_epoch))
                             else
-                                push!(still_abs, (eid_a, ι_a, t_ent_a, init_a, hop_a))
+                                push!(still_abs, (eid_a, ι_a, t_ent_a, init_a, hop_a, false))
                             end
                         end
                         absorbing_occ[u_idx] = still_abs

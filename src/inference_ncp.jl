@@ -993,7 +993,7 @@ function ncp_smc(prob::SellkeProblem,
         for j in 1:np
             lp_exact += Float64(Distributions.logpdf(p_dists[j], θs[p][j]))
         end
-        if isfinite(lp_exact)
+        if isfinite(lp_exact) && all(j -> isapprox(θ_rt[j], θs[p][j]; rtol = 1e-12, atol = 0.0), 1:np)
             lps[p] = lp_exact
             ljs[p] = lj_rt
         else

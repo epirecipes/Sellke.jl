@@ -1385,7 +1385,16 @@ function _build_age_density_table(density_fn::Function, t_cap::Float64, scale_hi
     s_eff = (isfinite(scale_hint) && scale_hint > 0.0) ? scale_hint : 1.0
 
     integrand_u = if isfinite(t_cap)
-        u -> t_cap * density_fn(t_cap * u)
+        m_scale = max(t_cap, s_eff)
+        denom_c = (t_cap / m_scale) + (s_eff / m_scale)
+        u_cap = (t_cap / m_scale) / denom_c
+        om_cap = (s_eff / m_scale) / denom_c
+        v -> begin
+            om = (1.0 - v) + v * om_cap
+            t = s_eff * (u_cap * v) / om
+            t >= t_cap && return 0.0
+            density_fn(t) * (s_eff * u_cap) / (om * om)
+        end
     else
         u -> begin
             u >= 1.0 - 1e-13 && return 0.0
@@ -1444,7 +1453,12 @@ function _sample_from_age_table(noise::AbstractSellkeNoise, tbl::_AgeDensityTabl
     end
 
     if isfinite(tbl.t_cap)
-        age = tbl.t_cap * u_star
+        m_scale = max(tbl.t_cap, tbl.scale_hint)
+        denom_c = (tbl.t_cap / m_scale) + (tbl.scale_hint / m_scale)
+        u_cap = (tbl.t_cap / m_scale) / denom_c
+        om_cap = (tbl.scale_hint / m_scale) / denom_c
+        om = (1.0 - u_star) + u_star * om_cap
+        age = tbl.scale_hint * (u_cap * u_star) / om
         return age >= tbl.t_cap ? prevfloat(tbl.t_cap) : age
     else
         return tbl.scale_hint * u_star / max(1e-13, 1.0 - u_star)
@@ -1477,7 +1491,11 @@ function _dist_scale_hint(d::UnivariateDistribution)::Float64
     if d isa Dirac
         return max(1e-6, Float64(d.value))
     end
-    m = Float64(mean(d))
+    m = try Float64(mean(d)) catch; NaN end
+    q50 = try Float64(Distributions.median(d)) catch; NaN end
+    if isfinite(q50) && q50 > 0.0
+        return (isfinite(m) && m > 0.0) ? min(m, q50) : q50
+    end
     return (isfinite(m) && m > 0.0) ? m : 1.0
 end
 
@@ -1486,6 +1504,27 @@ Sample age `a` from unnormalized density `w(a) = exp(-r * a) * S(a)` on `[0, t_c
 using exact analytic formulas when available or high-precision piecewise Gauss–Legendre
 CDF inversion via `Roots.find_zero`.
 """
+function _dist_mean_safe(d::UnivariateDistribution)::Float64
+    m = try Float64(Distributions.mean(d)) catch; NaN end
+    isfinite(m) && return m
+    t_cap = _dist_upper_cap(d)
+    if isfinite(t_cap)
+        t_cap <= 0.0 && return 0.0
+        s = _dist_scale_hint(d)
+        m_scale = max(t_cap, s)
+        denom_c = (t_cap / m_scale) + (s / m_scale)
+        u_cap = (t_cap / m_scale) / denom_c
+        om_cap = (s / m_scale) / denom_c
+        return _quad_01(v -> begin
+            om = (1.0 - v) + v * om_cap
+            t = s * (u_cap * v) / om
+            t >= t_cap && return 0.0
+            Float64(Distributions.ccdf(d, t)) * (s * u_cap) / (om * om)
+        end, 12)
+    end
+    return m
+end
+
 function _sample_age_from_density(noise::AbstractSellkeNoise, density_fn::Function,
                                   t_cap::Float64, scale_hint::Float64,
                                   entity_id::UInt64, sub_id::Integer;
@@ -1574,7 +1613,7 @@ function _sample_euler_lotka_single(noise::AbstractSellkeNoise, d::UnivariateDis
         return age >= a_hi ? prevfloat(a_hi) : max(a_lo, age)
     else
         if r == 0.0
-            m = Float64(mean(d))
+            m = _dist_mean_safe(d)
             (isfinite(m) && m > 0.0) ||
                 throw(ArgumentError("`:equilibrium` initial condition requires finite positive mean sojourn E[D]; got $m for $d."))
         end
@@ -1588,7 +1627,7 @@ end
 
 function _integrate_exp_surv(d::UnivariateDistribution, r::Float64)::Float64
     if r == 0.0
-        m = Float64(mean(d))
+        m = _dist_mean_safe(d)
         (isfinite(m) && m > 0.0) ||
             throw(ArgumentError("`:equilibrium` initial condition requires finite positive mean sojourn E[D]; got $m for $d."))
         return m
@@ -1597,10 +1636,33 @@ function _integrate_exp_surv(d::UnivariateDistribution, r::Float64)::Float64
         return 1.0 / (r + 1.0 / Float64(scale(d)))
     elseif d isa Dirac
         return -expm1(-r * Float64(d.value)) / r
+    elseif d isa DiscreteNonParametric
+        xs = Distributions.support(d)
+        ps = Distributions.probs(d)
+        acc = 0.0
+        @inbounds for i in eachindex(xs)
+            pi = Float64(ps[i])
+            pi > 0.0 || continue
+            xi = Float64(xs[i])
+            xi > 0.0 || continue
+            acc += pi * (isinf(xi) ? (1.0 / r) : (-expm1(-r * xi) / r))
+        end
+        return acc
     end
     t_cap = _dist_upper_cap(d)
     if isfinite(t_cap)
-        return t_cap * _quad_01(u -> exp(-r * t_cap * u) * Float64(Distributions.ccdf(d, t_cap * u)), 12)
+        t_cap <= 0.0 && return 0.0
+        s = r > 0.0 ? min(_dist_scale_hint(d), 1.0 / r) : _dist_scale_hint(d)
+        m_scale = max(t_cap, s)
+        denom_c = (t_cap / m_scale) + (s / m_scale)
+        u_cap = (t_cap / m_scale) / denom_c
+        om_cap = (s / m_scale) / denom_c
+        return _quad_01(v -> begin
+            om = (1.0 - v) + v * om_cap
+            t = s * (u_cap * v) / om
+            t >= t_cap && return 0.0
+            exp(-r * t) * Float64(Distributions.ccdf(d, t)) * (s * u_cap) / (om * om)
+        end, 12)
     else
         s = min(_dist_scale_hint(d), 1.0 / r)
         return _quad_01(u -> begin

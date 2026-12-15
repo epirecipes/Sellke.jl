@@ -971,6 +971,7 @@ function compare_couplings(prob_base::SellkeProblem, prob_alt::SellkeProblem,
                            n_replicates::Integer = 400,
                            seed::Integer = 1)::Vector{CouplingComparisonRow}
     M = Int(n_replicates)
+    M >= 2 || throw(ArgumentError("compare_couplings requires n_replicates >= 2; got $n_replicates."))
     rows = CouplingComparisonRow[]
 
     if _has_susceptibility_kernels(prob_base.report.structural.adapted) ||

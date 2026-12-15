@@ -120,25 +120,26 @@ function hybrid_saltation_sensitivity(a::Real, b::Real, β::Real, η::Real,
     (βf > 0.0 && Qf > 0.0 && Tf > 0.0) || throw(ArgumentError("Requires β > 0, Q > 0, T > 0."))
 
     # Exact cumulative hazard H(t) = ∫_0^t β exp(η (y0 + a s)) ds
-    # Work in log-domain so extreme underflow of β * exp(η * y0) never misses crossings.
+    # Work in log-domain so extreme underflow/overflow of β * exp(η * y0) never misses crossings or yields NaN/Inf sensitivities.
     k = ηf * af
     log_rate0 = log(βf) + ηf * y0f
     rate0 = exp(log_rate0)
+    local t_star::Float64, crossed::Bool, y_minus::Float64, dt_star_dβ::Float64, dt_star_dη::Float64, log_hdot::Float64
     if k == 0.0
         t_star = exp(log(Qf) - log_rate0)
         crossed = isfinite(t_star) && t_star < Tf
         y_minus = y0f + af * t_star
-        h_dot = rate0
-        dH_dβ = Qf / βf
-        dH_dη = y0f * Qf + 0.5 * af * Qf * t_star
+        log_hdot = log_rate0
+        # Exact cancellation of rate0 via Q / rate0 == t_star (valid even when rate0 underflows to 0.0)
+        dt_star_dβ = -t_star / βf
+        dt_star_dη = -(y0f + 0.5 * af * t_star) * t_star
     elseif isfinite(rate0) && rate0 > 0.0 && abs((k * Qf) / rate0) < 1e-12
         t_star = Qf / rate0
         crossed = t_star < Tf
         y_minus = y0f + af * t_star
-        h_dot = rate0
-        # ∂H/∂β = H/β, ∂H/∂η = y0*H + a*rate0*t^2/2
-        dH_dβ = Qf / βf
-        dH_dη = y0f * Qf + 0.5 * af * rate0 * t_star^2
+        log_hdot = log_rate0 + k * t_star
+        dt_star_dβ = -t_star / βf
+        dt_star_dη = -(y0f + 0.5 * af * t_star) * t_star
     else
         # Solve exp(k * t_star) = 1 + k * Q / exp(log_rate0) via overflow-free softplus / log1mexp
         if k > 0.0
@@ -157,15 +158,17 @@ function hybrid_saltation_sensitivity(a::Real, b::Real, β::Real, η::Real,
         t_star = u / k
         crossed = isfinite(t_star) && t_star < Tf
         y_minus = y0f + af * t_star
-        h_dot = exp(log_rate0 + u)
-        dH_dβ = Qf / βf
-        # ∂H/∂η = y0 * Q + (a / k) * (t_star * h_dot - Q) using crossing identity rate0*(e^u - 1) = k*Q,
-        # falling back to Taylor series for |u| < 1e-3 to avoid catastrophic cancellation.
+        log_hdot = log_rate0 + u
+        # Compute Q / h_dot directly in log-domain so extreme rate0 overflow/underflow cancels cleanly
+        Q_over_hdot = exp(log(Qf) - log_hdot)
+        dt_star_dβ = -Q_over_hdot / βf
+        # ∂H/∂η / h_dot = y0 * (Q / h_dot) + (a / k) * (t_star - Q / h_dot);
+        # for |u| < 1e-3 use Taylor identity (a * r0 * t_star^2 * ψ) / (r0 * e^u) = a * t_star^2 * ψ * exp(-u).
         if abs(u) < 1e-3
             ψ = 0.5 + u * (1.0 / 3.0 + u * (0.125 + u * (1.0 / 30.0 + u / 144.0)))
-            dH_dη = y0f * Qf + af * rate0 * (t_star * t_star) * ψ
+            dt_star_dη = -(y0f * Q_over_hdot + af * (t_star * t_star) * ψ * exp(-u))
         else
-            dH_dη = y0f * Qf + (af / k) * (t_star * h_dot - Qf)
+            dt_star_dη = -(y0f * Q_over_hdot + (af / k) * (t_star - Q_over_hdot))
         end
     end
 
@@ -179,10 +182,6 @@ function hybrid_saltation_sensitivity(a::Real, b::Real, β::Real, η::Real,
     y_plus = cf * y_minus + df
     y_T = y_plus + bf * (Tf - t_star)
 
-    # Implicit differentiation of H(t*, θ) = Q: dt*/dθ = -(∂H/∂θ) / H'(t*)
-    dt_star_dβ = -dH_dβ / h_dot
-    dt_star_dη = -dH_dη / h_dot
-
     # Saltation update at fixed t*+: δy(t*+) = c*δy(t*-) + (c*a - b)*δt* (here δy(t*-) = 0 wrt β, η)
     jump_vel = cf * af - bf
     dyT_dβ = jump_vel * dt_star_dβ
@@ -194,7 +193,8 @@ function hybrid_saltation_sensitivity(a::Real, b::Real, β::Real, η::Real,
     # f^- = [a; h_dot], f^+ = [b; 0], R(y, H) = [c*y + d; H], ∇g = [0, 1]
     # Ξ = D_x R + ((f^+ - D_x R * f^-) * ∇g') / (∇g' * f^-)
     #   = [c   (b - c*a)/h_dot;  0   0]
-    saltation_mat = [cf (bf - cf * af) / h_dot; 0.0 0.0]
+    sal_12 = jump_vel == 0.0 ? 0.0 : (-jump_vel) * exp(-log_hdot)
+    saltation_mat = [cf sal_12; 0.0 0.0]
 
     return (crossed = true, t_star = t_star, y_minus = y_minus, y_plus = y_plus, y_T = y_T,
             dt_star_dβ = dt_star_dβ, dt_star_dη = dt_star_dη,
@@ -943,9 +943,13 @@ function network_sir_cavity_exact(W::AbstractMatrix{<:Real},
     N = size(W, 1)
     size(W, 2) == N || throw(ArgumentError("W must be square."))
     length(γ) == N || throw(ArgumentError("γ length != N."))
+    n_replicates >= 1 || throw(ArgumentError("n_replicates must be >= 1; got $n_replicates."))
     Wf = Matrix{Float64}(W)
     γf = Float64.(collect(γ))
     Tf = Float64(T)
+    all(x -> isfinite(x) && x >= 0.0, Wf) || throw(ArgumentError("W entries must be finite and >= 0."))
+    all(x -> isfinite(x) && x >= 0.0, γf) || throw(ArgumentError("γ entries must be finite and >= 0."))
+    (isfinite(Tf) && Tf >= 0.0) || throw(ArgumentError("T must be finite and >= 0; got $T."))
     init_vec = unique(Int.(collect(init_infected)))
     all(j -> 1 <= j <= N, init_vec) ||
         throw(BoundsError(1:N, "init_infected contains out-of-range node indices."))
@@ -1042,9 +1046,13 @@ function randomized_cavity_gradient(W::AbstractMatrix{<:Real},
     N = size(W, 1)
     size(W, 2) == N || throw(ArgumentError("W must be square."))
     length(γ) == N || throw(ArgumentError("γ length != N."))
+    n_replicates >= 1 || throw(ArgumentError("n_replicates must be >= 1; got $n_replicates."))
     Wf = Matrix{Float64}(W)
     γf = Float64.(collect(γ))
     Tf = Float64(T)
+    all(x -> isfinite(x) && x >= 0.0, Wf) || throw(ArgumentError("W entries must be finite and >= 0."))
+    all(x -> isfinite(x) && x >= 0.0, γf) || throw(ArgumentError("γ entries must be finite and >= 0."))
+    (isfinite(Tf) && Tf >= 0.0) || throw(ArgumentError("T must be finite and >= 0; got $T."))
     init_vec = unique(Int.(collect(init_infected)))
     all(j -> 1 <= j <= N, init_vec) ||
         throw(BoundsError(1:N, "init_infected contains out-of-range node indices."))
@@ -1091,7 +1099,7 @@ function randomized_cavity_gradient(W::AbstractMatrix{<:Real},
             picked_nodes[r, s] = node
             p_vals[r, s] = pi
             # Fixed-path derivative of H_i^{(-i)}(T) w.r.t. β_scale is Hi; w.r.t. γ_scale is 0
-            path_derivs[r, s] = param === :β_scale ? (exp(-Hi) * Hi) : 0.0
+            path_derivs[r, s] = param === :β_scale ? (isfinite(Hi) ? (exp(-Hi) * Hi) : 0.0) : 0.0
             scores[r, s] = param === :β_scale ? cav.score_β : cav.score_γ
             node_p_sum[node] += pi
             node_cnt[node] += 1
@@ -1157,10 +1165,15 @@ function network_sir_message_passing(W::AbstractMatrix{<:Real},
     length(γ) == N || throw(ArgumentError("γ length != N."))
     Wf = Float64.(W)
     γf = Float64.(γ)
+    all(x -> isfinite(x) && x >= 0.0, Wf) || throw(ArgumentError("W entries must be finite and >= 0."))
+    all(x -> isfinite(x) && x >= 0.0, γf) || throw(ArgumentError("γ entries must be finite and >= 0."))
     t0, t1 = Float64(tspan[1]), Float64(tspan[2])
-    (t1 >= t0 && dt > 0.0) || throw(ArgumentError("Invalid tspan or dt."))
+    (isfinite(t0) && isfinite(t1) && t1 >= t0 && isfinite(dt) && dt > 0.0) || throw(ArgumentError("Invalid tspan or dt."))
 
-    init_set = Set(Int.(init_infected))
+    init_vec = unique(Int.(collect(init_infected)))
+    all(j -> 1 <= j <= N, init_vec) ||
+        throw(BoundsError(1:N, "init_infected contains out-of-range node indices."))
+    init_set = Set(init_vec)
     s0 = [i in init_set ? 0.0 : 1.0 for i in 1:N]
 
     # Collect directed edges e = (j -> i) with W[i, j] > 0

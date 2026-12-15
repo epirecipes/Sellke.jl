@@ -36,6 +36,7 @@ function _order_stat_inner_loop!(
     u::Vector{Int},
     u_counts::Vector{Float64},
     u_eff::Vector{Float64},
+    chronic_u_eff::Vector{Float64},
     raw_sev::Vector{Float64},
     eff_sev::Vector{Float64},
     group_B::Vector{Float64},
@@ -309,6 +310,8 @@ function _order_stat_inner_loop!(
                     if isfinite(τ)
                         ev_seq += 1
                         push!(event_heap, _AutoEvent(t + τ, ev_seq, eid, dest, u_next, rx_next, 1, ι, t))
+                    elseif has_het_inf && inf_dists[dest] !== nothing
+                        chronic_u_eff[dest] += ι
                     end
                 end
             end
@@ -343,6 +346,8 @@ function _order_stat_inner_loop!(
                     if isfinite(τ)
                         ev_seq += 1
                         push!(event_heap, _AutoEvent(t + τ, ev_seq, ev.entity_id, dest, u_next, rx_next, next_hop, ι, t))
+                    elseif has_het_inf && inf_dists[dest] !== nothing
+                        chronic_u_eff[dest] += ι
                     end
                 end
             end
@@ -376,6 +381,8 @@ function _order_stat_inner_loop!(
                     if isfinite(τ)
                         ev_seq += 1
                         push!(event_heap, _AutoEvent(t + τ, ev_seq, eid, dest, u_next, rx_next, 1, ι, t))
+                    elseif has_het_inf && inf_dists[dest] !== nothing
+                        chronic_u_eff[dest] += ι
                     end
                 end
             end
@@ -386,7 +393,7 @@ function _order_stat_inner_loop!(
             @inbounds for u_idx in auto_list
                 spec = auto_exits_vec[u_idx]
                 if inf_dists[u_idx] !== nothing && spec !== nothing && spec.policy !== :absorbing
-                    u_eff[u_idx] = 0.0
+                    u_eff[u_idx] = chronic_u_eff[u_idx]
                 end
             end
             @inbounds for ev_h in event_heap.valtree
@@ -483,6 +490,7 @@ function _simulate_order_stat(report::CompilationReport,
 
     u = copy(u0)
     u_eff = Vector{Float64}(undef, n_sp)
+    chronic_u_eff = zeros(Float64, n_sp)
     @inbounds for i in 1:n_sp
         u_eff[i] = Float64(u0[i])
     end
@@ -518,6 +526,8 @@ function _simulate_order_stat(report::CompilationReport,
                 if isfinite(τ)
                     ev_seq += 1
                     push!(event_heap, _AutoEvent(t0 + τ, ev_seq, eid, u_idx, _dest_to_int(u_next), rx_idx, 1, ι, t0))
+                elseif d_inf !== nothing
+                    chronic_u_eff[u_idx] += ι
                 end
             end
         end
@@ -541,7 +551,7 @@ function _simulate_order_stat(report::CompilationReport,
     res = _order_stat_inner_loop!(
         plan.driven_h_eval, plan.driven_het_base_eval, plan.entry_eval,
         adapted, sc, plan, auto_exits_vec, inf_dists, has_het_inf,
-        event_heap, noise, u, u_counts, u_eff, raw_sev, eff_sev,
+        event_heap, noise, u, u_counts, u_eff, chronic_u_eff, raw_sev, eff_sev,
         group_B, group_fire_idx, group_h, group_Λ,
         h_buf, h_alt_buf, entry_rates, entry_residuals, entry_fire_idx,
         outcome_w, ts, us, save_grid, save_cursor, save_events, ev_times, ev_rxs,

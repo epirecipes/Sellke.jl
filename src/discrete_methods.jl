@@ -259,10 +259,10 @@ function discrete_score_gradient(S0::Int, I0::Int, β::Real, γ::Real, K::Int;
         throw(DomainError(βf, "discrete_score_gradient is singular at the support-changing boundary β = 0 (p_I = 0); use discrete_weak_derivative_gradient or discrete_boundary_gradient."))
     end
     pR = -expm1(-γf * dtf)
-    if param === :γ && (pR <= 0.0 || pR >= 1.0)
-        throw(DomainError(γf, "discrete_score_gradient is singular at the recovery probability boundary p_R ∈ {0, 1}; use discrete_weak_derivative_gradient or discrete_boundary_gradient."))
+    if param === :γ && γf <= 0.0
+        throw(DomainError(γf, "discrete_score_gradient is singular at the recovery probability boundary γ = 0 (p_R = 0); use discrete_weak_derivative_gradient or discrete_boundary_gradient."))
     end
-    dpR_dγ = dtf * exp(-γf * dtf)
+    exp_neg_γdt = exp(-γf * dtf)
     R0_init = N - S0 - I0
 
     vals = Vector{Float64}(undef, n_replicates)
@@ -278,13 +278,10 @@ function discrete_score_gradient(S0::Int, I0::Int, β::Real, γ::Real, K::Int;
             c = (s > 0 && pI > 0.0) ? rand(rng, Distributions.Binomial(s, pI)) : 0
             d = (i > 0 && pR > 0.0) ? rand(rng, Distributions.Binomial(i, pR)) : 0
             if param === :β && s > 0 && i > 0
-                if pI >= 1.0
-                    throw(DomainError(pI, "discrete_score_gradient encountered saturated infection probability p_I = 1; use discrete_weak_derivative_gradient."))
-                end
-                dpI_dβ = (i * dtf / N) * exp(-hI)
-                sc += (c / pI - (s - c) / (1.0 - pI)) * dpI_dβ
+                # Exact algebraic cancellation of exp(-hI) / (1 - pI) == 1 avoids precision loss at large hI
+                sc += (i * dtf / N) * ((c == 0 ? 0.0 : (c * exp(-hI) / pI)) - Float64(s - c))
             elseif param === :γ && i > 0
-                sc += (d / pR - (i - d) / (1.0 - pR)) * dpR_dγ
+                sc += dtf * ((d == 0 ? 0.0 : (d * exp_neg_γdt / pR)) - Float64(i - d))
             end
             s -= c
             i += c - d
@@ -897,9 +894,17 @@ function discrete_network_sir_cavity(P_edge::AbstractMatrix{<:Real},
     N = size(P_edge, 1)
     size(P_edge, 2) == N || throw(ArgumentError("P_edge must be square."))
     length(p_rec) == N || throw(ArgumentError("p_rec length != N."))
+    K >= 0 || throw(ArgumentError("K must be >= 0; got $K."))
+    n_replicates >= 1 || throw(ArgumentError("n_replicates must be >= 1; got $n_replicates."))
+    all(x -> isfinite(Float64(x)) && 0.0 <= Float64(x) <= 1.0, P_edge) ||
+        throw(ArgumentError("P_edge entries must lie in [0, 1]."))
+    all(x -> isfinite(Float64(x)) && 0.0 <= Float64(x) <= 1.0, p_rec) ||
+        throw(ArgumentError("p_rec entries must lie in [0, 1]."))
     H_edge = [reed_frost_rate(P_edge[i, j]) for i in 1:N, j in 1:N]
     h_rec  = [reed_frost_rate(p_rec[j]) for j in 1:N]
-    init_vec = Int.(collect(init_infected))
+    init_vec = unique(Int.(collect(init_infected)))
+    all(j -> 1 <= j <= N, init_vec) ||
+        throw(BoundsError(1:N, "init_infected contains out-of-range node indices."))
     init_set = Set(init_vec)
     sus_nodes = [i for i in 1:N if !(i in init_set)]
 

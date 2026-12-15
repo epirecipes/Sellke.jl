@@ -472,6 +472,18 @@ end
     elseif ϕp > 1e12 * max(1.0, yp * yp, μp * μp)
         # Exact Poisson limit (correction O((y - μ)^2 / ϕ) < 1e-12)
         return yf * log(μf) - μf - SpecialFunctions.loggamma(yf + one(T))
+    elseif ϕp > 1e5 * max(1.0, yp, μp)
+        # Cancellation-free Stirling difference for loggamma(ϕ + y) - loggamma(ϕ) - y * log(ϕ + μ)
+        # when y > 1024 and ϕ >> max(y, μ) (avoids ulp(loggamma(ϕ)) catastrophe)
+        x = yf / ϕf
+        z = μf / ϕf
+        l1mx = -(x * x) * (T(0.5) + x * (T(-1.0 / 3.0) + x * (T(0.25) + x * (T(-0.2) + x / T(6.0)))))
+        inv_ϕ = one(T) / ϕf
+        inv_ϕy = one(T) / (ϕf + yf)
+        b_diff = (-yf * inv_ϕ * inv_ϕy) / T(12) +
+                 (yf * inv_ϕ * inv_ϕy) * (inv_ϕ * inv_ϕ + inv_ϕ * inv_ϕy + inv_ϕy * inv_ϕy) / T(360)
+        return ϕf * l1mx + (yf - T(0.5)) * log1p(x) - yf * log1p(z) + b_diff +
+               yf * log(μf) - SpecialFunctions.loggamma(yf + one(T)) - ϕf * log1p(z)
     end
     return SpecialFunctions.loggamma(yf + ϕf) -
            SpecialFunctions.loggamma(ϕf) -

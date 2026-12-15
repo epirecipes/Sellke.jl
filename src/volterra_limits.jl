@@ -93,6 +93,7 @@ struct _AutoVolterraKernel
     dest_counters::Vector{Vector{Pair{Int, Int}}}  # counter increments per outcome (e.g. I --> R + C)
     S_init::Vector{Float64}                     # length n_steps + 1: F̄(d * h) for initial cohort
     S_mid::Vector{Float64}                      # length n_steps:     F̄((d - 0.5) * h) for cohort entering in step j
+    p_init0::Vector{Float64}                    # length n_dests:     instantaneous t = 0 exit prob to outcome k (1 - S_init[1])
     p_init::Matrix{Float64}                     # (n_steps × n_dests): exit prob to outcome k in step d for initial cohort
     p_mid::Matrix{Float64}                      # (n_steps × n_dests): exit prob to outcome k at lag d for cohort entering in step j
     K_init::Vector{Float64}                     # infectivity-weighted survival k(d * h) * S_init[d+1]
@@ -101,7 +102,7 @@ struct _AutoVolterraKernel
 end
 
 @inline function _dist_surv_at(d::UnivariateDistribution, a::Float64)::Float64
-    a <= 0.0 && return 1.0
+    a < 0.0 && return 1.0
     if d isa Dirac
         return a < Float64(d.value) ? 1.0 : 0.0
     end
@@ -237,6 +238,7 @@ function _build_auto_volterra_kernel(sp_idx::Int, spec::CompiledAutonomousExit,
 
     S_init = Vector{Float64}(undef, n_steps + 1)
     S_mid  = Vector{Float64}(undef, n_steps)
+    p_init0 = zeros(Float64, n_dest)
     p_init = zeros(Float64, n_steps, n_dest)
     p_mid  = zeros(Float64, n_steps, n_dest)
 
@@ -250,6 +252,7 @@ function _build_auto_volterra_kernel(sp_idx::Int, spec::CompiledAutonomousExit,
             dk = route_to_dest[r]
             si_r = [_dist_surv_at(dr, d * h) for d in 0:n_steps]
             sm_r = [_dist_surv_at(dr, (d - 0.5) * h) for d in 1:n_steps]
+            p_init0[dk] += pr * max(0.0, 1.0 - si_r[1])
             @inbounds for d in 0:n_steps
                 S_init[d + 1] += pr * si_r[d + 1]
             end
@@ -266,6 +269,14 @@ function _build_auto_volterra_kernel(sp_idx::Int, spec::CompiledAutonomousExit,
         sm_mat = [_dist_surv_at(dists[r], (d - 0.5) * h) for d in 1:n_steps, r in 1:n_routes]
         for d in 0:n_steps
             S_init[d + 1] = prod(@view si_mat[d + 1, :])
+        end
+        if S_init[1] < 1.0
+            surv_before = 1.0
+            for r in 1:n_routes
+                s0_r = si_mat[1, r]
+                p_init0[route_to_dest[r]] += surv_before * max(0.0, 1.0 - s0_r)
+                surv_before *= s0_r
+            end
         end
         w_i = zeros(Float64, n_routes)
         w_m = zeros(Float64, n_routes)
@@ -312,7 +323,7 @@ function _build_auto_volterra_kernel(sp_idx::Int, spec::CompiledAutonomousExit,
         copyto!(K_mid, S_mid)
     end
 
-    return _AutoVolterraKernel(sp_idx, uniq_dests, uniq_counters, S_init, S_mid, p_init, p_mid,
+    return _AutoVolterraKernel(sp_idx, uniq_dests, uniq_counters, S_init, S_mid, p_init0, p_init, p_mid,
                                K_init, K_mid, has_ik)
 end
 
@@ -465,7 +476,29 @@ function to_volterra_flln(prob::SellkeProblem; dt::Real = 0.05)::VolterraFLLNSol
     h_alt_buf = has_wd ? zeros(Float64, n_drx) : Float64[]
 
     u_out = Vector{Vector{Float64}}(undef, n_steps + 1)
-    u_cur = Float64.(prob.u0)
+    u0_f = Float64.(prob.u0)
+    u_cur = copy(u0_f)
+    # Apply instantaneous t = 0 zero-atom exits (e.g. Dirac(0.0)) so u(t0+) reflects F̄(0)
+    for a in auto_list
+        k = kernels[a]
+        if k.S_init[1] < 1.0 && u0_f[a] > 0.0
+            u0a = u0_f[a]
+            u_cur[a] = u0a * k.S_init[1]
+            for (di, dest) in enumerate(k.dests)
+                out0 = u0a * k.p_init0[di]
+                out0 > 0.0 || continue
+                if dest > 0
+                    if is_active_auto[dest]
+                        u0_f[dest] += out0
+                    end
+                    u_cur[dest] += out0
+                end
+                for (c_sp, dn) in k.dest_counters[di]
+                    u_cur[c_sp] += Float64(dn) * out0
+                end
+            end
+        end
+    end
     u_eff = copy(u_cur)
     u_out[1] = copy(u_cur)
 
@@ -473,7 +506,7 @@ function to_volterra_flln(prob::SellkeProblem; dt::Real = 0.05)::VolterraFLLNSol
     for a in auto_list
         k = kernels[a]
         if k.has_inf_kernel
-            u_eff[a] = u_cur[a] * (k.S_init[1] > 0.0 ? k.K_init[1] / k.S_init[1] : 0.0)
+            u_eff[a] = u0_f[a] * k.K_init[1]
         end
     end
 
@@ -503,7 +536,6 @@ function to_volterra_flln(prob::SellkeProblem; dt::Real = 0.05)::VolterraFLLNSol
 
     driven_flux = zeros(Float64, n_steps, n_drx)
     auto_influx = zeros(Float64, n_steps, n_sp)
-    u0_f = Float64.(prob.u0)
 
     for n in 1:n_steps
         t_mid = ts[n] + 0.5 * h

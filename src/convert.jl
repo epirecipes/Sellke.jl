@@ -2181,8 +2181,8 @@ function SciMLBase.DiscreteProblem(prob::SellkeProblem;
         throw(ArgumentError("`hazard_mode` must be `:exp_survival` (or `:rate`) or `:probability`; got `:$hazard_mode`."))
 
     tr = _analyze_conversion_traits(prob)
-    if hm === :probability && tr.has_nonexp
-        throw(ArgumentError("`DiscreteProblem(prob; hazard_mode = :probability)` cannot lower non-exponential dwell distributions (Erlang/surrogate stage rates are continuous-time hazards, not per-step probabilities). Use `hazard_mode = :exp_survival` or solve natively with `SellkeDiscrete`."))
+    if hm === :probability && (tr.has_nonexp || tr.has_any_auto_override)
+        throw(ArgumentError("`DiscreteProblem(prob; hazard_mode = :probability)` cannot lower explicit continuous dwell distributions (including `with_sellke` overrides or Erlang/surrogate stage rates, which are continuous-time hazards rather than per-step probabilities). Use `hazard_mode = :exp_survival` or solve natively with `SellkeDiscrete`."))
     end
     _validate_conversion_common(prob, tr, "DiscreteProblem";
                                 exact_target = true,

@@ -194,6 +194,10 @@ struct SellkeWaning <: AbstractSellkeAlgorithm
         me = Int(maxevents)
         (isfinite(dtf) && dtf > 0.0) || throw(ArgumentError("dt_max must be finite and > 0."))
         (isfinite(bf) && 0.0 <= bf <= 1.0) || throw(ArgumentError("boost_factor must lie in [0, 1]."))
+        if waning_rate_dist !== nothing
+            Float64(Distributions.minimum(waning_rate_dist)) >= 0.0 ||
+                throw(ArgumentError("waning_rate_dist must have non-negative support (>= 0)."))
+        end
         me >= 1 || throw(ArgumentError("maxevents must be >= 1."))
         return new(dtf, bf, waning_rate_dist, me)
     end
@@ -284,6 +288,8 @@ function simulate_waning(S0::Integer, I0::Integer, β::Real,
     w_speed = ones(Float64, N)
 
     if waning_rate_dist !== nothing
+        Float64(Distributions.minimum(waning_rate_dist)) >= 0.0 ||
+            throw(ArgumentError("waning_rate_dist must have non-negative support (>= 0)."))
         for i in 1:N
             w_speed[i] = draw_from_dist(noise, LANE_HET_SUS, waning_rate_dist, i, 0, 1)
         end
@@ -395,8 +401,7 @@ function simulate_waning(S0::Integer, I0::Integer, β::Real,
         push!(ts_out, t0); push!(S_out, n_S); push!(I_out, n_I); push!(R_out, n_R)
         push!(Seff_out, total_s_eff(t0))
     else
-        tol_sv0 = max(1e-12, 8.0 * eps(max(1.0, abs(t0))))
-        while save_idx <= length(save_grid) && save_grid[save_idx] <= t0 + tol_sv0
+        while save_idx <= length(save_grid) && save_grid[save_idx] <= t0
             tg = save_grid[save_idx]
             push!(ts_out, tg); push!(S_out, n_S); push!(I_out, n_I); push!(R_out, n_R)
             push!(Seff_out, total_s_eff(tg))
@@ -514,7 +519,7 @@ function simulate_waning(S0::Integer, I0::Integer, β::Real,
                 q_rem[j] = draw_exp(noise, LANE_REENTRY, j, inf_count[j], 1)
             end
             if save_grid !== nothing
-                while save_idx <= length(save_grid) && save_grid[save_idx] <= t + 1e-12
+                while save_idx <= length(save_grid) && save_grid[save_idx] <= t
                     tg = save_grid[save_idx]
                     push!(ts_out, tg); push!(S_out, n_S); push!(I_out, n_I); push!(R_out, n_R)
                     push!(Seff_out, total_s_eff(tg))
@@ -554,7 +559,7 @@ function simulate_waning(S0::Integer, I0::Integer, β::Real,
             end
 
             if save_grid !== nothing
-                while save_idx <= length(save_grid) && save_grid[save_idx] <= t + 1e-12
+                while save_idx <= length(save_grid) && save_grid[save_idx] <= t
                     tg = save_grid[save_idx]
                     push!(ts_out, tg); push!(S_out, n_S); push!(I_out, n_I); push!(R_out, n_R)
                     push!(Seff_out, total_s_eff(tg))
@@ -786,10 +791,14 @@ function waning_flln(β::Real, dwell_dist::UnivariateDistribution,
     N_tot > 0.0 || throw(ArgumentError("Total population S0 + I0 + R0_init must be > 0."))
 
     if t1 == t0
-        seff0 = s0f + r0f * waning_curve(0.0)
-        return (t = Float64[t0], S_naive = Float64[s0f], I = Float64[i0f],
-                R_waning = Float64[r0f], S_eff = Float64[seff0],
-                incidence = Float64[0.0], foi = Float64[βf * (i0f / N_tot)])
+        s0_tau = (dwell_dist isa Dirac && Float64(dwell_dist.value) == 0.0) ? 0.0 :
+                 clamp(Float64(Distributions.ccdf(dwell_dist, 0.0)), 0.0, 1.0)
+        i_at0 = i0f * s0_tau
+        r_at0 = r0f + i0f * (1.0 - s0_tau)
+        seff0 = s0f + r_at0 * waning_curve(0.0)
+        return (t = Float64[t0], S_naive = Float64[s0f], I = Float64[i_at0],
+                R_waning = Float64[r_at0], S_eff = Float64[seff0],
+                incidence = Float64[0.0], foi = Float64[βf * (i_at0 / N_tot)])
     end
 
     n_steps = max(1, ceil(Int, (t1 - t0) / dtf))

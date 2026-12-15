@@ -292,8 +292,17 @@ Evaluate the generalized Sellke survival probability `S(H) / S₀ = L_A(H)` (or 
 survival_laplace(::HomogeneousSusceptibility, H::Real) = exp(-H)
 survival_laplace(m::GammaFrailty, H::Real) = exp(-m.k * log1p(m.mean_a * H / m.k))
 function survival_laplace(m::InverseGaussianFrailty, H::Real)
-    r = sqrt(one(H) + 2 * m.σ2 * H / m.mean_a)
-    return exp(-2 * m.mean_a * H / (one(r) + r))
+    Hf = float(H)
+    if Hf > zero(Hf)
+        log_u = log(2.0) + log(m.σ2) + log(Hf) - log(m.mean_a)
+        if log_u > 60.0
+            log_term = 0.5 * (log(2.0) + 3.0 * log(m.mean_a) - log(m.σ2) + log(Hf))
+            log_term > 709.78 && return zero(Hf)
+            return exp(exp(2.0 * log(m.mean_a) - log(m.σ2)) - exp(log_term))
+        end
+    end
+    r = sqrt(one(Hf) + 2 * (m.σ2 / m.mean_a) * Hf)
+    return exp(-2 * m.mean_a * Hf / (one(r) + r))
 end
 survival_laplace(m::TweedieFrailty, H::Real) =
     m.p_immune + (one(m.p_immune) - m.p_immune) * exp(-m.k * log1p(m.mean_active * H / m.k))
@@ -1225,36 +1234,45 @@ function dwell_laplace(d::UnivariateDistribution, s::Real)::Float64
         return exp(-sf * Float64(d.value))
     elseif d isa InverseGaussian
         μ, λ = Float64(Distributions.mean(d)), Float64(Distributions.shape(d))
-        # Reorder products to avoid premature μ^2 overflow at extreme scales (e.g. μ=1e200, λ=1e200, s=1e-200)
-        sμ = sf * μ
-        if !isfinite(sμ)
-            sμ = sign(sf) * exp(log(abs(sf)) + log(μ))
+        sf == 0.0 && return 1.0
+        log_u = log(2.0) + 2.0 * log(μ) + log(abs(sf)) - log(λ)
+        if sf > 0.0 && log_u > 60.0
+            log_term = 0.5 * (log(2.0) + log(λ) + log(sf))
+            log_term > 709.78 && return 0.0
+            return exp(λ / μ - exp(log_term))
+        elseif sf < 0.0 && log_u > 0.0
+            return Inf
         end
-        r_μλ = μ / λ
-        u = 2.0 * r_μλ * sμ
-        if !isfinite(u)
-            log_u = log(2.0) + 2.0 * log(μ) + log(abs(sf)) - log(λ)
-            u = sign(sf) * (log_u > 709.78 ? Inf : exp(log_u))
-        end
+        u = sign(sf) * exp(log_u)
         (1.0 + u) >= 0.0 || return Inf
-        return exp(-2.0 * sμ / (1.0 + sqrt(1.0 + u)))
+        denom = 1.0 + sqrt(1.0 + u)
+        log_abs_exp = log(2.0) + log(abs(sf)) + log(μ) - log(denom)
+        if log_abs_exp > 709.78
+            return sf > 0.0 ? 0.0 : Inf
+        end
+        return exp(-sign(sf) * exp(log_abs_exp))
     elseif d isa Poisson
         λ = Float64(Distributions.rate(d))
+        λ == 0.0 && return 1.0
         return exp(λ * expm1(-sf))
     elseif d isa Bernoulli
         p = Float64(Distributions.succprob(d))
+        p == 0.0 && return 1.0
         return (1.0 - p) + p * exp(-sf)
     elseif d isa Binomial
         n = Distributions.ntrials(d)
         p = Float64(Distributions.succprob(d))
+        (n == 0 || p == 0.0) && return 1.0
         return ((1.0 - p) + p * exp(-sf))^n
     elseif d isa Geometric
         p = Float64(Distributions.succprob(d))
+        p == 1.0 && return 1.0
         q = (1.0 - p) * exp(-sf)
         return q < 1.0 ? (p / (1.0 - q)) : Inf
     elseif d isa NegativeBinomial
         r = Float64(Distributions.params(d)[1])
         p = Float64(Distributions.succprob(d))
+        (r == 0.0 || p == 1.0) && return 1.0
         q = (1.0 - p) * exp(-sf)
         return q < 1.0 ? exp(r * (log(p) - log1p(-q))) : Inf
     elseif d isa Uniform
@@ -1262,7 +1280,9 @@ function dwell_laplace(d::UnivariateDistribution, s::Real)::Float64
         Δ = b - a
         Δ == 0.0 && return exp(-sf * a)
         x = sf * Δ
-        if abs(x) < 1e-7
+        if !isfinite(x)
+            return sf > 0.0 ? 0.0 : Inf
+        elseif abs(x) < 1e-7
             return exp(-sf * (a + 0.5 * Δ))
         elseif sf > 0.0
             return exp(-sf * a) * (-expm1(-x)) / x
@@ -1274,6 +1294,7 @@ function dwell_laplace(d::UnivariateDistribution, s::Real)::Float64
         ps = Distributions.probs(d)
         acc = 0.0
         @inbounds for i in eachindex(xs)
+            ps[i] == 0.0 && continue
             acc += ps[i] * exp(-sf * Float64(xs[i]))
         end
         return acc
@@ -1314,15 +1335,15 @@ function dwell_laplace(d::UnivariateDistribution, s::Real)::Float64
             end
             t_mid = α < 0.05 ? t_c * max(0.0, 1.0 - 10.0 * α) : 0.0
             val_bulk = if t_mid > 0.0 && t_mid < t_c
-                _adapt_gl_quad(f_bulk, 0.0, t_mid; rtol = 1e-13, atol = 1e-15, maxdepth = 14) +
-                _adapt_gl_quad(f_bulk, t_mid, t_c; rtol = 1e-13, atol = 1e-15, maxdepth = 14)
+                _adapt_gl_quad(f_bulk, 0.0, t_mid; rtol = 1e-13, atol = 0.0, maxdepth = 14) +
+                _adapt_gl_quad(f_bulk, t_mid, t_c; rtol = 1e-13, atol = 0.0, maxdepth = 14)
             else
-                _adapt_gl_quad(f_bulk, 0.0, t_c; rtol = 1e-13, atol = 1e-15, maxdepth = 14)
+                _adapt_gl_quad(f_bulk, 0.0, t_c; rtol = 1e-13, atol = 0.0, maxdepth = 14)
             end
             # Part 2: x = sθ * t^(1/α) ∈ [1, ∞) => ∫_1^∞ α * t_c * x^(α - 1) * exp(-t_c * x^α - x) dx
             f_tail(x::Float64) = α * t_c * (x^(α - 1.0)) * exp(-t_c * (x^α) - x)
-            val_tail = _adapt_gl_quad(f_tail, 1.0, 5.0; rtol = 1e-13, atol = 1e-15, maxdepth = 14) +
-                       _adapt_gl_quad(f_tail, 5.0, 45.0; rtol = 1e-13, atol = 1e-15, maxdepth = 14)
+            val_tail = _adapt_gl_quad(f_tail, 1.0, 5.0; rtol = 1e-13, atol = 0.0, maxdepth = 14) +
+                       _adapt_gl_quad(f_tail, 5.0, 45.0; rtol = 1e-13, atol = 0.0, maxdepth = 14)
             return clamp(val_bulk + val_tail, 0.0, 1.0)
         end
 
@@ -1519,7 +1540,7 @@ function euler_lotka_r(dwell_dist::UnivariateDistribution, R0::Real)::Float64
     (isfinite(r0) && r0 > 0.0) || throw(ArgumentError("R0 must be finite and > 0."))
     abs(r0 - 1.0) <= 1e-14 && return 0.0
     μ = Float64(Distributions.mean(dwell_dist))
-    μ > 0.0 || throw(DomainError(μ, "dwell_dist must have positive mean."))
+    (isfinite(μ) && μ > 0.0) || throw(DomainError(μ, "dwell_dist must have finite positive mean."))
     # Solve in dimensionless variable x = r * μ so brackets, thresholds, and tolerances
     # are completely invariant under rescaling time units.
     # Use cancellation-free closed forms and smooth small-x Taylor expansion near x = 0 (R0 ≈ 1).
@@ -1540,7 +1561,11 @@ function euler_lotka_r(dwell_dist::UnivariateDistribution, R0::Real)::Float64
             α = Float64(Distributions.shape(dwell_dist))
             (1.0 + x / α) > 0.0 || return Inf
             return -expm1(-α * log1p(x / α)) / x
-        elseif abs(x) < 1e-5 && isfinite(cv2_opt)
+        elseif dwell_dist isa InverseGaussian
+            u = 2.0 * cv2_opt * x
+            (1.0 + u) >= 0.0 || return Inf
+            return -expm1(-2.0 * x / (1.0 + sqrt(1.0 + u))) / x
+        elseif isfinite(cv2_opt) && abs(x) * (1.0 + cv2_opt) < 1e-6
             return 1.0 - 0.5 * (1.0 + cv2_opt) * x
         end
         return (1.0 - dwell_laplace(dwell_dist, x / μ)) / x

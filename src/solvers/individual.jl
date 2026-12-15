@@ -1030,6 +1030,7 @@ function _individual_inner_loop!(
     u::Vector{Int},
     u_counts::Vector{Float64},
     u_eff::Vector{Float64},
+    chronic_u_eff::Vector{Float64},
     raw_sev::Vector{Float64},
     eff_sev::Vector{Float64},
     Λ::Vector{Float64},
@@ -1408,8 +1409,13 @@ function _individual_inner_loop!(
                         if isfinite(τ)
                             ev_seq += 1
                             push!(event_heap, _AutoEvent(t + τ, ev_seq, eid, dest, u_next, rx_next, 1, ι, t))
-                        elseif save_events && track_absorbing[dest]
-                            push!(absorbing_cens::Vector{Tuple{Int, Float64, Float64}}, (dest, t, 0.0))
+                        else
+                            if has_het_inf && inf_dists[dest] !== nothing
+                                chronic_u_eff[dest] += ι
+                            end
+                            if save_events && track_absorbing[dest]
+                                push!(absorbing_cens::Vector{Tuple{Int, Float64, Float64}}, (dest, t, 0.0))
+                            end
                         end
                     elseif save_events && track_absorbing[dest]
                         push!(absorbing_cens::Vector{Tuple{Int, Float64, Float64}}, (dest, t, 0.0))
@@ -1473,8 +1479,13 @@ function _individual_inner_loop!(
                         if isfinite(τ)
                             ev_seq += 1
                             push!(event_heap, _AutoEvent(t + τ, ev_seq, ev.entity_id, dest, u_next, rx_next, next_hop, ι, t))
-                        elseif save_events && track_absorbing[dest]
-                            push!(absorbing_cens::Vector{Tuple{Int, Float64, Float64}}, (dest, t, 0.0))
+                        else
+                            if has_het_inf && inf_dists[dest] !== nothing
+                                chronic_u_eff[dest] += ι
+                            end
+                            if save_events && track_absorbing[dest]
+                                push!(absorbing_cens::Vector{Tuple{Int, Float64, Float64}}, (dest, t, 0.0))
+                            end
                         end
                     elseif save_events && track_absorbing[dest]
                         push!(absorbing_cens::Vector{Tuple{Int, Float64, Float64}}, (dest, t, 0.0))
@@ -1544,8 +1555,13 @@ function _individual_inner_loop!(
                         if isfinite(τ)
                             ev_seq += 1
                             push!(event_heap, _AutoEvent(t + τ, ev_seq, eid, dest, u_next, rx_next, 1, ι, t))
-                        elseif save_events && track_absorbing[dest]
-                            push!(absorbing_cens::Vector{Tuple{Int, Float64, Float64}}, (dest, t, 0.0))
+                        else
+                            if has_het_inf && inf_dists[dest] !== nothing
+                                chronic_u_eff[dest] += ι
+                            end
+                            if save_events && track_absorbing[dest]
+                                push!(absorbing_cens::Vector{Tuple{Int, Float64, Float64}}, (dest, t, 0.0))
+                            end
                         end
                     elseif save_events && track_absorbing[dest]
                         push!(absorbing_cens::Vector{Tuple{Int, Float64, Float64}}, (dest, t, 0.0))
@@ -1571,11 +1587,11 @@ function _individual_inner_loop!(
         if n_events % rebase_every == 0
             _rebase_pools!(pools, groups, groups_by_class, Λ, total_Λ)
             if has_het_inf
-                # Recompute non-absorbing heterogeneous u_eff from active event_heap to eliminate subtraction drift
+                # Recompute non-absorbing heterogeneous u_eff from active event_heap + chronic occupants to eliminate subtraction drift
                 for u_idx in auto_list
                     spec = auto_exits_vec[u_idx]
                     if inf_dists[u_idx] !== nothing && spec !== nothing && spec.policy !== :absorbing
-                        u_eff[u_idx] = 0.0
+                        u_eff[u_idx] = chronic_u_eff[u_idx]
                     end
                 end
                 for ev_i in event_heap.valtree
@@ -1659,6 +1675,7 @@ function _simulate_individual(report::CompilationReport,
     u = copy(u0)
     u_counts = Vector{Float64}(undef, n_sp)
     u_eff = Vector{Float64}(undef, n_sp)
+    chronic_u_eff = zeros(Float64, n_sp)
     @inbounds for i in 1:n_sp
         fv = Float64(u0[i])
         u_counts[i] = fv
@@ -1750,8 +1767,13 @@ function _simulate_individual(report::CompilationReport,
                 if isfinite(τ)
                     ev_seq += 1
                     push!(event_heap, _AutoEvent(t0 + τ, ev_seq, eid, u_idx, _dest_to_int(u_next), rx_idx, 1, ι, t0, sampled_age))
-                elseif save_events && track_absorbing[u_idx]
-                    push!(absorbing_cens::Vector{Tuple{Int, Float64, Float64}}, (u_idx, t0 - sampled_age, sampled_age))
+                else
+                    if d_inf !== nothing
+                        chronic_u_eff[u_idx] += ι
+                    end
+                    if save_events && track_absorbing[u_idx]
+                        push!(absorbing_cens::Vector{Tuple{Int, Float64, Float64}}, (u_idx, t0 - sampled_age, sampled_age))
+                    end
                 end
             elseif save_events && track_absorbing[u_idx]
                 init_a = if initial_condition isa InitialHistory
@@ -1793,7 +1815,7 @@ function _simulate_individual(report::CompilationReport,
     res = _individual_inner_loop!(
         plan.driven_h_eval, plan.driven_het_base_eval, plan.entry_eval, tree, l1_arg,
         adapted, sc, plan, auto_exits_vec, inf_dists, has_het_inf,
-        pools, event_heap, noise, u, u_counts, u_eff, raw_sev, eff_sev,
+        pools, event_heap, noise, u, u_counts, u_eff, chronic_u_eff, raw_sev, eff_sev,
         Λ, total_Λ, group_h, h_buf, h_alt_buf, entry_rates, entry_residuals, entry_fire_idx,
         outcome_w, ts, us, save_grid, save_cursor, save_events, ev_times, ev_rxs,
         ev_eids, ev_enters, ev_init_ages, absorbing_cens, track_absorbing,

@@ -529,6 +529,25 @@ function _extract_unit_beta_scale(rn::ReactionSystem, pmap, param::Symbol;
                                     !isapprox(l1.shedding.clearance_rates, l3.shedding.clearance_rates; rtol = 1e-11, atol = 1e-13)))
         throw(ArgumentError("Environmental shedding/clearance rates must be independent of scaling parameter `:$param`."))
     end
+    # Also verify compiled autonomous dwell/branch specs and heterogeneity distributions are invariant in `param`
+    # (catches programmatic `with_sellke` closures with `param_syms = Symbol[]` whose mean is invariant in `param`).
+    ae1 = _get_cached_auto_exits_vec(r1)
+    ae2 = _get_cached_auto_exits_vec(r2)
+    ae3 = _get_cached_auto_exits_vec(r3)
+    if length(ae1) != length(ae2) || length(ae1) != length(ae3) ||
+       any(i -> !_auto_specs_equal(ae1[i], ae2[i]) || !_auto_specs_equal(ae1[i], ae3[i]), eachindex(ae1))
+        throw(ArgumentError("beta_interval requires parameter `:$param` to scale only the infection matrix B, not autonomous dwell/branch distributions."))
+    end
+    sus1, inf1 = _get_cached_het_dists(r1)
+    sus2, inf2 = _get_cached_het_dists(r2)
+    sus3, inf3 = _get_cached_het_dists(r3)
+    if sus1 != sus2 || sus1 != sus3 || inf1 != inf2 || inf1 != inf3
+        throw(ArgumentError("beta_interval requires parameter `:$param` to scale only the infection matrix B, not species heterogeneity distributions."))
+    end
+    if _compile_driven_thresholds(r1) != _compile_driven_thresholds(r2) ||
+       _compile_driven_thresholds(r1) != _compile_driven_thresholds(r3)
+        throw(ArgumentError("beta_interval requires parameter `:$param` to scale only the infection matrix B, not driven threshold distributions."))
+    end
     if b1 != 1.0
         l1_unit = Level1Data(l1.classes, l1.infectious, l1.autonomous, l1.B ./ b1, l1.P, l1.rates, l1.shedding)
         return CompilationReport(r1.structural, r1.level, r1.classic, r1.equivalence, r1.proof_status,
