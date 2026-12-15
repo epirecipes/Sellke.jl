@@ -107,6 +107,11 @@ function _collect_free_symbols!(out::Set{Symbol}, ex, bound::Set{Symbol},
             for a in ex.args
                 _collect_free_symbols!(out, a, bound, declared_params)
             end
+        elseif head === :comparison
+            # Chained comparisons `a < b < c` place comparison operators at even argument indices!
+            for idx in 1:2:length(ex.args)
+                _collect_free_symbols!(out, ex.args[idx], bound, declared_params)
+            end
         elseif head === :quote || head === :inert
             return out
         else

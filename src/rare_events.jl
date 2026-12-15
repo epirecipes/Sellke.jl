@@ -395,21 +395,24 @@ function _verify_symbolic_sir_linearity(prob::SellkeProblem, plan, s_idx::Int, i
 end
 
 function _verify_linear_sir_hazard(prob::SellkeProblem, plan, s_idx::Int, i_idx::Int, abs_sp::Union{Nothing, Int},
-                                   N::Float64, t0::Float64, h_at_I1::Float64, u0_vec, fname::String)
+                                   N::Float64, t0::Float64, h_at_I1::Float64, u0_vec, fname::String;
+                                   u_inert_base::Union{Nothing, Vector{Float64}} = nothing)
     _verify_symbolic_sir_linearity(prob, plan, s_idx, i_idx, abs_sp, N, fname)
     n_sp = length(u0_vec)
+    base_vec = u_inert_base === nothing ? zeros(Float64, n_sp) : u_inert_base
+    N_dyn = max(0.0, N - sum(base_vec))
     h_buf = zeros(Float64, length(plan.driven_rx_list))
     @inline function eval_h(u_p::Vector{Float64})::Float64
         plan.driven_h_eval(h_buf, u_p, t0)
         return sum(h_buf[p] for p in plan.grp_rx_pos[1])
     end
     # 1. Zero-infectiousness check (rejects spontaneous / constant background hazards)
-    u_zero = zeros(Float64, n_sp)
+    u_zero = copy(base_vec)
     if abs_sp !== nothing && abs_sp != i_idx
         u_zero[s_idx] = 1.0
-        u_zero[abs_sp] = max(0.0, N - 1.0)
+        u_zero[abs_sp] = max(0.0, N_dyn - 1.0)
     else
-        u_zero[s_idx] = max(1.0, N)
+        u_zero[s_idx] = max(1.0, N_dyn)
     end
     h0 = eval_h(u_zero)
     if abs(h0) > 1e-10 * max(1.0, h_at_I1)
@@ -420,20 +423,20 @@ function _verify_linear_sir_hazard(prob::SellkeProblem, plan, s_idx::Int, i_idx:
     #    to defeat polynomial/Hill probes like 1 + (I-1)*(I-2)!)
     i_probes = Float64[0.37, 1.63, 2.0, 2.71, 3.0]
     u0_i = Float64(u0_vec[i_idx])
-    if u0_i > 0.0 && u0_i <= N
+    if u0_i > 0.0 && u0_i <= N_dyn
         push!(i_probes, u0_i)
     end
     for iv in i_probes
         if abs_sp !== nothing && abs_sp != i_idx
-            (1.0 + iv <= N + 1e-9) || continue
-            u_p = zeros(Float64, n_sp)
+            (1.0 + iv <= N_dyn + 1e-9) || continue
+            u_p = copy(base_vec)
             u_p[s_idx] = 1.0
             u_p[i_idx] = iv
-            u_p[abs_sp] = max(0.0, N - 1.0 - iv)
+            u_p[abs_sp] = max(0.0, N_dyn - 1.0 - iv)
         else
-            (iv < N - 1e-6) || continue
-            u_p = zeros(Float64, n_sp)
-            u_p[s_idx] = N - iv
+            (iv < N_dyn - 1e-6) || continue
+            u_p = copy(base_vec)
+            u_p[s_idx] = N_dyn - iv
             u_p[i_idx] = iv
         end
         hv = eval_h(u_p)
@@ -445,14 +448,14 @@ function _verify_linear_sir_hazard(prob::SellkeProblem, plan, s_idx::Int, i_idx:
     # 3. Independence from S at constant N (rejects β/(S+I) and S-dependent hazards)
     for sv in (0.5, 1.37, 2.0)
         if abs_sp !== nothing && abs_sp != i_idx
-            (sv + 1.0 <= N + 1e-9) || continue
-            u_ps = zeros(Float64, n_sp)
+            (sv + 1.0 <= N_dyn + 1e-9) || continue
+            u_ps = copy(base_vec)
             u_ps[s_idx] = sv
             u_ps[i_idx] = 1.0
-            u_ps[abs_sp] = max(0.0, N - 1.0 - sv)
+            u_ps[abs_sp] = max(0.0, N_dyn - 1.0 - sv)
         else
-            (sv < N && sv > 0.0) || continue
-            u_ps = zeros(Float64, n_sp)
+            (sv < N_dyn && sv > 0.0) || continue
+            u_ps = copy(base_vec)
             u_ps[s_idx] = sv
             u_ps[i_idx] = 1.0
         end
@@ -465,18 +468,18 @@ function _verify_linear_sir_hazard(prob::SellkeProblem, plan, s_idx::Int, i_idx:
     # 4. Joint (S, I) interaction probes at constant N (defeats terms like (S - 1)*(I - 1) that vanish on S=1 or I=1)
     joint_probes = Tuple{Float64, Float64}[(1.37, 1.63), (0.61, 2.29), (2.0, 2.0)]
     u0_s = Float64(u0_vec[s_idx])
-    if u0_s > 0.0 && u0_i > 0.0 && u0_s + u0_i <= N + 1e-9
+    if u0_s > 0.0 && u0_i > 0.0 && u0_s + u0_i <= N_dyn + 1e-9
         push!(joint_probes, (u0_s, u0_i))
     end
     for (sv, iv) in joint_probes
-        u_pj = zeros(Float64, n_sp)
+        u_pj = copy(base_vec)
         if abs_sp !== nothing && abs_sp != i_idx
-            (sv + iv <= N + 1e-9) || continue
+            (sv + iv <= N_dyn + 1e-9) || continue
             u_pj[s_idx] = sv
             u_pj[i_idx] = iv
-            u_pj[abs_sp] = max(0.0, N - sv - iv)
+            u_pj[abs_sp] = max(0.0, N_dyn - sv - iv)
         else
-            abs(sv + iv - N) <= 1e-9 || continue
+            abs(sv + iv - N_dyn) <= 1e-9 || continue
             u_pj[s_idx] = sv
             u_pj[i_idx] = iv
         end
@@ -553,19 +556,49 @@ function _extract_single_sir_params(prob::SellkeProblem;
     inf_species = Int[]
     β_unit = 0.0
     h_at_I1 = 0.0
-    abs_sp = findfirst(j -> j != s_idx && !(j in counter_set) &&
-                            (!haskey(auto_specs, j) || !_is_active_auto_spec(auto_specs[j])),
-                       1:length(ad.species))
+    # Prefer an absorbing destination of an active autonomous species (e.g. R) over unrelated inert species (e.g. V)
+    abs_sp = nothing
+    for a_cand in sc.autonomous
+        sp_cand = get(auto_specs, a_cand, nothing)
+        sp_cand === nothing && continue
+        for dests_v in (sp_cand.dest_idxs, sp_cand.branch_dest_idxs, sp_cand.ext_dest_idxs)
+            for d_cand in dests_v
+                if d_cand !== nothing && d_cand != s_idx && !(d_cand in counter_set) &&
+                   (!haskey(auto_specs, d_cand) || !_is_active_auto_spec(auto_specs[d_cand]))
+                    abs_sp = d_cand
+                    break
+                end
+            end
+            abs_sp !== nothing && break
+        end
+        abs_sp !== nothing && break
+    end
+    if abs_sp === nothing
+        abs_sp = findfirst(j -> j != s_idx && !(j in counter_set) &&
+                                (!haskey(auto_specs, j) || !_is_active_auto_spec(auto_specs[j])),
+                           1:length(ad.species))
+    end
+    # Preserve inert absorbing compartments (e.g. V0 > 0) at prob.u0 during hazard probes!
+    u_inert_base = zeros(Float64, length(ad.species))
+    N_inert = 0.0
+    for j in eachindex(ad.species)
+        (j == s_idx || j == abs_sp || (j in counter_set)) && continue
+        if !haskey(auto_specs, j) || !_is_active_auto_spec(auto_specs[j])
+            u_inert_base[j] = Float64(prob.u0[j])
+            N_inert += Float64(prob.u0[j])
+        end
+    end
+    N_dyn = max(0.0, Float64(N) - N_inert)
     for a_idx in sc.autonomous
         (haskey(auto_specs, a_idx) && _is_active_auto_spec(auto_specs[a_idx])) || continue
-        u_probe = zeros(Float64, length(ad.species))
+        u_probe = copy(u_inert_base)
         if abs_sp !== nothing && abs_sp != a_idx
             u_probe[s_idx] = 1.0
             u_probe[a_idx] = 1.0
-            u_probe[abs_sp] = max(0.0, Float64(N - 2))
+            u_probe[abs_sp] = max(0.0, N_dyn - 2.0)
         else
-            # No absorbing compartment (e.g. I --> ∅): preserve total population N in probe
-            u_probe[s_idx] = max(1.0, Float64(N - 1))
+            # No absorbing compartment (e.g. I --> ∅): preserve dynamic population N_dyn in probe
+            u_probe[s_idx] = max(1.0, N_dyn - 1.0)
             u_probe[a_idx] = 1.0
         end
         plan.driven_h_eval(h_buf, u_probe, prob.tspan[1])
@@ -576,7 +609,7 @@ function _extract_single_sir_params(prob::SellkeProblem;
             β_unit = h_tot * Float64(N)
             _verify_linear_sir_hazard(prob, plan, s_idx, a_idx, abs_sp, Float64(N),
                                       Float64(prob.tspan[1]), h_tot, prob.u0,
-                                      "_extract_single_sir_params")
+                                      "_extract_single_sir_params"; u_inert_base = u_inert_base)
         end
     end
     length(inf_species) == 1 ||

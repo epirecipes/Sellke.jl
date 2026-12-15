@@ -267,7 +267,7 @@ function _order_stat_inner_loop!(
             grp = groups[g_star]
             rank_g = group_fire_idx[g_star]
             group_fire_idx[g_star] += 1
-            eid = pack_entity_id(g_star, rank_g)
+            eid = pack_entity_id(group_noise_cls[g_star], rank_g)
 
             n_out = length(grp.outcome_nets)
             out_idx = 1
@@ -291,7 +291,7 @@ function _order_stat_inner_loop!(
             end
             # Draw next Rényi spacing only while susceptible pool remains non-empty
             if u[grp.src_sp] > 0
-                group_B[g_star] = draw_exp(noise, LANE_Q_ORD, grp.class_idx, grp.group_local - 1, group_fire_idx[g_star])
+                group_B[g_star] = draw_exp(noise, LANE_Q_ORD, group_noise_cls[g_star], grp.group_local - 1, group_fire_idx[g_star])
             else
                 group_B[g_star] = Inf
             end

@@ -647,9 +647,15 @@ function _compile_flow_spec(report::CompilationReport, exit_grouping::Symbol;
                 # the multiplier expression only holds the population denominator and must receive raw counts `u_counts`!
                 rx_f = adapted.reactions[r_idx]
                 src_f = plan.groups[g_id].src_sp
-                if !rx_f.only_use_rate &&
-                   any(((si, _),) -> si != src_f && (inf_dists_f[si] !== nothing || (kernels_f !== nothing && haskey(kernels_f, si))), rx_f.substrates)
+                has_donor_sub = any(((si, _),) -> si != src_f && (inf_dists_f[si] !== nothing || (kernels_f !== nothing && haskey(kernels_f, si))), rx_f.substrates)
+                if !rx_f.only_use_rate && has_donor_sub
                     use_raw_xd[g_id] = true
+                elseif !isempty(mult_sp_idxs[g_id])
+                    has_het_or_k_in_mult = any(si -> si != src_f && (inf_dists_f[si] !== nothing || (kernels_f !== nothing && haskey(kernels_f, si))), mult_sp_idxs[g_id])
+                    has_non_het_sp_in_mult = any(si -> (si == src_f) || (inf_dists_f[si] === nothing && !(kernels_f !== nothing && haskey(kernels_f, si))), mult_sp_idxs[g_id])
+                    if has_het_or_k_in_mult && has_non_het_sp_in_mult
+                        throw(ArgumentError("@flow rate-form reaction `$(rx_f.id)` mixes heterogeneous/kernel donor species with population species in the same `@flow` expression, which cannot separate weighted numerator from raw denominator. Rewrite in mass-action form (e.g. `β * exp(-c) / (S + I + R), S + I --> 2I`)."))
+                    end
                 end
                 break
             end
@@ -749,8 +755,10 @@ function _sample_inactive_initial_age(noise::AbstractSellkeNoise, ic, sp_name::S
             d_age = isfinite(ic.max_age) ? Distributions.truncated(ic.source, 0.0, ic.max_age) : ic.source
             return draw_from_dist(noise, LANE_INIT, d_age, entity_id, 0, 1)
         else
+            u_panels = isfinite(ic.max_age) ? 32 : 0
             return _sample_age_from_density(noise, x -> Float64(ic.source(x)), ic.max_age, 1.0, entity_id, 0;
-                                            cache_key = (:age_fn, ic.source, ic.max_age, 1.0))
+                                            cache_key = (:age_fn, ic.source, ic.max_age, 1.0, Base.get_world_counter()),
+                                            uniform_panels = u_panels)
         end
     elseif ic isa GrowthAge
         return ic.r > 0.0 ? (draw_exp(noise, LANE_INIT, entity_id, 0, 1) / ic.r) : 0.0
@@ -817,7 +825,8 @@ function _apply_hybrid_state_pulses!(pulses::Vector{StatePulse}, t::Float64,
                                      absorbing_occ::Vector{Vector{Tuple{UInt64, Float64, Float64, Float64, Int, Int}}},
                                      track_absorbing::BitVector,
                                      u::Vector{Int}, u_counts::Vector{Float64}, u_eff::Vector{Float64},
-                                     noise::AbstractSellkeNoise, st)
+                                     noise::AbstractSellkeNoise, st,
+                                     driven_inf_weights::Vector{Dict{UInt64, Float64}})
     isempty(pulses) && return (false, event_heap)
     changed = false
     is_auto = plan.is_auto
@@ -863,13 +872,25 @@ function _apply_hybrid_state_pulses!(pulses::Vector{StatePulse}, t::Float64,
                 end
             else
                 src_c = driven_to_class_vec[src]
+                has_k_src = _has_kernel(kernel_vec, src)
+                has_d_inf_src = has_het_inf && inf_dists[src] !== nothing
                 if use_pools && src_c != 0
                     for _ in 1:n_move
                         st.entry_agent_seq += 1
-                        _pop_random_active!(pools[src_c], noise, st.entry_agent_seq, 1)
+                        rem_eid = _pop_random_active!(pools[src_c], noise, st.entry_agent_seq, 1)
+                        if has_d_inf_src && !has_k_src
+                            w_old = pop!(driven_inf_weights[src], rem_eid, 1.0)
+                            u_eff[src] = (u[src] == 0) ? 0.0 : max(0.0, u_eff[src] - w_old)
+                        end
+                        if has_k_src && active_inf_pool !== nothing
+                            _remove_active_infective!(active_inf_pool, rem_eid)
+                            pop!(driven_inf_weights[src], rem_eid, 1.0)
+                        end
                     end
                 end
-                u_eff[src] = Float64(u[src])
+                if !has_d_inf_src && !has_k_src
+                    u_eff[src] = Float64(u[src])
+                end
             end
 
             # Insert n_move individuals into dst
@@ -919,12 +940,26 @@ function _apply_hybrid_state_pulses!(pulses::Vector{StatePulse}, t::Float64,
                 end
             else
                 dst_c = driven_to_class_vec[dst]
+                has_k_dst = _has_kernel(kernel_vec, dst)
+                d_inf_dst = has_het_inf ? inf_dists[dst] : nothing
                 if use_pools && dst_c != 0
                     for _ in 1:n_move
-                        _insert_reentrant!(pools[dst_c], Λ, groups_by_class[dst_c], noise)
+                        eid_d = _insert_reentrant!(pools[dst_c], Λ, groups_by_class[dst_c], noise)
+                        if d_inf_dst !== nothing || has_k_dst
+                            ι_d = d_inf_dst === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_INF, d_inf_dst, eid_d, dst, 1)
+                            driven_inf_weights[dst][eid_d] = ι_d
+                            if d_inf_dst !== nothing && !has_k_dst
+                                u_eff[dst] += ι_d
+                            end
+                            if has_k_dst && active_inf_pool !== nothing
+                                _add_active_infective!(active_inf_pool, eid_d, dst, t, 0.0, ι_d)
+                            end
+                        end
                     end
                 end
-                u_eff[dst] = Float64(u[dst])
+                if d_inf_dst === nothing && !has_k_dst
+                    u_eff[dst] = Float64(u[dst])
+                end
             end
             changed = true
 
@@ -965,12 +1000,26 @@ function _apply_hybrid_state_pulses!(pulses::Vector{StatePulse}, t::Float64,
                 end
             else
                 dst_c = driven_to_class_vec[dst]
+                has_k_dst = _has_kernel(kernel_vec, dst)
+                d_inf_dst = has_het_inf ? inf_dists[dst] : nothing
                 if use_pools && dst_c != 0
                     for _ in 1:n_add
-                        _insert_reentrant!(pools[dst_c], Λ, groups_by_class[dst_c], noise)
+                        eid_d = _insert_reentrant!(pools[dst_c], Λ, groups_by_class[dst_c], noise)
+                        if d_inf_dst !== nothing || has_k_dst
+                            ι_d = d_inf_dst === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_INF, d_inf_dst, eid_d, dst, 1)
+                            driven_inf_weights[dst][eid_d] = ι_d
+                            if d_inf_dst !== nothing && !has_k_dst
+                                u_eff[dst] += ι_d
+                            end
+                            if has_k_dst && active_inf_pool !== nothing
+                                _add_active_infective!(active_inf_pool, eid_d, dst, t, 0.0, ι_d)
+                            end
+                        end
                     end
                 end
-                u_eff[dst] = Float64(u[dst])
+                if d_inf_dst === nothing && !has_k_dst
+                    u_eff[dst] = Float64(u[dst])
+                end
             end
             changed = true
         end
@@ -2801,9 +2850,9 @@ function _hybrid_inner_loop!(
         if event_kind === :driven
             grp = groups[g_star]
             eid = if is_aggregate_inverter
-                if has_thresh
+                if !isempty(pools)
                     pool_c = pools[grp.class_idx]
-                    if grp.threshold_dist !== nothing
+                    if has_thresh && grp.threshold_dist !== nothing
                         _, e_pop = _pop_group_individual!(pool_c, grp.group_local, noise)
                         e_pop
                     elseif pool_c.track_active_list
@@ -2953,14 +3002,6 @@ function _hybrid_inner_loop!(
                     st.entry_agent_seq += 1
                     eid = pack_entity_id(20000, st.entry_agent_seq)
                     fired_eid = eid
-            if has_het_inf && inf_dists[grp.src_sp] !== nothing && !_has_kernel(kernel_vec, grp.src_sp)
-                w_old = pop!(driven_inf_weights[grp.src_sp], eid, 1.0)
-                u_eff[grp.src_sp] = (u[grp.src_sp] <= 1) ? 0.0 : max(0.0, u_eff[grp.src_sp] - w_old)
-            end
-            if has_kernels && _has_kernel(kernel_vec, grp.src_sp)
-                _remove_active_infective!(active_inf_pool, eid)
-                pop!(driven_inf_weights[grp.src_sp], eid, 1.0)
-            end
                     spec = auto_exits_vec[dest]
                     has_k_dest = _has_kernel(kernel_vec, dest)
                     if !has_het_inf
@@ -3308,7 +3349,7 @@ end
     @inbounds for k in 1:n_b
         pk = probs[k]
         if pk > 0.0
-            lc = Float64(Distributions.logccdf(dists[k], a))
+            lc = _safe_logccdf(dists[k], a)
             lw = isfinite(lc) ? (log(pk) + lc) : -Inf
         else
             lw = -Inf
@@ -3341,7 +3382,7 @@ end
         _draw_cat_carry(noise, spec.branch_probs, eid, iv_seq, salt)
     end
     d_k = spec.branch_dists[kn]
-    rem = isfinite(Float64(Distributions.logccdf(d_k, a))) ?
+    rem = isfinite(_safe_logccdf(d_k, a)) ?
           sample_conditional_residual(noise, d_k, a, LANE_CARRY, eid, salt + 20 + kn, iv_seq) :
           0.0
     return (a + rem, _dest_to_int(spec.branch_dest_idxs[kn]), spec.branch_rx_idxs[kn])
@@ -3350,11 +3391,11 @@ end
 @inline function _has_surv_ge(d::UnivariateDistribution, age::Float64)::Bool
     if d isa Dirac
         return age <= Float64(d.value)
-    elseif d isa DiscreteUnivariateDistribution
-        return isfinite(Float64(Distributions.logccdf(d, age))) ||
-               isfinite(Float64(Distributions.logpdf(d, age)))
+    elseif _dist_has_atoms(d)
+        return isfinite(_safe_logccdf(d, age)) || (_atom_prob_comp(d, age) > 0.0) ||
+               (d isa DiscreteUnivariateDistribution && isfinite(Float64(Distributions.logpdf(d, age))))
     else
-        return isfinite(Float64(Distributions.logccdf(d, age)))
+        return isfinite(_safe_logccdf(d, age))
     end
 end
 
@@ -3557,7 +3598,7 @@ function _carry_event_heap(event_heap::BinaryMinHeap{_AutoEvent},
                                             we > 0 && ke > we
                                         end)))
                     can_surv = loser_inclusive ? _has_surv_ge(d_old_k, τ_old_exact) :
-                               isfinite(Float64(Distributions.logccdf(d_old_k, τ_old_exact)))
+                               isfinite(_safe_logccdf(d_old_k, τ_old_exact))
                     if can_surv
                         rem_loser = sample_conditional_residual(noise, d_old_k, τ_old_exact, LANE_CARRY, ev.entity_id, kn, iv_seq;
                                                                 inclusive = loser_inclusive)
@@ -3613,7 +3654,7 @@ function _carry_event_heap(event_heap::BinaryMinHeap{_AutoEvent},
                 if tot_wo > 0.0
                     ko = _draw_cat_carry(noise, ws_o, ev.entity_id, iv_seq, 630)
                     d_old_bo = old_sp.branch_dists[ko]
-                    rem_bo = isfinite(Float64(Distributions.logccdf(d_old_bo, τ_old_exact))) ?
+                    rem_bo = isfinite(_safe_logccdf(d_old_bo, τ_old_exact)) ?
                              sample_conditional_residual(noise, d_old_bo, τ_old_exact, LANE_CARRY, ev.entity_id, 650 + ko, iv_seq) :
                              0.0
                     τ_bo = τ_old_exact + rem_bo
@@ -3654,7 +3695,7 @@ function _carry_event_heap(event_heap::BinaryMinHeap{_AutoEvent},
                             (old_win_ext > 0 && something(findfirst(==(rx_k), old_sp.ext_rx_idxs), 0) > old_win_ext) ||
                             (old_comp_win > 0 && something(findfirst(==(rx_k), old_sp.rx_idxs), 0) > old_comp_win)
                         can_surv = loser_inclusive ? _has_surv_ge(d_old_k, τ_old_exact) :
-                                   isfinite(Float64(Distributions.logccdf(d_old_k, τ_old_exact)))
+                                   isfinite(_safe_logccdf(d_old_k, τ_old_exact))
                         if can_surv
                             rem_l = sample_conditional_residual(noise, d_old_k, τ_old_exact, LANE_CARRY, ev.entity_id, 100 + kn, iv_seq;
                                                                 inclusive = loser_inclusive)
@@ -3690,6 +3731,47 @@ function _carry_event_heap(event_heap::BinaryMinHeap{_AutoEvent},
         end
     end
     return (BinaryMinHeap(out), dropped_occ)
+end
+
+@inline function _carry_cured_chronic_dwell(d_old::UnivariateDistribution, d_new::UnivariateDistribution,
+                                            a::Float64, noise::AbstractSellkeNoise,
+                                            eid::UInt64, salt::Int, iv_seq::Int)::Float64
+    s_old_a = _safe_ccdf(d_old, a)
+    s_new_a = _safe_ccdf(d_new, a)
+    (s_old_a > 0.0 && s_new_a > 0.0) || return Inf
+    q_old = clamp(_prob_at_inf(d_old) / s_old_a, 0.0, 1.0)
+    q_new = clamp(_prob_at_inf(d_new) / s_new_a, 0.0, 1.0)
+    q_old <= 0.0 && return Inf
+    u_c = draw_uniform(noise, LANE_CARRY, eid, salt, iv_seq)
+    v_surv = u_c * q_old
+    if v_surv <= q_new
+        return Inf
+    end
+    # Map v_surv ∈ (q_new, q_old] onto the finite conditional survival tail of d_new | D > a
+    target_s = v_surv * s_new_a
+    if d_new isa Distributions.DiscreteNonParametric
+        xs = Distributions.support(d_new)
+        ps = Distributions.probs(d_new)
+        # Walk descending finite atoms > a until cumulative survival >= target_s
+        order = sortperm(xs; rev = true)
+        acc = _prob_at_inf(d_new)
+        last_fin = Inf
+        for idx in order
+            xi = Float64(xs[idx])
+            (isfinite(xi) && xi > a) || continue
+            pi = Float64(ps[idx])
+            pi > 0.0 || continue
+            last_fin = xi
+            acc += pi
+            if acc >= target_s
+                return max(0.0, xi - a)
+            end
+        end
+        return isfinite(last_fin) ? max(0.0, last_fin - a) : Inf
+    end
+    target_lc = log(max(target_s, 1e-300))
+    τ_tot = _inv_logccdf_safe(d_new, target_lc)
+    return isfinite(τ_tot) ? max(0.0, τ_tot - a) : Inf
 end
 
 function _reactivate_or_carry_absorbing_occ!(
@@ -3770,7 +3852,8 @@ function _reactivate_or_carry_absorbing_occ!(
                             d_old_b = old_sp.branch_dists[findfirst(==(new_sp.branch_rx_idxs[nb_pos]), old_sp.branch_rx_idxs)]
                             if d_new_b != d_old_b && _dist_has_finite_mass_strict(d_new_b) &&
                                (_prob_at_inf(d_new_b) < _prob_at_inf(d_old_b))
-                                τ_b = draw_from_dist(noise, LANE_CARRY, d_new_b, eid_a, 51, iv_seq)
+                                a_cur = max(0.0, t_cur - t_birth)
+                                τ_b = _carry_cured_chronic_dwell(d_old_b, d_new_b, a_cur, noise, eid_a, 51, iv_seq)
                                 if τ_b < best_τ
                                     best_τ = τ_b
                                     best_dest = _dest_to_int(new_sp.branch_dest_idxs[nb_pos])
@@ -3815,7 +3898,10 @@ function _reactivate_or_carry_absorbing_occ!(
                     is_cured_mixed = (d_old_k !== nothing && d_new_k != d_old_k &&
                                       _prob_at_inf(d_old_k) > 0.0 && _prob_at_inf(d_new_k) < _prob_at_inf(d_old_k))
                     if d_old_k === nothing || !_dist_has_finite_mass_strict(d_old_k) || is_cured_mixed
-                        τ_cand = if dt !== nothing && hazard_mode === :probability && new_sp.policy === :markov
+                        τ_cand = if is_cured_mixed
+                            a_cur = max(0.0, t_cur - t_birth)
+                            _carry_cured_chronic_dwell(d_old_k, d_new_k, a_cur, noise, eid_a, 100 + kn, iv_seq)
+                        elseif dt !== nothing && hazard_mode === :probability && new_sp.policy === :markov
                             pk = new_sp.rates[kn]
                             (0.0 <= pk <= 1.0) || throw(DomainError(pk, "SellkeDiscrete(hazard_mode=:probability): exit probability must lie in [0, 1]; got $pk."))
                             pk <= 0.0 ? Inf : (pk == 1.0 ? dt : (draw_exp(noise, LANE_CARRY, eid_a, 100 + kn, iv_seq) / (-log1p(-pk)) * dt))
@@ -4200,6 +4286,7 @@ function _simulate_hybrid(report::CompilationReport,
     end
 
     # Initialize autonomous founders (preserving sampled initial age for @infectivity kernels!)
+    struct_driven_set = Set(sc.driven)
     event_heap = BinaryMinHeap{_AutoEvent}()
     absorbing_occ = [Tuple{UInt64, Float64, Float64, Float64, Int, Int}[] for _ in 1:n_sp]
     ev_seq = 0
@@ -4208,6 +4295,9 @@ function _simulate_hybrid(report::CompilationReport,
     for u_idx in auto_init_order
         spec = auto_exits_vec[u_idx]
         has_k = _has_kernel(kernel_vec, u_idx)
+        if _should_skip_pruned_driven_founder(u_idx, struct_driven_set, spec, (has_het_inf && inf_dists[u_idx] !== nothing) || has_k)
+            continue
+        end
         for occ_idx in 1:u0[u_idx]
             founder_seq += 1
             eid = pack_entity_id(0, founder_seq)
@@ -4338,10 +4428,10 @@ function _simulate_hybrid(report::CompilationReport,
                 # Update driven pool susceptibility & threshold distributions for subsequent re-entrants/births
                 if !isempty(pools)
                     iv_thresh_map = _compile_driven_thresholds(iv_rep)
-                    for pc in pools
+                    for (c_idx, pc) in enumerate(pools)
                         pc.sus_dist = sus_dists[pc.src_sp]
                         if !isempty(iv_thresh_map)
-                            for (gl, gid) in enumerate(groups_by_class[pc.class_idx])
+                            for (gl, gid) in enumerate(groups_by_class[c_idx])
                                 grp = groups[gid]
                                 if length(grp.rx_idxs) == 1 && haskey(iv_thresh_map, grp.rx_idxs[1])
                                     pc.group_thresh_dists[gl] = iv_thresh_map[grp.rx_idxs[1]]
@@ -4392,7 +4482,7 @@ function _simulate_hybrid(report::CompilationReport,
                     iv.state_pulses, st.t, adapted, plan, auto_exits_vec,
                     inf_dists, has_het_inf, kernel_vec, active_inf_pool,
                     pools, use_pools_outer, Λ, event_heap, absorbing_occ, track_absorbing,
-                    u, u_counts, u_eff, noise, st
+                    u, u_counts, u_eff, noise, st, driven_inf_weights
                 )
                 if pulse_changed && save_grid === nothing
                     if length(ts) == 1 && ts[1] == st.t && st.n_events == 0

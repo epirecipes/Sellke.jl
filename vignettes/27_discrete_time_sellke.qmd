@@ -153,7 +153,7 @@ println("Discrete households final infected: ", 196 - sol_hh[:S][end], " / 196")
 
 ## Scope & Caveats
 
-- **Native synchronous semantics vs. sampled CTMC:** `SellkeDiscrete` uses synchronous beginning-of-step frozen hazards (newly infected individuals do not transmit or recover in the same step), matching Reed–Frost and chain-binomial models natively. An exact continuous-time CTMC sampled on the same grid has kernel $e^{\Delta Q}$ with $O(\Delta)$ global weak discrepancy from the synchronous discrete kernel.
+- **Native synchronous semantics vs. sampled CTMC:** `SellkeDiscrete` uses synchronous beginning-of-step frozen hazards (newly infected individuals do not transmit in the same step, and recover in the same step only if assigned a zero-duration `Dirac(0.0)` / zero-valued discrete dwell, which is drained immediately at the step boundary), matching Reed–Frost and chain-binomial models natively. An exact continuous-time CTMC sampled on the same grid has kernel $e^{\Delta Q}$ with $O(\Delta)$ global weak discrepancy from the synchronous discrete kernel.
 - **Mutually exclusive competing exits:** For mutually exclusive probability rows $(p_1, \dots, p_M)$ with $p_\bullet = \sum_j p_j \le 1$, use total-exit hazard $-\log(1 - p_\bullet)$ with categorical destination mark $p_j / p_\bullet$ (`discrete_competing_exit`, Vignette 28) rather than naive independent $-\log(1 - p_j)$ clocks.
 
 ## References

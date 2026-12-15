@@ -187,13 +187,15 @@ end
 """
     SciMLBase.solve(prob::SellkeProblem, alg::JumpProcesses.AbstractAggregatorAlgorithm;
                     expand_erlang = false, approximate = :none, max_stages = 50,
-                    force_counts = false, save_positions = (true, true),
-                    stepper = JumpProcesses.SSAStepper(), kwargs...)
+                    continuous_flow = nothing, force_counts = false,
+                    save_positions = nothing, stepper = JumpProcesses.SSAStepper(),
+                    rng = nothing, seed = nothing, kwargs...)
 
 Convert `prob` into a `JumpProcesses.JumpProblem` with aggregator `alg` and
 solve it using `stepper` (default `SSAStepper()` for autonomous pure-jump CTMCs).
-Forwards `prob.noise` deterministically into `JumpProblem`'s RNG unless `rng` is
-explicitly passed.
+Defaults `save_positions` to `(false, false)` when `saveat` is specified and
+`(true, true)` otherwise. Forwards `prob.noise` deterministically into
+`JumpProblem`'s RNG unless `rng` or `seed` is explicitly passed.
 """
 function SciMLBase.solve(prob::Sellke.SellkeProblem,
                          alg::JumpProcesses.AbstractAggregatorAlgorithm;
@@ -214,12 +216,20 @@ function SciMLBase.solve(prob::Sellke.SellkeProblem,
     use_rng = if rng !== nothing
         rng
     elseif seed !== nothing
-        Random.Xoshiro(UInt64(seed))
+        Random.Xoshiro(seed % UInt64)
     else
         Random.Xoshiro(Sellke._noise_seed(prob.noise) ⊻ (Sellke._noise_replicate(prob.noise) * 0x9e3779b97f4a7c15))
     end
+    sellke_only_kws = (:save_events, :save_transmission_tree, :maxevents, :noise,
+                       :seed, :replicate, :equivalence, :exit_grouping,
+                       :initial_condition, :counter_species, :allow_shed_species,
+                       :continuous_flow, :interventions)
     merged_kw = if !isempty(prob.kwargs)
-        kw_dict = Dict{Symbol, Any}(pairs(prob.kwargs))
+        kw_dict = Dict{Symbol, Any}()
+        for (k, v) in pairs(prob.kwargs)
+            k in sellke_only_kws && continue
+            kw_dict[k] = v
+        end
         for (k, v) in kwargs
             kw_dict[k] = v
         end

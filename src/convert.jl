@@ -2313,7 +2313,7 @@ Functional alias for `DiscreteProblem(prob; kwargs...)`.
 to_discrete_problem(prob::SellkeProblem; kwargs...) = SciMLBase.DiscreteProblem(prob; kwargs...)
 
 """
-    SellkeChainBinomial(; dt = nothing, hazard_mode = :exp_survival,
+    SellkeChainBinomial(; dt = nothing, hazard_mode = nothing,
                           expand_erlang = false, approximate = :none,
                           max_stages = 50, force_counts = false)
 
@@ -2382,7 +2382,7 @@ function SciMLBase.solve(dprob::SciMLBase.DiscreteProblem, alg::SellkeChainBinom
         run_rng = if rng !== nothing
             rng
         elseif seed !== nothing
-            Random.Xoshiro(UInt64(seed))
+            Random.Xoshiro(seed % UInt64)
         else
             child_seed = Base.@lock p.rng_lock rand(p.rng, UInt64)
             Random.Xoshiro(child_seed)
@@ -2404,8 +2404,11 @@ function SciMLBase.solve(dprob::SciMLBase.DiscreteProblem, alg::SellkeChainBinom
         throw(ArgumentError("SellkeChainBinomial requires finite tspan `(t0, t1)` with `t1 >= t0`."))
     tol_rem = max(1e-12 * dt_use, 4.0 * eps(max(abs(t0), abs(t1))))
     tol_sv  = min(0.25 * dt_use, max(1e-12 * dt_use, 4.0 * eps(max(abs(t0), abs(t1), abs(dt_use)))))
-    n_full = max(0, floor(Int, (t1 - t0) / dt_use + 1e-12))
-    rem_dt = t1 - (t0 + n_full * dt_use)
+    n_full = max(0, floor(Int, (t1 - t0 + tol_rem) / dt_use))
+    while (t0 + Float64(n_full + 1) * dt_use) <= t1 + tol_rem
+        n_full += 1
+    end
+    rem_dt = t1 - (t0 + Float64(n_full) * dt_use)
     has_partial = rem_dt > tol_rem
     total_steps = n_full + (has_partial ? 1 : 0)
 

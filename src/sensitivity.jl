@@ -132,9 +132,9 @@ function _select_coupled_alg(prob::SellkeProblem, alg)
        (prob.report.level === :final_size || prob.report.level === :trajectory)
         sc = prob.report.structural
         ad = sc.adapted
-        has_het_sus = any(s -> (sp = _species_spec(ad, s); sp !== nothing && sp.susceptibility !== nothing), sc.driven)
+        has_het_driven = any(s -> (sp = _species_spec(ad, s); sp !== nothing && (sp.susceptibility !== nothing || sp.infectivity !== nothing)), sc.driven)
         has_thresh = !isempty(_compile_driven_thresholds(prob.report))
-        if !has_het_sus && !has_thresh
+        if !has_het_driven && !has_thresh
             return SellkeOrderStat()
         end
     end
@@ -538,11 +538,20 @@ function _reconstruct_ages_at(prob::SellkeProblem, sol::SellkeSolution, t_int::F
 
     queues = Dict{Int, Vector{Float64}}()
     active_by_id = Dict{Int, Dict{UInt64, Float64}}()
+    struct_driven_set = Set(sc.driven)
+    auto_exits_rec = _get_cached_auto_exits_vec(prob.report)
+    _, inf_dists_rec = _get_cached_het_dists(prob.report)
+    kernels_rec = _get_cached_infectivity_kernels(prob.report)
     founder_seq = 0
-    # Match exact global founder_seq ordering used by SellkeIndividual / SellkeHybrid
+    # Match exact global founder_seq ordering used by SellkeIndividual / SellkeHybrid / SellkeDiscrete
     for a in plan.active_auto
         queues[a] = Float64[]
         active_by_id[a] = Dict{UInt64, Float64}()
+        spec_a = auto_exits_rec[a]
+        has_inf_or_k = (inf_dists_rec[a] !== nothing) || (kernels_rec !== nothing && haskey(kernels_rec, a))
+        if _should_skip_pruned_driven_founder(a, struct_driven_set, spec_a, has_inf_or_k)
+            continue
+        end
         ages_a = get(init_ages_map, a, nothing)
         for j in 1:prob.u0[a]
             founder_seq += 1
@@ -717,29 +726,38 @@ function retrospective_counterfactual(prob::SellkeProblem,
             end
         end
     end
-    # Reject mixed-epoch dwell laws (including :markov compartments whose recovery rate shifted!)
-    # created by pre-t_int `carry_autonomous = false` parameter shifts when active occupants exist at t_int.
+    # Reject mixed-epoch dwell laws (including temporary change-and-reset sequences and :markov
+    # compartments whose recovery rate shifted!) created by ANY pre-t_int `carry_autonomous = false`
+    # parameter shift when active occupants exist at t_int.
     if has_noncarry_pre_update && !allow_approximate_ages
         ad_chk = prob.report.structural.adapted
         sc_chk = prob.report.structural
         auto_base = compile_autonomous_exits(prob.report)
-        p_shifted = copy(prob.report.param_values)
-        for (k, v) in pre_param_updates
-            pi = findfirst(==(k), ad_chk.parameter_names)
-            pi !== nothing && (p_shifted[ad_chk.parameters[pi]] = v)
+        p_running = copy(prob.report.param_values)
+        epoch_autos = Dict{Int, CompiledAutonomousExit}[auto_base]
+        for iv in base_ivs_compiled
+            iv.time > t_int && break
+            isempty(iv.updates) && continue
+            for (k, v) in iv.updates
+                pi = findfirst(==(k), ad_chk.parameter_names)
+                pi !== nothing && (p_running[ad_chk.parameters[pi]] = v)
+            end
+            rep_ep = classify_params(sc_chk, p_running; equivalence = prob.equivalence)
+            push!(epoch_autos, compile_autonomous_exits(rep_ep))
         end
-        rep_shifted = classify_params(sc_chk, p_shifted; equivalence = prob.equivalence)
-        auto_shifted = compile_autonomous_exits(rep_shifted)
+        auto_final = epoch_autos[end]
         for sp_i in sc_chk.autonomous
             u_int[sp_i] > 0 || continue
-            s_old = get(auto_base, sp_i, nothing)
-            s_new = get(auto_shifted, sp_i, nothing)
-            s_old === nothing && s_new === nothing && continue
-            if s_old !== nothing && s_new !== nothing &&
-               !(s_old.policy === :absorbing && s_new.policy === :absorbing) &&
-               !_auto_specs_equal(s_old, s_new)
-                sp_nm = ad_chk.species_names[sp_i]
-                throw(ArgumentError("`retrospective_counterfactual` cannot reconstruct mixed-epoch dwell laws for active occupants in `:$sp_nm` after a pre-`t_intervene` `carry_autonomous = false` parameter shift; use `carry_autonomous = true` or pass `allow_approximate_ages = true`."))
+            s_fin = get(auto_final, sp_i, nothing)
+            for auto_ep in epoch_autos
+                s_ep = get(auto_ep, sp_i, nothing)
+                s_ep === nothing && s_fin === nothing && continue
+                if s_ep !== nothing && s_fin !== nothing &&
+                   !(s_ep.policy === :absorbing && s_fin.policy === :absorbing) &&
+                   !_auto_specs_equal(s_ep, s_fin)
+                    sp_nm = ad_chk.species_names[sp_i]
+                    throw(ArgumentError("`retrospective_counterfactual` cannot reconstruct mixed-epoch dwell laws for active occupants in `:$sp_nm` after a pre-`t_intervene` `carry_autonomous = false` parameter shift; use `carry_autonomous = true` or pass `allow_approximate_ages = true`."))
+                end
             end
         end
     end

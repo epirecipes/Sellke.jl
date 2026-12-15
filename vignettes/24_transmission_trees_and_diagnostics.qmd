@@ -59,11 +59,11 @@ ptree = to_phylotree(tree; prefix = "host_")
 
 ## Right-Censored `sellke_residuals` Goodness-of-Fit
 
-For any trajectory simulated without `saveat` coarsening, the implied Sellke infection thresholds $Q_i = \Lambda(T_i)$ of infected individuals and right-censored thresholds $\Lambda(t_{\mathrm{end}})$ of remaining susceptibles are i.i.d. $\mathrm{Exp}(1)$ right-censored at $\Lambda(t_{\mathrm{end}})$ under the true model.
+For any uncoarsened (`saveat = nothing`) continuous-time, well-mixed, autonomous, homogeneous trajectory without `@flow`, interventions, or custom `[threshold]` distributions, the latent Sellke infection thresholds $Q_i$ are i.i.d. $\mathrm{Exp}(1)$, and the implied observed thresholds $Q_i = \Lambda(T_i)$ of infected individuals together with right-censored thresholds $\Lambda(t_{\mathrm{end}})$ of remaining susceptibles are jointly right-censored at the realized total pressure $\Lambda(t_{\mathrm{end}})$ under the true model.
 
 `sellke_residuals(sol)` computes:
 - Exact right-censored counting-process **martingale score** $M = N_{\mathrm{events}} - \sum_i Q_i$ (exact theoretical mean $0$!), and
-- **Kaplan–Meier survival calibration** $\sup_q |\hat{S}_{\mathrm{KM}}(q) - e^{-q}|$ avoiding the bias of naive uncensored KS tests:
+- **Kaplan–Meier survival calibration** $\sup_{q \le q_{\max}} |\hat{S}_{\mathrm{KM}}(q) - e^{-q}|$ (evaluated over both left- and right-hand limits at observed event times) avoiding the bias of naive uncensored KS tests:
 
 ```{julia}
 sir = @reaction_network begin

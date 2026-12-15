@@ -557,7 +557,8 @@ function _run_split_coupled_ctmc(rgf!, has_params::Bool,
                                  u0_a::Vector{Int}, u0_b::Vector{Int},
                                  p_a::Vector{Float64}, p_b::Vector{Float64},
                                  t_start::Float64, t_end::Float64,
-                                 rng::AbstractRNG)
+                                 rng::AbstractRNG;
+                                 reactions = nothing)
     n_sp = length(u0_a)
     n_rx = length(net_stoich)
     ua = copy(u0_a)
@@ -578,8 +579,10 @@ function _run_split_coupled_ctmc(rgf!, has_params::Bool,
 
         tot = 0.0
         @inbounds for r in 1:n_rx
-            raw_a = ra[r]
-            raw_b = rb[r]
+            en_a = reactions === nothing || _is_rx_enabled(reactions[r], ua)
+            en_b = reactions === nothing || _is_rx_enabled(reactions[r], ub)
+            raw_a = en_a ? ra[r] : 0.0
+            raw_b = en_b ? rb[r] : 0.0
             if !isfinite(raw_a) || raw_a < -1e-12
                 throw(DomainError(raw_a, "coupled_fd_gradient(coupling = :split): invalid negative/nonfinite propensity $raw_a for reaction #$r on high arm at t=$t (reduce `h` or stay in interior of parameter domain)."))
             end
@@ -688,7 +691,8 @@ function coupled_fd_gradient(prob::SellkeProblem, param::Symbol, f;
 
         for r in 1:n_replicates
             rng = Random.Xoshiro((seed % UInt64) * 0x9e3779b97f4a7c15 + UInt64(r))
-            u_hi, u_lo = _run_split_coupled_ctmc(rgf!, has_params, net_stoich, u0, u0, p_hi, p_lo, t_start, t_end, rng)
+            u_hi, u_lo = _run_split_coupled_ctmc(rgf!, has_params, net_stoich, u0, u0, p_hi, p_lo, t_start, t_end, rng;
+                                                 reactions = ad.reactions)
             v_hi = Float64(f(u_hi))
             v_lo = Float64(f(u_lo))
             vals[r] = 0.5 * (v_hi + v_lo)
@@ -867,7 +871,8 @@ function auxiliary_path_gradient(prob::SellkeProblem, param::Symbol, f_state;
 
         # Launch exact split-coupled continuation pair (X^+, X^0) from s* to T
         u_plus, u_zero = _run_split_coupled_ctmc(rgf!, has_params, net_stoich, u_pert_s, u_base_s,
-                                                 p_base, p_base, s_star, t_end, rng)
+                                                 p_base, p_base, s_star, t_end, rng;
+                                                 reactions = ad.reactions)
         grads[r] = total_weight * sgn * (Float64(f_state(u_plus)) - Float64(f_state(u_zero)))
     end
 

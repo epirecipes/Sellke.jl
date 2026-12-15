@@ -549,16 +549,17 @@ function discrete_episode_mcmc(prob::SellkeProblem,
     bijs = [_make_bijection(d) for d in p_dists]
     rng = Random.Xoshiro((seed % UInt64) ⊻ 0x94d049bb133111eb)
     alg = SellkeDiscrete(; dt = Float64(dt), hazard_mode = hazard_mode, within_step = within_step)
+    prob_ref = _make_prior_ref_prob(prob, p_names, p_dists)
 
     dims = if latent_dim === :auto
-        gaussian_noise_dim(prob)
+        gaussian_noise_dim(prob_ref)
     elseif latent_dim isa NamedTuple
         latent_dim
     else
         d_int = Int(latent_dim)
         (n_thresh = d_int ÷ 2, n_dwell = d_int - d_int ÷ 2, total_dim = d_int)
     end
-    _validate_gaussian_lane_census!(prob, alg, dims, seed;
+    _validate_gaussian_lane_census!(prob_ref, alg, dims, seed;
                                     allow_frozen_fallback = allow_frozen_fallback, kwargs...)
     D = dims.total_dim
     fb_noise = SellkeNoise(seed, 1)
@@ -595,6 +596,22 @@ function discrete_episode_mcmc(prob::SellkeProblem,
             Float64[_prior_init_point(d) for d in p_dists]
     η_cur = [_to_unconstrained(bijs[j], θ_cur[j]) for j in 1:np]
     θ_cur, lp_cur, lj_cur = eval_lp_jac(η_cur)
+    if !(isfinite(lp_cur) && isfinite(lj_cur))
+        init_params !== nothing &&
+            throw(ArgumentError("`discrete_episode_mcmc`: `init_params` has zero prior density or non-finite log-Jacobian (lp=$lp_cur, lj=$lj_cur)."))
+        found_p = false
+        for _ in 1:64
+            θ_try = Float64[Float64(rand(rng, d)) for d in p_dists]
+            η_try = [_to_unconstrained(bijs[j], θ_try[j]) for j in 1:np]
+            θ_c, lp_c, lj_c = eval_lp_jac(η_try)
+            if isfinite(lp_c) && isfinite(lj_c)
+                η_cur = η_try; θ_cur = θ_c; lp_cur = lp_c; lj_cur = lj_c
+                found_p = true
+                break
+            end
+        end
+        found_p || throw(ArgumentError("`discrete_episode_mcmc`: could not find finite initial log-prior density."))
+    end
     z_cur = randn(rng, D)
     ll_cur = eval_ll(θ_cur, z_cur)
     for _ in 1:40

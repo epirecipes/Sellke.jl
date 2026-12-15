@@ -345,7 +345,8 @@ function simulate_rtc(report::CompilationReport, u0map, tspan::Tuple{<:Real, <:R
                       rng::Union{Nothing, Random.AbstractRNG} = nothing,
                       saveat = nothing,
                       save_events::Bool = false,
-                      maxevents::Int = 10_000_000)
+                      maxevents::Int = 10_000_000,
+                      check_embedded_interventions::Bool = true)
     adapted = report.structural.adapted
     if _get_cached_has_nonexp(report)
         throw(ArgumentError("SellkeRTC supports pure-jump Markov networks only and never silently runs non-exponential Sellke dwell metadata on a Markovian surrogate (ADR-002). Use SellkeIndividual() or SellkeFinalSize() instead."))
@@ -360,7 +361,7 @@ function simulate_rtc(report::CompilationReport, u0map, tspan::Tuple{<:Real, <:R
     if meta !== nothing && meta.flow_spec !== nothing
         throw(ArgumentError("SellkeRTC does not support declarative `@flow` continuous ODEs; use `SellkeHybrid()`."))
     end
-    if meta !== nothing && meta.interventions !== nothing
+    if check_embedded_interventions && meta !== nothing && meta.interventions !== nothing
         throw(ArgumentError("SellkeRTC does not support embedded `@interventions`; use `SellkeHybrid()` via `SellkeProblem`."))
     end
     sus_dists, inf_dists = _get_cached_het_dists(report)

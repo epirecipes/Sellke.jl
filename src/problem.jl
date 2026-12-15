@@ -851,7 +851,7 @@ function SciMLBase.solve(prob::SellkeProblem, alg = SellkeAuto();
             throw(ArgumentError("`save_transmission_tree = true` requires `SellkeIndividual()`, not `SellkeRTC()`."))
         rtc_sol = simulate_rtc(prob.report, prob.u0, prob.tspan;
                                tape = tape, saveat = saveat_eff, save_events = save_events_eff,
-                               maxevents = maxevents_eff)
+                               maxevents = maxevents_eff, check_embedded_interventions = false)
         rc = rtc_sol.retcode === :Success ? SciMLBase.ReturnCode.Success : SciMLBase.ReturnCode.MaxIters
         return SellkeSolution(rtc_sol.t, rtc_sol.u, prob, resolved_alg, rc,
                               rtc_sol.species_names, rtc_sol.events, rtc_sol.n_events,
@@ -902,7 +902,8 @@ function final_size(prob::SellkeProblem;
     else
         prob.noise
     end
-    return final_size(prob.report, prob.u0; noise = tape, initial_condition = prob.initial_condition)
+    return final_size(prob.report, prob.u0; noise = tape, initial_condition = prob.initial_condition,
+                      check_embedded_interventions = false)
 end
 
 # SciMLBase.__solve forwarding so SciMLBase.EnsembleProblem works out of the box (2-arg and 3-arg)!

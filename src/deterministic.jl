@@ -53,8 +53,8 @@ end
 end
 
 function _infer_class_susceptibles(prob::SellkeProblem)::Vector{Int}
-    plan = _get_cached_driven_plan(prob.report, prob.exit_grouping)
-    return isempty(plan.active_driven) ? Int[] : Int[Int(prob.u0[s]) for s in plan.active_driven]
+    sc = prob.report.structural
+    return isempty(sc.driven) ? Int[] : Int[Int(prob.u0[s]) for s in sc.driven]
 end
 
 function _infer_qmc_layout(prob::SellkeProblem)::Tuple{Int, Int, Int}
@@ -98,13 +98,13 @@ function _resolve_deterministic_engine(prob::SellkeProblem, alg::DeterministicSe
     report = prob.report
     sc = report.structural
     ad = sc.adapted
-    has_het_sus = any(s -> begin
+    has_het_driven = any(s -> begin
         sp = _species_spec(ad, s)
-        sp !== nothing && sp.susceptibility !== nothing
+        sp !== nothing && (sp.susceptibility !== nothing || sp.infectivity !== nothing)
     end, sc.driven)
     has_thresh = !isempty(_compile_driven_thresholds(prob.report))
     if (report.level === :final_size || report.level === :trajectory) &&
-       !has_het_sus && !has_thresh && prob.equivalence === :counts
+       !has_het_driven && !has_thresh && prob.equivalence === :counts
         return SellkeOrderStat()
     end
     return _select_auto_alg(prob)
@@ -248,17 +248,44 @@ function continuum_sellke(prob::SellkeProblem;
         end
     end
 
-    u_probe = zeros(Float64, length(ad.species))
-    # Preserve total population N in normalized mass-action denominators (β*S*I/N) using an absorbing non-counter species
-    abs_sp = findfirst(k -> k != s_idx && k != i_idx && !(k in counter_set) &&
-                            (!haskey(auto_specs, k) || !_is_active_auto_spec(auto_specs[k])),
-                       1:length(ad.species))
+    # Prefer the absorbing destination of i_idx (e.g. R) over unrelated inert species (e.g. V)
+    abs_sp = nothing
+    sp_i_auto = get(auto_specs, i_idx, nothing)
+    if sp_i_auto !== nothing
+        for dests_v in (sp_i_auto.dest_idxs, sp_i_auto.branch_dest_idxs, sp_i_auto.ext_dest_idxs)
+            for d_cand in dests_v
+                if d_cand !== nothing && d_cand != s_idx && d_cand != i_idx && !(d_cand in counter_set) &&
+                   (!haskey(auto_specs, d_cand) || !_is_active_auto_spec(auto_specs[d_cand]))
+                    abs_sp = d_cand
+                    break
+                end
+            end
+            abs_sp !== nothing && break
+        end
+    end
+    if abs_sp === nothing
+        abs_sp = findfirst(k -> k != s_idx && k != i_idx && !(k in counter_set) &&
+                                (!haskey(auto_specs, k) || !_is_active_auto_spec(auto_specs[k])),
+                           1:length(ad.species))
+    end
+    # Keep inert non-counter absorbing species (e.g. V0 > 0) fixed at prob.u0 during hazard probes!
+    u_inert_base = zeros(Float64, length(ad.species))
+    N_inert = 0.0
+    for k in eachindex(ad.species)
+        (k == s_idx || k == i_idx || k == abs_sp || (k in counter_set)) && continue
+        if !haskey(auto_specs, k) || !_is_active_auto_spec(auto_specs[k])
+            u_inert_base[k] = Float64(prob.u0[k])
+            N_inert += Float64(prob.u0[k])
+        end
+    end
+    N_dyn = max(0.0, N - N_inert)
+    u_probe = copy(u_inert_base)
     if abs_sp !== nothing
         u_probe[s_idx] = 1.0
         u_probe[i_idx] = 1.0
-        u_probe[abs_sp] = max(0.0, N - 2.0)
+        u_probe[abs_sp] = max(0.0, N_dyn - 2.0)
     else
-        u_probe[s_idx] = max(1.0, N - 1.0)
+        u_probe[s_idx] = max(1.0, N_dyn - 1.0)
         u_probe[i_idx] = 1.0
     end
     h_vals = zeros(Float64, length(plan.driven_rx_list))
@@ -266,8 +293,8 @@ function continuum_sellke(prob::SellkeProblem;
     h_tot = sum(h_vals[p] for p in plan.grp_rx_pos[1])
     _verify_linear_sir_hazard(prob, plan, s_idx, i_idx, abs_sp, N,
                               Float64(prob.tspan[1]), h_tot, prob.u0,
-                              "continuum_sellke")
-    # h_tot is per-capita hazard per susceptible when I = 1 and total population = N
+                              "continuum_sellke"; u_inert_base = u_inert_base)
+    # h_tot is per-capita hazard per susceptible when I = 1 (with inert species held at u0)
     β_macro = h_tot * N
 
     # Extract infectious dwell distribution and optional @infectivity kernel

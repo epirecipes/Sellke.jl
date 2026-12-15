@@ -267,55 +267,15 @@ function final_size(rn::ReactionSystem, u0map, pmap;
                       initial_condition = initial_condition)
 end
 
-function final_size(report::CompilationReport, u0map;
-                    noise::Union{Nothing, AbstractSellkeNoise} = nothing,
-                    seed::Integer = 1,
-                    replicate::Integer = 1,
-                    initial_condition = :fresh)
-    validate_initial_condition(initial_condition)
-    if _has_infectivity_kernels(report.structural.adapted)
-        throw(ArgumentError("`final_size` does not support age-of-infection `@infectivity` kernels; simulate with `SellkeHybrid()` or `SellkeDiscrete()`."))
-    end
-    if _has_susceptibility_kernels(report.structural.adapted)
-        throw(ArgumentError("`final_size` does not support `@susceptibility` continuous waning immunity kernels; simulate with `SellkeWaning()`."))
-    end
-    meta_fs = report.structural.adapted.system_metadata
-    if meta_fs !== nothing && meta_fs.flow_spec !== nothing
-        throw(ArgumentError("`final_size` does not support declarative `@flow` continuous ODEs; use `SellkeHybrid()`."))
-    end
-    if meta_fs !== nothing && meta_fs.interventions !== nothing
-        throw(ArgumentError("`final_size` does not support embedded `@interventions`; simulate with `SellkeHybrid()`."))
-    end
-    if report.level !== :final_size || report.level1 === nothing
-        throw(ArgumentError("SellkeFinalSize requires a model classified at `:final_size` (L1.0–L1.7); got `:$(report.level)`. Reasons: $(join(report.reasons, "; "))"))
-    end
+@inline function _should_skip_pruned_driven_founder(u_idx::Int, struct_driven_set::Set{Int},
+                                                    spec, has_inf_or_k::Bool)::Bool
+    return (u_idx in struct_driven_set) && (spec === nothing || spec.policy === :absorbing) && !has_inf_or_k
+end
 
-    sc = report.structural
-    adapted = sc.adapted
-    l1 = report.level1
-    u0 = u0map isa AbstractVector{<:Integer} ? Int.(u0map) :
-         (Base.@lock _SYMBOLICS_LOCK resolve_u0(adapted, u0map))
-    length(u0) == length(adapted.species) ||
-        throw(ArgumentError("u0 length $(length(u0)) does not match $(length(adapted.species)) species."))
-    all(>=(0), u0) || throw(ArgumentError("Initial species counts must be non-negative integers."))
-    validate_initial_history(initial_condition, adapted, u0)
-
-    tape = noise === nothing ? SellkeNoise(seed, replicate) : noise
-    auto_exits = _get_cached_auto_exits_vec(report)
-    sus_dists, inf_dists = _get_cached_het_dists(report)
-
-    nD = length(l1.classes)
-    n_sp = length(adapted.species)
-    inf_pos = _get_cached_l1_inf_pos(report)
-    auto_pos = l1.shedding === nothing ? nothing : _build_l1_auto_pos(n_sp, l1)
-
-    raw_sev = zeros(Float64, n_sp)
-    eff_sev = zeros(Float64, n_sp)
-    Λ = zeros(Float64, nD)
-    ΔΛ = zeros(Float64, nD)
-
-    # Precompute autonomous states that can reach an infectious, shedding, or absorbing state (so closed
-    # post-recovery cycles like R1 <--> R2 terminate cleanly without infinite hops!).
+function _compute_can_reach_inf_or_abs(n_sp::Int, l1::Level1Data,
+                                       inf_pos::Vector{Int},
+                                       auto_exits::Vector{Union{Nothing, CompiledAutonomousExit}},
+                                       auto_pos::Union{Nothing, Vector{Int}})::BitVector
     can_reach_inf_or_abs = falses(n_sp)
     rev_auto = [Int[] for _ in 1:n_sp]
     q_ra = Int[]
@@ -324,7 +284,7 @@ function final_size(report::CompilationReport, u0map;
         is_abs_u = (sp_u === nothing || sp_u.policy === :absorbing)
         is_inf_u = (inf_pos[u_idx] > 0)
         is_shed_u = false
-        if l1.shedding !== nothing
+        if l1.shedding !== nothing && auto_pos !== nothing
             ul = auto_pos[u_idx]
             if ul > 0 && any(>(0.0), @view l1.shedding.shed_rates[ul, :])
                 is_shed_u = true
@@ -359,14 +319,67 @@ function final_size(report::CompilationReport, u0map;
             end
         end
     end
+    return can_reach_inf_or_abs
+end
+
+function final_size(report::CompilationReport, u0map;
+                    noise::Union{Nothing, AbstractSellkeNoise} = nothing,
+                    seed::Integer = 1,
+                    replicate::Integer = 1,
+                    initial_condition = :fresh,
+                    check_embedded_interventions::Bool = true)
+    validate_initial_condition(initial_condition)
+    if _has_infectivity_kernels(report.structural.adapted)
+        throw(ArgumentError("`final_size` does not support age-of-infection `@infectivity` kernels; simulate with `SellkeHybrid()` or `SellkeDiscrete()`."))
+    end
+    if _has_susceptibility_kernels(report.structural.adapted)
+        throw(ArgumentError("`final_size` does not support `@susceptibility` continuous waning immunity kernels; simulate with `SellkeWaning()`."))
+    end
+    meta_fs = report.structural.adapted.system_metadata
+    if meta_fs !== nothing && meta_fs.flow_spec !== nothing
+        throw(ArgumentError("`final_size` does not support declarative `@flow` continuous ODEs; use `SellkeHybrid()`."))
+    end
+    if check_embedded_interventions && meta_fs !== nothing && meta_fs.interventions !== nothing
+        throw(ArgumentError("`final_size` does not support embedded `@interventions`; simulate with `SellkeHybrid()`."))
+    end
+    if report.level !== :final_size || report.level1 === nothing
+        throw(ArgumentError("SellkeFinalSize requires a model classified at `:final_size` (L1.0–L1.7); got `:$(report.level)`. Reasons: $(join(report.reasons, "; "))"))
+    end
+
+    sc = report.structural
+    adapted = sc.adapted
+    l1 = report.level1
+    u0 = u0map isa AbstractVector{<:Integer} ? Int.(u0map) :
+         (Base.@lock _SYMBOLICS_LOCK resolve_u0(adapted, u0map))
+    length(u0) == length(adapted.species) ||
+        throw(ArgumentError("u0 length $(length(u0)) does not match $(length(adapted.species)) species."))
+    all(>=(0), u0) || throw(ArgumentError("Initial species counts must be non-negative integers."))
+    validate_initial_history(initial_condition, adapted, u0)
+
+    tape = noise === nothing ? SellkeNoise(seed, replicate) : noise
+    auto_exits = _get_cached_auto_exits_vec(report)
+    sus_dists, inf_dists = _get_cached_het_dists(report)
+
+    nD = length(l1.classes)
+    n_sp = length(adapted.species)
+    inf_pos = _get_cached_l1_inf_pos(report)
+    auto_pos = l1.shedding === nothing ? nothing : _build_l1_auto_pos(n_sp, l1)
+
+    raw_sev = zeros(Float64, n_sp)
+    eff_sev = zeros(Float64, n_sp)
+    Λ = zeros(Float64, nD)
+    ΔΛ = zeros(Float64, nD)
+
+    # Precompute autonomous states that can reach an infectious, shedding, or absorbing state (so closed
+    # post-recovery cycles like R1 <--> R2 terminate cleanly without infinite hops!).
+    can_reach_inf_or_abs = _compute_can_reach_inf_or_abs(n_sp, l1, inf_pos, auto_exits, auto_pos)
 
     # 1. Accumulate pressure from initial founders in autonomous compartments (ascending species idx)
     struct_driven_set = Set(sc.driven)
     founder_seq = 0
     for u_idx in l1.autonomous
         spec_u = @inbounds auto_exits[u_idx]
-        if (u_idx in struct_driven_set) && (spec_u === nothing || spec_u.policy === :absorbing) &&
-           inf_dists[u_idx] === nothing
+        if _should_skip_pruned_driven_founder(u_idx, struct_driven_set, spec_u, inf_dists[u_idx] !== nothing)
             continue
         end
         m_u = u0[u_idx]
@@ -795,9 +808,13 @@ function beta_interval(unit_report::CompilationReport, u0map, z_obs::Int, noise:
     inf_pos = _get_cached_l1_inf_pos(unit_report)
     n_sp = length(adapted.species)
     auto_pos = l1.shedding === nothing ? nothing : _build_l1_auto_pos(n_sp, l1)
+    can_reach_inf_or_abs = _compute_can_reach_inf_or_abs(n_sp, l1, inf_pos, auto_exits, auto_pos)
+    struct_driven_set = Set(unit_report.structural.driven)
+    noise_cls_vec = Int[something(findfirst(==(d_sp), unit_report.structural.driven), a) for (a, d_sp) in enumerate(l1.classes)]
 
     if nD == 1
         n = u0[l1.classes[1]]
+        nc1 = noise_cls_vec[1]
         raw_sev = zeros(Float64, n_sp)
         eff_sev = zeros(Float64, n_sp)
         ΔS = zeros(Float64, 1)
@@ -806,6 +823,9 @@ function beta_interval(unit_report::CompilationReport, u0map, z_obs::Int, noise:
         founder_seq = 0
         for u_idx in l1.autonomous
             spec_u = @inbounds auto_exits[u_idx]
+            if _should_skip_pruned_driven_founder(u_idx, struct_driven_set, spec_u, inf_dists[u_idx] !== nothing)
+                continue
+            end
             for occ_idx in 1:u0[u_idx]
                 founder_seq += 1
                 eid = pack_entity_id(0, founder_seq)
@@ -815,7 +835,8 @@ function beta_interval(unit_report::CompilationReport, u0map, z_obs::Int, noise:
                        nothing
                 _accumulate_autonomous_case!(ΔS, raw_sev, eff_sev, u_idx, eid,
                                              l1, inf_pos, auto_exits, inf_dists, noise;
-                                             first_hop = fhop, auto_pos = auto_pos)
+                                             first_hop = fhop, auto_pos = auto_pos,
+                                             can_reach_inf_or_abs = can_reach_inf_or_abs)
                 S_cur += ΔS[1]
             end
         end
@@ -826,8 +847,8 @@ function beta_interval(unit_report::CompilationReport, u0map, z_obs::Int, noise:
             d_sus = sus_dists[l1.classes[1]]
             resize!(het_pairs, n)
             for ag in 1:n
-                α = draw_from_dist(noise, LANE_HET_SUS, d_sus, 1, 0, ag)
-                e = draw_exp(noise, LANE_Q_IND, 1, 0, ag)
+                α = draw_from_dist(noise, LANE_HET_SUS, d_sus, nc1, 0, ag)
+                e = draw_exp(noise, LANE_Q_IND, nc1, 0, ag)
                 het_pairs[ag] = (α > 0.0 ? e / α : Inf, ag)
             end
             sort!(het_pairs)
@@ -838,7 +859,7 @@ function beta_interval(unit_report::CompilationReport, u0map, z_obs::Int, noise:
             if is_het
                 return @inbounds het_pairs[k][1]
             else
-                ek = draw_exp(noise, LANE_Q_ORD, 1, 0, k)
+                ek = draw_exp(noise, LANE_Q_ORD, nc1, 0, k)
                 qv = q_prev_ref[] + ek / Float64(n - k + 1)
                 q_prev_ref[] = qv
                 return qv
@@ -862,11 +883,12 @@ function beta_interval(unit_report::CompilationReport, u0map, z_obs::Int, noise:
         for k in 1:z_obs
             qk = _next_q(k)
             lo = max(lo, qk / S_cur)
-            eid = is_het ? pack_entity_id(1, het_pairs[k][2]) : pack_entity_id(1, k)
+            eid = is_het ? pack_entity_id(nc1, het_pairs[k][2]) : pack_entity_id(nc1, k)
             u_entry = _choose_entry_compartment(noise, @view(l1.P[1, :]), l1.autonomous, eid)
             _accumulate_autonomous_case!(ΔS, raw_sev, eff_sev, u_entry, eid,
                                          l1, inf_pos, auto_exits, inf_dists, noise;
-                                         auto_pos = auto_pos)
+                                         auto_pos = auto_pos,
+                                         can_reach_inf_or_abs = can_reach_inf_or_abs)
             S_cur += ΔS[1]
         end
 
@@ -888,6 +910,9 @@ function beta_interval(unit_report::CompilationReport, u0map, z_obs::Int, noise:
         founder_seq = 0
         for u_idx in l1.autonomous
             spec_u = @inbounds auto_exits[u_idx]
+            if _should_skip_pruned_driven_founder(u_idx, struct_driven_set, spec_u, inf_dists[u_idx] !== nothing)
+                continue
+            end
             for occ_idx in 1:u0[u_idx]
                 founder_seq += 1
                 eid = pack_entity_id(0, founder_seq)
@@ -897,7 +922,8 @@ function beta_interval(unit_report::CompilationReport, u0map, z_obs::Int, noise:
                        nothing
                 _accumulate_autonomous_case!(ΔΛ_tmp, raw_sev_0, eff_sev_0, u_idx, eid,
                                              l1, inf_pos, auto_exits, inf_dists, noise;
-                                             first_hop = fhop, auto_pos = auto_pos)
+                                             first_hop = fhop, auto_pos = auto_pos,
+                                             can_reach_inf_or_abs = can_reach_inf_or_abs)
                 @inbounds for b in 1:nD
                     Λ_founder[b] += ΔΛ_tmp[b]
                 end
@@ -909,12 +935,13 @@ function beta_interval(unit_report::CompilationReport, u0map, z_obs::Int, noise:
         het_pairs = Vector{Vector{Tuple{Float64, Int}}}(undef, nD)
         for a in 1:nD
             na = n_init[a]
+            nca = noise_cls_vec[a]
             if is_het[a]
                 d_sus = sus_dists[l1.classes[a]]
                 pairs = Vector{Tuple{Float64, Int}}(undef, na)
                 for ag in 1:na
-                    α = draw_from_dist(noise, LANE_HET_SUS, d_sus, a, 0, ag)
-                    e = draw_exp(noise, LANE_Q_IND, a, 0, ag)
+                    α = draw_from_dist(noise, LANE_HET_SUS, d_sus, nca, 0, ag)
+                    e = draw_exp(noise, LANE_Q_IND, nca, 0, ag)
                     pairs[ag] = (α > 0.0 ? e / α : Inf, ag)
                 end
                 sort!(pairs)
@@ -939,25 +966,28 @@ function beta_interval(unit_report::CompilationReport, u0map, z_obs::Int, noise:
             if is_het[a]
                 return @inbounds het_pairs[a][k][1]
             end
+            nca = @inbounds noise_cls_vec[a]
             qs = @inbounds cached_Q[a]
             while length(qs) < k
                 j = length(qs) + 1
                 prev_q = j == 1 ? 0.0 : @inbounds qs[j - 1]
-                ek = draw_exp(noise, LANE_Q_ORD, a, 0, j)
+                ek = draw_exp(noise, LANE_Q_ORD, nca, 0, j)
                 push!(qs, prev_q + ek / Float64(n_init[a] - j + 1))
             end
             return @inbounds qs[k]
         end
 
         @inline function _get_dlam(a::Int, k::Int)::Vector{Float64}
+            nca = @inbounds noise_cls_vec[a]
             ds = @inbounds cached_ΔΛ[a]
             while length(ds) < k
                 j = length(ds) + 1
-                eid = is_het[a] ? pack_entity_id(a, het_pairs[a][j][2]) : pack_entity_id(a, j)
+                eid = is_het[a] ? pack_entity_id(nca, het_pairs[a][j][2]) : pack_entity_id(nca, j)
                 u_entry = _choose_entry_compartment(noise, @view(l1.P[a, :]), l1.autonomous, eid)
                 _accumulate_autonomous_case!(ΔΛ_tmp, raw_scratch, eff_scratch, u_entry, eid,
                                              l1, inf_pos, auto_exits, inf_dists, noise;
-                                             auto_pos = auto_pos, B_scale = 1.0)
+                                             auto_pos = auto_pos, B_scale = 1.0,
+                                             can_reach_inf_or_abs = can_reach_inf_or_abs)
                 push!(ds, copy(ΔΛ_tmp))
             end
             return @inbounds ds[k]
@@ -1146,11 +1176,17 @@ function _prior_interval_mass_and_sample(prior::UnivariateDistribution, lo::Floa
         μ_ls = Float64(prior.μ)
         σ_ls = Float64(prior.σ)
         if σ_ls > 0.0
-            w_sub, s_sub = _truncated_prior_weight_and_draw(prior.ρ, (lo - μ_ls) / σ_ls,
-                                                            isinf(hi) ? Inf : (hi - μ_ls) / σ_ls, u)
+            w_sub, s_sub = _prior_interval_mass_and_sample(prior.ρ, (lo - μ_ls) / σ_ls,
+                                                           isinf(hi) ? Inf : (hi - μ_ls) / σ_ls, u)
             return w_sub > 0.0 ? (w_sub, μ_ls + σ_ls * s_sub) : (0.0, NaN)
+        elseif σ_ls < 0.0
+            lo_sub = isinf(hi) ? -Inf : nextfloat((hi - μ_ls) / σ_ls)
+            hi_sub = nextfloat((lo - μ_ls) / σ_ls)
+            w_sub, s_sub = _prior_interval_mass_and_sample(prior.ρ, lo_sub, hi_sub, u)
+            return w_sub > 0.0 ? (w_sub, μ_ls + σ_ls * s_sub) : (0.0, NaN)
+        else
+            return (μ_ls >= lo && μ_ls < hi) ? (1.0, μ_ls) : (0.0, NaN)
         end
-        return (0.0, NaN)
     elseif prior isa DiscreteUnivariateDistribution
         min_supp = try Float64(Distributions.minimum(prior)) catch; -Inf end
         max_supp = try Float64(Distributions.maximum(prior)) catch; Inf end
@@ -1166,9 +1202,9 @@ function _prior_interval_mass_and_sample(prior::UnivariateDistribution, lo::Floa
         cdf_lo_left = isfinite(k_lo_f) ? Float64(cdf(prior, k_lo_f - 1.0)) : 0.0
         if cdf_lo_left > 0.5 && isfinite(k_lo_f)
             # Upper-tail log-survival computation: avoids catastrophic cancellation & underflow!
-            lc_lo = Float64(Distributions.logccdf(prior, k_lo_f - 1.0))
+            lc_lo = _safe_logccdf(prior, k_lo_f - 1.0)
             isfinite(lc_lo) || return (0.0, NaN)
-            lc_hi = isfinite(k_hi_f) ? Float64(Distributions.logccdf(prior, k_hi_f)) : -Inf
+            lc_hi = isfinite(k_hi_f) ? _safe_logccdf(prior, k_hi_f) : -Inf
             if isfinite(lc_hi) && lc_hi >= lc_lo
                 return (0.0, NaN)
             end
@@ -1181,10 +1217,10 @@ function _prior_interval_mass_and_sample(prior::UnivariateDistribution, lo::Floa
             target_lc = lc_lo + log(mix)
             val = round(_inv_logccdf_safe(prior, target_lc))
             val = max(k_lo_f, isfinite(k_hi_f) ? min(k_hi_f, val) : val)
-            while val > k_lo_f && Float64(Distributions.logccdf(prior, val - 1.0)) <= target_lc
+            while val > k_lo_f && (val - 1.0 < val) && _safe_logccdf(prior, val - 1.0) <= target_lc
                 val -= 1.0
             end
-            while (!isfinite(k_hi_f) || val < k_hi_f) && Float64(Distributions.logccdf(prior, val)) > target_lc
+            while (!isfinite(k_hi_f) || val < k_hi_f) && (val + 1.0 > val) && _safe_logccdf(prior, val) > target_lc
                 val += 1.0
             end
             return (w, val)
@@ -1199,28 +1235,35 @@ function _prior_interval_mass_and_sample(prior::UnivariateDistribution, lo::Floa
         s = Float64(quantile(prior, clamp(q_prob, 0.0, 1.0)))
         return (w, clamp(s, k_lo_f, k_hi_f))
     else
-        cdf_lo = Float64(cdf(prior, lo))
-        cdf_hi = isinf(hi) ? 1.0 : Float64(cdf(prior, hi))
-        w = if cdf_lo > 0.5
-            s_lo = Float64(ccdf(prior, lo))
-            s_hi = isinf(hi) ? 0.0 : Float64(ccdf(prior, hi))
+        # Continuous or mixed (e.g. Censored) prior on half-open [lo, hi):
+        # P(X ∈ [lo, hi)) = F(hi-) - F(lo-) = S_inc(lo) - S_inc(hi)
+        has_atoms_p = _dist_has_atoms(prior)
+        p_atom_lo = has_atoms_p ? _atom_prob_comp(prior, lo) : 0.0
+        p_atom_hi = (has_atoms_p && isfinite(hi)) ? _atom_prob_comp(prior, hi) : 0.0
+        cdf_lo_left = clamp(Float64(cdf(prior, lo)) - p_atom_lo, 0.0, 1.0)
+        cdf_hi_left = isinf(hi) ? 1.0 : clamp(Float64(cdf(prior, hi)) - p_atom_hi, 0.0, 1.0)
+        w = if cdf_lo_left > 0.5
+            s_lo = has_atoms_p ? _surv_inclusive_comp(prior, lo) : Float64(ccdf(prior, lo))
+            s_hi = isinf(hi) ? 0.0 : (has_atoms_p ? _surv_inclusive_comp(prior, hi) : Float64(ccdf(prior, hi)))
             max(0.0, s_lo - s_hi)
         else
-            max(0.0, cdf_hi - cdf_lo)
+            max(0.0, cdf_hi_left - cdf_lo_left)
         end
         w <= 0.0 && return (0.0, NaN)
-        sample = if cdf_lo > 0.5
-            s_lo = Float64(ccdf(prior, lo))
-            s_hi = isinf(hi) ? 0.0 : Float64(ccdf(prior, hi))
+        sample = if p_atom_lo > 0.0 && u * w < p_atom_lo
+            lo
+        elseif cdf_lo_left > 0.5
+            s_lo = has_atoms_p ? _surv_inclusive_comp(prior, lo) : Float64(ccdf(prior, lo))
+            s_hi = isinf(hi) ? 0.0 : (has_atoms_p ? _surv_inclusive_comp(prior, hi) : Float64(ccdf(prior, hi)))
             s_target = clamp(s_lo - u * (s_lo - s_hi), max(s_hi, 1e-300), s_lo)
             val = try
                 Float64(Distributions.invlogccdf(prior, log(s_target)))
             catch
-                Float64(quantile(prior, clamp(1.0 - s_target, cdf_lo, min(cdf_hi, prevfloat(1.0)))))
+                Float64(quantile(prior, clamp(1.0 - s_target, cdf_lo_left, min(cdf_hi_left, prevfloat(1.0)))))
             end
             clamp(val, lo, hi)
         else
-            q_prob = clamp(cdf_lo + u * w, cdf_lo, min(cdf_hi, prevfloat(1.0)))
+            q_prob = clamp(cdf_lo_left + u * w, cdf_lo_left, min(cdf_hi_left, prevfloat(1.0)))
             clamp(Float64(quantile(prior, q_prob)), lo, hi)
         end
         return (w, sample)

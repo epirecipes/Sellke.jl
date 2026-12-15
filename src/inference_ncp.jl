@@ -127,7 +127,8 @@ function gaussian_noise_dim(prob::SellkeProblem; extra::Integer = 0)
     nt = max(1, n_classes * n_groups_per_class * class_stride)
 
     n_founders = isempty(sc.driven) ? max(1, sum(Int, prob.u0)) :
-                 max(1, sum(Int(prob.u0[a]) for a in sc.autonomous; init = 0))
+                 max(1, sum(Int(prob.u0[a]) for a in sc.autonomous; init = 0),
+                     sum(Int(prob.u0[a]) for a in plan.active_auto; init = 0))
     max_cls = max(n_classes, length(plan.groups), n_classes * n_groups_per_class)
     n_agents = n_founders + max_cls * class_stride
     n_stages = max(1, count(a -> haskey(auto_specs, a) && _is_active_auto_spec(auto_specs[a]), sc.autonomous))
@@ -594,7 +595,14 @@ function _make_bijection(d::UnivariateDistribution)::_PriorBijection
     if !(d isa ContinuousUnivariateDistribution)
         throw(ArgumentError("Sellke NCP/SMC/ASIS inference requires continuous univariate parameter priors (`ContinuousUnivariateDistribution`); got `$(typeof(d))`."))
     end
-    return _PriorBijection(Float64(Distributions.minimum(d)), Float64(Distributions.maximum(d)))
+    lo = Float64(Distributions.minimum(d))
+    hi = Float64(Distributions.maximum(d))
+    if _dist_has_atoms(d) && ((isfinite(lo) && _atom_prob_comp(d, lo) > 0.0) ||
+                              (isfinite(hi) && _atom_prob_comp(d, hi) > 0.0) ||
+                              d isa Distributions.Censored)
+        throw(ArgumentError("Sellke NCP/SMC/ASIS continuous parameter bijections do not support priors with boundary point masses (e.g. `Censored` distributions); got `$(typeof(d))`."))
+    end
+    return _PriorBijection(lo, hi)
 end
 
 @inline function _to_unconstrained(b::_PriorBijection, x::Float64)::Float64
@@ -1443,17 +1451,18 @@ function _centered_or_asis_mcmc(prob::SellkeProblem,
     sc = prob.report.structural
     length(sc.driven) == 1 ||
         throw(ArgumentError("`$mode_alg` requires a single driven susceptible class (e.g., SIR/SEIR)."))
-    !any(r -> sc.reaction_kinds[r] === :entry, prob.report.active_reactions) ||
-        throw(ArgumentError("`$mode_alg` requires a closed population without entry/birth reactions."))
-    s_chk_idx = sc.driven[1]
-    if any(r -> any(pr -> pr[1] == s_chk_idx && pr[2] > 0, ad.reactions[r].net), prob.report.active_reactions)
-        throw(ArgumentError("`$mode_alg` does not support re-entry / waning back into the susceptible class `:$(ad.species_names[s_chk_idx])` (SIRS); use `ncp_elliptical_slice` or `ncp_smc`."))
-    end
     p_names = Symbol[first(pr) for pr in priors]
     p_dists = UnivariateDistribution[last(pr) for pr in priors]
     bijs = [_make_bijection(d) for d in p_dists]
     rng = Random.Xoshiro((seed % UInt64) ⊻ 0xbf58476d1ce4e5b9)
     prob_ref = _make_prior_ref_prob(prob, p_names, p_dists)
+
+    !any(r -> sc.reaction_kinds[r] === :entry, prob_ref.report.active_reactions) ||
+        throw(ArgumentError("`$mode_alg` requires a closed population without entry/birth reactions."))
+    s_chk_idx = sc.driven[1]
+    if any(r -> any(pr -> pr[1] == s_chk_idx && pr[2] > 0, ad.reactions[r].net), prob_ref.report.active_reactions)
+        throw(ArgumentError("`$mode_alg` does not support re-entry / waning back into the susceptible class `:$(ad.species_names[s_chk_idx])` (SIRS); use `ncp_elliptical_slice` or `ncp_smc`."))
+    end
 
     is_markov = _is_pure_markov(prob_ref)
     is_markov ||

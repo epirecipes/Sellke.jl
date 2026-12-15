@@ -129,7 +129,9 @@ function _is_inv_denominator_factor(ex)::Bool
 end
 
 function _rewrite_het_numerator_only(ex, sub_map::Dict{Any, Any})
+    haskey(sub_map, ex) && return sub_map[ex]
     ex_u = Symbolics.unwrap(ex)
+    haskey(sub_map, ex_u) && return sub_map[ex_u]
     if Symbolics.iscall(ex_u)
         op = Symbolics.operation(ex_u)
         args = Symbolics.arguments(ex_u)
@@ -142,24 +144,43 @@ function _rewrite_het_numerator_only(ex, sub_map::Dict{Any, Any})
             if p_val !== nothing && p_val < 0.0
                 return ex
             end
+            return _rewrite_het_numerator_only(args[1], sub_map) ^ args[2]
         elseif op === (*)
-            has_inv_den = any(_is_inv_denominator_factor, args)
-            if has_inv_den
-                acc = Any(1)
-                first_f = true
-                for aj in args
-                    rj = _is_inv_denominator_factor(aj) ? aj : _rewrite_het_numerator_only(aj, sub_map)
-                    acc = first_f ? rj : (acc * rj)
-                    first_f = false
-                end
-                return acc
+            isempty(args) && return ex
+            acc = _is_inv_denominator_factor(args[1]) ? args[1] : _rewrite_het_numerator_only(args[1], sub_map)
+            for j in 2:length(args)
+                aj = args[j]
+                rj = _is_inv_denominator_factor(aj) ? aj : _rewrite_het_numerator_only(aj, sub_map)
+                acc = acc * rj
             end
+            return acc
         elseif op === (+)
+            isempty(args) && return ex
             acc = _rewrite_het_numerator_only(args[1], sub_map)
             for j in 2:length(args)
                 acc = acc + _rewrite_het_numerator_only(args[j], sub_map)
             end
             return acc
+        elseif op === (-)
+            if length(args) == 1
+                return -_rewrite_het_numerator_only(args[1], sub_map)
+            elseif length(args) == 2
+                return _rewrite_het_numerator_only(args[1], sub_map) - _rewrite_het_numerator_only(args[2], sub_map)
+            end
+        elseif op === ifelse && length(args) == 3
+            return ifelse(args[1], _rewrite_het_numerator_only(args[2], sub_map),
+                                   _rewrite_het_numerator_only(args[3], sub_map))
+        else
+            new_args = Any[_rewrite_het_numerator_only(aj, sub_map) for aj in args]
+            changed = false
+            for j in eachindex(args)
+                if !isequal(Symbolics.unwrap(new_args[j]), Symbolics.unwrap(args[j]))
+                    changed = true
+                    break
+                end
+            end
+            changed || return ex
+            return Symbolics.maketerm(typeof(ex_u), op, Any[Symbolics.unwrap(a) for a in new_args], Symbolics.metadata(ex_u))
         end
     end
     return Symbolics.substitute(ex, sub_map)
@@ -999,7 +1020,11 @@ function _analyze_donor_linearity(report::CompilationReport, groups::Vector{_Dri
                 h_chk = _is_symbolically_zero(h_sub) ? sc.per_capita_hazards[r_idx] : h_sub
                 vars = Symbolics.get_variables(h_chk)
                 auto_deps = [si for (si, sp) in enumerate(sps) if (si in auto_set) && any(v -> isequal(v, sp), vars)]
-                if isempty(auto_deps)
+                driven_donor_deps = [si for (si, sp) in enumerate(sps) if !(si in auto_set) && si != grp.src_sp && any(v -> isequal(v, sp), vars)]
+                if !isempty(driven_donor_deps)
+                    d_nms = [adapted.species_names[si] for si in driven_donor_deps]
+                    return (false, rx_donor_sp, "TransmissionTree does not support driven infectious donor species $d_nms in reaction `$(adapted.reactions[r_idx].id)`.")
+                elseif isempty(auto_deps)
                     rx_donor_sp[r_idx] = 0
                 elseif length(auto_deps) == 1
                     c_sp = auto_deps[1]
@@ -1950,8 +1975,23 @@ function _simulate_individual(report::CompilationReport,
     auto_init_order = plan.active_auto
     for u_idx in auto_init_order
         spec = auto_exits_vec[u_idx]
-        if (u_idx in struct_driven_set) && (spec === nothing || spec.policy === :absorbing) &&
-           (!has_het_inf || inf_dists[u_idx] === nothing)
+        if _should_skip_pruned_driven_founder(u_idx, struct_driven_set, spec, has_het_inf && inf_dists[u_idx] !== nothing)
+            if tree !== nothing && tree.in_inf_subsystem[u_idx]
+                s_cls = something(findfirst(==(u_idx), sc.driven), 1)
+                for occ_idx in 1:u0[u_idx]
+                    eid_pd = pack_entity_id(s_cls, occ_idx)
+                    nid = length(tree.t_node_ids) + 1
+                    push!(tree.t_node_ids, nid)
+                    push!(tree.t_infector, 0)
+                    push!(tree.t_inf_time, t0)
+                    push!(tree.t_rec_time, Inf)
+                    push!(tree.t_comp, adapted.species_names[u_idx])
+                    push!(tree.t_donor_comp, nothing)
+                    push!(tree.t_eids, eid_pd)
+                    tree.node_of_eid[eid_pd] = nid
+                    _fenwick_insert!(tree.fenwick_pools[u_idx], nid, 1.0)
+                end
+            end
             continue
         end
         for occ_idx in 1:u0[u_idx]

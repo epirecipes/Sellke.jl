@@ -438,6 +438,14 @@ end
         end
         half_log = T(0.5) * (log(T(2π)) + log(yf) + log(nyf) - log(nf))
         return dev - half_log + _stirling_B(nf) - _stirling_B(yf) - _stirling_B(nyf)
+    elseif _primal_f64(nf) > 1024.0 && min(yp, nyp) <= 1024.0
+        # Exact cancellation-free log-binomial coefficient for large n with a small tail k = min(y, n-y)
+        ki = Int(min(yp, nyp))
+        log_bc = zero(T)
+        for j in 0:(ki - 1)
+            log_bc += log(nf - T(j)) - log(T(j + 1))
+        end
+        return log_bc + yf * log(pf) + nyf * log1p(-pf)
     end
     return SpecialFunctions.loggamma(nf + one(T)) -
            SpecialFunctions.loggamma(yf + one(T)) -
@@ -511,12 +519,15 @@ end
     yp = _primal_f64(yf)
     ϕp = _primal_f64(ϕf)
     μp = _primal_f64(μf)
-    if isinteger(yp) && yp <= 1024.0 && ϕp > 1e5 * max(1.0, yp, μp)
+    if isinteger(yp) && yp <= 1024.0 && (ϕp > 1e5 * max(1.0, yp) || !isfinite(ϕp + μp))
         yi = Int(yp)
-        acc = yf * log(μf) - SpecialFunctions.loggamma(yf + one(T)) - ϕf * _log1p_ratio(μf, ϕf)
-        denom = ϕf + μf
+        # Exact rising-factorial form avoiding loggamma(ϕ+y) - loggamma(ϕ) cancellation & ϕ + μ overflow:
+        # ∑_{j=0}^{y-1} log((ϕ + j) / (ϕ + μ)) + y*log(μ) - loggamma(y+1) - ϕ*log(1 + μ/ϕ)
+        # Note: log((ϕ + j)/(ϕ + μ)) = log1p(j/ϕ) - log1p(μ/ϕ) (overflow-free even at ϕ = μ = 1e308!)
+        l1p_r = _log1p_ratio(μf, ϕf)
+        acc = yf * log(μf) - SpecialFunctions.loggamma(yf + one(T)) - (ϕf + yf) * l1p_r
         for j in 0:(yi - 1)
-            acc += log1p((T(j) - μf) / denom)
+            acc += log1p(T(j) / ϕf)
         end
         return acc
     elseif yp > 1024.0

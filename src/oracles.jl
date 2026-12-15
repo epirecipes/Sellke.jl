@@ -647,55 +647,114 @@ epidemic with `n` initial susceptibles, `m` initial infectives, transmission rat
 transform for `Exponential`, `Gamma`, `Erlang`, `Dirac`; high-precision numerical
 quadrature otherwise).
 """
+function _ball_laplace_bigfloat(dwell::UnivariateDistribution)
+    # Unwrap redundant Truncated / Censored wrappers before dispatch
+    if dwell isa Distributions.Truncated
+        lo = _bound_lo(dwell.lower)
+        hi = _bound_hi(dwell.upper)
+        umin = try Float64(Distributions.minimum(dwell.untruncated)) catch; -Inf end
+        umax = try Float64(Distributions.maximum(dwell.untruncated)) catch; Inf end
+        if lo <= umin && hi >= umax
+            return _ball_laplace_bigfloat(dwell.untruncated)
+        end
+    elseif dwell isa Distributions.Censored
+        lo = _bound_lo(dwell.lower)
+        hi = _bound_hi(dwell.upper)
+        umin = try Float64(Distributions.minimum(dwell.uncensored)) catch; -Inf end
+        umax = try Float64(Distributions.maximum(dwell.uncensored)) catch; Inf end
+        if lo <= umin && hi >= umax
+            return _ball_laplace_bigfloat(dwell.uncensored)
+        end
+    end
+    if dwell isa Exponential
+        μb = BigFloat(Distributions.scale(dwell))
+        return (θ -> (θ == zero(BigFloat) ? one(BigFloat) : (isinf(μb) ? zero(BigFloat) : inv(one(BigFloat) + θ * μb))), true)
+    elseif dwell isa Gamma || dwell isa Erlang
+        αb = BigFloat(Distributions.shape(dwell))
+        scb = BigFloat(Distributions.scale(dwell))
+        return (θ -> (θ == zero(BigFloat) ? one(BigFloat) : (isinf(scb) ? zero(BigFloat) : (one(BigFloat) + θ * scb)^(-αb))), true)
+    elseif dwell isa Dirac
+        vb = BigFloat(dwell.value)
+        return (θ -> (θ == zero(BigFloat) ? one(BigFloat) : (isinf(vb) ? zero(BigFloat) : exp(-θ * vb))), true)
+    elseif dwell isa InverseGaussian
+        μb = BigFloat(Distributions.mean(dwell))
+        λb = BigFloat(Distributions.shape(dwell))
+        return (θ -> exp((λb / μb) * (one(BigFloat) - sqrt(one(BigFloat) + BigFloat(2) * μb * μb * θ / λb))), true)
+    elseif dwell isa DiscreteNonParametric
+        xsb = BigFloat.(Distributions.support(dwell))
+        psb = BigFloat.(Distributions.probs(dwell))
+        return (θ -> sum(psb[i] * (θ == zero(BigFloat) ? one(BigFloat) : (isinf(xsb[i]) ? zero(BigFloat) : exp(-θ * xsb[i]))) for i in eachindex(xsb)), true)
+    elseif dwell isa Poisson
+        λb = BigFloat(Distributions.rate(dwell))
+        return (θ -> exp(λb * expm1(-θ)), true)
+    elseif dwell isa Binomial
+        nb = Int(Distributions.ntrials(dwell))
+        pb = BigFloat(Distributions.succprob(dwell))
+        return (θ -> (one(BigFloat) - pb + pb * exp(-θ))^nb, true)
+    elseif dwell isa Geometric
+        pb = BigFloat(Distributions.succprob(dwell))
+        qb = one(BigFloat) - pb
+        return (θ -> pb / (one(BigFloat) - qb * exp(-θ)), true)
+    elseif dwell isa NegativeBinomial
+        rb = BigFloat(Distributions.params(dwell)[1])
+        pb = BigFloat(Distributions.succprob(dwell))
+        qb = one(BigFloat) - pb
+        return (θ -> (pb / (one(BigFloat) - qb * exp(-θ)))^rb, true)
+    elseif dwell isa Distributions.LocationScale
+        μb = BigFloat(dwell.μ)
+        σb = BigFloat(dwell.σ)
+        sub_ϕ, sub_exact = _ball_laplace_bigfloat(dwell.ρ)
+        return (θ -> (θ == zero(BigFloat) ? one(BigFloat) : exp(-θ * μb) * sub_ϕ(θ * σb)), sub_exact)
+    elseif dwell isa Distributions.MixtureModel
+        psb = BigFloat.(Distributions.probs(dwell))
+        subs = [_ball_laplace_bigfloat(c) for c in Distributions.components(dwell)]
+        all_ex = all(last, subs)
+        return (θ -> sum(psb[i] * subs[i][1](θ) for i in eachindex(psb) if psb[i] > zero(BigFloat)), all_ex)
+    else
+        return (θ -> BigFloat(dwell_laplace(dwell, Float64(θ))), false)
+    end
+end
+
 function ball_final_size_exact(n::Int, m::Int, β::Real, N::Real,
                                dwell::UnivariateDistribution;
                                bits::Int = 512)::Vector{Float64}
     (n >= 0 && m >= 0 && β >= 0 && N > 0) ||
         throw(ArgumentError("Invalid parameters for ball_final_size_exact."))
+    if n == 0
+        return [1.0]
+    end
+    if m == 0 || β == 0
+        p0 = zeros(Float64, n + 1)
+        p0[1] = 1.0
+        return p0
+    end
     return setprecision(BigFloat, bits) do
         βb = BigFloat(β)
         Nb = BigFloat(N)
-        ϕ = if dwell isa Exponential
-            μb = BigFloat(mean(dwell))
-            θ -> inv(one(BigFloat) + θ * μb)
-        elseif dwell isa Gamma
-            αb = BigFloat(Distributions.shape(dwell))
-            scb = BigFloat(Distributions.scale(dwell))
-            θ -> (one(BigFloat) + θ * scb)^(-αb)
-        elseif dwell isa Erlang
-            αb = BigFloat(Distributions.shape(dwell))
-            scb = BigFloat(Distributions.scale(dwell))
-            θ -> (one(BigFloat) + θ * scb)^(-αb)
-        elseif dwell isa Dirac
-            vb = BigFloat(dwell.value)
-            θ -> (θ == zero(BigFloat) ? one(BigFloat) : (isinf(vb) ? zero(BigFloat) : exp(-θ * vb)))
-        elseif dwell isa InverseGaussian
-            μb = BigFloat(Distributions.mean(dwell))
-            λb = BigFloat(Distributions.shape(dwell))
-            θ -> exp((λb / μb) * (one(BigFloat) - sqrt(one(BigFloat) + BigFloat(2) * μb * μb * θ / λb)))
-        elseif dwell isa DiscreteNonParametric
-            xsb = BigFloat.(Distributions.support(dwell))
-            psb = BigFloat.(Distributions.probs(dwell))
-            θ -> sum(psb[i] * (θ == zero(BigFloat) ? one(BigFloat) : (isinf(xsb[i]) ? zero(BigFloat) : exp(-θ * xsb[i]))) for i in eachindex(xsb))
-        else
-            θ -> BigFloat(dwell_laplace(dwell, Float64(θ)))
+        ϕ, is_exact_bf = _ball_laplace_bigfloat(dwell)
+        if !is_exact_bf && n > 25
+            throw(ArgumentError("ball_final_size_exact: Float64 quadrature fallback for `$(typeof(dwell))` cannot maintain BigFloat precision in Ball's ill-conditioned triangular recurrence for n=$n (> 25); use a distribution with an exact BigFloat Laplace transform (Exponential, Gamma, Erlang, Dirac, InverseGaussian, DiscreteNonParametric, Poisson, Binomial, Geometric, NegativeBinomial, or mixtures/affine transforms thereof)."))
         end
 
+        # Division-free triangular recurrence:
+        #   p_l = C(n, l) * ϕ(θ_l)^(l + m) - ∑_{k=0}^{l-1} C(n - k, l - k) * p_k * ϕ(θ_l)^(l - k)
+        # All exponents (l + m >= 1, l - k >= 1) are strictly positive, so ϕ(θ_l) == 0
+        # (e.g. Dirac(Inf), Exponential(Inf)) is handled cleanly without 0/0 or division by 0!
         pz = Vector{BigFloat}(undef, n + 1)
         for l in 0:n
             θ = βb * BigFloat(n - l) / Nb
             ϕθ = ϕ(θ)
-            rhs = BigFloat(binomial(BigInt(n), BigInt(l)))
+            rhs = BigFloat(binomial(BigInt(n), BigInt(l))) * (ϕθ^(l + m))
             acc = zero(BigFloat)
             for k in 0:(l - 1)
-                acc += BigFloat(binomial(BigInt(n - k), BigInt(l - k))) * pz[k + 1] / (ϕθ^(k + m))
+                acc += BigFloat(binomial(BigInt(n - k), BigInt(l - k))) * pz[k + 1] * (ϕθ^(l - k))
             end
-            pz[l + 1] = (rhs - acc) * (ϕθ^(l + m))
+            pz[l + 1] = rhs - acc
         end
         p_raw = Float64.(pz)
         s_raw = sum(p_raw)
         if any(x -> !isfinite(x) || x < -1e-6, p_raw) || abs(s_raw - 1.0) > 1e-4
-            throw(ErrorException("ball_final_size_exact numerical instability (sum=$s_raw, min=$(minimum(p_raw))) for n=$n, dwell=$(typeof(dwell)); increase `bits` or use a distribution with exact BigFloat Laplace transform (Exponential, Gamma, Erlang, Dirac, InverseGaussian, DiscreteNonParametric)."))
+            throw(ErrorException("ball_final_size_exact numerical instability (sum=$s_raw, min=$(minimum(p_raw))) for n=$n, dwell=$(typeof(dwell)); increase `bits` or use a distribution with exact BigFloat Laplace transform."))
         end
         return clamp.(p_raw, 0.0, 1.0)
     end
