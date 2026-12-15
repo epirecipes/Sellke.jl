@@ -86,7 +86,7 @@ function _validate_ngm_support(prob::Sellke.SellkeProblem, fname::String)
                 throw(ArgumentError("`$fname(prob::SellkeProblem)` cannot use the naive independent-rate surrogate for multi-exit non-exponential `CompetingRisks` on `$u_sym`; compute matched rates via `Sellke.surrogate_rates_competing`."))
             end
             for k in eachindex(spec.dists)
-                m_d = try Float64(Sellke.Distributions.mean(spec.dists[k])) catch; NaN end
+                m_d = Sellke._dist_mean_safe(spec.dists[k])
                 (isfinite(m_d) && m_d > 0.0) ||
                     throw(ArgumentError("`$fname(prob::SellkeProblem)` requires finite positive mean sojourn on `$u_sym`; got mean=$m_d."))
                 exp_rate = inv(m_d)
@@ -102,7 +102,7 @@ function _validate_ngm_support(prob::Sellke.SellkeProblem, fname::String)
         elseif spec.policy === :branching
             mean_soj = 0.0
             for k in eachindex(spec.branch_dists)
-                mk = try Float64(Sellke.Distributions.mean(spec.branch_dists[k])) catch; NaN end
+                mk = Sellke._dist_mean_safe(spec.branch_dists[k])
                 (isfinite(mk) && mk >= 0.0) ||
                     throw(ArgumentError("`$fname(prob::SellkeProblem)` requires finite mean branch sojourn on `$u_sym`."))
                 mean_soj += spec.branch_probs[k] * mk
@@ -127,14 +127,14 @@ function _validate_ngm_support(prob::Sellke.SellkeProblem, fname::String)
     sus_dists, inf_dists = Sellke._get_cached_het_dists(rep)
     for (i, d) in enumerate(sus_dists)
         d === nothing && continue
-        m = try Float64(Sellke.Distributions.mean(d)) catch; NaN end
+        m = Sellke._dist_mean_safe(d)
         if !isfinite(m) || !isapprox(m, 1.0; rtol = 1e-9, atol = 1e-12)
             throw(ArgumentError("`$fname(prob::SellkeProblem)` requires unit-mean `[susceptibility]` heterogeneity on `$(ad.species_names[i])` (got mean=$m); normalize the distribution to mean 1."))
         end
     end
     for (i, d) in enumerate(inf_dists)
         d === nothing && continue
-        m = try Float64(Sellke.Distributions.mean(d)) catch; NaN end
+        m = Sellke._dist_mean_safe(d)
         if !isfinite(m) || !isapprox(m, 1.0; rtol = 1e-9, atol = 1e-12)
             throw(ArgumentError("`$fname(prob::SellkeProblem)` requires unit-mean `[infectivity]` heterogeneity on `$(ad.species_names[i])` (got mean=$m); normalize the distribution to mean 1."))
         end

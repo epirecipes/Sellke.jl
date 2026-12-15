@@ -2,7 +2,7 @@
 
 ## 1. Pathwise Level-1 / Level-2 Replay & Monotone Coupling
 
-Every simulation consumes a deterministic, zero-allocation 384-bit **Philox4x64** tape (`SellkeNoise(seed, replicate)`):
+Every native Sellke simulation consumes a deterministic, zero-allocation 384-bit **Philox4x64** tape (`SellkeNoise(seed, replicate)`):
 
 ```julia
 using Catalyst, Distributions, Sellke

@@ -463,7 +463,8 @@ function _eval_observed_series(sol::SellkeSolution, name::Symbol)
             else
                 # Advance epoch parameter values in-place across intervention timestamps (zero recompilation!)
                 iv_idx = 1
-                while iv_idx <= length(ivs) && ivs[iv_idx].time <= sol.t[1] + 1e-13
+                tol_0 = 16.0 * eps(max(abs(sol.t[1]), 0.0))
+                while iv_idx <= length(ivs) && ivs[iv_idx].time <= sol.t[1] + tol_0
                     for (psym, pval) in ivs[iv_idx].updates
                         pi = findfirst(==(psym), adapted.parameter_names)
                         pi !== nothing && (p_vec[pi] = pval)
@@ -472,7 +473,8 @@ function _eval_observed_series(sol::SellkeSolution, name::Symbol)
                 end
                 @inbounds for k in eachindex(sol.t)
                     tk = sol.t[k]
-                    while iv_idx <= length(ivs) && ivs[iv_idx].time <= tk + 1e-13
+                    tol_k = 16.0 * eps(max(abs(tk), 0.0))
+                    while iv_idx <= length(ivs) && ivs[iv_idx].time <= tk + tol_k
                         for (psym, pval) in ivs[iv_idx].updates
                             pi = findfirst(==(psym), adapted.parameter_names)
                             pi !== nothing && (p_vec[pi] = pval)
@@ -560,6 +562,7 @@ Base.length(sol::SellkeSolution) = length(sol.t)
 # SymbolicIndexingInterface traits on SellkeProblem & SellkeSolution
 SymbolicIndexingInterface.symbolic_container(prob::SellkeProblem) = prob.report.structural.adapted.system
 SymbolicIndexingInterface.symbolic_container(sol::SellkeSolution) = sol.report.structural.adapted.system
+SymbolicIndexingInterface.is_timeseries(::Type{<:SellkeSolution}) = SymbolicIndexingInterface.Timeseries()
 SymbolicIndexingInterface.state_values(sol::SellkeSolution) = sol.u
 SymbolicIndexingInterface.current_time(sol::SellkeSolution) = sol.t
 SymbolicIndexingInterface.parameter_values(sol::SellkeSolution) = sol.prob.p
@@ -859,7 +862,7 @@ function SciMLBase.solve(prob::SellkeProblem, alg = SellkeAuto();
             throw(ArgumentError("`save_transmission_tree = true` is not supported on aggregate `SellkeChainBinomial()`; use `SellkeDiscrete()` or `SellkeIndividual()`."))
         dprob = SciMLBase.DiscreteProblem(prob;
                                           dt = something(resolved_alg.dt, 1.0),
-                                          hazard_mode = resolved_alg.hazard_mode,
+                                          hazard_mode = resolved_alg.hazard_mode === nothing ? :exp_survival : resolved_alg.hazard_mode,
                                           expand_erlang = resolved_alg.expand_erlang,
                                           approximate = resolved_alg.approximate,
                                           max_stages = resolved_alg.max_stages,
@@ -902,9 +905,13 @@ function final_size(prob::SellkeProblem;
     return final_size(prob.report, prob.u0; noise = tape, initial_condition = prob.initial_condition)
 end
 
-# SciMLBase.__solve forwarding so SciMLBase.EnsembleProblem works out of the box!
+# SciMLBase.__solve forwarding so SciMLBase.EnsembleProblem works out of the box (2-arg and 3-arg)!
 function SciMLBase.__solve(prob::SellkeProblem, alg = SellkeAuto(); kwargs...)
     return SciMLBase.solve(prob, alg; kwargs...)
+end
+
+function SciMLBase.__solve(eprob::SciMLBase.AbstractEnsembleProblem, alg::AbstractSellkeAlgorithm; kwargs...)
+    return SciMLBase.__solve(eprob, alg, SciMLBase.EnsembleSerial(); kwargs...)
 end
 
 const _PDMP_BACKEND = Ref{Any}(nothing)

@@ -290,7 +290,7 @@ function stratify(rn::ReactionSystem, strata::Pair{Symbol, <:AbstractVector};
             end
         end
 
-        # (b) Rate-expression cross-stratum infection: `β * I / N, S --> I` (1 substrate S, rate depends on 1 other species I)
+        # (b) Rate-expression cross-stratum infection: `β * I / N, S --> I` (1 substrate S, rate homogeneous linear in 1 other species I)
         rate_dep_other = Int[]
         rate_dep_src = false
         if !is_bimol_cat && length(consumed_entries) == 1 && consumed_entries[1].second == -1 &&
@@ -309,7 +309,21 @@ function stratify(rn::ReactionSystem, strata::Pair{Symbol, <:AbstractVector};
                 throw(ArgumentError("Cannot unambiguously stratify reaction `$(rx.id)` whose rate expression `$(rx.rate_expr)` depends on multiple species (e.g. a frequency-dependent denominator `S + I + R`). Use a constant population parameter `N` or construct the stratified model with `@for`."))
             end
         end
-        is_rate_donor = length(rate_dep_other) == 1
+        is_rate_donor = false
+        if length(rate_dep_other) == 1
+            donor_sp_v = adapted.species[rate_dep_other[1]]
+            ok_lin, _ = Base.@lock _SYMBOLICS_LOCK _linear_factor_in(rx.rate_expr, donor_sp_v)
+            if ok_lin
+                is_rate_donor = true
+            elseif K > 1
+                throw(ArgumentError("Cannot unambiguously stratify reaction `$(rx.id)` whose rate expression `$(rx.rate_expr)` is not homogeneous linear in donor species `$(adapted.species_names[rate_dep_other[1]])`. Construct the stratified model explicitly with `@for`."))
+            end
+        end
+
+        # Reject ambiguous higher-order multi-species reactions (e.g. `S + 2I --> 3I`) under K > 1
+        if K > 1 && !is_bimol_cat && !is_rate_donor && length(rx.substrates) >= 2
+            throw(ArgumentError("Cannot unambiguously stratify higher-order / multi-body reaction `$(rx.id)` under `mixing`; construct the stratified model explicitly with `@for`."))
+        end
 
         # Reject ambiguous `only_use_rate = true` multi-substrate reactions whose rate depends on another species
         if K > 1 && rx.only_use_rate && !is_bimol_cat && !is_rate_donor && length(consumed_entries) == 1
@@ -534,6 +548,7 @@ function stratify(rn::ReactionSystem, strata::Pair{Symbol, <:AbstractVector};
         for eq in orig_obs
             rhs_vars = Symbolics.get_variables(eq.rhs)
             if any(v -> any(sp -> isequal(Symbolics.unwrap(v), Symbolics.unwrap(sp)), split_param_syms), rhs_vars)
+                @warn "stratify: dropping observable `$(eq.lhs)` because its expression references a split parameter in `split_params`."
                 continue
             end
             push!(new_obs, eq.lhs ~ Symbolics.substitute(eq.rhs, agg_sub))
@@ -566,7 +581,7 @@ function stratify(rn::ReactionSystem, strata::Pair{Symbol, <:AbstractVector};
         :combinatoric_ratelaws => adapted.combinatoric_ratelaws,
     )
     !isempty(new_obs) && (rs_kw[:observed] = new_obs)
-    !isempty(new_defs) && (rs_kw[:defaults] = new_defs)
+    !isempty(new_defs) && (rs_kw[:initial_conditions] = new_defs)
     rn_raw = Catalyst.ReactionSystem(new_rxs, iv, new_sps, new_ps; rs_kw...)
     rn_done = Catalyst.complete(rn_raw)
     return new_meta === nothing ? rn_done : set_sellke_metadata(rn_done, new_meta)

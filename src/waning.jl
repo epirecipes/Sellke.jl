@@ -92,17 +92,17 @@ end
 end
 
 """
-    CallableWaning(fn; max_sus = 1.0)
+    CallableWaning(fn; max_sus = Inf)
 
 Wrap any user-supplied or `@susceptibility`-compiled callable `a -> σ(a)` as an
-`AbstractWaningCurve`.
+`AbstractWaningCurve`. Values are clamped to `[0.0, max_sus]`.
 """
 struct CallableWaning{F} <: AbstractWaningCurve
     fn::F
     max_sus::Float64
-    function CallableWaning(fn; max_sus::Real = 1.0)
+    function CallableWaning(fn; max_sus::Real = Inf)
         mf = Float64(max_sus)
-        (isfinite(mf) && mf >= 0.0) || throw(ArgumentError("max_sus must be finite and >= 0."))
+        (!isnan(mf) && mf >= 0.0) || throw(ArgumentError("max_sus must be non-NaN and >= 0."))
         return new{typeof(fn)}(fn, mf)
     end
 end
@@ -111,7 +111,8 @@ end
     af = Float64(a)
     af < 0.0 && return 0.0
     v = Float64(w.fn(af))
-    return v < 0.0 ? 0.0 : v
+    v < 0.0 && return 0.0
+    return v > w.max_sus ? w.max_sus : v
 end
 
 # Cumulative integral Σ(a) = ∫_0^a σ(u) du (exact analytic where available, GL8 fallback)
@@ -157,13 +158,31 @@ end
     return half * acc
 end
 
-@inline function _waning_asymptotic_sus(w::AbstractWaningCurve)::Float64
+@inline function _waning_asymptotic_sus(w::AbstractWaningCurve; scale_ref::Float64 = 1.0)::Float64
     if w isa ExponentialWaning || w isa DelayedExponentialWaning
         return w.ω == 0.0 ? 0.0 : w.max_sus
     elseif w isa HillWaning
         return w.max_sus
     end
-    return Float64(w(1e6))
+    # Time-unit-invariant geometric age probe for general CallableWaning
+    s0 = max(isfinite(scale_ref) && scale_ref > 0.0 ? scale_ref : 1.0, 1.0)
+    v_prev = NaN
+    v_best = 0.0
+    for k in 0:60
+        ak = s0 * (10.0 ^ k)
+        (isfinite(ak) && ak < 1e150) || break
+        vk = try Float64(w(ak)) catch; NaN end
+        isfinite(vk) || break
+        v_best = vk
+        if k >= 3 && isfinite(v_prev) && abs(vk - v_prev) <= 1e-12 * max(1.0, abs(vk))
+            # If still 0 at small scale, keep probing further in case of a long refractory delay
+            if vk > 0.0 || k >= 18
+                return vk
+            end
+        end
+        v_prev = vk
+    end
+    return v_best
 end
 
 # ---------------------------------------------------------------------------
@@ -682,10 +701,10 @@ function waning_endemic_equilibrium(β::Real, dwell_dist::UnivariateDistribution
                                     a_max::Real = 1000.0)
     βf = Float64(β)
     (isfinite(βf) && βf >= 0.0) || throw(ArgumentError("β must be finite and >= 0."))
-    μ_τ = Float64(Distributions.mean(dwell_dist))
-    μ_τ > 0.0 || throw(ArgumentError("dwell_dist must have positive mean."))
+    μ_τ = _dist_mean_safe(dwell_dist)
+    (isfinite(μ_τ) && μ_τ > 0.0) || throw(ArgumentError("dwell_dist must have finite positive mean."))
     R0 = βf * μ_τ
-    σ_inf = _waning_asymptotic_sus(waning_curve)
+    σ_inf = _waning_asymptotic_sus(waning_curve; scale_ref = max(μ_τ, Float64(a_max)))
     R0_reinf = R0 * σ_inf
     if R0_reinf <= 1.0 + 1e-12
         return (R0 = R0, R0_reinf = R0_reinf, endemic = false,
@@ -815,7 +834,7 @@ function waning_flln(β::Real, dwell_dist::UnivariateDistribution,
     n_age = max(2, min(n_steps + 2, ceil(Int, min(amax_f, (n_steps + 2) * h) / h)))
     # Age grid midpoints a_k = (k - 0.5) * h for k = 1..n_age; bin n_age acts as absorbing tail bin a >= a_max
     σ_age = [waning_curve((k - 0.5) * h) for k in 1:n_age]
-    σ_tail = _waning_asymptotic_sus(waning_curve)
+    σ_tail = _waning_asymptotic_sus(waning_curve; scale_ref = max(amax_f, t1 - t0))
 
     # Precompute dwell survival kernel:
     # - Initial cohort I0 has exact age d * h at step d: S_init[d+1] = F̄_τ(d * h)
@@ -823,8 +842,7 @@ function waning_flln(β::Real, dwell_dist::UnivariateDistribution,
     #   (exact O(h^2) mean sojourn preservation AND exact machine-precision mass conservation!)
     @inline function surv_τ(a::Float64)::Float64
         a < 0.0 && return 1.0
-        dwell_dist isa Dirac && return a < Float64(dwell_dist.value) ? 1.0 : 0.0
-        return Float64(Distributions.ccdf(dwell_dist, a))
+        return _safe_ccdf(dwell_dist, a)
     end
     S_init = [surv_τ(d * h) for d in 0:n_steps]
     p_rec_init = [max(0.0, S_init[d] - S_init[d + 1]) for d in 1:n_steps]
@@ -835,8 +853,9 @@ function waning_flln(β::Real, dwell_dist::UnivariateDistribution,
         p_rec_mid[d] = max(0.0, S_mid[d - 1] - S_mid[d])
     end
 
+    # Track initial R0 (plus instant-0 recoveries) separately at EXACT age n*h instead of midpoint bin (n+0.5)*h
+    r_init_cur = r0f + i0f * (1.0 - S_init[1])
     r_bins = zeros(Float64, n_age)
-    r_bins[1] = r0f + i0f * (1.0 - S_init[1])
     r_next = zeros(Float64, n_age)
 
     S_vec = Vector{Float64}(undef, n_steps + 1)
@@ -850,11 +869,11 @@ function waning_flln(β::Real, dwell_dist::UnivariateDistribution,
 
     S_cur = s0f
     I_cur = i0f * S_init[1]
-    R_cur = r0f + i0f * (1.0 - S_init[1])
+    R_cur = r_init_cur
     S_vec[1] = S_cur
     I_vec[1] = I_cur
     R_vec[1] = R_cur
-    Seff_vec[1] = S_cur + R_cur * waning_curve(0.0)
+    Seff_vec[1] = S_cur + r_init_cur * waning_curve(0.0)
     foi_vec[1] = βf * (I_cur / N_tot)
 
     for n in 1:n_steps
@@ -865,6 +884,12 @@ function waning_flln(β::Real, dwell_dist::UnivariateDistribution,
         S_new = S_cur * surv_S
 
         inf_R = 0.0
+        if r_init_cur > 0.0
+            rate_init = λ_n * _waning_interval_integral(waning_curve, (n - 1) * h, n * h)
+            inf_init = r_init_cur * (-expm1(-rate_init))
+            inf_R += inf_init
+            r_init_cur -= inf_init
+        end
         fill!(r_next, 0.0)
         @inbounds for k in 1:(n_age - 1)
             rk = r_bins[k]
@@ -902,9 +927,9 @@ function waning_flln(β::Real, dwell_dist::UnivariateDistribution,
         S_cur = S_new
         I_cur = max(0.0, I_new)
         r_bins, r_next = r_next, r_bins
-        R_cur = sum(r_bins)
+        R_cur = r_init_cur + sum(r_bins)
 
-        seff = S_cur
+        seff = S_cur + r_init_cur * waning_curve(n * h)
         @inbounds for k in 1:(n_age - 1)
             seff += r_bins[k] * σ_age[k]
         end

@@ -399,9 +399,14 @@ function _classify_structure_impl(adapted::AdaptedSystem;
 
         src = rx_sources[r]
         if src !== nothing
-            is_lin, h = _linear_factor_in(rx.propensity_expr, adapted.species[src])
-            lin_src[r] = is_lin
-            h_exprs[r] = h
+            if _is_symbolically_zero(rx.propensity_expr)
+                lin_src[r] = true
+                h_exprs[r] = 0
+            else
+                is_lin, h = _linear_factor_in(rx.propensity_expr, adapted.species[src])
+                lin_src[r] = is_lin
+                h_exprs[r] = h
+            end
         else
             lin_src[r] = false
             h_exprs[r] = rx.propensity_expr
@@ -682,37 +687,51 @@ function _classify_params_impl(sc::StructuralClassification, pmap;
         rt !== nothing && push!(all_rx_tags, rt)
     end
 
-    # Identify @branch reactions whose weights all evaluate to <= 0.0 (zero-weight deactivation -> avoid 0/0 NaN)
+    # Identify @branch reactions whose weights evaluate to <= 0.0 (zero-weight deactivation -> avoid 0/0 NaN)
+    # and protect live PassageSpec / positive-weight BranchSpec reactions from surrogate-rate zero-pruning!
     zero_branch_rxs = Set{Int}()
+    protected_dwell_rxs = Set{Int}()
     if adapted.system_metadata !== nothing
         p_sym_cls = Dict{Symbol, Float64}(
             adapted.parameter_names[i] => pdict[adapted.parameters[i]]
             for i in eachindex(adapted.parameters)
         )
         for (_, v) in adapted.system_metadata.reaction_specs
-            if v isa BranchSpec
-                all_w_zero = true
-                for wfn in v.weight_fns
+            if v isa PassageSpec
+                if v.rx_tag in all_rx_tags
+                    for r in 1:n_rx
+                        rx_tags_vec[r] === v.rx_tag && push!(protected_dwell_rxs, r)
+                    end
+                elseif v.source !== :_
+                    for r in 1:n_rx
+                        rx_tags_vec[r] === nothing || continue
+                        r_src = sc.reaction_sources[r]
+                        r_src === nothing && continue
+                        sp_names[r_src] === v.source || continue
+                        r_dst = sc.reaction_dests[r]
+                        d_sym = r_dst === nothing ? nothing : sp_names[r_dst]
+                        d_sym === v.dest && push!(protected_dwell_rxs, r)
+                    end
+                end
+            elseif v isa BranchSpec
+                has_tag_match = any(tg -> tg in all_rx_tags, v.rx_tags)
+                for bi in eachindex(v.rx_tags)
+                    wfn = v.weight_fns[bi]
                     wv = try
                         Float64(wfn isa Number ? wfn : wfn(p_sym_cls))
                     catch
                         NaN
                     end
-                    if !isfinite(wv) || wv > 0.0
-                        all_w_zero = false
-                        break
-                    end
-                end
-                if all_w_zero
-                    v_tag_set = Set(v.rx_tags)
-                    has_tag_match = any(tg -> tg in all_rx_tags, v.rx_tags)
+                    is_pos = !isfinite(wv) || wv > 0.0
+                    btag = v.rx_tags[bi]
+                    bdest = v.dests[bi]
                     if has_tag_match
                         for r in 1:n_rx
-                            rt = rx_tags_vec[r]
-                            (rt !== nothing && (rt in v_tag_set)) && push!(zero_branch_rxs, r)
+                            if rx_tags_vec[r] === btag
+                                push!(is_pos ? protected_dwell_rxs : zero_branch_rxs, r)
+                            end
                         end
                     else
-                        v_dest_set = Set(v.dests)
                         for r in 1:n_rx
                             rx_tags_vec[r] === nothing || continue
                             r_src = sc.reaction_sources[r]
@@ -720,7 +739,9 @@ function _classify_params_impl(sc::StructuralClassification, pmap;
                             sp_names[r_src] === v.source || continue
                             r_dst = sc.reaction_dests[r]
                             d_sym = r_dst === nothing ? nothing : sp_names[r_dst]
-                            (d_sym in v_dest_set) && push!(zero_branch_rxs, r)
+                            if d_sym === bdest
+                                push!(is_pos ? protected_dwell_rxs : zero_branch_rxs, r)
+                            end
                         end
                     end
                 end
@@ -728,7 +749,7 @@ function _classify_params_impl(sc::StructuralClassification, pmap;
         end
     end
 
-    # Prune zero-rate reactions after parameter substitution (unless protected by keep_params)
+    # Prune zero-rate reactions after parameter substitution (unless protected by keep_params or live dwell specs)
     pruned = Symbol[]
     active = Int[]
     kept_zero_rxs = Set{Int}()
@@ -736,12 +757,13 @@ function _classify_params_impl(sc::StructuralClassification, pmap;
     sub_hs    = Vector{Any}(undef, n_rx)
     for r in 1:n_rx
         is_zero_br = !isempty(zero_branch_rxs) && (r in zero_branch_rxs)
+        is_dwell_prot = !isempty(protected_dwell_rxs) && (r in protected_dwell_rxs)
         sp_expr = is_zero_br ? 0 : Symbolics.substitute(adapted.reactions[r].propensity_expr, pdict)
         sub_props[r] = sp_expr
         is_kept = !isempty(keep_param_syms) && let vars = Symbolics.get_variables(adapted.reactions[r].propensity_expr)
             any(v -> any(kp -> isequal(v, kp), keep_param_syms), vars)
         end
-        is_zero_r = is_zero_br || _is_symbolically_zero(sp_expr)
+        is_zero_r = is_zero_br || (!is_dwell_prot && _is_symbolically_zero(sp_expr))
         if !is_kept && is_zero_r
             push!(pruned, adapted.reactions[r].id)
             sub_hs[r] = 0

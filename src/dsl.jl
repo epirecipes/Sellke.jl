@@ -25,9 +25,8 @@ const _DSL_SELLKE_DIST_HELPERS = Set{Symbol}([
 ])
 
 const _DSL_NON_PARAMS = Set{Symbol}([
-    :t, :∅, :nothing, :missing, :π, :pi, :ℯ, :Inf, :NaN,
-    :+, :-, :*, :/, :^, :÷, :%, :sqrt, :exp, :log, :log10, :log2, :sin, :cos, :tan,
-    :abs, :min, :max, :gamma, :lgamma, :beta, :erf, :erfc, :pdf, :cdf, :ccdf,
+    :t, :∅, :Ø, :nothing, :missing, :π, :pi, :ℯ, :Inf, :NaN, Symbol("true"), Symbol("false"),
+    :+, :-, :*, :/, :^, :÷, :%,
     :Exponential, :Gamma, :Erlang, :Weibull, :LogNormal, :Uniform, :Dirac,
     :InverseGaussian, :Beta, :Normal, :Poisson, :Binomial, :NegativeBinomial,
     :Geometric, :DiscreteNonParametric,
@@ -260,10 +259,16 @@ function _parse_threshold_arrow(rx_ex)
 end
 
 function _is_zero_source_arrow(rx_ex)::Bool
+    # Check both forward `∅ --> X` / `Ø --> X` and backward `X <-- ∅` / `X <-- Ø`
+    if rx_ex isa Expr && rx_ex.head === :call && length(rx_ex.args) == 3 &&
+       rx_ex.args[1] in (:(<--), :⟵, :←)
+        rhs = rx_ex.args[3]
+        return rhs === :∅ || rhs === :Ø || rhs === 0 || rhs === :nothing
+    end
     sides = _split_unidirectional_arrow(rx_ex)
     sides === nothing && return false
     lhs = sides[1]
-    return lhs === :∅ || lhs === 0 || lhs === :nothing
+    return lhs === :∅ || lhs === :Ø || lhs === 0 || lhs === :nothing
 end
 
 function _is_reaction_arrow(ex)::Bool
@@ -332,23 +337,28 @@ function _collect_species_names_from_block!(sp_set::Set{Symbol}, stmts)
     return sp_set
 end
 
+function _extract_param_sym(a)
+    if a isa Symbol
+        return a
+    elseif a isa Expr && a.head === :(::)
+        return _extract_param_sym(a.args[1])
+    elseif a isa Expr && a.head === :(=)
+        return _extract_param_sym(a.args[1])
+    elseif a isa Expr && a.head === :ref
+        return _extract_param_sym(a.args[1])
+    elseif a isa Expr && a.head === :tuple && !isempty(a.args)
+        return _extract_param_sym(a.args[1])
+    end
+    return nothing
+end
+
 function _collect_declared_params!(p_set::Set{Symbol}, stmts)
     for st in stmts
         st isa LineNumberNode && continue
         if st isa Expr && st.head === :macrocall && st.args[1] == Symbol("@parameters")
             for a in _flatten_decl_items(st.args[3:end])
-                if a isa Symbol
-                    push!(p_set, a)
-                elseif a isa Expr && a.head === :(=)
-                    lhs = a.args[1]
-                    if lhs isa Symbol
-                        push!(p_set, lhs)
-                    elseif lhs isa Expr && lhs.head === :ref && lhs.args[1] isa Symbol
-                        push!(p_set, lhs.args[1])
-                    end
-                elseif a isa Expr && a.head === :ref && a.args[1] isa Symbol
-                    push!(p_set, a.args[1])
-                end
+                s = _extract_param_sym(a)
+                s !== nothing && push!(p_set, s)
             end
         end
     end
@@ -950,6 +960,12 @@ function _parse_sellke_block(block_ex::Expr)
                         p_default = rhs_p.args[1]
                         append!(p_meta, rhs_p.args[2:end])
                         pidx += 1
+                    elseif rhs_p isa Expr && rhs_p.head === :tuple && length(rhs_p.args) == 2 &&
+                           rhs_p.args[2] isa Expr && rhs_p.args[2].head === :vect
+                        p_head = lhs_p
+                        p_default = rhs_p.args[1]
+                        append!(p_meta, rhs_p.args[2].args)
+                        pidx += 1
                     elseif pidx < length(raw_pitems) && raw_pitems[pidx + 1] isa Expr && raw_pitems[pidx + 1].head === :vect
                         p_head = lhs_p
                         p_default = rhs_p
@@ -973,7 +989,8 @@ function _parse_sellke_block(block_ex::Expr)
                     pidx += 1
                     continue
                 end
-                p_sym = p_head isa Symbol ? p_head : error("@parameters: cannot parse `$p_head`.")
+                p_sym = _extract_param_sym(p_head)
+                p_sym !== nothing || error("@parameters: cannot parse `$p_head`.")
                 kept_pmeta = Any[]
                 for m in p_meta
                     if m isa Expr && m.head === :(=) && m.args[1] === :bounds
@@ -990,13 +1007,10 @@ function _parse_sellke_block(block_ex::Expr)
                         push!(kept_pmeta, m)
                     end
                 end
-                if isempty(kept_pmeta)
-                    base_p = p_default === nothing ? p_head : Expr(:(=), p_head, p_default)
-                    push!(all_param_items, base_p)
-                elseif p_default === nothing
-                    push!(all_param_items, Expr(:ref, p_head, kept_pmeta...))
-                else
-                    push!(all_param_items, Expr(:(=), p_head, Expr(:ref, p_default, kept_pmeta...)))
+                base_p = p_default === nothing ? p_head : Expr(:(=), p_head, p_default)
+                push!(all_param_items, base_p)
+                if !isempty(kept_pmeta)
+                    push!(all_param_items, Expr(:vect, kept_pmeta...))
                 end
             end
             continue
@@ -1094,13 +1108,10 @@ function _parse_sellke_block(block_ex::Expr)
                             param_syms = $sp_pvec
                         )))
                 end
-                if isempty(kept_meta)
-                    sp_emit = default_val_ex === nothing ? sp_head : Expr(:(=), sp_head, default_val_ex)
-                    push!(all_species_items, sp_emit)
-                elseif default_val_ex === nothing
-                    push!(all_species_items, Expr(:ref, sp_head, kept_meta...))
-                else
-                    push!(all_species_items, Expr(:(=), sp_head, Expr(:ref, default_val_ex, kept_meta...)))
+                sp_emit = default_val_ex === nothing ? sp_head : Expr(:(=), sp_head, default_val_ex)
+                push!(all_species_items, sp_emit)
+                if !isempty(kept_meta)
+                    push!(all_species_items, Expr(:vect, kept_meta...))
                 end
             end
             continue
@@ -1267,11 +1278,21 @@ function _parse_sellke_block(block_ex::Expr)
 
             # Moment-and-routing-matched Markovian surrogate (ADR-001):
             # q_k = w_k / sum_j(w_j * E[D_j])
+            # Guard against literal `:Inf` (which Catalyst would parse as an undeclared parameter)
+            # or literal `0` mean (which would produce `1 / 0 = Inf` -> `0 * Inf = NaN` at u = 0).
+            has_lit_inf_br = any(m -> (m === :Inf) || (m isa Real && isinf(Float64(m))), b_mean_exprs)
+            has_lit_zero_br = all(m -> (m isa Real && Float64(m) == 0.0), b_mean_exprs)
             terms = [:(($(b_w_exprs[i])) * ($(b_mean_exprs[i]))) for i in eachindex(b_tags)]
             denom_ex = length(terms) == 1 ? terms[1] : Expr(:call, :+, terms...)
 
             for i in eachindex(b_tags)
-                q_ex = :(($(b_w_exprs[i])) / ($denom_ex))
+                q_ex = if has_lit_inf_br
+                    0.0
+                elseif has_lit_zero_br
+                    1.0
+                else
+                    :(($(b_w_exprs[i])) / ($denom_ex))
+                end
                 meta_vec = _merge_misc_bracket(nothing, b_tags[i], nothing)
                 push!(catalyst_stmts, Expr(:tuple, q_ex, b_rx_exprs[i], meta_vec))
             end
@@ -1348,7 +1369,13 @@ function _parse_sellke_block(block_ex::Expr)
                         1.0
                     else
                         m_sub = is_td ? _subst_sym(m_ex, :t, 0.0) : m_ex
-                        :(1 / ($m_sub))
+                        if m_sub === :Inf || (m_sub isa Real && isinf(Float64(m_sub)))
+                            0.0
+                        elseif m_sub isa Real && Float64(m_sub) == 0.0
+                            1.0
+                        else
+                            :(1 / ($m_sub))
+                        end
                     end
                 end
 

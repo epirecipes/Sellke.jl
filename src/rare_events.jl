@@ -192,7 +192,7 @@ function _build_tilted_dwell(d::UnivariateDistribution, μ_target::Float64,
     if d isa Dirac
         return (d_tilt = d, tilt_param = 0.0, tilted = false)
     end
-    μ0 = Float64(Distributions.mean(d))
+    μ0 = _dist_mean_safe(d)
     if explicit_tilt isa Real
         tf = Float64(explicit_tilt)
         (isfinite(tf) && tf >= 0.0) || throw(ArgumentError("tilt must be :auto or a finite number >= 0."))
@@ -318,12 +318,17 @@ function _summarize_rare_estimates(log_est::Vector{Float64}, method::Symbol,
     ess = sum_w2 > 0.0 ? (sum_w * sum_w) / sum_w2 : 0.0
     vrf = if se > 0.0 && prob > 0.0 && prob < 1.0
         (prob * (1.0 - prob)) / (M * se * se)
-    elseif se == 0.0 && prob > 0.0
+    elseif se == 0.0 && prob > 0.0 && method !== :naive_mc
         Inf
     else
         1.0
     end
-    ci = (max(0.0, prob - 1.96 * se), min(1.0, prob + 1.96 * se))
+    ci = if method === :naive_mc && se == 0.0 && prob >= 1.0 - 1e-15 && M >= 1
+        # All M Bernoulli draws hit: Clopper-Pearson exact 95% one-sided lower bound
+        (0.05^(1.0 / Float64(M)), 1.0)
+    else
+        (max(0.0, prob - 1.96 * se), min(1.0, prob + 1.96 * se))
+    end
     return RareEventResult(prob, se, ci, rel_err, ess, M, method, tilt_param, vrf, k)
 end
 
@@ -589,8 +594,11 @@ function _extract_single_sir_params(prob::SellkeProblem;
             throw(ArgumentError("Latent/precursor autonomous compartment `:$(ad.species_names[a_idx])` is not supported here; expected a direct SIR model without latent stages."))
         end
         sp_a = auto_specs[a_idx]
-        # Must deterministically transition into i_idx (single exit whose destination is i_idx)
+        # Must deterministically transition into i_idx in finite time (single exit with dest == i_idx and P(D == Inf) == 0)
         if length(sp_a.dists) == 1 && !isempty(sp_a.dest_idxs) && sp_a.dest_idxs[1] == i_idx
+            if _prob_at_inf(sp_a.dists[1]) > 0.0
+                throw(ArgumentError("Precursor/latent compartment `:$(ad.species_names[a_idx])` has positive probability of infinite sojourn (`P(D = Inf) > 0`), so exposed hosts may never enter `:$(ad.species_names[i_idx])`."))
+            end
             push!(precursor_set, a_idx)
             I0 += prob.u0[a_idx]
         else
@@ -676,8 +684,8 @@ function rare_event_final_size(S0::Integer, I0::Integer, β::Real,
         #   μ* / μ0 = (α_eff + 1) / (α_eff + R_eff)   where α_eff = μ0^2 / Var(τ)
         # (Exact exponential tilt for Exponential/Gamma; asymptotically efficient scale/location
         # shift for Weibull/LogNormal dwells).
-        μ0 = Float64(Distributions.mean(dwell_dist))
-        v0 = Float64(Distributions.var(dwell_dist))
+        μ0 = _dist_mean_safe(dwell_dist)
+        v0 = _dist_var_safe(dwell_dist)
         s_avg = max(1.0, Float64(s0) - 0.5 * Float64(kf - 1))
         R_eff = β_over_N * s_avg * μ0
         μ_target = if R_eff < 1.0 && isfinite(v0) && v0 > 0.0
@@ -719,7 +727,7 @@ function rare_event_final_size(S0::Integer, I0::Integer, β::Real,
         return _summarize_rare_estimates(log_est, method, tinfo.tilt_param, kf)
     elseif method === :stopping_is
         # Stopping-time Rényi order-statistic IS with 1-step lookahead RB at step k
-        μ0 = Float64(Distributions.mean(dwell_dist))
+        μ0 = _dist_mean_safe(dwell_dist)
         R0_eff = β_over_N * Float64(s0) * μ0
         λ = if tilt isa Real
             tf = Float64(tilt)

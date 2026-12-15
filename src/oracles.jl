@@ -127,7 +127,7 @@ function _is_pure_markov(prob::SellkeProblem)::Bool
     for (u_idx, sp) in auto_specs
         (sp.policy === :markov || sp.policy === :absorbing) || return false
         kept = Set{Int}(sp.rx_idxs)
-        for r_idx in prob.report.active_reactions
+        for r_idx in eachindex(ad.reactions)
             sc.reaction_sources[r_idx] == u_idx || continue
             r_idx in kept && continue
             cat_r = Base.@lock _SYMBOLICS_LOCK begin
@@ -516,6 +516,52 @@ function ctmc_absorption(oracle::ExactCTMCOracle; param::Union{Nothing, Symbol} 
         return (absorbing_indices = A, absorbing_states = abs_states, probs = probs, dprobs = dprobs)
     end
 
+    # Identify transient states that can actually reach absorbing set A (reverse BFS from A);
+    # states inside closed recurrent classes cannot reach A (absorption probability = 0) and
+    # would otherwise make Q[T, T] singular.
+    can_reach_A = falses(n)
+    rev_adj = [Int[] for _ in 1:n]
+    @inbounds for j in 1:n, i in 1:n
+        if i != j && Q[i, j] > 0.0
+            push!(rev_adj[j], i)
+        end
+    end
+    bfs_q = copy(A)
+    for a in A
+        can_reach_A[a] = true
+    end
+    q_head = 1
+    while q_head <= length(bfs_q)
+        v = bfs_q[q_head]
+        q_head += 1
+        for u in rev_adj[v]
+            if !can_reach_A[u]
+                can_reach_A[u] = true
+                push!(bfs_q, u)
+            end
+        end
+    end
+    if !can_reach_A[oracle.initial_index]
+        probs = zeros(Float64, length(A))
+        dprobs = nothing
+        if param !== nothing
+            haskey(oracle.dQ, param) || throw(ArgumentError("No generator derivative stored for :$param."))
+            dQ = oracle.dQ[param]
+            # Check if initial closed class has boundary-opening derivative into A-reaching states
+            for i in 1:n
+                can_reach_A[i] && continue
+                for j in 1:n
+                    if can_reach_A[j] && dQ[i, j] != 0.0
+                        throw(DomainError(param, "Closed recurrent class has nonzero exit derivative in ∂Q/∂$param; absorption probabilities are non-differentiable at this parameter boundary."))
+                    end
+                end
+            end
+            dprobs = zeros(Float64, length(A))
+        end
+        return (absorbing_indices = A, absorbing_states = abs_states, probs = probs, dprobs = dprobs)
+    end
+    T = Int[i for i in 1:n if can_reach_A[i] && Q[i, i] != 0.0]
+
     Q_TT = Q[T, T]
     Q_TA = Q[T, A]
     B = -(Q_TT \ Q_TA)
@@ -529,6 +575,14 @@ function ctmc_absorption(oracle::ExactCTMCOracle; param::Union{Nothing, Symbol} 
         for (a_pos, a_idx) in enumerate(A)
             if probs[a_pos] > 0.0 && any(!iszero, @view dQ[a_idx, :])
                 throw(DomainError(param, "Reachable absorbing state $(oracle.states[a_idx]) has nonzero exit derivative in ∂Q/∂$param; absorption probabilities are non-differentiable at this parameter boundary."))
+            end
+        end
+        for i in 1:n
+            can_reach_A[i] && continue
+            for j in 1:n
+                if can_reach_A[j] && dQ[i, j] != 0.0
+                    throw(DomainError(param, "Closed recurrent class has nonzero exit derivative in ∂Q/∂$param; absorption probabilities are non-differentiable at this parameter boundary."))
+                end
             end
         end
         dB = -(Q_TT \ (dQ[T, T] * B .+ dQ[T, A]))
@@ -614,7 +668,7 @@ function ball_final_size_exact(n::Int, m::Int, β::Real, N::Real,
             θ -> (one(BigFloat) + θ * scb)^(-αb)
         elseif dwell isa Dirac
             vb = BigFloat(dwell.value)
-            θ -> exp(-θ * vb)
+            θ -> (θ == zero(BigFloat) ? one(BigFloat) : (isinf(vb) ? zero(BigFloat) : exp(-θ * vb)))
         elseif dwell isa InverseGaussian
             μb = BigFloat(Distributions.mean(dwell))
             λb = BigFloat(Distributions.shape(dwell))
@@ -622,7 +676,7 @@ function ball_final_size_exact(n::Int, m::Int, β::Real, N::Real,
         elseif dwell isa DiscreteNonParametric
             xsb = BigFloat.(Distributions.support(dwell))
             psb = BigFloat.(Distributions.probs(dwell))
-            θ -> sum(psb[i] * exp(-θ * xsb[i]) for i in eachindex(xsb))
+            θ -> sum(psb[i] * (θ == zero(BigFloat) ? one(BigFloat) : (isinf(xsb[i]) ? zero(BigFloat) : exp(-θ * xsb[i]))) for i in eachindex(xsb))
         else
             θ -> BigFloat(dwell_laplace(dwell, Float64(θ)))
         end

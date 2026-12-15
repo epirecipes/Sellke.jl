@@ -406,7 +406,7 @@ macro interventions(policy_arg, block)
     pol = if policy_arg isa QuoteNode
         policy_arg
     elseif policy_arg isa Expr && policy_arg.head === :(=) && policy_arg.args[1] === :conflict_policy
-        policy_arg.args[2]
+        esc(policy_arg.args[2])
     else
         esc(policy_arg)
     end
@@ -529,13 +529,13 @@ function compile_interventions(prog::InterventionProgram,
     end
     all_ts = sort!(unique!(vcat(collect(keys(epoch_by_t)), collect(keys(pulse_by_t)))))
 
-    # Track whether any atom with carry_autonomous = true started or ended at t
-    carry_at_t = Dict{Float64, Bool}()
+    # Track per-(timestamp, target) whether an atom with carry_autonomous = true started or ended at t
+    carry_targets_at_t = Dict{Float64, Set{Symbol}}()
     for a in prog.atoms
         if a.kind === :parameter && a.carry_autonomous
             sp = a.support::TimeSpan
-            carry_at_t[sp.lo] = true
-            isfinite(sp.hi) && (carry_at_t[sp.hi] = true)
+            push!(get!(carry_targets_at_t, sp.lo, Set{Symbol}()), a.target)
+            isfinite(sp.hi) && push!(get!(carry_targets_at_t, sp.hi, Set{Symbol}()), a.target)
         end
     end
 
@@ -543,7 +543,9 @@ function compile_interventions(prog::InterventionProgram,
     grouped_atoms = Dict{Symbol, Vector{InterventionAtom}}()
     empty_atoms = InterventionAtom[]
     for tk in all_ts
-        ups = Pair{Symbol, Float64}[]
+        carry_ups = Pair{Symbol, Float64}[]
+        noncarry_ups = Pair{Symbol, Float64}[]
+        ct_set = get(carry_targets_at_t, tk, nothing)
         if haskey(epoch_by_t, tk)
             act = epoch_by_t[tk]
             empty!(grouped_atoms)
@@ -556,7 +558,11 @@ function compile_interventions(prog::InterventionProgram,
             for tp in touched_params
                 tp_atoms = get(grouped_atoms, tp, empty_atoms)
                 new_val = _apply_param_atoms_to_value(Float64(base_p_sym[tp]), tp_atoms, prog.conflict_policy)
-                push!(ups, tp => new_val)
+                if ct_set !== nothing && (tp in ct_set)
+                    push!(carry_ups, tp => new_val)
+                else
+                    push!(noncarry_ups, tp => new_val)
+                end
             end
         end
         spulses = StatePulse[]
@@ -570,8 +576,16 @@ function compile_interventions(prog::InterventionProgram,
                 end
             end
         end
-        do_carry = get(carry_at_t, tk, false)
-        push!(out, ScheduledIntervention(tk, ups, do_carry, spulses))
+        if !isempty(carry_ups) && !isempty(noncarry_ups)
+            # Apply carry_autonomous updates first so only their targeted compartments rescale in-flight dwells,
+            # then apply non-carry parameter updates (and any state pulses) without rescaling.
+            push!(out, ScheduledIntervention(tk, carry_ups, true, StatePulse[]))
+            push!(out, ScheduledIntervention(tk, noncarry_ups, false, spulses))
+        elseif !isempty(carry_ups)
+            push!(out, ScheduledIntervention(tk, carry_ups, true, spulses))
+        else
+            push!(out, ScheduledIntervention(tk, noncarry_ups, false, spulses))
+        end
     end
     return out
 end

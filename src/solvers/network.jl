@@ -44,12 +44,27 @@ _NetAutoEvent(time::Float64, seq::Int, node::Int, src_u::Int, dest_v::Int, rx_id
 Base.isless(a::_NetAutoEvent, b::_NetAutoEvent) =
     a.time != b.time ? (a.time < b.time) : (a.seq < b.seq)
 
+@inline function _pack_node_visit_eid(visit::Int, node_id::Int)::UInt64
+    if 0 <= visit <= 0xffff && 0 <= node_id <= 0x0000_ffff_ffff_ffff
+        return pack_entity_id(visit, node_id)
+    end
+    z = (UInt64(visit) * 0x9e3779b97f4a7c15) ⊻ (UInt64(node_id) * 0xbf58476d1ce4e5b9)
+    z = (z ⊻ (z >> 30)) * 0xbf58476d1ce4e5b9
+    z = (z ⊻ (z >> 27)) * 0x94d049bb133111eb
+    return z ⊻ (z >> 31)
+end
+
 # Extract per-compartment linear infection coefficients κ_c and destination distribution
 function _extract_network_infection_params(report::CompilationReport)
     sc = report.structural
     adapted = sc.adapted
     sps = adapted.species
     subs_map = Dict{Any, Any}(p => v for (p, v) in report.param_values)
+
+    if report.level === :rtc || report.level === :unsupported ||
+       any(r -> sc.reaction_kinds[r] === :general_rtc, report.active_reactions)
+        throw(ArgumentError("SellkeNetwork does not support multi-body / higher-order reactions (`:rtc` level); use `SellkeRTC()` for well-mixed higher-order models."))
+    end
 
     if !adapted.is_autonomous || any(rx -> rx.time_dependent, adapted.reactions)
         throw(ArgumentError("SellkeNetwork supports autonomous models only (no explicit time-dependent hazards)."))
@@ -666,7 +681,7 @@ function _simulate_network_graph(report::CompilationReport,
 
             # Choose specific reaction/destination for donor compartment `donor_c` (zero-allocation)
             cands = rx_for_comp[donor_c]
-            eid = pack_entity_id(1 + reentry_count[i_star], i_star)
+            eid = _pack_node_visit_eid(1 + reentry_count[i_star], i_star)
             chosen_rx, _, dest = _draw_weighted_cand(noise, cands, eid, 1, 1)
 
             fired_rx = chosen_rx
@@ -1069,7 +1084,8 @@ function _simulate_households(report::CompilationReport,
 
     while t <= t_end
         λ_glob = (hh.β_global / Float64(N)) * I_eff_tot
-        dt_auto = isempty(event_heap) ? Inf : max(0.0, first(event_heap).time - t)
+        t_auto = isempty(event_heap) ? Inf : first(event_heap).time
+        dt_auto = isfinite(t_auto) ? max(0.0, t_auto - t) : Inf
 
         # 1. Earliest crossing among all inactive households in O(1)!
         dt_inact = Inf
@@ -1102,8 +1118,11 @@ function _simulate_households(report::CompilationReport,
         end
 
         dt_min = min(dt_auto, dt_inact, dt_act)
+        is_auto_win_hh = !((dt_inact <= dt_auto && dt_inact <= dt_act && h_inact > 0) ||
+                           (dt_act <= dt_auto && h_act > 0))
+        t_cand = is_auto_win_hh && isfinite(t_auto) ? max(t, t_auto) : (t + dt_min)
 
-        if !isfinite(dt_min) || t + dt_min > t_end
+        if !isfinite(dt_min) || t_cand > t_end
             if isfinite(t_end)
                 if save_grid !== nothing
                     while save_cursor <= length(save_grid)
@@ -1125,7 +1144,7 @@ function _simulate_households(report::CompilationReport,
             break
         end
 
-        t_next = t + dt_min
+        t_next = t_cand
         if n_events >= maxevents
             if save_grid !== nothing
                 while save_cursor <= length(save_grid) && save_grid[save_cursor] <= t
@@ -1166,7 +1185,7 @@ function _simulate_households(report::CompilationReport,
             i_star = hh_susc_lists[h][hh_cursor[h]]
             hh_cursor[h] += 1
 
-            eid = pack_entity_id(1 + reentry_count[i_star], i_star)
+            eid = _pack_node_visit_eid(1 + reentry_count[i_star], i_star)
             fired_rx, _, dest = _pick_hh_infection_rx(h, eid, n_events + 1)
             @inbounds for (si, dn) in adapted.reactions[fired_rx].net
                 u[si] += dn

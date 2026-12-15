@@ -114,17 +114,16 @@ function _eval_dual_het_entries!(d::_DualHetBaseEval, out, u_counts, u_eff, t)
     return nothing
 end
 
-function _is_inv_additive_sum_any(ex)::Bool
+function _is_inv_denominator_factor(ex)::Bool
     ex_u = Symbolics.unwrap(ex)
     Symbolics.iscall(ex_u) || return false
     op = Symbolics.operation(ex_u)
     args = Symbolics.arguments(ex_u)
-    if op === (^) && length(args) == 2 && _extract_const_float(args[2]) == -1.0
-        base_u = Symbolics.unwrap(args[1])
-        return Symbolics.iscall(base_u) && Symbolics.operation(base_u) === (+)
+    if op === (^) && length(args) == 2
+        p_val = _extract_const_float(args[2])
+        return p_val !== nothing && p_val < 0.0
     elseif op === (inv) && length(args) == 1
-        base_u = Symbolics.unwrap(args[1])
-        return Symbolics.iscall(base_u) && Symbolics.operation(base_u) === (+)
+        return true
     end
     return false
 end
@@ -135,17 +134,21 @@ function _rewrite_het_numerator_only(ex, sub_map::Dict{Any, Any})
         op = Symbolics.operation(ex_u)
         args = Symbolics.arguments(ex_u)
         if op === (/) && length(args) == 2
-            den_u = Symbolics.unwrap(args[2])
-            if Symbolics.iscall(den_u) && Symbolics.operation(den_u) === (+)
-                return _rewrite_het_numerator_only(args[1], sub_map) / args[2]
+            return _rewrite_het_numerator_only(args[1], sub_map) / args[2]
+        elseif op === (inv) && length(args) == 1
+            return ex
+        elseif op === (^) && length(args) == 2
+            p_val = _extract_const_float(args[2])
+            if p_val !== nothing && p_val < 0.0
+                return ex
             end
         elseif op === (*)
-            has_inv_den = any(_is_inv_additive_sum_any, args)
+            has_inv_den = any(_is_inv_denominator_factor, args)
             if has_inv_den
                 acc = Any(1)
                 first_f = true
                 for aj in args
-                    rj = _is_inv_additive_sum_any(aj) ? aj : _rewrite_het_numerator_only(aj, sub_map)
+                    rj = _is_inv_denominator_factor(aj) ? aj : _rewrite_het_numerator_only(aj, sub_map)
                     acc = first_f ? rj : (acc * rj)
                     first_f = false
                 end
@@ -412,10 +415,8 @@ function _extract_donor_factor(h_ex, donor_sym)
         if op === (/) && length(args) == 2
             ok_num, c_num = _linear_factor_in(args[1], donor_sym)
             if ok_num
-                # Allow donor in denominator only if denominator is an additive total-population sum (e.g. S + I + R)
-                den_u = Symbolics.unwrap(args[2])
                 if !_depends_on_var(args[2], donor_sym) ||
-                   (Symbolics.iscall(den_u) && Symbolics.operation(den_u) === (+))
+                   any(v -> !isequal(Symbolics.unwrap(v), Symbolics.unwrap(donor_sym)), Symbolics.get_variables(args[2]))
                     return (true, c_num / args[2])
                 end
             end
@@ -577,7 +578,18 @@ function _build_driven_plan(report::CompilationReport, exit_grouping::Symbol)::_
                     # Build base factor without c_sp so denominators see true counts u_counts!
                     base_ex = rx.rate_expr
                     for (si, st) in rx.substrates
-                        if si == src_sp || si == c_sp
+                        if si == c_sp
+                            continue
+                        elseif si == src_sp
+                            if st > 1
+                                sp_sym = adapted.species[si]
+                                for m in 1:(st - 1)
+                                    base_ex = base_ex * (sp_sym - m)
+                                end
+                                if adapted.combinatoric_ratelaws
+                                    base_ex = base_ex / factorial(st)
+                                end
+                            end
                             continue
                         end
                         sp_sym = adapted.species[si]
@@ -757,11 +769,13 @@ function _init_driven_pools(active_driven::Vector{Int},
                             noise::AbstractSellkeNoise,
                             equivalence::Symbol;
                             track_active_for_thresh::Bool = false,
-                            force_per_agent_species::Set{Int} = Set{Int}())
+                            force_per_agent_species::Set{Int} = Set{Int}(),
+                            struct_driven::Union{Nothing, Vector{Int}} = nothing)
     nD = length(active_driven)
     pools = Vector{_DrivenClassPool}(undef, nD)
     for c_idx in 1:nD
         d_sp = active_driven[c_idx]
+        noise_c = struct_driven === nothing ? c_idx : something(findfirst(==(d_sp), struct_driven), c_idx)
         g_ids = groups_by_class[c_idx]
         na = u0[d_sp]
         d_sus = sus_dists[d_sp]
@@ -770,10 +784,10 @@ function _init_driven_pools(active_driven::Vector{Int},
         has_thresh = any(!isnothing, g_thresh)
         force_pa = d_sp in force_per_agent_species
         if length(g_ids) == 1 && d_sus === nothing && !has_thresh && !force_pa
-            q1 = na > 0 ? draw_exp(noise, LANE_Q_ORD, c_idx, 0, 1) / Float64(na) : Inf
-            perm = (equivalence === :labelled && na > 0) ? draw_permutation(noise, c_idx, na) : nothing
+            q1 = na > 0 ? draw_exp(noise, LANE_Q_ORD, noise_c, 0, 1) / Float64(na) : Inf
+            perm = (equivalence === :labelled && na > 0) ? draw_permutation(noise, noise_c, na) : nothing
             pools[c_idx] = _DrivenClassPool(
-                c_idx, d_sp, :lazy_ord, nothing,
+                noise_c, d_sp, :lazy_ord, nothing,
                 na, 0, q1, BinaryMinHeap{Tuple{Float64, Int}}(), 0, perm,
                 0, BitVector(), g_is_inf, g_thresh, BinaryMinHeap{Tuple{Float64, Int}}[],
                 false, Int[], Int[]
@@ -783,14 +797,14 @@ function _init_driven_pools(active_driven::Vector{Int},
             active_mask = trues(na)
             bufs = [Vector{Tuple{Float64, Int}}(undef, na) for _ in 1:n_loc]
             @inbounds for ag in 1:na
-                α = d_sus === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_SUS, d_sus, c_idx, 0, ag)
+                α = d_sus === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_SUS, d_sus, noise_c, 0, ag)
                 for g_loc in 1:n_loc
                     td = g_thresh[g_loc]
                     q = if td !== nothing
-                        m_draw = draw_from_dist(noise, LANE_THRESH, td, pack_entity_id(c_idx, ag), g_loc - 1, 1)
+                        m_draw = draw_from_dist(noise, LANE_THRESH, td, pack_entity_id(noise_c, ag), g_loc - 1, 1)
                         g_is_inf[g_loc] ? (α > 0.0 ? m_draw / α : Inf) : m_draw
                     else
-                        e = draw_exp(noise, LANE_Q_IND, c_idx, g_loc - 1, ag)
+                        e = draw_exp(noise, LANE_Q_IND, noise_c, g_loc - 1, ag)
                         g_is_inf[g_loc] ? (α > 0.0 ? e / α : Inf) : e
                     end
                     bufs[g_loc][ag] = (q, ag)
@@ -802,7 +816,7 @@ function _init_driven_pools(active_driven::Vector{Int},
             act_agents = do_track ? collect(1:na) : Int[]
             act_pos = do_track ? collect(1:na) : Int[]
             pools[c_idx] = _DrivenClassPool(
-                c_idx, d_sp, :per_agent, d_sus,
+                noise_c, d_sp, :per_agent, d_sus,
                 na, 0, Inf, BinaryMinHeap{Tuple{Float64, Int}}(), 0, nothing,
                 na, active_mask, g_is_inf, g_thresh, g_heaps,
                 do_track, act_agents, act_pos
@@ -879,11 +893,12 @@ function _pop_random_active!(pool::_DrivenClassPool, tape::AbstractSellkeNoise, 
 end
 
 function _insert_reentrant!(pool::_DrivenClassPool, Λ::Vector{Float64},
-                            gids::Vector{Int}, tape::AbstractSellkeNoise)
+                            gids::Vector{Int}, tape::AbstractSellkeNoise)::UInt64
     if pool.mode === :lazy_ord
         pool.reentry_seq += 1
         e = draw_exp(tape, LANE_REENTRY, pool.class_idx, 0, pool.reentry_seq)
         push!(pool.reentry_heap, (Λ[gids[1]] + e, -pool.reentry_seq))
+        return pack_entity_id(pool.class_idx + 10000, pool.reentry_seq)
     else
         pool.next_agent_id += 1
         ag = pool.next_agent_id
@@ -902,6 +917,7 @@ function _insert_reentrant!(pool::_DrivenClassPool, Λ::Vector{Float64},
             end
             push!(pool.group_heaps[g_loc], (q, ag))
         end
+        return pack_entity_id(pool.class_idx, ag)
     end
 end
 
@@ -960,13 +976,20 @@ function _analyze_donor_linearity(report::CompilationReport, groups::Vector{_Dri
     sc = report.structural
     adapted = sc.adapted
     sps = adapted.species
-    auto_set = Set(sc.autonomous)
+    plan_dl = _get_cached_driven_plan(report, :per_reaction)
+    auto_set = Set(plan_dl.active_auto)
     subs_map = Dict{Any, Any}(p => v for (p, v) in report.param_values)
 
-    # For each infection-group reaction r, determine if its per-capita hazard is
-    # linear in a single autonomous species c (or zero autonomous species = import).
-    # For kept-zero reactions (e.g. β = 0 at t0 activated later by an intervention),
-    # inspect the unsubstituted per-capita hazard so donor tracking stays active!
+    shed_species = Set{Int}()
+    for r_idx in report.active_reactions
+        rx_s = adapted.reactions[r_idx]
+        if !isempty(rx_s.catalysts) && all(p -> p.second >= 0, rx_s.net)
+            for (si, dn) in rx_s.net
+                dn > 0 && push!(shed_species, si)
+            end
+        end
+    end
+
     rx_donor_sp = Dict{Int, Int}()  # r_idx => donor_sp (0 = external import)
     Base.@lock _SYMBOLICS_LOCK begin
         for grp in groups
@@ -980,6 +1003,9 @@ function _analyze_donor_linearity(report::CompilationReport, groups::Vector{_Dri
                     rx_donor_sp[r_idx] = 0
                 elseif length(auto_deps) == 1
                     c_sp = auto_deps[1]
+                    if c_sp in shed_species
+                        return (false, rx_donor_sp, "TransmissionTree does not support indirect environmental-shedding donor `$(adapted.species_names[c_sp])` (reaction `$(adapted.reactions[r_idx].id)`).")
+                    end
                     ok_lin, _ = _linear_factor_in(h_chk, sps[c_sp])
                     if ok_lin
                         rx_donor_sp[r_idx] = c_sp
@@ -1023,7 +1049,8 @@ function _compute_infectious_subsystem(sc::StructuralClassification,
                                        auto_exits_vec::Vector{Union{Nothing, CompiledAutonomousExit}},
                                        groups::Vector{_DrivenExitGroup},
                                        entry_rxs::Vector{Int},
-                                       rx_donor_sp::Dict{Int, Int})::BitVector
+                                       rx_donor_sp::Dict{Int, Int},
+                                       active_auto::AbstractVector{Int} = sc.autonomous)::BitVector
     n_sp = length(sc.adapted.species)
     in_sub = falses(n_sp)
     queue = Int[]
@@ -1034,7 +1061,7 @@ function _compute_infectious_subsystem(sc::StructuralClassification,
         end
     end
     if isempty(queue)
-        auto_set = Set(sc.autonomous)
+        auto_set = Set(active_auto)
         for grp in groups
             for (oi, d) in enumerate(grp.outcome_dests)
                 (grp.is_infection_group || any(li -> haskey(rx_donor_sp, grp.rx_idxs[li]), grp.outcome_rx_groups[oi])) || continue
@@ -1054,7 +1081,7 @@ function _compute_infectious_subsystem(sc::StructuralClassification,
     end
     # Reverse autonomous adjacency: dest -> autonomous predecessors (all exit policies!)
     rev_adj = [Int[] for _ in 1:n_sp]
-    for u_idx in sc.autonomous
+    for u_idx in active_auto
         spec = auto_exits_vec[u_idx]
         spec === nothing && continue
         for r_idx in spec.rx_idxs
@@ -1183,7 +1210,8 @@ function _individual_inner_loop!(
     t_end::Float64,
     ev_seq::Int,
     maxevents::Int,
-    rebase_every::Int
+    rebase_every::Int,
+    driven_inf_weights::Vector{Dict{UInt64, Float64}}
 ) where {FH, FB, FE, T <: Union{Nothing, _TreeTracker}, L1 <: Union{Nothing, Level1Data}}
     n_sp = length(u)
     groups = plan.groups
@@ -1283,8 +1311,9 @@ function _individual_inner_loop!(
             entry_eval.eval!(entry_rates, u_counts, t)
         end
 
-        # 1. Earliest autonomous event
-        dt_auto = isempty(event_heap) ? Inf : max(0.0, first(event_heap).time - t)
+        # 1. Earliest autonomous event (keep exact scheduled timestamp to avoid t + (T - t) ulp drift)
+        t_auto = isempty(event_heap) ? Inf : first(event_heap).time
+        dt_auto = isfinite(t_auto) ? max(0.0, t_auto - t) : Inf
 
         # 2. Earliest driven threshold crossing
         dt_drv = Inf
@@ -1322,9 +1351,11 @@ function _individual_inner_loop!(
         end
 
         dt_min = min(dt_auto, dt_drv, dt_ent)
+        is_auto_win = !(g_star != 0 && dt_drv <= dt_auto && dt_drv <= dt_ent) && (dt_auto <= dt_ent && !isempty(event_heap))
+        t_cand = is_auto_win ? max(t, t_auto) : (t + dt_min)
 
         # Absorbing state or horizon reached
-        if !isfinite(dt_min) || t + dt_min > t_end
+        if !isfinite(dt_min) || t_cand > t_end
             if isfinite(t_end)
                 dt_rem = t_end - t
                 if dt_rem > 0.0
@@ -1366,7 +1397,7 @@ function _individual_inner_loop!(
             break
         end
 
-        t_next = t + dt_min
+        t_next = t_cand
 
         if n_events >= maxevents
             if save_grid !== nothing
@@ -1426,6 +1457,10 @@ function _individual_inner_loop!(
             pool = pools[grp.class_idx]
             _, eid = _pop_group_individual!(pool, grp.group_local, noise)
             fired_eid = eid
+            if has_het_inf && inf_dists[grp.src_sp] !== nothing
+                w_old = pop!(driven_inf_weights[grp.src_sp], eid, 1.0)
+                u_eff[grp.src_sp] = (u[grp.src_sp] <= 1) ? 0.0 : max(0.0, u_eff[grp.src_sp] - w_old)
+            end
 
             n_out = length(grp.outcome_nets)
             out_idx = 1
@@ -1548,7 +1583,12 @@ function _individual_inner_loop!(
                 else
                     dest_c = driven_to_class_vec[dest]
                     if dest_c != 0
-                        _insert_reentrant!(pools[dest_c], Λ, groups_by_class[dest_c], noise)
+                        eid_d = _insert_reentrant!(pools[dest_c], Λ, groups_by_class[dest_c], noise)
+                        if has_het_inf && inf_dists[dest] !== nothing
+                            ι_d = draw_from_dist(noise, LANE_HET_INF, inf_dists[dest], eid_d, dest, 1)
+                            driven_inf_weights[dest][eid_d] = ι_d
+                            u_eff[dest] += ι_d
+                        end
                     end
                 end
             end
@@ -1622,7 +1662,12 @@ function _individual_inner_loop!(
                     end
                     dest_c = driven_to_class_vec[dest]
                     if dest_c != 0
-                        _insert_reentrant!(pools[dest_c], Λ, groups_by_class[dest_c], noise)
+                        eid_d = _insert_reentrant!(pools[dest_c], Λ, groups_by_class[dest_c], noise)
+                        if has_het_inf && inf_dists[dest] !== nothing
+                            ι_d = draw_from_dist(noise, LANE_HET_INF, inf_dists[dest], eid_d, dest, 1)
+                            driven_inf_weights[dest][eid_d] = ι_d
+                            u_eff[dest] += ι_d
+                        end
                     end
                 end
             else
@@ -1647,7 +1692,12 @@ function _individual_inner_loop!(
             if dest !== nothing
                 dest_c = driven_to_class_vec[dest]
                 if dest_c != 0
-                    _insert_reentrant!(pools[dest_c], Λ, groups_by_class[dest_c], noise)
+                    eid_d = _insert_reentrant!(pools[dest_c], Λ, groups_by_class[dest_c], noise)
+                    if has_het_inf && inf_dists[dest] !== nothing
+                        ι_d = draw_from_dist(noise, LANE_HET_INF, inf_dists[dest], eid_d, dest, 1)
+                        driven_inf_weights[dest][eid_d] = ι_d
+                        u_eff[dest] += ι_d
+                    end
                 elseif is_auto[dest]
                     entry_agent_seq += 1
                     eid = pack_entity_id(20000, entry_agent_seq)
@@ -1807,7 +1857,7 @@ function _simulate_individual(report::CompilationReport,
         u_eff[i] = fv
     end
     if has_het_inf
-        for u_idx in plan.active_auto
+        for u_idx in 1:n_sp
             if inf_dists[u_idx] !== nothing
                 u_eff[u_idx] = 0.0
             end
@@ -1817,22 +1867,56 @@ function _simulate_individual(report::CompilationReport,
     raw_sev = zeros(Float64, n_sp)
     eff_sev = zeros(Float64, n_sp)
 
-    # 1. Initialize driven class pools
+    # 1. Initialize driven class pools (force :per_agent on driven species carrying [infectivity])
     nD = length(active_driven)
     nG = length(groups)
     Λ = zeros(Float64, nG)
     total_Λ = zeros(Float64, nG)
     group_h = zeros(Float64, nG)
     fpa_set = alg.force_per_agent ? Set(active_driven) : Set{Int}()
+    driven_inf_weights = [Dict{UInt64, Float64}() for _ in 1:n_sp]
+    if has_het_inf
+        for d_sp in active_driven
+            if inf_dists[d_sp] !== nothing
+                push!(fpa_set, d_sp)
+            end
+        end
+    end
     pools = _init_driven_pools(active_driven, groups, groups_by_class, u0, sus_dists, noise, report.equivalence;
-                               force_per_agent_species = fpa_set)
+                               force_per_agent_species = fpa_set,
+                               struct_driven = sc.driven)
+    if has_het_inf
+        for c_idx in 1:nD
+            d_sp = active_driven[c_idx]
+            d_inf = inf_dists[d_sp]
+            d_inf === nothing && continue
+            nc_pool = pools[c_idx].class_idx
+            for ag in 1:u0[d_sp]
+                eid_ag = pack_entity_id(nc_pool, ag)
+                ι_ag = draw_from_dist(noise, LANE_HET_INF, d_inf, eid_ag, d_sp, 1)
+                driven_inf_weights[d_sp][eid_ag] = ι_ag
+                u_eff[d_sp] += ι_ag
+            end
+        end
+    end
 
     # Optional TransmissionTree tracking (allocated only when requested!)
     tree = nothing
     if save_transmission_tree
-        ok_lin, rx_donor_sp, why = _get_cached_donor_linearity(report, groups, exit_grouping)
+        ok_lin, rx_donor_sp_raw, why = _get_cached_donor_linearity(report, groups, exit_grouping)
         if ok_lin
-            in_inf_sub = _compute_infectious_subsystem(sc, auto_exits_vec, groups, entry_rxs, rx_donor_sp)
+            rx_donor_sp = copy(rx_donor_sp_raw)
+            in_inf_sub = _compute_infectious_subsystem(sc, auto_exits_vec, groups, entry_rxs, rx_donor_sp, plan.active_auto)
+            for grp in groups
+                in_inf_sub[grp.src_sp] && continue
+                for r_idx in grp.rx_idxs
+                    haskey(rx_donor_sp, r_idx) && continue
+                    d_r = sc.reaction_dests[r_idx]
+                    if d_r !== nothing && in_inf_sub[d_r]
+                        rx_donor_sp[r_idx] = 0
+                    end
+                end
+            end
             fenwick_pools = Dict{Int, _FenwickPool}()
             for u_idx in plan.active_auto
                 if in_inf_sub[u_idx]
@@ -1859,12 +1943,17 @@ function _simulate_individual(report::CompilationReport,
     absorbing_cens = save_events ? Tuple{Int, Float64, Float64}[] : nothing
 
     # 2. Initialize autonomous founders in event_heap (exact same entity IDs as SellkeFinalSize!)
+    struct_driven_set = Set(sc.driven)
     event_heap = BinaryMinHeap{_AutoEvent}()
     ev_seq = 0
     founder_seq = 0
     auto_init_order = plan.active_auto
     for u_idx in auto_init_order
         spec = auto_exits_vec[u_idx]
+        if (u_idx in struct_driven_set) && (spec === nothing || spec.policy === :absorbing) &&
+           (!has_het_inf || inf_dists[u_idx] === nothing)
+            continue
+        end
         for occ_idx in 1:u0[u_idx]
             founder_seq += 1
             eid = pack_entity_id(0, founder_seq)
@@ -1904,6 +1993,21 @@ function _simulate_individual(report::CompilationReport,
                 init_a = if initial_condition isa InitialHistory
                     ages_v = get(initial_condition.ages, adapted.species_names[u_idx], nothing)
                     ages_v !== nothing && occ_idx <= length(ages_v) ? ages_v[occ_idx] : 0.0
+                elseif initial_condition isa GrowthAge
+                    initial_condition.r > 0.0 ? (draw_exp(noise, LANE_INIT, eid, 0, 1) / initial_condition.r) : 0.0
+                elseif initial_condition isa AgeDensity
+                    if initial_condition.source isa UnivariateDistribution
+                        d_age = isfinite(initial_condition.max_age) ?
+                            Distributions.truncated(initial_condition.source, 0.0, initial_condition.max_age) :
+                            initial_condition.source
+                        draw_from_dist(noise, LANE_INIT, d_age, eid, 0, 1)
+                    else
+                        u_panels = isfinite(initial_condition.max_age) ? 32 : 0
+                        _sample_age_from_density(noise, x -> Float64(initial_condition.source(x)),
+                                                 initial_condition.max_age, 1.0, eid, 0;
+                                                 cache_key = (:age_fn, initial_condition.source, initial_condition.max_age, 1.0, Base.get_world_counter()),
+                                                 uniform_panels = u_panels)
+                    end
                 else
                     0.0
                 end
@@ -1944,7 +2048,7 @@ function _simulate_individual(report::CompilationReport,
         Λ, total_Λ, group_h, h_buf, h_alt_buf, entry_rates, entry_residuals, entry_fire_idx,
         outcome_w, ts, us, save_grid, save_cursor, save_events, ev_times, ev_rxs,
         ev_eids, ev_enters, ev_init_ages, absorbing_cens, track_absorbing,
-        t0, t_end, ev_seq, maxevents, rebase_every
+        t0, t_end, ev_seq, maxevents, rebase_every, driven_inf_weights
     )
 
     # Combine total accumulated pressure (rebased + residual)

@@ -356,6 +356,13 @@ function simulate_rtc(report::CompilationReport, u0map, tspan::Tuple{<:Real, <:R
     if _has_susceptibility_kernels(adapted)
         throw(ArgumentError("SellkeRTC does not support continuous `@susceptibility` waning kernels; use `SellkeWaning()`."))
     end
+    meta = adapted.system_metadata
+    if meta !== nothing && meta.flow_spec !== nothing
+        throw(ArgumentError("SellkeRTC does not support declarative `@flow` continuous ODEs; use `SellkeHybrid()`."))
+    end
+    if meta !== nothing && meta.interventions !== nothing
+        throw(ArgumentError("SellkeRTC does not support embedded `@interventions`; use `SellkeHybrid()` via `SellkeProblem`."))
+    end
     sus_dists, inf_dists = _get_cached_het_dists(report)
     if any(!isnothing, sus_dists) || any(!isnothing, inf_dists)
         throw(ArgumentError("SellkeRTC does not support individual `[susceptibility]` or `[infectivity]` heterogeneity; use `SellkeIndividual()`, `SellkeHybrid()`, or `SellkeDiscrete()`."))

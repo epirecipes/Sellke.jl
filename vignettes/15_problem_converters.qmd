@@ -219,10 +219,7 @@ jprob_forced = JumpProblem(prob_cpl, SortingDirect(); force_counts = true)
 
 ## 4. Mean-Field `ODEProblem` & Chemical Langevin `SDEProblem`
 
-`ODEProblem(prob)` and `SDEProblem(prob)` require **no additional packages** (both are core `SciMLBase` + `Catalyst` lowerings). They support:
-- exact Erlang stage expansion (`expand_erlang = true`), including `:equilibrium` uniform initial stage splitting,
-- explicit non-Erlang approximations (`approximate = :markov_surrogate` using moment-and-routing-matched rates, or `approximate = :erlang` using moment-matched stages), and
-- coupled `ContinuousFlow` `(xd, xc)` ODEs.
+`ODEProblem(prob)` and `SDEProblem(prob)` require **no additional packages** (both are core `SciMLBase` + `Catalyst` lowerings). Both support exact Erlang stage expansion (`expand_erlang = true`, including `:equilibrium` stationary initial stage splitting) and explicit non-Erlang approximations (`approximate = :markov_surrogate` using moment-and-routing-matched rates, or `approximate = :erlang` using moment-matched stages); `ODEProblem(prob)` additionally supports coupled `ContinuousFlow` `(xd, xc)` ODEs.
 
 ```{julia}
 # Minimal RK4 integrator so this vignette needs no external ODE solver package

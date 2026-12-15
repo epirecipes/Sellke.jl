@@ -111,7 +111,7 @@ end
 
 Notice the stark contrast:
 - **Independent FD** explodes in variance ($\propto h^{-2}$).
-- **Coupled FD (`:sellke` and `:split`)** dramatically cuts variance, trading a small $O(h^2)$ step-size bias for very small SE.
+- **Coupled FD (`:sellke` and `:split`)** cuts variance dramatically relative to independent FD, trading a small $O(h^2)$ step-size bias for much lower SE (though still larger than the unbiased score and auxiliary-path estimators at small $h$).
 - **Autonomous Markov score function** and **Gupta–Khammash auxiliary-path** are **strictly unbiased** (zero step-size bias), with auxiliary-path split-coupled continuations achieving substantially lower variance than complete-path score!
 
 ---

@@ -147,6 +147,18 @@ function sellke_residuals(sol::SellkeSolution; class::Union{Nothing, Symbol} = n
     if isempty(inf_rxs)
         throw(ArgumentError("`sellke_residuals`: driven class `:$class_sym` has no infection reactions to score."))
     end
+    # Under exit_grouping = :combined, same-net reactions leaving `d_sp` (e.g. `β/N, S+I --> 2I`
+    # and `ε, S --> I`) share one combined Sellke outcome in `sol.events.reaction_ids`, so
+    # include any same-net sibling exit in `inf_rxs` to match the exact combined S-->I hazard!
+    if sol.prob.exit_grouping === :combined && !isempty(inf_rxs)
+        inf_nets = Set(adapted.reactions[r].net for r in inf_rxs)
+        for r in all_out_rxs
+            if !(r in inf_rxs) && (adapted.reactions[r].net in inf_nets)
+                push!(inf_rxs, r)
+            end
+        end
+        sort!(inf_rxs)
+    end
     has_competing_exits = length(inf_rxs) < length(all_out_rxs)
 
     if has_competing_exits && sol.events === nothing
@@ -1158,6 +1170,46 @@ function _score_autonomous_exit(gspec, rx_idx::Int, τ::Float64, init_age::Float
     end
 end
 
+# Inclusive log-probability `log P(D == Inf)` for occupants surviving an infinite horizon (tspan[2] == Inf)
+@inline function _logsurv_at_inf_ad(d, ::Type{T}) where {T <: Real}
+    if d === nothing
+        return zero(T)
+    elseif d isa _ExpRateExit
+        return _primal_f64(d.rate) > 0.0 ? T(-Inf) : zero(T)
+    elseif d isa Dirac
+        vp = _primal_f64(d.value)
+        return (isinf(vp) && vp > 0.0) ? zero(T) : T(-Inf)
+    elseif d isa Exponential
+        return isinf(_primal_f64(Distributions.scale(d))) ? zero(T) : T(-Inf)
+    elseif d isa Weibull || d isa Gamma || d isa Erlang
+        return isinf(_primal_f64(Distributions.scale(d))) ? zero(T) : T(-Inf)
+    elseif d isa Distributions.DiscreteNonParametric
+        xs = Distributions.support(d)
+        ps = Distributions.probs(d)
+        p_inf = zero(T)
+        has_inf = false
+        @inbounds for i in eachindex(xs)
+            if isinf(_primal_f64(xs[i])) && _primal_f64(xs[i]) > 0.0
+                p_inf += T(ps[i])
+                has_inf = true
+            end
+        end
+        return (has_inf && _primal_f64(p_inf) > 0.0) ? log(p_inf) : T(-Inf)
+    elseif d isa Distributions.MixtureModel
+        cs = Distributions.components(d)
+        ps = Distributions.probs(d)
+        lcs = T[_logsurv_at_inf_ad(c, T) for c in cs]
+        return _logsumexp_weighted(ps, lcs, T)
+    elseif d isa Distributions.LocationScale
+        μp = _primal_f64(d.μ)
+        (isinf(μp) && μp > 0.0) && return zero(T)
+        return _logsurv_at_inf_ad(d.ρ, T)
+    else
+        p_inf = _prob_at_inf(d)
+        return p_inf > 0.0 ? T(log(p_inf)) : T(-Inf)
+    end
+end
+
 function _score_autonomous_censored(gspec, τ_c::Float64, init_age::Float64, ::Type{T}) where {T <: Real}
     pol = gspec.policy
     if pol === :invalid
@@ -1165,14 +1217,15 @@ function _score_autonomous_censored(gspec, τ_c::Float64, init_age::Float64, ::T
     elseif pol === :competing
         ll = zero(T)
         for j in eachindex(gspec.dists)
-            ll += T(_logccdf_ad(gspec.dists[j], τ_c))
+            dj = gspec.dists[j]
+            ll += isinf(τ_c) ? _logsurv_at_inf_ad(dj, T) : T(_logccdf_ad(dj, τ_c))
             if init_age > 0.0
-                ll -= T(_logccdf_ad(gspec.dists[j], init_age))
+                ll -= T(_logccdf_ad(dj, init_age))
             end
         end
         return ll
     elseif pol === :branching
-        lcs_c = T[T(_logccdf_ad(d, τ_c)) for d in gspec.branch_dists]
+        lcs_c = T[isinf(τ_c) ? _logsurv_at_inf_ad(d, T) : T(_logccdf_ad(d, τ_c)) for d in gspec.branch_dists]
         ll = _logsumexp_weighted(gspec.branch_probs, lcs_c, T)
         if init_age > 0.0
             lcs_a = T[T(_logccdf_ad(d, init_age)) for d in gspec.branch_dists]
@@ -1182,12 +1235,13 @@ function _score_autonomous_censored(gspec, τ_c::Float64, init_age::Float64, ::T
     elseif pol === :composite
         ll = zero(T)
         for e in eachindex(gspec.ext_dists)
-            ll += T(_logccdf_ad(gspec.ext_dists[e], τ_c))
+            de = gspec.ext_dists[e]
+            ll += isinf(τ_c) ? _logsurv_at_inf_ad(de, T) : T(_logccdf_ad(de, τ_c))
             if init_age > 0.0
-                ll -= T(_logccdf_ad(gspec.ext_dists[e], init_age))
+                ll -= T(_logccdf_ad(de, init_age))
             end
         end
-        lcs_c = T[T(_logccdf_ad(d, τ_c)) for d in gspec.branch_dists]
+        lcs_c = T[isinf(τ_c) ? _logsurv_at_inf_ad(d, T) : T(_logccdf_ad(d, τ_c)) for d in gspec.branch_dists]
         ll += _logsumexp_weighted(gspec.branch_probs, lcs_c, T)
         if init_age > 0.0
             lcs_a = T[T(_logccdf_ad(d, init_age)) for d in gspec.branch_dists]

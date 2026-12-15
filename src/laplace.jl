@@ -298,13 +298,13 @@ end
 
 function survival_laplace(m::InverseGaussianFrailty, H::Real)
     Hf = float(H)
-    if Hf == zero(Hf)
-        return Hf isa AbstractFloat ? one(Hf) : exp(-m.mean_a * Hf)
+    if Hf == zero(Hf) && Hf isa AbstractFloat
+        return one(Hf)
     elseif Hf > zero(Hf)
         log_r = _ig_log_r(m, Hf)
         log_1pr = log_r + log1p(exp(-log_r))
         log_neg_exp = log(2.0) + log(m.mean_a) + log(Hf) - log_1pr
-        if _primal_f64_lap(log_neg_exp) > 709.78
+        if _primal_f64(log_neg_exp) > 709.78
             return zero(Hf)
         end
         return exp(-exp(log_neg_exp))
@@ -312,9 +312,6 @@ function survival_laplace(m::InverseGaussianFrailty, H::Real)
     r = sqrt(one(Hf) + 2 * (m.σ2 / m.mean_a) * Hf)
     return exp(-2 * (m.mean_a * Hf) / (one(r) + r))
 end
-
-@inline _primal_f64_lap(x::Real) = Float64(x)
-@inline _primal_f64_lap(x::Float64) = x
 survival_laplace(m::TweedieFrailty, H::Real) =
     m.p_immune + (one(m.p_immune) - m.p_immune) * exp(-m.k * log1p(m.mean_active * H / m.k))
 function survival_laplace(m::AllOrNothingVaccine, H::Real)
@@ -332,13 +329,17 @@ function survival_laplace(m::DegreePGF, H::Real)
         return exp(-λ * (-expm1(-H)))
     elseif d isa NegativeBinomial
         r, p = Distributions.params(d)
-        return (p / (one(x) - (one(p) - p) * x))^r
+        q = one(p) - p
+        denom = p + q * (-expm1(-H))
+        return (p / denom)^r
     elseif d isa Binomial
         n, p = Distributions.params(d)
         return (one(p) - p + p * x)^n
     elseif d isa Geometric
         p = Distributions.succprob(d)
-        return p / (one(x) - (one(p) - p) * x)
+        q = one(p) - p
+        denom = p + q * (-expm1(-H))
+        return p / denom
     else # DiscreteNonParametric
         xs = Distributions.support(d)
         ps = Distributions.probs(d)
@@ -371,9 +372,8 @@ survival_laplace_deriv(m::GammaFrailty, H::Real) =
     -m.mean_a * exp(-(m.k + one(m.k)) * log1p(m.mean_a * H / m.k))
 function survival_laplace_deriv(m::InverseGaussianFrailty, H::Real)
     Hf = float(H)
-    if Hf == zero(Hf)
-        return Hf isa AbstractFloat ? -convert(typeof(Hf), m.mean_a) :
-               (-m.mean_a + (m.mean_a * m.mean_a + m.σ2) * Hf)
+    if Hf == zero(Hf) && Hf isa AbstractFloat
+        return -convert(typeof(Hf), m.mean_a)
     end
     L = survival_laplace(m, Hf)
     L == zero(L) && return zero(L)
@@ -398,7 +398,7 @@ function survival_laplace_deriv(m::DegreePGF, H::Real)
     elseif d isa NegativeBinomial
         r, p = Distributions.params(d)
         q = one(p) - p
-        denom = one(x) - q * x
+        denom = p + q * (-expm1(-H))
         return -(r * q * x / denom) * (p / denom)^r
     elseif d isa Binomial
         n, p = Distributions.params(d)
@@ -407,7 +407,7 @@ function survival_laplace_deriv(m::DegreePGF, H::Real)
     elseif d isa Geometric
         p = Distributions.succprob(d)
         q = one(p) - p
-        denom = one(x) - q * x
+        denom = p + q * (-expm1(-H))
         return -(p * q * x) / (denom * denom)
     else
         xs = Distributions.support(d)
@@ -441,7 +441,7 @@ function _survival_laplace_d2(m::GammaFrailty, H::Real)
 end
 function _survival_laplace_d2(m::InverseGaussianFrailty, H::Real)
     Hf = float(H)
-    if Hf == zero(Hf)
+    if Hf == zero(Hf) && Hf isa AbstractFloat
         return convert(typeof(Hf), m.mean_a)^2 + convert(typeof(Hf), m.σ2)
     end
     L = survival_laplace(m, Hf)
@@ -472,7 +472,7 @@ function _survival_laplace_d2(m::DegreePGF, H::Real)
     elseif d isa NegativeBinomial
         r, p = Distributions.params(d)
         q = one(p) - p
-        denom = one(x) - q * x
+        denom = p + q * (-expm1(-H))
         L = (p / denom)^r
         heff = r * q * x / denom
         var_rem = r * q * x / (denom * denom)
@@ -488,7 +488,7 @@ function _survival_laplace_d2(m::DegreePGF, H::Real)
     elseif d isa Geometric
         p = Distributions.succprob(d)
         q = one(p) - p
-        denom = one(x) - q * x
+        denom = p + q * (-expm1(-H))
         L = p / denom
         heff = q * x / denom
         var_rem = q * x / (denom * denom)
@@ -572,13 +572,15 @@ function excess_degree_pgf(m::DegreePGF, H::Real)
         return exp(-λ * (-expm1(-Hf)))
     elseif d isa NegativeBinomial
         r, p = Distributions.params(d)
-        return (p / (one(x) - (one(p) - p) * x))^(r + 1)
+        q = one(p) - p
+        return (p / (p + q * (-expm1(-Hf))))^(r + 1)
     elseif d isa Binomial
         n, p = Distributions.params(d)
         return n >= 1 ? (one(p) - p + p * x)^(n - 1) : zero(Hf)
     elseif d isa Geometric
         p = Distributions.succprob(d)
-        return (p / (one(x) - (one(p) - p) * x))^2
+        q = one(p) - p
+        return (p / (p + q * (-expm1(-Hf))))^2
     else
         xs = Distributions.support(d)
         ps = Distributions.probs(d)
@@ -608,8 +610,8 @@ effective_hazard(::HomogeneousSusceptibility, H::Real) = one(float(H))
 effective_hazard(m::GammaFrailty, H::Real) = m.mean_a / (one(H) + m.mean_a * H / m.k)
 function effective_hazard(m::InverseGaussianFrailty, H::Real)
     Hf = float(H)
-    if Hf == zero(Hf)
-        return Hf isa AbstractFloat ? convert(typeof(Hf), m.mean_a) : (m.mean_a - m.σ2 * Hf)
+    if Hf == zero(Hf) && Hf isa AbstractFloat
+        return convert(typeof(Hf), m.mean_a)
     elseif Hf > zero(Hf)
         log_r = _ig_log_r(m, Hf)
         return exp(log(m.mean_a) - log_r)
@@ -683,7 +685,7 @@ remaining_susceptibility_var(m::GammaFrailty, H::Real) =
     (m.mean_a^2 / m.k) / (one(H) + m.mean_a * H / m.k)^2
 function remaining_susceptibility_var(m::InverseGaussianFrailty, H::Real)
     Hf = float(H)
-    if Hf == zero(Hf)
+    if Hf == zero(Hf) && Hf isa AbstractFloat
         return convert(typeof(Hf), m.σ2)
     elseif Hf > zero(Hf)
         log_r = _ig_log_r(m, Hf)
@@ -1485,6 +1487,11 @@ function dwell_laplace(d::UnivariateDistribution, s::Real)::Float64
         log_res = M + log(acc * h_z)
         res = log_res > 709.782712893384 ? Inf : exp(log_res)
         return sf >= 0.0 ? min(1.0, res) : res
+    elseif d isa Distributions.LocationScale
+        μ_ls = Float64(d.μ)
+        σ_ls = Float64(d.σ)
+        inner = dwell_laplace(d.ρ, sf * σ_ls)
+        return exp(-sf * μ_ls) * inner
     else
         # Exact finite summation for bounded integer-valued discrete distributions
         if d isa DiscreteUnivariateDistribution
@@ -1579,7 +1586,9 @@ the Laplace-transform fixed-point equation `q = L_τ(β (1 - q))`.
 function branching_extinction_prob(dwell_dist::UnivariateDistribution, β::Real)::Float64
     βf = Float64(β)
     (isfinite(βf) && βf >= 0.0) || throw(ArgumentError("β must be finite and >= 0."))
-    R0 = βf * Float64(Distributions.mean(dwell_dist))
+    m_d = _dist_mean_safe(dwell_dist)
+    isfinite(m_d) || throw(DomainError(m_d, "branching_extinction_prob requires finite mean dwell; got $m_d."))
+    R0 = βf * m_d
     R0 <= 1.0 && return 1.0
     f(q) = dwell_laplace(dwell_dist, βf * (1.0 - q)) - q
     # Note f(0) = L_τ(β) > 0 and f'(1) = R0 > 1 => f(1 - ε) < 0

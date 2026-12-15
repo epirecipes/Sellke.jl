@@ -14,7 +14,7 @@ In a standard stochastic SIR epidemic with $n$ initial susceptibles, $m$ initial
    $$\Lambda(t) = \int_0^t \frac{\beta}{N} I(s)\,ds.$$
 4. Susceptible $i$ becomes infected at the exact time $t$ when $\Lambda(t)$ first reaches $Q_i$.
 
-`Sellke.jl` compiles any `Catalyst.ReactionSystem` directly into this representation while staying fully compatible with `SciMLBase.jl`.
+`Sellke.jl` compiles supported integer-stoichiometry `Catalyst.ReactionSystem`s directly into this representation while staying fully compatible with `SciMLBase.jl`.
 
 ## Defining a Standard Catalyst SIR Model
 

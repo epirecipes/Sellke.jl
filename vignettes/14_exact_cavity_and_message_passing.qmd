@@ -147,7 +147,7 @@ println("  Node 3 prob if node 4 deleted (rescaled 1/N-1): ", round(p_node3_dele
 
 ## Scope & Caveats
 
-- **Model conditions for exact cavity identity:** Exactness of $\{T_i \le T\} = \{Q_i \le H_i^{(-i)}(T)\}$ requires that node $i$ exerts no effect on other agents' hazards while it remains susceptible (satisfied by SIR/SEIR on fixed contact graphs with constant pairwise transmission rates, violated if susceptible presence modifies contact denominators, host behavior, or shared resources).
+- **Model conditions for exact cavity identity:** Exactness of $\{T_i \le T\} = \{Q_i \le H_i^{(-i)}(T)\}$ holds whenever the cavity dynamics clamp node $i$ as permanently susceptible (leaving total population denominators $N$ intact) and node $i$ exerts no state-dependent feedback on other agents' hazards while susceptible (satisfied by SIR/SEIR on fixed contact graphs with constant or $1/N$-scaled pairwise transmission rates; violated if node $i$ is *deleted* with $N \to N-1$, or if susceptible presence alters host behavior or shared resources).
 - **Cost scaling:** All-agent cavity simulates $O(N)$ cavity trajectories per replicate; for large networks, `randomized_cavity_gradient` with small `k_cavity` reduces per-replicate cost to $O(k_{\text{cavity}})$ trajectories while remaining strictly unbiased.
 
 ## References

@@ -55,7 +55,7 @@ function local_event_sensitivities(prob::SellkeProblem, param::Symbol;
     pidx = findfirst(==(param), ad.parameter_names)
     pidx === nothing && throw(ArgumentError("Parameter :$param not found in $(ad.parameter_names)."))
     pval = pvec[pidx]
-    h = max(eps, eps * abs(pval))
+    h = pval != 0.0 ? min(max(eps, eps * abs(pval)), 0.25 * abs(pval)) : eps
 
     p_map_base = [ad.parameter_names[i] => pvec[i] for i in eachindex(ad.parameter_names)]
     p_map_hi = copy(p_map_base); p_map_hi[pidx] = param => (pval + h)
@@ -68,6 +68,11 @@ function local_event_sensitivities(prob::SellkeProblem, param::Symbol;
     sol_b  = solve(pr_b,  alg; save_events = true)
     sol_hi = solve(pr_hi, alg; save_events = true)
     sol_lo = solve(pr_lo, alg; save_events = true)
+    if sol_b.retcode !== SciMLBase.ReturnCode.Success ||
+       sol_hi.retcode !== SciMLBase.ReturnCode.Success ||
+       sol_lo.retcode !== SciMLBase.ReturnCode.Success
+        throw(ErrorException("local_event_sensitivities: simulation terminated early (base=$(sol_b.retcode), hi=$(sol_hi.retcode), lo=$(sol_lo.retcode)); increase `maxevents`."))
+    end
 
     ev_b  = sol_b.events
     ev_hi = sol_hi.events
@@ -110,8 +115,8 @@ threshold-crossing system (Kong et al. 2024):
 - Post-event flow (`t > t*`): `y'(t) = b`.
 
 Returns exact crossing time `t_star`, final state `y_T`, saltation matrix `Ξ`,
-exact sensitivities `(dt_star_dβ, dt_star_dη, dyT_dβ, dyT_dη, dyT_dc, dyT_dd)`,
-and checks agreement with the saltation formula `δy+ = c*δy- + (c*a - b)*δt*`.
+and exact sensitivities `(dt_star_dβ, dt_star_dη, dyT_dβ, dyT_dη, dyT_dc, dyT_dd)`
+consistent with the saltation formula `δy+ = c*δy- + (c*a - b)*δt*`.
 """
 function hybrid_saltation_sensitivity(a::Real, b::Real, β::Real, η::Real,
                                       c::Real, d::Real, Q::Real;
@@ -251,6 +256,13 @@ function _make_gradient_estimate(param::Symbol, method::Symbol,
                             M, time() - t0)
 end
 
+@inline function _is_rx_enabled(rx::AdaptedReaction, u::Vector{Int})::Bool
+    @inbounds for (sp_idx, stoich) in rx.substrates
+        u[sp_idx] < stoich && return false
+    end
+    return true
+end
+
 """
     score_function_gradient(prob::SellkeProblem, param::Symbol, f;
                             n_replicates::Int = 2000, seed::Integer = 1,
@@ -296,9 +308,39 @@ function score_function_gradient(prob::SellkeProblem, param::Symbol, f;
                       let (sd, id) = _get_cached_het_dists(prob.report)
                           !any(!isnothing, sd) && !any(!isnothing, id)
                       end &&
-                      all(sp -> (sp.policy === :markov || sp.policy === :absorbing),
-                          values(compile_autonomous_exits(prob.report))) &&
-                      isempty(_compile_driven_thresholds(prob.report))
+                      isempty(_compile_driven_thresholds(prob.report)) &&
+                      let sc_m = prob.report.structural, auto_m = compile_autonomous_exits(prob.report), ok_m = true
+                          for (u_idx, sp) in auto_m
+                              if !(sp.policy === :markov || sp.policy === :absorbing)
+                                  ok_m = false; break
+                              end
+                              kept = Set{Int}(sp.rx_idxs)
+                              for r_idx in eachindex(ad.reactions)
+                                  sc_m.reaction_sources[r_idx] == u_idx || continue
+                                  r_idx in kept && continue
+                                  cat_r = Base.@lock _SYMBOLICS_LOCK begin
+                                      _extract_const_float(Symbolics.substitute(sc_m.per_capita_hazards[r_idx], prob.report.param_values))
+                                  end
+                                  if !(cat_r !== nothing && cat_r == 0.0)
+                                      ok_m = false; break
+                                  end
+                              end
+                              ok_m || break
+                              if sp.policy === :markov
+                                  for k in eachindex(sp.rx_idxs)
+                                      cat_r = Base.@lock _SYMBOLICS_LOCK begin
+                                          _extract_const_float(Symbolics.substitute(sc_m.per_capita_hazards[sp.rx_idxs[k]], prob.report.param_values))
+                                      end
+                                      exp_r = sp.rates[k]
+                                      if !(cat_r !== nothing && (exp_r > 0.0 ? isapprox(cat_r, exp_r; rtol = 1e-6, atol = 0.0) : cat_r == 0.0))
+                                          ok_m = false; break
+                                      end
+                                  end
+                                  ok_m || break
+                              end
+                          end
+                          ok_m
+                      end
     use_alg = if alg isa SellkeAuto
         if is_markov && prob.equivalence === :counts && prob.report.level !== :rtc
             SellkeOrderStat()
@@ -344,6 +386,7 @@ function score_function_gradient(prob::SellkeProblem, param::Symbol, f;
                 deriv_rgf!(drates, u_float, pvec, ta)
                 da_tot = 0.0
                 @inbounds for j in 1:n_rx
+                    _is_rx_enabled(ad.reactions[j], u_cur) || continue
                     if rates[j] > 0.0
                         da_tot += drates[j]
                     elseif drates[j] != 0.0
@@ -365,6 +408,7 @@ function score_function_gradient(prob::SellkeProblem, param::Symbol, f;
                     deriv_rgf!(drates, u_float, pvec, tq)
                     da_q = 0.0
                     @inbounds for j in 1:n_rx
+                        _is_rx_enabled(ad.reactions[j], u_cur) || continue
                         if rates[j] > 0.0
                             da_q += drates[j]
                         elseif drates[j] != 0.0
@@ -440,9 +484,47 @@ function score_function_gradient(prob::SellkeProblem, param::Symbol, f;
             scores[r] = sc
         end
     else
-        h_eff = pval > 0.0 ? min(h, 0.25 * pval) : h
+        h_eff = pval != 0.0 ? min(fd_eps * abs(pval), 0.25 * abs(pval)) : fd_eps
         p_hi = [ad.parameter_names[i] => (i == pidx ? pval + h_eff : pvec[i]) for i in eachindex(ad.parameter_names)]
         p_lo = [ad.parameter_names[i] => (i == pidx ? pval - h_eff : pvec[i]) for i in eachindex(ad.parameter_names)]
+        # Reject parameter-dependent moving support boundaries (e.g. Uniform(0, b) or truncated(..., b)),
+        # where the score-function estimator omits the nonzero Leibniz boundary term!
+        let pr_hi_chk = try remake(prob; p = p_hi) catch; nothing end,
+            pr_lo_chk = try remake(prob; p = p_lo) catch; nothing end
+            if pr_hi_chk !== nothing && pr_lo_chk !== nothing
+                ae_hi = compile_autonomous_exits(pr_hi_chk.report)
+                ae_lo = compile_autonomous_exits(pr_lo_chk.report)
+                _check_moving_support(d_lo, d_hi) = begin
+                    lo1 = Float64(Distributions.minimum(d_lo)); lo2 = Float64(Distributions.minimum(d_hi))
+                    hi1 = Float64(Distributions.maximum(d_lo)); hi2 = Float64(Distributions.maximum(d_hi))
+                    if (isfinite(lo1) || isfinite(lo2)) && lo1 != lo2
+                        throw(DomainError(pval, "score_function_gradient is invalid when parameter :$param shifts the support lower bound ($lo1 vs $lo2) of dwell distribution; use `coupled_fd_gradient`."))
+                    end
+                    if (isfinite(hi1) || isfinite(hi2)) && hi1 != hi2
+                        throw(DomainError(pval, "score_function_gradient is invalid when parameter :$param shifts the support upper bound ($hi1 vs $hi2) of dwell distribution; use `coupled_fd_gradient`."))
+                    end
+                end
+                for u_sp in keys(ae_hi)
+                    haskey(ae_lo, u_sp) || continue
+                    sh, sl = ae_hi[u_sp], ae_lo[u_sp]
+                    if length(sh.dists) == length(sl.dists)
+                        for k in eachindex(sh.dists)
+                            _check_moving_support(sl.dists[k], sh.dists[k])
+                        end
+                    end
+                    if length(sh.branch_dists) == length(sl.branch_dists)
+                        for k in eachindex(sh.branch_dists)
+                            _check_moving_support(sl.branch_dists[k], sh.branch_dists[k])
+                        end
+                    end
+                    if length(sh.ext_dists) == length(sl.ext_dists)
+                        for k in eachindex(sh.ext_dists)
+                            _check_moving_support(sl.ext_dists[k], sh.ext_dists[k])
+                        end
+                    end
+                end
+            end
+        end
         for r in 1:n_replicates
             pr = remake(prob; noise = SellkeNoise(seed, r))
             sol = solve(pr, use_alg; save_events = true)
@@ -496,8 +578,16 @@ function _run_split_coupled_ctmc(rgf!, has_params::Bool,
 
         tot = 0.0
         @inbounds for r in 1:n_rx
-            a = ra[r] > 0.0 ? ra[r] : 0.0
-            b = rb[r] > 0.0 ? rb[r] : 0.0
+            raw_a = ra[r]
+            raw_b = rb[r]
+            if !isfinite(raw_a) || raw_a < -1e-12
+                throw(DomainError(raw_a, "coupled_fd_gradient(coupling = :split): invalid negative/nonfinite propensity $raw_a for reaction #$r on high arm at t=$t (reduce `h` or stay in interior of parameter domain)."))
+            end
+            if !isfinite(raw_b) || raw_b < -1e-12
+                throw(DomainError(raw_b, "coupled_fd_gradient(coupling = :split): invalid negative/nonfinite propensity $raw_b for reaction #$r on low arm at t=$t (reduce `h` or stay in interior of parameter domain)."))
+            end
+            a = raw_a > 0.0 ? raw_a : 0.0
+            b = raw_b > 0.0 ? raw_b : 0.0
             ra[r] = a
             rb[r] = b
             tot += max(a, b)   # min(a,b) + (a-b)+ + (b-a)+ = max(a,b)

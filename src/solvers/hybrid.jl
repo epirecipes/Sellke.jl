@@ -378,7 +378,8 @@ function _dopri5_integrate!(ws::_DOPRI5Workspace, rhs!::FR, y0::Vector{Float64},
     yinterp = ws.yinterp
 
     rhs!(k1, y, t)
-    h = min(t1 - t0, max(1e-6, 0.05 * (t1 - t0)))
+    h_max = min(t1 - t0, max(1e-6, 0.05 * (t1 - t0)))
+    h = h_max
     max_steps = 200_000
     steps = 0
     inv_n = 1.0 / Float64(max(1, n))
@@ -458,7 +459,7 @@ function _dopri5_integrate!(ws::_DOPRI5Workspace, rhs!::FR, y0::Vector{Float64},
                     # respecting abstol cleanly without a 1.0 floor.
                     lo, hi = 0.0, 1.0
                     glo, ghi = g0, g1
-                    tol_g = abstol + reltol * abs(g1 - g0)
+                    tol_g = max(1e-14, min(abstol * 1e-4, 1e-12 * max(1.0, abs(g1 - g0))))
                     tol_t = max(1e-14, 16.0 * eps(max(1.0, abs(t))))
                     for _ in 1:35
                         _dopri5_trial_step!(yinterp, k2, k3, k4, k5, k6, k7, ytmp, rhs!, y, k1, t, θ_cur * h)
@@ -490,7 +491,7 @@ function _dopri5_integrate!(ws::_DOPRI5Workspace, rhs!::FR, y0::Vector{Float64},
             copyto!(y, 1, ynew, 1, n)
             copyto!(k1, 1, k7, 1, n)
             fac = err_norm == 0.0 ? 5.0 : min(5.0, max(0.2, 0.9 * err_norm^(-0.2)))
-            h *= fac
+            h = min(h_max, h * fac)
         else
             fac = max(0.1, 0.9 * err_norm^(-0.25))
             h *= fac
@@ -563,6 +564,7 @@ struct _FlowHazardMult{MF, SI, PI}
     mult_sp_idxs::SI
     mult_p_idxs::PI
     p_vec::Vector{Float64}
+    use_raw_xd::BitVector
 end
 
 function (hm::_FlowHazardMult{MF, SI, PI})(xc, xd, g_id::Int, t) where {MF <: Tuple, SI <: Tuple, PI <: Tuple}
@@ -615,6 +617,10 @@ function _compile_flow_spec(report::CompilationReport, exit_grouping::Symbol;
     mult_fns = Vector{Any}(nothing, nG)
     mult_sp_idxs = Vector{Vector{Int}}(undef, nG)
     mult_p_idxs = Vector{Vector{Int}}(undef, nG)
+    use_raw_xd = falses(nG)
+    used_flow_tags = Set{Symbol}()
+    _, inf_dists_f = _get_cached_het_dists(report)
+    kernels_f = _get_cached_infectivity_kernels(report)
     for g_id in 1:nG
         mult_sp_idxs[g_id] = Int[]
         mult_p_idxs[g_id] = Int[]
@@ -622,6 +628,7 @@ function _compile_flow_spec(report::CompilationReport, exit_grouping::Symbol;
             m = adapted.reactions[r_idx].misc
             if m isa NamedTuple && haskey(m, :sellke_rx) && haskey(fspec.rx_multipliers, m.sellke_rx)
                 tag = m.sellke_rx
+                push!(used_flow_tags, tag)
                 mult_fns[g_id] = fspec.rx_multipliers[tag]
                 mult_sp_idxs[g_id] = Int[
                     let si = findfirst(==(s), adapted.species_names)
@@ -636,15 +643,31 @@ function _compile_flow_spec(report::CompilationReport, exit_grouping::Symbol;
                         pi
                     end for pn in mp
                 ]
+                # When a mass-action substrate already carries [infectivity]/@infectivity (e.g. `β*exp(-c)/(S+I+R), S + I --> 2I`),
+                # the multiplier expression only holds the population denominator and must receive raw counts `u_counts`!
+                rx_f = adapted.reactions[r_idx]
+                src_f = plan.groups[g_id].src_sp
+                if !rx_f.only_use_rate &&
+                   any(((si, _),) -> si != src_f && (inf_dists_f[si] !== nothing || (kernels_f !== nothing && haskey(kernels_f, si))), rx_f.substrates)
+                    use_raw_xd[g_id] = true
+                end
                 break
             end
         end
     end
+    # Reject @flow-dependent rates placed on non-driven reactions (which would otherwise run at placeholder rate 1.0!)
+    for r_idx in report.active_reactions
+        m = adapted.reactions[r_idx].misc
+        if m isa NamedTuple && haskey(m, :sellke_rx) && haskey(fspec.rx_multipliers, m.sellke_rx) &&
+           !(m.sellke_rx in used_flow_tags)
+            throw(ArgumentError("`@flow`-dependent rate on non-driven reaction `$(adapted.reactions[r_idx].id)` (tag `:$(m.sellke_rx)`) is not supported; `@flow` hazard multipliers may only be placed on driven exit reactions."))
+        end
+    end
     hm = if any(!isnothing, mult_fns)
         if nG <= 8
-            _FlowHazardMult(Tuple(mult_fns), Tuple(mult_sp_idxs), Tuple(mult_p_idxs), p_vec)
+            _FlowHazardMult(Tuple(mult_fns), Tuple(mult_sp_idxs), Tuple(mult_p_idxs), p_vec, use_raw_xd)
         else
-            _FlowHazardMult(mult_fns, mult_sp_idxs, mult_p_idxs, p_vec)
+            _FlowHazardMult(mult_fns, mult_sp_idxs, mult_p_idxs, p_vec, use_raw_xd)
         end
     else
         nothing
@@ -1277,7 +1300,8 @@ end
     inf_dists::Vector{Union{Nothing, UnivariateDistribution}},
     has_het_inf::Bool,
     kernel_vec::K,
-    active_inf_pool::AM
+    active_inf_pool::AM;
+    trial_stage::Bool = false
 ) where {FH, FB, FE, CF, K, AM}
     _update_kernel_u_eff!(u_counts, u_eff, u, inf_dists, has_het_inf, kernel_vec, active_inf_pool, t_cur)
     const_tol = 1e-12
@@ -1310,9 +1334,15 @@ end
                 end
             end
             if CF !== Nothing && cflow.hazard_multiplier !== nothing
-                xd_hm = (has_het_inf || K !== Nothing) ? u_eff : u
-                m = Float64(cflow.hazard_multiplier(xc_cur, xd_hm, g_id, t_cur))
+                hm = cflow.hazard_multiplier
+                xd_hm = (hm isa _FlowHazardMult && hm.use_raw_xd[g_id]) ? u_counts :
+                        ((has_het_inf || K !== Nothing) ? u_eff : u)
+                m = Float64(hm(xc_cur, xd_hm, g_id, t_cur))
                 if !isfinite(m) || m < -const_tol
+                    if trial_stage
+                        gh[g_id] = NaN
+                        return nothing
+                    end
                     throw(DomainError(m, "Invalid ContinuousFlow hazard_multiplier $m for group $g_id at t=$t_cur."))
                 end
                 acc *= m > 0.0 ? m : 0.0
@@ -1375,7 +1405,8 @@ function (f::_CalTimeRHS{FH, FB, FE, CF, K, AM})(dy::Vector{Float64}, y::Vector{
                           @view(y[1:n_xc]), tau,
                           f.driven_h_eval, f.driven_het_base_eval, f.het_rx_mode, f.entry_eval,
                           f.cflow, f.groups, f.grp_rx_pos, f.has_driven_rxs, f.has_entries,
-                          f.inf_dists, f.has_het_inf, f.kernel_vec, f.active_inf_pool)
+                          f.inf_dists, f.has_het_inf, f.kernel_vec, f.active_inf_pool;
+                          trial_stage = true)
     nG = f.nG
     @inbounds for g in 1:nG
         dy[n_xc + g] = f.gh_tmp[g]
@@ -1487,7 +1518,8 @@ function (f::_CalTimeRHS{FH, FB, FE, CF, K, AM})(dy::AbstractVector, y::Abstract
             end
         end
         if hm !== nothing && s > zero(T)
-            mv = hm(xc_v, xd_hm, g, tau)
+            xd_g = (hm isa _FlowHazardMult && hm.use_raw_xd[g]) ? uc_T : xd_hm
+            mv = hm(xc_v, xd_g, g, tau)
             s = mv > zero(T) ? s * mv : zero(T)
         end
         dy[n_xc + g] = s
@@ -1543,6 +1575,7 @@ end
 end
 
 struct _CHVRHS{FH, FB, FE, CF, K, AM}
+    t0_cal::Float64
     n_xc::Int
     thresh_gids::Vector{Int}
     pr_eff::Float64
@@ -1570,15 +1603,32 @@ struct _CHVRHS{FH, FB, FE, CF, K, AM}
     active_inf_pool::AM
 end
 
+# 25-argument compatibility constructor defaulting `t0_cal = 0.0`
+_CHVRHS(n_xc::Int, thresh_gids::Vector{Int}, pr_eff::Float64, ε_floor::Float64,
+        dxc_buf::Vector{Float64}, gh_tmp::Vector{Float64}, er_tmp::Vector{Float64},
+        h_buf::Vector{Float64}, h_alt_buf::Vector{Float64}, u_counts::Vector{Float64},
+        u_eff::Vector{Float64}, u::Vector{Int},
+        driven_h_eval::_CompiledHazards{FH}, driven_het_base_eval::_CompiledHazards{FB},
+        het_rx_mode::Vector{Int}, entry_eval::_CompiledHazards{FE},
+        cflow::CF, groups::Vector{_DrivenExitGroup}, grp_rx_pos::Vector{Vector{Int}},
+        has_driven_rxs::Bool, has_entries::Bool,
+        inf_dists::Vector{Union{Nothing, UnivariateDistribution}}, has_het_inf::Bool,
+        kernel_vec::K, active_inf_pool::AM) where {FH, FB, FE, CF, K, AM} =
+    _CHVRHS(0.0, n_xc, thresh_gids, pr_eff, ε_floor, dxc_buf, gh_tmp, er_tmp, h_buf, h_alt_buf,
+            u_counts, u_eff, u, driven_h_eval, driven_het_base_eval, het_rx_mode, entry_eval,
+            cflow, groups, grp_rx_pos, has_driven_rxs, has_entries, inf_dists, has_het_inf,
+            kernel_vec, active_inf_pool)
+
 function (f::_CHVRHS{FH, FB, FE, CF, K, AM})(dy::Vector{Float64}, y::Vector{Float64}, ::Float64) where {FH, FB, FE, CF, K, AM}
-    t_cal = y[1]
+    t_cal = f.t0_cal + y[1]
     n_xc = f.n_xc
     xc_v = @view(y[2:(1 + n_xc)])
     _eval_hybrid_hazards!(f.gh_tmp, f.er_tmp, f.h_buf, f.h_alt_buf, f.u_counts, f.u_eff, f.u,
                           xc_v, t_cal,
                           f.driven_h_eval, f.driven_het_base_eval, f.het_rx_mode, f.entry_eval,
                           f.cflow, f.groups, f.grp_rx_pos, f.has_driven_rxs, f.has_entries,
-                          f.inf_dists, f.has_het_inf, f.kernel_vec, f.active_inf_pool)
+                          f.inf_dists, f.has_het_inf, f.kernel_vec, f.active_inf_pool;
+                          trial_stage = true)
     λ_tot = _total_hybrid_rate(f.u, f.groups, f.gh_tmp, f.er_tmp, f.pr_eff)
     λ_safe = λ_tot > f.ε_floor ? λ_tot : f.ε_floor
     inv_λ = 1.0 / λ_safe
@@ -1603,7 +1653,7 @@ function (f::_CHVRHS{FH, FB, FE, CF, K, AM})(dy::Vector{Float64}, y::Vector{Floa
 end
 
 function (f::_CHVRHS{FH, FB, FE, CF, K, AM})(dy::AbstractVector, y::AbstractVector, ::Real) where {FH, FB, FE, CF, K, AM}
-    t_cal = y[1]
+    t_cal = f.t0_cal + y[1]
     n_xc = f.n_xc
     xc_v = @view(y[2:(1 + n_xc)])
     T = promote_type(eltype(dy), eltype(y), Float64)
@@ -1698,7 +1748,8 @@ function (f::_CHVRHS{FH, FB, FE, CF, K, AM})(dy::AbstractVector, y::AbstractVect
             end
         end
         if hm !== nothing && s > zero(T)
-            mv = hm(xc_v, xd_hm, g, t_cal)
+            xd_g = (hm isa _FlowHazardMult && hm.use_raw_xd[g]) ? uc_T : xd_hm
+            mv = hm(xc_v, xd_g, g, t_cal)
             s = mv > zero(T) ? s * mv : zero(T)
         end
         gh_T[g] = s
@@ -1855,6 +1906,12 @@ function _step_calendar_time!(
     t_cross = res_ode.t
     y_end = res_ode.y
     if res_ode.status === :failed
+        # Re-evaluate at the accepted state with trial_stage = false so genuinely invalid negative multipliers throw DomainError
+        _eval_hybrid_hazards!(gh_tmp, er_tmp, h_buf, h_alt_buf, u_counts, u_eff, u,
+                              n_xc > 0 ? @view(y_end[1:n_xc]) : xc, t_cross,
+                              driven_h_eval, driven_het_base_eval, het_rx_mode, entry_eval,
+                              cflow, groups, grp_rx_pos, has_driven_rxs, has_entries,
+                              inf_dists, has_het_inf, kernel_vec, active_inf_pool; trial_stage = false)
         return (t_cross = t_cross, event_kind = :failed, g_star = 0, e_star = 0)
     end
     if n_xc > 0
@@ -1964,7 +2021,7 @@ function _step_chv!(
         pr_eff = max(1e-2, 1.0 / max(1.0, t_limit - t))
     end
 
-    y0[1] = t
+    y0[1] = 0.0
     if n_xc > 0
         @inbounds for i in 1:n_xc
             y0[1 + i] = xc[i]
@@ -1984,18 +2041,24 @@ function _step_chv!(
     ε_floor = pr_eff > 0.0 ? 0.0 : 1e-14
 
     chv_rhs! = _CHVRHS(
-        n_xc, thresh_gids, pr_eff, ε_floor, dxc_buf, gh_tmp, er_tmp, h_buf, h_alt_buf, u_counts, u_eff, u,
+        t, n_xc, thresh_gids, pr_eff, ε_floor, dxc_buf, gh_tmp, er_tmp, h_buf, h_alt_buf, u_counts, u_eff, u,
         driven_h_eval, driven_het_base_eval, het_rx_mode, entry_eval,
         cflow, groups, grp_rx_pos, has_driven_rxs, has_entries,
         inf_dists, has_het_inf, kernel_vec, active_inf_pool
     )
-    chv_stop = _CHVStop(t_limit, n_xc, thresh_gids, rem_Q)
+    chv_stop = _CHVStop(t_limit - t, n_xc, thresh_gids, rem_Q)
 
     res_chv = _integrate_ode_step!(ws, chv_rhs!, y0, 0.0, chv_budget, inv_alg.ode_alg,
                                    inv_alg.abstol, inv_alg.reltol; stop_cond = chv_stop)
     y_end = res_chv.y
+    t_end_cal = t + y_end[1]
     if res_chv.status === :failed
-        return (t_cross = clamp(y_end[1], t, t_limit), event_kind = :failed, g_star = 0, e_star = 0,
+        _eval_hybrid_hazards!(gh_tmp, er_tmp, h_buf, h_alt_buf, u_counts, u_eff, u,
+                              n_xc > 0 ? @view(y_end[2:(1 + n_xc)]) : xc, clamp(t_end_cal, t, t_limit),
+                              driven_h_eval, driven_het_base_eval, het_rx_mode, entry_eval,
+                              cflow, groups, grp_rx_pos, has_driven_rxs, has_entries,
+                              inf_dists, has_het_inf, kernel_vec, active_inf_pool; trial_stage = false)
+        return (t_cross = clamp(t_end_cal, t, t_limit), event_kind = :failed, g_star = 0, e_star = 0,
                 chv_budget = chv_budget, chv_budget_seq = chv_budget_seq,
                 null_draw_seq = null_draw_seq)
     end
@@ -2007,7 +2070,7 @@ function _step_chv!(
     @inbounds for g in 1:nG
         Λ[g] += y_end[1 + n_xc + g]
     end
-    if res_chv.status === :hit || y_end[1] > t_limit
+    if res_chv.status === :hit || t_end_cal > t_limit
         chv_budget_new = max(0.0, chv_budget - res_chv.t)
         if chv_budget_new == 0.0
             chv_budget_seq += 1
@@ -2019,7 +2082,7 @@ function _step_chv!(
         if n_th > 0
             span_seg = max(0.0, t_limit - t)
             tol_t = min(0.01 * span_seg, max(inv_alg.abstol, inv_alg.reltol * span_seg, 16.0 * eps(max(abs(t_limit), abs(t), 1.0))))
-            if y_end[1] <= t_limit - tol_t || res_chv.status === :hit
+            if t_end_cal <= t_limit - tol_t || res_chv.status === :hit
                 best_ratio = -Inf
                 @inbounds for k in 1:n_th
                     gk = thresh_gids[k]
@@ -2037,7 +2100,7 @@ function _step_chv!(
             end
         end
         if hit_g > 0
-            return (t_cross = clamp(y_end[1], t, t_limit), event_kind = :driven, g_star = hit_g, e_star = 0,
+            return (t_cross = clamp(t_end_cal, t, t_limit), event_kind = :driven, g_star = hit_g, e_star = 0,
                     chv_budget = chv_budget_new, chv_budget_seq = chv_budget_seq,
                     null_draw_seq = null_draw_seq)
         end
@@ -2045,7 +2108,7 @@ function _step_chv!(
                 chv_budget = chv_budget_new, chv_budget_seq = chv_budget_seq,
                 null_draw_seq = null_draw_seq)
     else
-        t_cross = min(y_end[1], t_limit)
+        t_cross = min(t_end_cal, t_limit)
         chv_budget_seq += 1
         chv_budget_new = draw_exp(noise, LANE_CHANNEL, 900_001, 0, chv_budget_seq)
 
@@ -2143,6 +2206,9 @@ end
     acc = 0.0
     @inbounds for p_idx in qi.grp_rx_pos_g
         hv = qi.h_buf[p_idx]
+        if !isfinite(hv) || hv < -1e-12
+            throw(DomainError(hv, "Invalid per-capita hazard $hv in QuadratureInversion at t=$s, u=$(qi.u)."))
+        end
         if hv > 0.0
             acc += hv
         end
@@ -2150,7 +2216,8 @@ end
     if CF !== Nothing && acc > 0.0
         hm = qi.cflow.hazard_multiplier
         if hm !== nothing
-            xd_hm = (qi.has_het_inf || K !== Nothing) ? qi.u_eff : qi.u
+            xd_hm = (hm isa _FlowHazardMult && hm.use_raw_xd[qi.g]) ? qi.u_counts :
+                    ((qi.has_het_inf || K !== Nothing) ? qi.u_eff : qi.u)
             mv = Float64(hm(qi.xc, xd_hm, qi.g, s))
             if !isfinite(mv) || mv < -1e-12
                 throw(DomainError(mv, "ContinuousFlow hazard_multiplier returned invalid value $mv at t=$s for group $(qi.g)."))
@@ -2470,13 +2537,14 @@ function _hybrid_inner_loop!(
     ivs::Vector{ScheduledIntervention},
     t_end::Float64,
     maxevents::Int,
-    st::_HybridLoopCounters
+    st::_HybridLoopCounters,
+    het_rx_mode::Vector{Int},
+    driven_inf_weights::Vector{Dict{UInt64, Float64}}
 )::Bool where {IA <: AbstractHazardInversion, CF, FH, FB, FE, K, AM}
     groups = plan.groups
     groups_by_class = plan.groups_by_class
     driven_to_class_vec = plan.driven_to_class_vec
     grp_rx_pos = plan.grp_rx_pos
-    het_rx_mode = plan.het_rx_mode
     entry_rxs = plan.entry_rxs
     is_auto = plan.is_auto
     auto_list = plan.active_auto
@@ -2489,7 +2557,7 @@ function _hybrid_inner_loop!(
     has_kernels = (K !== Nothing)
     has_thresh = !isempty(thresh_gids)
     is_aggregate_inverter = (IA <: CHVInversion) || (IA <: ThinningInversion)
-    use_pools = !is_aggregate_inverter || has_thresh
+    use_pools = !isempty(pools)
     quad_pts = Float64[]
 
     while st.t <= t_end
@@ -2755,6 +2823,14 @@ function _hybrid_inner_loop!(
                 e_pop
             end
             fired_eid = eid
+            if has_het_inf && inf_dists[grp.src_sp] !== nothing && !_has_kernel(kernel_vec, grp.src_sp)
+                w_old = pop!(driven_inf_weights[grp.src_sp], eid, 1.0)
+                u_eff[grp.src_sp] = (u[grp.src_sp] <= 1) ? 0.0 : max(0.0, u_eff[grp.src_sp] - w_old)
+            end
+            if has_kernels && _has_kernel(kernel_vec, grp.src_sp)
+                _remove_active_infective!(active_inf_pool, eid)
+                pop!(driven_inf_weights[grp.src_sp], eid, 1.0)
+            end
 
             n_out = length(grp.outcome_nets)
             out_idx = 1
@@ -2820,7 +2896,19 @@ function _hybrid_inner_loop!(
                     if dest_c != 0
                         p_dc = pools[dest_c]
                         if !is_aggregate_inverter || p_dc.track_active_list || any(!isnothing, p_dc.group_thresh_dists)
-                            _insert_reentrant!(p_dc, Λ, groups_by_class[dest_c], noise)
+                            eid_d = _insert_reentrant!(p_dc, Λ, groups_by_class[dest_c], noise)
+                            has_k_d = _has_kernel(kernel_vec, dest)
+                            d_inf_d = has_het_inf ? inf_dists[dest] : nothing
+                            if d_inf_d !== nothing || has_k_d
+                                ι_d = d_inf_d === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_INF, d_inf_d, eid_d, dest, 1)
+                                driven_inf_weights[dest][eid_d] = ι_d
+                                if d_inf_d !== nothing && !has_k_d
+                                    u_eff[dest] += ι_d
+                                end
+                                if has_k_d
+                                    _add_active_infective!(active_inf_pool, eid_d, dest, t, 0.0, ι_d)
+                                end
+                            end
                         end
                     end
                 end
@@ -2847,12 +2935,32 @@ function _hybrid_inner_loop!(
                 if use_pools && dest_c != 0
                     p_dc = pools[dest_c]
                     if !is_aggregate_inverter || p_dc.track_active_list || any(!isnothing, p_dc.group_thresh_dists)
-                        _insert_reentrant!(p_dc, Λ, groups_by_class[dest_c], noise)
+                        eid_d = _insert_reentrant!(p_dc, Λ, groups_by_class[dest_c], noise)
+                        has_k_d = _has_kernel(kernel_vec, dest)
+                        d_inf_d = has_het_inf ? inf_dists[dest] : nothing
+                        if d_inf_d !== nothing || has_k_d
+                            ι_d = d_inf_d === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_INF, d_inf_d, eid_d, dest, 1)
+                            driven_inf_weights[dest][eid_d] = ι_d
+                            if d_inf_d !== nothing && !has_k_d
+                                u_eff[dest] += ι_d
+                            end
+                            if has_k_d
+                                _add_active_infective!(active_inf_pool, eid_d, dest, t, 0.0, ι_d)
+                            end
+                        end
                     end
                 elseif is_auto[dest]
                     st.entry_agent_seq += 1
                     eid = pack_entity_id(20000, st.entry_agent_seq)
                     fired_eid = eid
+            if has_het_inf && inf_dists[grp.src_sp] !== nothing && !_has_kernel(kernel_vec, grp.src_sp)
+                w_old = pop!(driven_inf_weights[grp.src_sp], eid, 1.0)
+                u_eff[grp.src_sp] = (u[grp.src_sp] <= 1) ? 0.0 : max(0.0, u_eff[grp.src_sp] - w_old)
+            end
+            if has_kernels && _has_kernel(kernel_vec, grp.src_sp)
+                _remove_active_infective!(active_inf_pool, eid)
+                pop!(driven_inf_weights[grp.src_sp], eid, 1.0)
+            end
                     spec = auto_exits_vec[dest]
                     has_k_dest = _has_kernel(kernel_vec, dest)
                     if !has_het_inf
@@ -2951,7 +3059,19 @@ function _hybrid_inner_loop!(
                         if dest_c != 0
                             p_dc = pools[dest_c]
                             if !is_aggregate_inverter || p_dc.track_active_list || any(!isnothing, p_dc.group_thresh_dists)
-                                _insert_reentrant!(p_dc, Λ, groups_by_class[dest_c], noise)
+                                eid_d = _insert_reentrant!(p_dc, Λ, groups_by_class[dest_c], noise)
+                                has_k_d = _has_kernel(kernel_vec, dest)
+                                d_inf_d = has_het_inf ? inf_dists[dest] : nothing
+                                if d_inf_d !== nothing || has_k_d
+                                    ι_d = d_inf_d === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_INF, d_inf_d, eid_d, dest, 1)
+                                    driven_inf_weights[dest][eid_d] = ι_d
+                                    if d_inf_d !== nothing && !has_k_d
+                                        u_eff[dest] += ι_d
+                                    end
+                                    if has_k_d
+                                        _add_active_infective!(active_inf_pool, eid_d, dest, t, 0.0, ι_d)
+                                    end
+                                end
                             end
                         end
                     end
@@ -3604,7 +3724,7 @@ function _reactivate_or_carry_absorbing_occ!(
                     τ_act, u_next, rx_next = _sample_autonomous_hop_at(noise, new_sp, eid_a, next_hop, t_cur)
                     if isfinite(τ_act)
                         st.ev_seq += 1
-                        push!(event_heap, _AutoEvent(t_cur + τ_act, st.ev_seq, eid_a, u_idx, u_next, rx_next, next_hop, ι_a, t_ent_a, init_a, t_cur + τ_act, cur_epoch))
+                        push!(event_heap, _AutoEvent(t_cur + τ_act, st.ev_seq, eid_a, u_idx, u_next, rx_next, next_hop, ι_a, t_cur, 0.0, t_cur + τ_act, cur_epoch))
                     else
                         push!(still_abs, (eid_a, ι_a, t_ent_a, init_a, hop_a, cur_epoch))
                     end
@@ -3612,18 +3732,68 @@ function _reactivate_or_carry_absorbing_occ!(
                     τ_d, τ_raw, u_next, rx_next = _sample_discrete_hop_with_raw(noise, new_sp, eid_a, next_hop, dt, hazard_mode, dwell_rounding, t_cur)
                     if isfinite(τ_d)
                         st.ev_seq += 1
-                        push!(event_heap, _AutoEvent(t_cur + τ_d, st.ev_seq, eid_a, u_idx, u_next, rx_next, next_hop, ι_a, t_ent_a, init_a, t_cur + τ_raw, cur_epoch))
+                        push!(event_heap, _AutoEvent(t_cur + τ_d, st.ev_seq, eid_a, u_idx, u_next, rx_next, next_hop, ι_a, t_cur, 0.0, t_cur + τ_raw, cur_epoch))
                     else
                         push!(still_abs, (eid_a, ι_a, t_ent_a, init_a, hop_a, cur_epoch))
                     end
                 end
             elseif carry_autonomous
                 # Occupant drew chronic τ == Inf from active `old_sp`, and `new_sp != old_sp` under `carry_autonomous = true`.
-                # Preserve existing chronic clocks/branches while racing any newly enabled independent competing clocks!
+                # Preserve unchanged chronic clocks/branches while racing newly enabled / cured clocks & branches!
                 t_birth = t_ent_a - init_a
                 best_τ = Inf
                 best_dest = 0
                 best_rx = 0
+
+                # 1. Handle cured chronic @branch arm in :branching or :composite
+                if (new_sp.policy === :branching || new_sp.policy === :composite) &&
+                   (old_sp.policy === :branching || old_sp.policy === :composite)
+                    # Collect old branches that could produce τ == Inf (weight proportional to p_old * P(D_old == Inf))
+                    inf_b_w = Float64[]
+                    inf_b_new_idx = Int[]
+                    for (kb, rx_b) in enumerate(old_sp.branch_rx_idxs)
+                        p_inf_old = _prob_at_inf(old_sp.branch_dists[kb])
+                        p_inf_old > 0.0 || continue
+                        w_b = old_sp.branch_probs[kb] * p_inf_old
+                        w_b > 0.0 || continue
+                        # Match corresponding branch in new_sp by rx_idx
+                        nb_pos = findfirst(==(rx_b), new_sp.branch_rx_idxs)
+                        push!(inf_b_w, w_b)
+                        push!(inf_b_new_idx, nb_pos === nothing ? 0 : nb_pos)
+                    end
+                    if !isempty(inf_b_w)
+                        picked_i = length(inf_b_w) == 1 ? 1 : _draw_cat_carry(noise, inf_b_w, eid_a, iv_seq, 50)
+                        nb_pos = inf_b_new_idx[picked_i]
+                        if nb_pos > 0
+                            d_new_b = new_sp.branch_dists[nb_pos]
+                            # Check if this chronic branch was cured (now has finite mass / smaller P(Inf))
+                            d_old_b = old_sp.branch_dists[findfirst(==(new_sp.branch_rx_idxs[nb_pos]), old_sp.branch_rx_idxs)]
+                            if d_new_b != d_old_b && _dist_has_finite_mass_strict(d_new_b) &&
+                               (_prob_at_inf(d_new_b) < _prob_at_inf(d_old_b))
+                                τ_b = draw_from_dist(noise, LANE_CARRY, d_new_b, eid_a, 51, iv_seq)
+                                if τ_b < best_τ
+                                    best_τ = τ_b
+                                    best_dest = _dest_to_int(new_sp.branch_dest_idxs[nb_pos])
+                                    best_rx = new_sp.branch_rx_idxs[nb_pos]
+                                end
+                            end
+                        end
+                    end
+                elseif (new_sp.policy === :branching || new_sp.policy === :composite) &&
+                       !(old_sp.policy === :branching || old_sp.policy === :composite)
+                    # Switched from non-branching chronic exit into a branching spec
+                    if any(d -> _dist_has_finite_mass_strict(d), new_sp.branch_dists)
+                        kb_new = draw_categorical(noise, new_sp.branch_probs, eid_a, 52, iv_seq)
+                        τ_b = draw_from_dist(noise, LANE_CARRY, new_sp.branch_dists[kb_new], eid_a, 53, iv_seq)
+                        if τ_b < best_τ
+                            best_τ = τ_b
+                            best_dest = _dest_to_int(new_sp.branch_dest_idxs[kb_new])
+                            best_rx = new_sp.branch_rx_idxs[kb_new]
+                        end
+                    end
+                end
+
+                # 2. Race newly enabled or cured independent competing / external exits
                 cand_rxs = new_sp.policy === :composite ? new_sp.ext_rx_idxs :
                            (new_sp.policy === :competing || new_sp.policy === :markov ? new_sp.rx_idxs : Int[])
                 cand_dests = new_sp.policy === :composite ? new_sp.ext_dest_idxs : new_sp.dest_idxs
@@ -3632,10 +3802,19 @@ function _reactivate_or_carry_absorbing_occ!(
                 cand_fns = new_sp.policy === :composite ? new_sp.ext_dist_fns : new_sp.dist_fns
                 for (kn, rx_k) in enumerate(cand_rxs)
                     d_old_k = _find_rx_dist_at(old_sp, rx_k, t_birth)
-                    if d_old_k === nothing || !_dist_has_finite_mass_strict(d_old_k)
-                        d_new_k = (new_sp.has_time_dep && kn <= length(cand_td) && cand_td[kn]) ?
-                                  _eval_dist_at(cand_fns[kn], new_sp.p_sym, t_cur, true) :
-                                  cand_dists[kn]
+                    is_td_k = (new_sp.has_time_dep && kn <= length(cand_td) && cand_td[kn])
+                    # For time-dependent `~ Dist(t)`, compare at the occupant's entry time `t_birth` first:
+                    # an unrelated parameter change (e.g. β) leaves `d_new_birth == d_old_k` and must NOT redraw!
+                    if is_td_k && d_old_k !== nothing
+                        d_new_birth = try _eval_dist_at(cand_fns[kn], new_sp.p_sym, t_birth, true) catch; nothing end
+                        if d_new_birth !== nothing && d_new_birth == d_old_k
+                            continue
+                        end
+                    end
+                    d_new_k = is_td_k ? _eval_dist_at(cand_fns[kn], new_sp.p_sym, t_cur, true) : cand_dists[kn]
+                    is_cured_mixed = (d_old_k !== nothing && d_new_k != d_old_k &&
+                                      _prob_at_inf(d_old_k) > 0.0 && _prob_at_inf(d_new_k) < _prob_at_inf(d_old_k))
+                    if d_old_k === nothing || !_dist_has_finite_mass_strict(d_old_k) || is_cured_mixed
                         τ_cand = if dt !== nothing && hazard_mode === :probability && new_sp.policy === :markov
                             pk = new_sp.rates[kn]
                             (0.0 <= pk <= 1.0) || throw(DomainError(pk, "SellkeDiscrete(hazard_mode=:probability): exit probability must lie in [0, 1]; got $pk."))
@@ -3658,7 +3837,7 @@ function _reactivate_or_carry_absorbing_occ!(
                         eff_r = new_sp.policy === :markov ? :ceil : dwell_rounding
                         t_cur + (best_τ == 0.0 ? (new_sp.policy === :markov ? dt : 0.0) : _quantize_dwell_to_grid(best_τ, dt, eff_r))
                     end
-                    push!(event_heap, _AutoEvent(t_sched, st.ev_seq, eid_a, u_idx, best_dest, best_rx, hop_a + 1, ι_a, t_ent_a, init_a, t_cur + best_τ, cur_epoch))
+                    push!(event_heap, _AutoEvent(t_sched, st.ev_seq, eid_a, u_idx, best_dest, best_rx, hop_a + 1, ι_a, t_cur, 0.0, t_cur + best_τ, cur_epoch))
                 else
                     push!(still_abs, (eid_a, ι_a, t_ent_a, init_a, hop_a, cur_epoch))
                 end
@@ -3669,6 +3848,111 @@ function _reactivate_or_carry_absorbing_occ!(
         absorbing_occ[u_idx] = still_abs
     end
     return nothing
+end
+
+function _compile_het_base_for_rx_list(adapted::AdaptedSystem, sc::StructuralClassification,
+                                       driven_rx_list::Vector{Int},
+                                       param_values::Dict{Any, Float64},
+                                       inf_dists::Vector{Union{Nothing, UnivariateDistribution}},
+                                       kernel_vec)
+    n_sp = length(adapted.species)
+    n_drx = length(driven_rx_list)
+    het_rx_mode = zeros(Int, n_drx)
+    weighted_donor = BitVector(inf_dists[i] !== nothing || _has_kernel(kernel_vec, i) for i in 1:n_sp)
+    if !any(weighted_donor) || n_drx == 0
+        h_exprs = Any[sc.per_capita_hazards[r] for r in driven_rx_list]
+        return (_compile_hazard_functions(adapted, h_exprs, param_values; cache_key = driven_rx_list), het_rx_mode)
+    end
+    het_base_exprs = Vector{Any}(undef, n_drx)
+    dual_idxs = Int[]
+    dual_exprs = Any[]
+    need_base = false
+    Base.@lock _SYMBOLICS_LOCK begin
+        eff_syms = [Symbolics.variable(Symbol(:__sellke_eff_, i)) for i in 1:n_sp]
+        eff_sub_map = Dict{Any, Any}(adapted.species[i] => eff_syms[i] for i in 1:n_sp if weighted_donor[i])
+        for (k, r_idx) in enumerate(driven_rx_list)
+            rx = adapted.reactions[r_idx]
+            src_sp = sc.reaction_sources[r_idx]
+            het_subs = Int[]
+            if !rx.only_use_rate
+                for (si, st) in rx.substrates
+                    if si != src_sp && st == 1 && weighted_donor[si]
+                        push!(het_subs, si)
+                    end
+                end
+            end
+            if length(het_subs) == 1
+                c_sp = het_subs[1]
+                het_rx_mode[k] = c_sp
+                base_ex = rx.rate_expr
+                for (si, st) in rx.substrates
+                    if si == c_sp
+                        continue
+                    elseif si == src_sp
+                        if st > 1
+                            sp_sym = adapted.species[si]
+                            for m in 1:(st - 1)
+                                base_ex = base_ex * (sp_sym - m)
+                            end
+                            if adapted.combinatoric_ratelaws
+                                base_ex = base_ex / factorial(st)
+                            end
+                        end
+                        continue
+                    end
+                    sp_sym = adapted.species[si]
+                    for m in 0:(st - 1)
+                        base_ex = base_ex * (m == 0 ? sp_sym : (sp_sym - m))
+                    end
+                    if adapted.combinatoric_ratelaws && st > 1
+                        base_ex = base_ex / factorial(st)
+                    end
+                end
+                het_base_exprs[k] = base_ex
+                need_base = true
+            else
+                h_ex = sc.per_capita_hazards[r_idx]
+                h_vars = Symbolics.get_variables(h_ex)
+                w_in_h = [si for si in 1:n_sp if weighted_donor[si] && any(v -> isequal(v, adapted.species[si]), h_vars)]
+                if length(w_in_h) == 1
+                    c_sp = w_in_h[1]
+                    ok_lin, coeff_ex = _extract_donor_factor(h_ex, adapted.species[c_sp])
+                    if ok_lin
+                        het_rx_mode[k] = c_sp
+                        het_base_exprs[k] = coeff_ex
+                        need_base = true
+                    else
+                        het_rx_mode[k] = -2
+                        het_base_exprs[k] = 0
+                        push!(dual_idxs, k)
+                        push!(dual_exprs, _rewrite_het_numerator_only(h_ex, eff_sub_map))
+                    end
+                elseif !isempty(w_in_h)
+                    het_rx_mode[k] = -2
+                    het_base_exprs[k] = 0
+                    push!(dual_idxs, k)
+                    push!(dual_exprs, _rewrite_het_numerator_only(h_ex, eff_sub_map))
+                else
+                    het_rx_mode[k] = 0
+                    het_base_exprs[k] = h_ex
+                end
+            end
+        end
+        base_compiled = need_base ? _compile_hazard_functions(adapted, het_base_exprs, param_values) :
+                        _compile_hazard_functions(adapted, Any[sc.per_capita_hazards[r] for r in driven_rx_list], param_values; cache_key = driven_rx_list)
+        if !isempty(dual_idxs)
+            p_vec = Float64[param_values[p] for p in adapted.parameters]
+            dual_fn!, has_p_d = if isempty(adapted.parameters)
+                _, fn! = Symbolics.build_function(dual_exprs, adapted.species, eff_syms, adapted.iv; expression = Val(false))
+                (fn!, false)
+            else
+                _, fn! = Symbolics.build_function(dual_exprs, adapted.species, eff_syms, adapted.parameters, adapted.iv; expression = Val(false))
+                (fn!, true)
+            end
+            return (_CompiledHazards(_DualHetBaseEval(base_compiled.eval!, dual_fn!, dual_idxs, p_vec, has_p_d)), het_rx_mode)
+        end
+        return (base_compiled, het_rx_mode)
+    end
 end
 
 function _get_cached_iv_epoch_report(base_report::CompilationReport,
@@ -3748,14 +4032,13 @@ function _simulate_hybrid(report::CompilationReport,
     length(u0) == n_sp || throw(ArgumentError("u0 length mismatch."))
     all(>=(0), u0) || throw(ArgumentError("Initial species counts must be non-negative integers."))
 
-    # Partition interventions: apply parameter updates for iv.time <= t0 BEFORE initial compilation;
-    # apply StatePulses strictly at iv.time == t0 AFTER initial founders are sampled (skip iv.time < t0 pulses)
+    # Partition interventions: apply parameter updates strictly BEFORE t0 (iv.time < t0) before initial compilation;
+    # keep iv.time == t0 in `ivs` so it fires immediately AFTER founders are sampled (respecting `carry_autonomous = false`
+    # and applying t == t0 StatePulses cleanly after InitialHistory / :equilibrium!).
     ivs_init = isempty(alg.interventions) ? ScheduledIntervention[] :
-               ScheduledIntervention[iv for iv in alg.interventions if iv.time <= t0]
-    ivs_t0_pulses = isempty(ivs_init) ? StatePulse[] :
-                    StatePulse[p for iv in ivs_init if iv.time == t0 for p in iv.state_pulses]
+               ScheduledIntervention[iv for iv in alg.interventions if iv.time < t0]
     ivs = isempty(alg.interventions) ? ScheduledIntervention[] :
-          ScheduledIntervention[iv for iv in alg.interventions if t0 < iv.time <= t_end]
+          ScheduledIntervention[iv for iv in alg.interventions if t0 <= iv.time <= t_end]
     n_ivs_applied = length(ivs_init)
 
     # Protect all intervention-targeted parameters from zero-rate pruning so 0 -> positive works!
@@ -3827,6 +4110,7 @@ function _simulate_hybrid(report::CompilationReport,
 
     driven_h_eval = plan.driven_h_eval
     driven_het_base_eval = plan.driven_het_base_eval
+    het_rx_mode = copy(plan.het_rx_mode)
     entry_eval = plan.entry_eval
     h_buf = Vector{Float64}(undef, length(driven_rx_list))
     h_alt_buf = (has_het_inf || kernel_vec !== nothing) ? Vector{Float64}(undef, length(driven_rx_list)) : Float64[]
@@ -3848,7 +4132,7 @@ function _simulate_hybrid(report::CompilationReport,
         u_eff[i] = fv
     end
     if has_het_inf || kernel_vec !== nothing
-        for u_idx in plan.active_auto
+        for u_idx in 1:n_sp
             if inf_dists[u_idx] !== nothing || _has_kernel(kernel_vec, u_idx)
                 u_eff[u_idx] = 0.0
             end
@@ -3865,8 +4149,7 @@ function _simulate_hybrid(report::CompilationReport,
         Float64[draw_exp(noise, LANE_CHANNEL, entry_rxs[k], 0, 1) for k in 1:nE]
     entry_fire_idx = isempty(entry_rxs) ? Int[] : ones(Int, nE)
 
-    all_pulse_ivs = isempty(ivs_t0_pulses) ? ivs : vcat(ScheduledIntervention[ScheduledIntervention(t0, Pair{Symbol, Float64}[], false, ivs_t0_pulses)], ivs)
-    transfer_srcs = _collect_transfer_source_species(all_pulse_ivs, adapted)
+    transfer_srcs = _collect_transfer_source_species(ivs, adapted)
     track_absorbing = falses(n_sp)
     for r in eachindex(adapted.reactions)
         s_r = sc.reaction_sources[r]
@@ -3877,14 +4160,43 @@ function _simulate_hybrid(report::CompilationReport,
     for ts_idx in transfer_srcs
         track_absorbing[ts_idx] = true
     end
-    fpa_hybrid = alg.force_per_agent ? union(transfer_srcs, Set(active_driven)) : transfer_srcs
-    use_pools_outer = !is_aggregate_inverter || has_thresh
+    fpa_hybrid = alg.force_per_agent ? union(transfer_srcs, Set(active_driven)) : copy(transfer_srcs)
+    driven_inf_weights = [Dict{UInt64, Float64}() for _ in 1:n_sp]
+    has_driven_inf_or_k = false
+    for d_sp in active_driven
+        if (has_het_inf && inf_dists[d_sp] !== nothing) || _has_kernel(kernel_vec, d_sp)
+            push!(fpa_hybrid, d_sp)
+            has_driven_inf_or_k = true
+        end
+    end
+    use_pools_outer = !is_aggregate_inverter || has_thresh || has_driven_inf_or_k
     pools = if !use_pools_outer
         _DrivenClassPool[]
     else
         _init_driven_pools(active_driven, groups, groups_by_class, u0, sus_dists, noise, report.equivalence;
-                           track_active_for_thresh = is_aggregate_inverter && has_thresh,
-                           force_per_agent_species = fpa_hybrid)
+                           track_active_for_thresh = (is_aggregate_inverter && has_thresh) || has_driven_inf_or_k,
+                           force_per_agent_species = fpa_hybrid,
+                           struct_driven = sc.driven)
+    end
+    if has_driven_inf_or_k
+        for c_idx in 1:nD
+            d_sp = active_driven[c_idx]
+            has_k_d = _has_kernel(kernel_vec, d_sp)
+            d_inf_d = has_het_inf ? inf_dists[d_sp] : nothing
+            (d_inf_d !== nothing || has_k_d) || continue
+            nc_p = pools[c_idx].class_idx
+            for ag in 1:u0[d_sp]
+                eid_ag = pack_entity_id(nc_p, ag)
+                ι_ag = d_inf_d === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_INF, d_inf_d, eid_ag, d_sp, 1)
+                driven_inf_weights[d_sp][eid_ag] = ι_ag
+                if d_inf_d !== nothing && !has_k_d
+                    u_eff[d_sp] += ι_ag
+                end
+                if has_k_d
+                    _add_active_infective!(active_inf_pool, eid_ag, d_sp, t0, 0.0, ι_ag)
+                end
+            end
+        end
     end
 
     # Initialize autonomous founders (preserving sampled initial age for @infectivity kernels!)
@@ -3932,16 +4244,6 @@ function _simulate_hybrid(report::CompilationReport,
                              chv_budget, 1, SciMLBase.ReturnCode.Success, 1,
                              false, 0.0, Inf, 0.0, 0)
     epoch_specs = Vector{Vector{Union{Nothing, CompiledAutonomousExit}}}([auto_exits_vec])
-
-    # Apply any t == t0 StatePulses AFTER founders so InitialHistory / :equilibrium stay exact!
-    if !isempty(ivs_t0_pulses)
-        _, event_heap = _apply_hybrid_state_pulses!(
-            ivs_t0_pulses, t0, adapted, plan, auto_exits_vec,
-            inf_dists, has_het_inf, kernel_vec, active_inf_pool,
-            pools, use_pools_outer, Λ, event_heap, absorbing_occ, track_absorbing,
-            u, u_counts, u_eff, noise, st
-        )
-    end
 
     # Prepare saveat schedule
     save_grid = _build_save_grid(saveat, t0, t_end)
@@ -3997,7 +4299,7 @@ function _simulate_hybrid(report::CompilationReport,
             ws_ode, y0_buf, rem_Q, rem_E, thresh_gids, dxc_buf,
             ts, us, save_grid, save_events, ev_times, ev_rxs,
             ev_eids, ev_enters, ev_init_ages,
-            ivs, t_end, maxevents, st
+            ivs, t_end, maxevents, st, het_rx_mode, driven_inf_weights
         )
         paused_iv || break
 
@@ -4068,12 +4370,21 @@ function _simulate_hybrid(report::CompilationReport,
                 end
                 if has_het_inf || kernel_vec !== nothing
                     iv_plan = _get_cached_driven_plan(iv_rep, exit_grouping)
-                    driven_het_base_eval = iv_plan.driven_het_base_eval
+                    if iv_plan.driven_rx_list == driven_rx_list
+                        driven_het_base_eval = iv_plan.driven_het_base_eval
+                        copyto!(het_rx_mode, iv_plan.het_rx_mode)
+                    else
+                        driven_het_base_eval, new_hrm = _compile_het_base_for_rx_list(
+                            adapted, sc, driven_rx_list, cur_pvals, inf_dists, kernel_vec
+                        )
+                        copyto!(het_rx_mode, new_hrm)
+                    end
                     if length(h_alt_buf) < length(driven_rx_list)
                         resize!(h_alt_buf, length(driven_rx_list))
                     end
                 else
                     driven_het_base_eval = driven_h_eval
+                    fill!(het_rx_mode, 0)
                 end
             end
             if !isempty(iv.state_pulses)
@@ -4084,8 +4395,12 @@ function _simulate_hybrid(report::CompilationReport,
                     u, u_counts, u_eff, noise, st
                 )
                 if pulse_changed && save_grid === nothing
-                    push!(ts, st.t)
-                    push!(us, copy(u))
+                    if length(ts) == 1 && ts[1] == st.t && st.n_events == 0
+                        us[1] = copy(u)
+                    else
+                        push!(ts, st.t)
+                        push!(us, copy(u))
+                    end
                 end
             end
         end

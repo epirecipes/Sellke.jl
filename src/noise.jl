@@ -488,7 +488,7 @@ end
 Zero-variance deterministic Sellke noise tape:
 - `threshold_mode`:
   - `:harmonic` — exact expected Rényi order statistics `Q_(k) = H_{S_0} - H_{S_0 - k}` (`E_k = 1`).
-  - `:midpoint` — exact midpoint quantiles `q_k = -log(1 - (k - 0.5) / S_0)` (requires `n_sus > 0` for finite-population grid, falling back to van der Corput for `k > n_sus`).
+  - `:midpoint` — exact midpoint quantiles `q_k = -log(1 - (k - 0.5) / S_0)` (requires `n_sus > 0` for finite-population grid, falling back to a `√p` Weyl low-discrepancy sequence for `k > n_sus`).
   - `:median` — exact median Rényi spacings (`E_k = log(2)`).
 - `dwell_mode`:
   - `:stratified` — base-2 van der Corput quantiles `ϕ_2(i)` for primary single-stage dwells paired with independent Farey-safe `√p` Kronecker/Weyl low-discrepancy sequences across competing risks, multi-stage hops, and auxiliary lanes (preserving full dispersion without monotone-arc collapse).
@@ -765,6 +765,9 @@ end
             if has_cls_vec && 1 <= lo <= length(noise.class_n_sus) && s >= 1
                 k = s
                 S0 = @inbounds noise.class_n_sus[lo]
+            elseif has_cls_vec && length(noise.class_n_sus) == 1 && s == 1 && 1 <= lo <= noise.class_n_sus[1]
+                k = lo
+                S0 = @inbounds noise.class_n_sus[1]
             elseif !has_cls_vec && lo == 1 && s >= 1
                 k = s
                 S0 = noise.n_sus
@@ -810,7 +813,7 @@ end
         return _validate_nonneg_dwell(Float64(d.value), d)
     end
     if noise.dwell_mode === :mean
-        m = Float64(Distributions.mean(d))
+        m = _dist_mean_safe(d)
         isfinite(m) || throw(DomainError(m, "Distribution `$d` does not have a finite mean for dwell_mode = :mean."))
         return _validate_nonneg_dwell(m, d)
     elseif noise.dwell_mode === :median
@@ -888,10 +891,12 @@ next_replicate(noise::QMCSellkeNoise, rep::Integer) =
         return d <= max_dim ? d : 0
     elseif lane == LANE_Q_IND && sub == 0 && cls == 0
         k = if nc == 1
-            if lo == 1 && s >= 1
-                s
-            elseif s == 1 && lo >= 1
-                lo
+            if lo == 1 && s == 1
+                1
+            elseif lo == 1 && s >= 2
+                2 * s - 2
+            elseif s == 1 && lo >= 2
+                2 * lo - 1
             else
                 0
             end

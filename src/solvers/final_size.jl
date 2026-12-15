@@ -56,7 +56,7 @@ struct RaoBlackwellResult
     evidence_mean::Float64        # Unbiased marginal evidence estimate P(Z = z_obs)
     evidence_se::Float64          # Monte Carlo standard error of evidence_mean
     ess::Float64                  # Effective sample size (∑ w)^2 / ∑ w^2
-    n_nonempty::Int               # Number of tapes with nonempty [lo, hi)
+    n_nonempty::Int               # Number of tapes with positive prior mass Π([lo_r, hi_r)) > 0
     weights::Vector{Float64}      # Exact prior interval masses Π([lo_r, hi_r))
     intervals::Vector{BetaInterval}
     samples::Vector{Float64}      # Conditional draws β_r ~ Truncated(prior, lo_r, hi_r) (NaN if empty)
@@ -164,7 +164,8 @@ function _accumulate_autonomous_case!(ΔΛ::Vector{Float64},
                                       first_hop = nothing,
                                       auto_pos::Union{Nothing, Vector{Int}} = nothing,
                                       B_scale::Float64 = 1.0,
-                                      max_hops::Int = 10_000_000)
+                                      max_hops::Int = 10_000_000,
+                                      can_reach_inf_or_abs::Union{Nothing, BitVector} = nothing)
     fill!(ΔΛ, 0.0)
     u = _dest_to_int(u_start)
     hop = 1
@@ -172,6 +173,9 @@ function _accumulate_autonomous_case!(ΔΛ::Vector{Float64},
     B = l1.B
     sh = l1.shedding
     while u != 0
+        if can_reach_inf_or_abs !== nothing && !@inbounds(can_reach_inf_or_abs[u])
+            break
+        end
         spec = @inbounds auto_exits[u]
         (spec === nothing || spec.policy === :absorbing) && break
         if hop == 1 && first_hop !== nothing
@@ -275,6 +279,13 @@ function final_size(report::CompilationReport, u0map;
     if _has_susceptibility_kernels(report.structural.adapted)
         throw(ArgumentError("`final_size` does not support `@susceptibility` continuous waning immunity kernels; simulate with `SellkeWaning()`."))
     end
+    meta_fs = report.structural.adapted.system_metadata
+    if meta_fs !== nothing && meta_fs.flow_spec !== nothing
+        throw(ArgumentError("`final_size` does not support declarative `@flow` continuous ODEs; use `SellkeHybrid()`."))
+    end
+    if meta_fs !== nothing && meta_fs.interventions !== nothing
+        throw(ArgumentError("`final_size` does not support embedded `@interventions`; simulate with `SellkeHybrid()`."))
+    end
     if report.level !== :final_size || report.level1 === nothing
         throw(ArgumentError("SellkeFinalSize requires a model classified at `:final_size` (L1.0–L1.7); got `:$(report.level)`. Reasons: $(join(report.reasons, "; "))"))
     end
@@ -303,11 +314,62 @@ function final_size(report::CompilationReport, u0map;
     Λ = zeros(Float64, nD)
     ΔΛ = zeros(Float64, nD)
 
+    # Precompute autonomous states that can reach an infectious, shedding, or absorbing state (so closed
+    # post-recovery cycles like R1 <--> R2 terminate cleanly without infinite hops!).
+    can_reach_inf_or_abs = falses(n_sp)
+    rev_auto = [Int[] for _ in 1:n_sp]
+    q_ra = Int[]
+    for u_idx in l1.autonomous
+        sp_u = auto_exits[u_idx]
+        is_abs_u = (sp_u === nothing || sp_u.policy === :absorbing)
+        is_inf_u = (inf_pos[u_idx] > 0)
+        is_shed_u = false
+        if l1.shedding !== nothing
+            ul = auto_pos[u_idx]
+            if ul > 0 && any(>(0.0), @view l1.shedding.shed_rates[ul, :])
+                is_shed_u = true
+            end
+        end
+        if is_abs_u || is_inf_u || is_shed_u
+            can_reach_inf_or_abs[u_idx] = true
+            push!(q_ra, u_idx)
+        end
+        if sp_u !== nothing
+            for dests_v in (sp_u.dest_idxs, sp_u.branch_dest_idxs, sp_u.ext_dest_idxs)
+                for d_i in dests_v
+                    if d_i === nothing
+                        if !can_reach_inf_or_abs[u_idx]
+                            can_reach_inf_or_abs[u_idx] = true
+                            push!(q_ra, u_idx)
+                        end
+                    else
+                        push!(rev_auto[d_i], u_idx)
+                    end
+                end
+            end
+        end
+    end
+    q_h = 1
+    while q_h <= length(q_ra)
+        cur = q_ra[q_h]; q_h += 1
+        for prev in rev_auto[cur]
+            if !can_reach_inf_or_abs[prev]
+                can_reach_inf_or_abs[prev] = true
+                push!(q_ra, prev)
+            end
+        end
+    end
+
     # 1. Accumulate pressure from initial founders in autonomous compartments (ascending species idx)
+    struct_driven_set = Set(sc.driven)
     founder_seq = 0
     for u_idx in l1.autonomous
-        m_u = u0[u_idx]
         spec_u = @inbounds auto_exits[u_idx]
+        if (u_idx in struct_driven_set) && (spec_u === nothing || spec_u.policy === :absorbing) &&
+           inf_dists[u_idx] === nothing
+            continue
+        end
+        m_u = u0[u_idx]
         for occ_idx in 1:m_u
             founder_seq += 1
             eid = pack_entity_id(0, founder_seq)
@@ -317,7 +379,8 @@ function final_size(report::CompilationReport, u0map;
                    nothing
             _accumulate_autonomous_case!(ΔΛ, raw_sev, eff_sev, u_idx, eid,
                                          l1, inf_pos, auto_exits, inf_dists, tape;
-                                         first_hop = fhop, auto_pos = auto_pos)
+                                         first_hop = fhop, auto_pos = auto_pos,
+                                         can_reach_inf_or_abs = can_reach_inf_or_abs)
             @inbounds for b in 1:nD
                 Λ[b] += ΔΛ[b]
             end
@@ -326,6 +389,7 @@ function final_size(report::CompilationReport, u0map;
 
     # 2. Prepare per-class threshold streams (lazy O(Z) Rényi for homogeneous; sorted for heterogeneous)
     n_init = [u0[d_sp] for d_sp in l1.classes]
+    noise_cls = [something(findfirst(==(d_sp), sc.driven), a) for (a, d_sp) in enumerate(l1.classes)]
     Z = zeros(Int, nD)
     is_het = [sus_dists[d_sp] !== nothing for d_sp in l1.classes]
 
@@ -336,6 +400,7 @@ function final_size(report::CompilationReport, u0map;
 
     for a in 1:nD
         na = n_init[a]
+        nc_a = noise_cls[a]
         if na == 0
             het_pairs[a] = Tuple{Float64, Int}[]
             continue
@@ -344,8 +409,8 @@ function final_size(report::CompilationReport, u0map;
             d_sus = sus_dists[l1.classes[a]]
             pairs = Vector{Tuple{Float64, Int}}(undef, na)
             for ag in 1:na
-                α = draw_from_dist(tape, LANE_HET_SUS, d_sus, a, 0, ag)
-                e = draw_exp(tape, LANE_Q_IND, a, 0, ag)
+                α = draw_from_dist(tape, LANE_HET_SUS, d_sus, nc_a, 0, ag)
+                e = draw_exp(tape, LANE_Q_IND, nc_a, 0, ag)
                 q = α > 0.0 ? e / α : Inf
                 pairs[ag] = (q, ag)
             end
@@ -354,7 +419,7 @@ function final_size(report::CompilationReport, u0map;
             Q_next[a] = pairs[1][1]
         else
             het_pairs[a] = Tuple{Float64, Int}[]
-            e1 = draw_exp(tape, LANE_Q_ORD, a, 0, 1)
+            e1 = draw_exp(tape, LANE_Q_ORD, nc_a, 0, 1)
             Q_next[a] = e1 / Float64(na)
         end
     end
@@ -365,16 +430,18 @@ function final_size(report::CompilationReport, u0map;
     while changed
         changed = false
         for a in 1:nD
+            nc_a = noise_cls[a]
             while Z[a] < n_init[a] && isfinite(Q_next[a]) && Q_next[a] <= Λ[a]
                 changed = true
                 min_margin = min(min_margin, abs(Λ[a] - Q_next[a]))
                 Z[a] += 1
                 k = Z[a]
-                eid = is_het[a] ? pack_entity_id(a, het_pairs[a][k][2]) : pack_entity_id(a, k)
+                eid = is_het[a] ? pack_entity_id(nc_a, het_pairs[a][k][2]) : pack_entity_id(nc_a, k)
                 u_entry = _choose_entry_compartment(tape, @view(l1.P[a, :]), l1.autonomous, eid)
                 _accumulate_autonomous_case!(ΔΛ, raw_sev, eff_sev, u_entry, eid,
                                              l1, inf_pos, auto_exits, inf_dists, tape;
-                                             auto_pos = auto_pos)
+                                             auto_pos = auto_pos,
+                                             can_reach_inf_or_abs = can_reach_inf_or_abs)
                 @inbounds for b in 1:nD
                     Λ[b] += ΔΛ[b]
                 end
@@ -384,7 +451,7 @@ function final_size(report::CompilationReport, u0map;
                     if is_het[a]
                         Q_next[a] = het_pairs[a][k + 1][1]
                     else
-                        ek = draw_exp(tape, LANE_Q_ORD, a, 0, k + 1)
+                        ek = draw_exp(tape, LANE_Q_ORD, nc_a, 0, k + 1)
                         Q_next[a] = Q_next[a] + ek / Float64(n_init[a] - k)
                     end
                 else
@@ -418,23 +485,38 @@ end
 # ---------------------------------------------------------------------------
 
 struct _ParamReadTracker <: AbstractDict{Symbol, Float64}
-    d::Dict{Symbol, Float64}
-    accessed::Set{Symbol}
-    inspected_all::Base.RefValue{Bool}
+    data::Dict{Symbol, Float64}
+    target::Symbol
+    read_target::Base.RefValue{Bool}
 end
-Base.length(t::_ParamReadTracker) = (t.inspected_all[] = true; length(t.d))
-Base.getindex(t::_ParamReadTracker, k::Symbol) = (push!(t.accessed, k); t.d[k])
-Base.get(t::_ParamReadTracker, k::Symbol, default) = (push!(t.accessed, k); get(t.d, k, default))
-Base.get(f::Union{Function, Type}, t::_ParamReadTracker, k::Symbol) = (push!(t.accessed, k); get(f, t.d, k))
-Base.haskey(t::_ParamReadTracker, k::Symbol) = (push!(t.accessed, k); haskey(t.d, k))
-Base.iterate(t::_ParamReadTracker, s...) = (t.inspected_all[] = true; iterate(t.d, s...))
-Base.keys(t::_ParamReadTracker) = (t.inspected_all[] = true; keys(t.d))
-Base.values(t::_ParamReadTracker) = (t.inspected_all[] = true; values(t.d))
+Base.length(t::_ParamReadTracker) = length(t.data)
+Base.iterate(t::_ParamReadTracker) = iterate(t.data)
+Base.iterate(t::_ParamReadTracker, st) = iterate(t.data, st)
+Base.keys(t::_ParamReadTracker) = keys(t.data)
+Base.values(t::_ParamReadTracker) = values(t.data)
+Base.haskey(t::_ParamReadTracker, k::Symbol) = haskey(t.data, k)
+function Base.getindex(t::_ParamReadTracker, k::Symbol)
+    k === t.target && (t.read_target[] = true)
+    return t.data[k]
+end
+function Base.get(t::_ParamReadTracker, k::Symbol, default)
+    k === t.target && (t.read_target[] = true)
+    return get(t.data, k, default)
+end
+function Base.get(f::Function, t::_ParamReadTracker, k::Symbol)
+    k === t.target && (t.read_target[] = true)
+    return get(f, t.data, k)
+end
 
 function _extract_unit_beta_scale(rn::ReactionSystem, pmap, param::Symbol;
                                   counter_species::AbstractVector{Symbol} = Symbol[],
                                   allow_shed_species::Bool = false)
+    adapted_b = adapt_reaction_system(rn)
+    resolved_p = Base.@lock _SYMBOLICS_LOCK resolve_parameters(adapted_b, pmap)
     p_dict = Dict{Symbol, Float64}()
+    for (i, psym) in enumerate(adapted_b.parameter_names)
+        p_dict[psym] = Float64(resolved_p[adapted_b.parameters[i]])
+    end
     for kv in pmap
         k = kv.first isa Symbol ? kv.first : _species_symbol(kv.first)
         p_dict[k] = Float64(kv.second)
@@ -442,31 +524,67 @@ function _extract_unit_beta_scale(rn::ReactionSystem, pmap, param::Symbol;
     haskey(p_dict, param) || throw(ArgumentError("Parameter `:$param` not found in parameter map."))
 
     meta = get_sellke_metadata(rn)
+    pb_lo, pb_hi = 0.0, Inf
+    if meta !== nothing && haskey(meta.param_bounds, param)
+        pb_lo, pb_hi = meta.param_bounds[param]
+    end
+    p_base_val = p_dict[param]
+    p_probe_a = (isfinite(p_base_val) && p_base_val > 0.0) ? p_base_val :
+                (isfinite(pb_hi) ? 0.5 * (max(0.0, pb_lo) + pb_hi) : max(1.0, pb_lo + 1.0))
+    p_probe_b = if isfinite(pb_hi)
+        cand = p_probe_a * 1.5
+        cand <= pb_hi ? cand : (0.5 * (max(0.0, pb_lo) + p_probe_a))
+    else
+        p_probe_a * 2.0 + 0.37
+    end
+    if p_probe_b == p_probe_a
+        p_probe_b = p_probe_a + 1.0
+    end
+
     if meta !== nothing
-        tracker_d = Dict{Symbol, Float64}(k => Float64(v) for (k, v) in p_dict)
-        @inline function _closure_reads_param(fn, time_dep::Bool = false)::Bool
+        p_d1 = copy(p_dict); p_d1[param] = p_probe_a
+        p_d2 = copy(p_dict); p_d2[param] = p_probe_b
+        # Primary check: read-tracking AbstractDict (catches sneaky threshold closures like `p[:β] > 10.0` AND works with stratify/defaults).
+        # Fallback on MethodError (closures strictly typed `::Dict{Symbol, Float64}`): evaluate across distinct concrete Dicts.
+        @inline function _closure_depends_on_param(fn, time_dep::Bool = false)::Bool
             (fn === nothing || fn isa Number || fn isa UnivariateDistribution) && return false
-            tr = _ParamReadTracker(tracker_d, Set{Symbol}(), Ref(false))
-            try
+            rt = Ref(false)
+            tr = _ParamReadTracker(p_d1, param, rt)
+            tracked_ok = try
                 time_dep ? fn(tr, 0.0) : fn(tr)
+                true
+            catch err
+                err isa MethodError ? false : true
+            end
+            if tracked_ok
+                rt[] && return true
+                return false
+            end
+            v1 = try
+                time_dep ? fn(p_d1, 0.0) : fn(p_d1)
             catch
                 return true
             end
-            return tr.inspected_all[] || (param in tr.accessed)
+            v2 = try
+                time_dep ? fn(p_d2, 0.0) : fn(p_d2)
+            catch
+                return true
+            end
+            return !(typeof(v1) === typeof(v2) && v1 == v2)
         end
         for (k, v) in meta.reaction_specs
             if v isa PassageSpec
-                if (param in v.param_syms) || _closure_reads_param(v.dist_fn, v.time_dependent)
+                if (param in v.param_syms) || _closure_depends_on_param(v.dist_fn, v.time_dependent)
                     throw(ArgumentError("beta_interval requires parameter `:$param` to scale only the infection matrix B, not dwell/branch specification `$k`."))
                 end
             elseif v isa BranchSpec
                 if (param in v.param_syms) ||
-                   any(fn -> _closure_reads_param(fn, false), v.weight_fns) ||
-                   any(fn -> _closure_reads_param(fn, false), v.dist_fns)
+                   any(fn -> _closure_depends_on_param(fn, false), v.weight_fns) ||
+                   any(fn -> _closure_depends_on_param(fn, false), v.dist_fns)
                     throw(ArgumentError("beta_interval requires parameter `:$param` to scale only the infection matrix B, not dwell/branch specification `$k`."))
                 end
             elseif v isa ThresholdSpec
-                if (param in v.param_syms) || _closure_reads_param(v.dist_fn, false)
+                if (param in v.param_syms) || _closure_depends_on_param(v.dist_fn, false)
                     throw(ArgumentError("beta_interval requires parameter `:$param` to scale only the infection matrix B, not driven threshold specification `$k`."))
                 end
             end
@@ -474,8 +592,8 @@ function _extract_unit_beta_scale(rn::ReactionSystem, pmap, param::Symbol;
         for (k, v) in meta.species_specs
             if v isa SpeciesSellkeSpec
                 if (param in v.param_syms) ||
-                   _closure_reads_param(v.susceptibility, false) ||
-                   _closure_reads_param(v.infectivity, false)
+                   _closure_depends_on_param(v.susceptibility, false) ||
+                   _closure_depends_on_param(v.infectivity, false)
                     throw(ArgumentError("beta_interval requires parameter `:$param` to scale only the infection matrix B, not species heterogeneity `$k`."))
                 end
             end
@@ -1024,6 +1142,15 @@ function _prior_interval_mass_and_sample(prior::UnivariateDistribution, lo::Floa
             end
         end
         return (w, last_x)
+    elseif prior isa Distributions.LocationScale && prior.ρ isa DiscreteUnivariateDistribution
+        μ_ls = Float64(prior.μ)
+        σ_ls = Float64(prior.σ)
+        if σ_ls > 0.0
+            w_sub, s_sub = _truncated_prior_weight_and_draw(prior.ρ, (lo - μ_ls) / σ_ls,
+                                                            isinf(hi) ? Inf : (hi - μ_ls) / σ_ls, u)
+            return w_sub > 0.0 ? (w_sub, μ_ls + σ_ls * s_sub) : (0.0, NaN)
+        end
+        return (0.0, NaN)
     elseif prior isa DiscreteUnivariateDistribution
         min_supp = try Float64(Distributions.minimum(prior)) catch; -Inf end
         max_supp = try Float64(Distributions.maximum(prior)) catch; Inf end

@@ -185,7 +185,7 @@ seir_base = @sellke_network begin
     0.2, H --> R
 end
 
-# Lift across child & adult age strata with asymmetric WAIFW mixing and stratum-specific p_hosp
+# Lift across child & adult age strata with assortative WAIFW mixing and stratum-specific p_hosp
 WAIFW = [2.4 0.8; 0.8 1.4]
 seir_age = stratify(seir_base, :age => [:child, :adult];
                     mixing = WAIFW, split_params = [:p_hosp])

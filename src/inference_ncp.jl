@@ -103,17 +103,32 @@ dwell sub-indices, and autonomous branching draws.
 """
 function gaussian_noise_dim(prob::SellkeProblem; extra::Integer = 0)
     sc = prob.report.structural
+    ad = sc.adapted
     auto_specs = compile_autonomous_exits(prob.report)
     plan = _get_cached_driven_plan(prob.report, prob.exit_grouping)
     n_classes = max(1, length(sc.driven))
-    n_groups_per_class = isempty(plan.groups_by_class) ? 1 : max(1, maximum(length, plan.groups_by_class))
+    # Count structural maximum driven exit groups per class (even if a base parameter is 0 and pruned in Pass 2!)
+    struct_max_g = 1
+    for d_sp in sc.driven
+        cnt_r = count(r -> sc.reaction_sources[r] == d_sp, eachindex(ad.reactions))
+        if prob.exit_grouping === :combined
+            struct_max_g = max(struct_max_g, cnt_r > 0 ? 1 : 0)
+        elseif prob.exit_grouping === :by_role
+            n_inf_r = count(r -> sc.reaction_sources[r] == d_sp && _is_driven_rx_infection(sc, ad, r), eachindex(ad.reactions))
+            n_oth_r = cnt_r - n_inf_r
+            struct_max_g = max(struct_max_g, (n_inf_r > 0 ? 1 : 0) + n_oth_r)
+        else
+            struct_max_g = max(struct_max_g, cnt_r)
+        end
+    end
+    n_groups_per_class = max(1, struct_max_g, isempty(plan.groups_by_class) ? 1 : maximum(length, plan.groups_by_class))
     class_stride = isempty(sc.driven) ? max(1, sum(Int, prob.u0)) :
                    max(1, maximum(Int(prob.u0[s]) for s in sc.driven))
     nt = max(1, n_classes * n_groups_per_class * class_stride)
 
     n_founders = isempty(sc.driven) ? max(1, sum(Int, prob.u0)) :
                  max(1, sum(Int(prob.u0[a]) for a in sc.autonomous; init = 0))
-    max_cls = max(n_classes, length(plan.groups))
+    max_cls = max(n_classes, length(plan.groups), n_classes * n_groups_per_class)
     n_agents = n_founders + max_cls * class_stride
     n_stages = max(1, count(a -> haskey(auto_specs, a) && _is_active_auto_spec(auto_specs[a]), sc.autonomous))
     n_sub_comp = maximum((haskey(auto_specs, a) && auto_specs[a].policy === :competing) ?
@@ -125,10 +140,11 @@ function gaussian_noise_dim(prob::SellkeProblem; extra::Integer = 0)
     n_agents_legacy = max(n_agents, 2 * max(n_founders, max_cls * class_stride))
     nd = max(1, n_agents_legacy * n_stages * n_sub_total)
 
+    has_struct_multi_out = any(d_sp -> count(r -> sc.reaction_sources[r] == d_sp, eachindex(ad.reactions)) > 1, sc.driven)
     has_branch = any(a -> haskey(auto_specs, a) &&
                           ((auto_specs[a].policy === :markov && length(auto_specs[a].rx_idxs) > 1) ||
                            auto_specs[a].policy in (:branching, :composite)), sc.autonomous) ||
-                 any(g -> length(g.outcome_nets) > 1, plan.groups)
+                 any(g -> length(g.outcome_nets) > 1, plan.groups) || has_struct_multi_out
     # Reserve 2 disjoint sub_id slots per (agent, stage): sub_id = 0 (autonomous) and sub_id = 1 (driven outcome)
     nb = has_branch ? (2 * n_agents * n_stages) : 0
     ex = max(0, Int(extra))
@@ -600,17 +616,46 @@ end
 end
 
 function _prior_init_point(d::UnivariateDistribution)::Float64
-    m = try Float64(Distributions.mean(d)) catch; NaN end
     lo = Float64(Distributions.minimum(d))
     hi = Float64(Distributions.maximum(d))
-    if isfinite(m) && m > lo && m < hi
-        return m
-    end
+    _valid_pt(x::Float64) = isfinite(x) && x > lo && x < hi && isfinite(Float64(Distributions.logpdf(d, x)))
+    m = _dist_mean_safe(d)
+    _valid_pt(m) && return m
     q = try Float64(Distributions.quantile(d, 0.5)) catch; NaN end
-    if isfinite(q)
-        return q
+    _valid_pt(q) && return q
+    if d isa Distributions.MixtureModel
+        comps = Distributions.components(d)
+        ps = Distributions.probs(d)
+        ord = sortperm(collect(ps); rev = true)
+        for ci in ord
+            ps[ci] > 0.0 || continue
+            xc = _prior_init_point(comps[ci])
+            _valid_pt(xc) && return xc
+        end
+    end
+    for u in (0.25, 0.75, 0.1, 0.9, 0.37, 0.63)
+        qu = try Float64(Distributions.quantile(d, u)) catch; NaN end
+        _valid_pt(qu) && return qu
     end
     return (isfinite(lo) && isfinite(hi)) ? 0.5 * (lo + hi) : (isfinite(lo) ? lo + 1.0 : (isfinite(hi) ? hi - 1.0 : 0.0))
+end
+
+# Build a reference problem with inferred parameters set to interior prior values
+# so zero-rate Pass-2 pruning on the base problem never shrinks latent dimensions or census validation.
+function _make_prior_ref_prob(prob::SellkeProblem, p_names::Vector{Symbol},
+                              p_dists::Vector{UnivariateDistribution})::SellkeProblem
+    p_ref = Pair{Symbol, Float64}[]
+    for j in eachindex(p_names)
+        v = _prior_init_point(p_dists[j])
+        if v == 0.0
+            v2 = try Float64(Distributions.quantile(p_dists[j], 0.73)) catch; NaN end
+            if isfinite(v2) && v2 != 0.0 && isfinite(Float64(Distributions.logpdf(p_dists[j], v2)))
+                v = v2
+            end
+        end
+        push!(p_ref, p_names[j] => v)
+    end
+    return SciMLBase.remake(prob; p = p_ref)
 end
 
 @inline function _from_unconstrained(b::_PriorBijection, η::Float64)::Tuple{Float64, Float64}
@@ -736,15 +781,16 @@ function ncp_elliptical_slice(prob::SellkeProblem,
     resolved_alg = _select_coupled_alg(prob, alg)
     rng = Random.Xoshiro((seed % UInt64) ⊻ 0x9e3779b97f4a7c15)
 
+    prob_ref = _make_prior_ref_prob(prob, p_names, p_dists)
     dims = if latent_dim === :auto
-        gaussian_noise_dim(prob)
+        gaussian_noise_dim(prob_ref)
     elseif latent_dim isa NamedTuple
         latent_dim
     else
         d_int = Int(latent_dim)
         (n_thresh = d_int ÷ 2, n_dwell = d_int - d_int ÷ 2, total_dim = d_int)
     end
-    _validate_gaussian_lane_census!(prob, resolved_alg, dims, seed;
+    _validate_gaussian_lane_census!(prob_ref, resolved_alg, dims, seed;
                                     allow_frozen_fallback = allow_frozen_fallback, kwargs...)
     D = dims.total_dim
     fb_noise = SellkeNoise(seed, 1)
@@ -956,15 +1002,16 @@ function ncp_smc(prob::SellkeProblem,
     resolved_alg = _select_coupled_alg(prob, alg)
     rng = Random.Xoshiro((seed % UInt64) ⊻ 0xbf58476d1ce4e5b9)
 
+    prob_ref = _make_prior_ref_prob(prob, p_names, p_dists)
     dims = if latent_dim === :auto
-        gaussian_noise_dim(prob)
+        gaussian_noise_dim(prob_ref)
     elseif latent_dim isa NamedTuple
         latent_dim
     else
         d_int = Int(latent_dim)
         (n_thresh = d_int ÷ 2, n_dwell = d_int - d_int ÷ 2, total_dim = d_int)
     end
-    _validate_gaussian_lane_census!(prob, resolved_alg, dims, seed;
+    _validate_gaussian_lane_census!(prob_ref, resolved_alg, dims, seed;
                                     allow_frozen_fallback = allow_frozen_fallback, kwargs...)
     D = dims.total_dim
     fb_noise = SellkeNoise(seed, 1)
@@ -1005,8 +1052,20 @@ function ncp_smc(prob::SellkeProblem,
     ljs = Vector{Float64}(undef, P)
     lls = Vector{Float64}(undef, P)
     for p in 1:P
-        θ_p = Float64[Float64(rand(rng, p_dists[j])) for j in 1:np]
-        η_p = Float64[_to_unconstrained(bijs[j], θ_p[j]) for j in 1:np]
+        θ_p = Vector{Float64}(undef, np)
+        η_p = Vector{Float64}(undef, np)
+        for j in 1:np
+            xj = Float64(rand(rng, p_dists[j]))
+            bj = bijs[j]
+            # Nudge float-rounded support boundary draws directly in-place (preserving exact boundary mass q instead of q^2!)
+            if isfinite(bj.hi) && xj >= bj.hi
+                xj = prevfloat(bj.hi)
+            elseif isfinite(bj.lo) && xj <= bj.lo
+                xj = nextfloat(bj.lo)
+            end
+            θ_p[j] = xj
+            η_p[j] = _to_unconstrained(bj, xj)
+        end
         θ_rt, lp_rt, lj_rt = eval_lp_jac(η_p)
         lp_exact = 0.0
         for j in 1:np
@@ -1019,16 +1078,14 @@ function ncp_smc(prob::SellkeProblem,
             for attempt in 1:64
                 for j in 1:np
                     xj = Float64(rand(rng, p_dists[j]))
-                    if !isfinite(Float64(Distributions.logpdf(p_dists[j], xj)))
-                        bj = bijs[j]
-                        if isfinite(bj.hi) && xj >= bj.hi
-                            xj = prevfloat(bj.hi)
-                        elseif isfinite(bj.lo) && xj <= bj.lo
-                            xj = nextfloat(bj.lo)
-                        end
+                    bj = bijs[j]
+                    if isfinite(bj.hi) && xj >= bj.hi
+                        xj = prevfloat(bj.hi)
+                    elseif isfinite(bj.lo) && xj <= bj.lo
+                        xj = nextfloat(bj.lo)
                     end
                     θ_p[j] = xj
-                    η_p[j] = _to_unconstrained(bijs[j], xj)
+                    η_p[j] = _to_unconstrained(bj, xj)
                 end
                 θ_rt, lp_rt, lj_rt = eval_lp_jac(η_p)
                 lp_exact = 0.0
@@ -1055,7 +1112,7 @@ function ncp_smc(prob::SellkeProblem,
                         xj = _prior_init_point(p_dists[j])
                     end
                     θ_p[j] = xj
-                    η_p[j] = _to_unconstrained(bijs[j], xj)
+                    η_p[j] = _to_unconstrained(bj, xj)
                 end
                 θ_rt, lp_rt, lj_rt = eval_lp_jac(η_p)
                 lp_exact = sum(Float64(Distributions.logpdf(p_dists[j], θ_p[j])) for j in 1:np)
@@ -1392,34 +1449,35 @@ function _centered_or_asis_mcmc(prob::SellkeProblem,
     if any(r -> any(pr -> pr[1] == s_chk_idx && pr[2] > 0, ad.reactions[r].net), prob.report.active_reactions)
         throw(ArgumentError("`$mode_alg` does not support re-entry / waning back into the susceptible class `:$(ad.species_names[s_chk_idx])` (SIRS); use `ncp_elliptical_slice` or `ncp_smc`."))
     end
-    is_markov = _is_pure_markov(prob)
+    p_names = Symbol[first(pr) for pr in priors]
+    p_dists = UnivariateDistribution[last(pr) for pr in priors]
+    bijs = [_make_bijection(d) for d in p_dists]
+    rng = Random.Xoshiro((seed % UInt64) ⊻ 0xbf58476d1ce4e5b9)
+    prob_ref = _make_prior_ref_prob(prob, p_names, p_dists)
+
+    is_markov = _is_pure_markov(prob_ref)
     is_markov ||
         throw(ArgumentError("`$mode_alg` currently requires a pure-jump Markov model with fixed autonomous exit rates; use `ncp_elliptical_slice` or `ncp_smc` for non-Markovian models."))
-    plan_chk = _get_cached_driven_plan(prob.report, prob.exit_grouping)
-    length(plan_chk.groups_by_class[1]) == 1 ||
+    plan_chk = _get_cached_driven_plan(prob_ref.report, prob_ref.exit_grouping)
+    (!isempty(plan_chk.groups_by_class) && length(plan_chk.groups_by_class[1]) == 1) ||
         throw(ArgumentError("`$mode_alg` requires a single driven exit group on the susceptible class."))
     grp_chk = plan_chk.groups[plan_chk.groups_by_class[1][1]]
     length(grp_chk.outcome_nets) == 1 ||
         throw(ArgumentError("`$mode_alg` requires a single deterministic driven exit outcome (no multi-outcome driven branching on the susceptible class); use `ncp_elliptical_slice` or `ncp_smc`."))
     pvec_base = _prob_pvec(prob)
 
-    p_names = Symbol[first(pr) for pr in priors]
-    p_dists = UnivariateDistribution[last(pr) for pr in priors]
-    bijs = [_make_bijection(d) for d in p_dists]
-    rng = Random.Xoshiro((seed % UInt64) ⊻ 0xbf58476d1ce4e5b9)
-
     # Verify inferred parameters enter driven hazards only (do not alter autonomous dwell exits,
     # since _reconstruct_orderstat_thresholds! inverts LANE_Q_ORD while holding LANE_DWELL fixed)
-    base_auto = compile_autonomous_exits(prob.report)
+    base_auto = compile_autonomous_exits(prob_ref.report)
     for j in 1:np
         v1 = Float64(rand(rng, p_dists[j]))
         v2 = Float64(rand(rng, p_dists[j]))
         if v1 == v2
-            v2 = Float64(Distributions.mean(p_dists[j]))
+            v2 = _prior_init_point(p_dists[j])
         end
         if v1 != v2
-            pr1 = SciMLBase.remake(prob; p = [p_names[j] => v1])
-            pr2 = SciMLBase.remake(prob; p = [p_names[j] => v2])
+            pr1 = SciMLBase.remake(prob_ref; p = [p_names[j] => v1])
+            pr2 = SciMLBase.remake(prob_ref; p = [p_names[j] => v2])
             a1 = compile_autonomous_exits(pr1.report)
             a2 = compile_autonomous_exits(pr2.report)
             for a_sp in keys(base_auto)
@@ -1433,14 +1491,14 @@ function _centered_or_asis_mcmc(prob::SellkeProblem,
     end
 
     dims = if latent_dim === :auto
-        gaussian_noise_dim(prob)
+        gaussian_noise_dim(prob_ref)
     elseif latent_dim isa NamedTuple
         latent_dim
     else
         d_int = Int(latent_dim)
         (n_thresh = d_int ÷ 2, n_dwell = d_int - d_int ÷ 2, total_dim = d_int)
     end
-    _validate_gaussian_lane_census!(prob, SellkeOrderStat(), dims, seed;
+    _validate_gaussian_lane_census!(prob_ref, SellkeOrderStat(), dims, seed;
                                     allow_frozen_fallback = allow_frozen_fallback, kwargs...)
     D = dims.total_dim
     fb_noise = SellkeNoise(seed, 1)
@@ -1486,11 +1544,29 @@ function _centered_or_asis_mcmc(prob::SellkeProblem,
         return (θ, lp, lj)
     end
 
-    # Initialize
+    # Initialize at a point with finite prior density, finite Jacobian, and finite observation log-likelihood
     θ_cur = init_params !== nothing ? Float64[Float64(init_params[j]) for j in 1:np] :
             Float64[_prior_init_point(d) for d in p_dists]
     η_cur = [_to_unconstrained(bijs[j], θ_cur[j]) for j in 1:np]
     θ_cur, lp_cur, lj_cur = eval_lp_jac(η_cur)
+    if !(isfinite(lp_cur) && isfinite(lj_cur))
+        for _ in 1:64
+            for j in 1:np
+                xj = Float64(rand(rng, p_dists[j]))
+                bj = bijs[j]
+                if isfinite(bj.hi) && xj >= bj.hi
+                    xj = prevfloat(bj.hi)
+                elseif isfinite(bj.lo) && xj <= bj.lo
+                    xj = nextfloat(bj.lo)
+                end
+                η_cur[j] = _to_unconstrained(bj, xj)
+            end
+            θ_cur, lp_cur, lj_cur = eval_lp_jac(η_cur)
+            (isfinite(lp_cur) && isfinite(lj_cur)) && break
+        end
+    end
+    (isfinite(lp_cur) && isfinite(lj_cur)) ||
+        throw(ArgumentError("Could not find an initial parameter point with finite prior density."))
     z_cur = randn(rng, D)
     sol_cur, ll_cur = sim_and_ll(θ_cur, z_cur)
     for _ in 1:40

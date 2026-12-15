@@ -41,6 +41,7 @@ function _order_stat_inner_loop!(
     eff_sev::Vector{Float64},
     group_B::Vector{Float64},
     group_fire_idx::Vector{Int},
+    group_noise_cls::Vector{Int},
     group_h::Vector{Float64},
     group_Λ::Vector{Float64},
     h_buf::Vector{Float64},
@@ -133,7 +134,8 @@ function _order_stat_inner_loop!(
             entry_eval.eval!(entry_rates, u_counts, t)
         end
 
-        dt_auto = isempty(event_heap) ? Inf : max(0.0, first(event_heap).time - t)
+        t_auto = isempty(event_heap) ? Inf : first(event_heap).time
+        dt_auto = isfinite(t_auto) ? max(0.0, t_auto - t) : Inf
 
         dt_drv = Inf
         g_star = 0
@@ -143,7 +145,7 @@ function _order_stat_inner_loop!(
             (na > 0 && hg > 0.0) || continue
             if !isfinite(group_B[g_id])
                 grp_l = groups[g_id]
-                group_B[g_id] = draw_exp(noise, LANE_Q_ORD, grp_l.class_idx, grp_l.group_local - 1, group_fire_idx[g_id])
+                group_B[g_id] = draw_exp(noise, LANE_Q_ORD, group_noise_cls[g_id], grp_l.group_local - 1, group_fire_idx[g_id])
             end
             dt_g = group_B[g_id] / (Float64(na) * hg)
             if dt_g < dt_drv
@@ -171,8 +173,10 @@ function _order_stat_inner_loop!(
         end
 
         dt_min = min(dt_auto, dt_drv, dt_ent)
+        is_auto_win = !(g_star != 0 && dt_drv <= dt_auto && dt_drv <= dt_ent) && (dt_auto <= dt_ent && !isempty(event_heap))
+        t_cand = is_auto_win ? max(t, t_auto) : (t + dt_min)
 
-        if !isfinite(dt_min) || t + dt_min > t_end
+        if !isfinite(dt_min) || t_cand > t_end
             if isfinite(t_end)
                 dt_rem = t_end - t
                 if dt_rem > 0.0
@@ -205,7 +209,7 @@ function _order_stat_inner_loop!(
             break
         end
 
-        t_next = t + dt_min
+        t_next = t_cand
 
         if n_events >= maxevents
             if save_grid !== nothing
@@ -456,6 +460,9 @@ function _simulate_order_stat(report::CompilationReport,
         if sus_dists[d_sp] !== nothing
             throw(ArgumentError("SellkeOrderStat requires homogeneous susceptibility on driven compartment `$(adapted.species_names[d_sp])`; use `SellkeIndividual()` for heterogeneous susceptibility."))
         end
+        if inf_dists[d_sp] !== nothing
+            throw(ArgumentError("SellkeOrderStat does not support `[infectivity]` heterogeneity on driven compartment `$(adapted.species_names[d_sp])`; use `SellkeIndividual()` or `SellkeHybrid()`."))
+        end
     end
     for grp in groups
         if grp.threshold_dist !== nothing
@@ -482,8 +489,9 @@ function _simulate_order_stat(report::CompilationReport,
     entry_fire_idx = isempty(entry_rxs) ? Int[] : ones(Int, length(entry_rxs))
 
     nG = length(groups)
+    group_noise_cls = Int[something(findfirst(==(groups[g].src_sp), sc.driven), groups[g].class_idx) for g in 1:nG]
     group_B = Float64[u0[groups[g].src_sp] > 0 ?
-        draw_exp(noise, LANE_Q_ORD, groups[g].class_idx, groups[g].group_local - 1, 1) : Inf for g in 1:nG]
+        draw_exp(noise, LANE_Q_ORD, group_noise_cls[g], groups[g].group_local - 1, 1) : Inf for g in 1:nG]
     group_fire_idx = ones(Int, nG)
     group_h = zeros(Float64, nG)
     group_Λ = zeros(Float64, nG)
@@ -505,12 +513,17 @@ function _simulate_order_stat(report::CompilationReport,
     eff_sev = zeros(Float64, n_sp)
 
     # Initialize autonomous founders (supporting all ADR-006 initial conditions!)
+    struct_driven_set = Set(sc.driven)
     event_heap = BinaryMinHeap{_AutoEvent}()
     ev_seq = 0
     founder_seq = 0
     auto_init_order = plan.active_auto
     for u_idx in auto_init_order
         spec = auto_exits_vec[u_idx]
+        if (u_idx in struct_driven_set) && (spec === nothing || spec.policy === :absorbing) &&
+           (!has_het_inf || inf_dists[u_idx] === nothing)
+            continue
+        end
         for occ_idx in 1:u0[u_idx]
             founder_seq += 1
             eid = pack_entity_id(0, founder_seq)
@@ -552,7 +565,7 @@ function _simulate_order_stat(report::CompilationReport,
         plan.driven_h_eval, plan.driven_het_base_eval, plan.entry_eval,
         adapted, sc, plan, auto_exits_vec, inf_dists, has_het_inf,
         event_heap, noise, u, u_counts, u_eff, chronic_u_eff, raw_sev, eff_sev,
-        group_B, group_fire_idx, group_h, group_Λ,
+        group_B, group_fire_idx, group_noise_cls, group_h, group_Λ,
         h_buf, h_alt_buf, entry_rates, entry_residuals, entry_fire_idx,
         outcome_w, ts, us, save_grid, save_cursor, save_events, ev_times, ev_rxs,
         t0, t_end, ev_seq, maxevents, rebase_every

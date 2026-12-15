@@ -425,10 +425,24 @@ end
     if pf <= zero(T) || pf >= one(T)
         return convert(T, -Inf)
     end
+    yp = _primal_f64(yf)
+    nyf = nf - yf
+    nyp = _primal_f64(nyf)
+    if yp > 1024.0 && nyp > 1024.0
+        qf = one(T) - pf
+        δ = nf * pf - yf
+        dev = if abs(_primal_f64(δ)) < 1e-3 * min(yp, nyp)
+            yf * _l1mx(δ / yf) + nyf * _l1mx(-δ / nyf)
+        else
+            yf * (log(nf * pf) - log(yf)) + nyf * (log(nf * qf) - log(nyf))
+        end
+        half_log = T(0.5) * (log(T(2π)) + log(yf) + log(nyf) - log(nf))
+        return dev - half_log + _stirling_B(nf) - _stirling_B(yf) - _stirling_B(nyf)
+    end
     return SpecialFunctions.loggamma(nf + one(T)) -
            SpecialFunctions.loggamma(yf + one(T)) -
-           SpecialFunctions.loggamma(nf - yf + one(T)) +
-           yf * log(pf) + (nf - yf) * log1p(-pf)
+           SpecialFunctions.loggamma(nyf + one(T)) +
+           yf * log(pf) + nyf * log1p(-pf)
 end
 
 @inline function _logpmf_poisson(y::Real, λ::Real)
@@ -515,10 +529,16 @@ end
             dev = if abs(_primal_f64(δ)) < 1e-3 * yp
                 yf * _l1mx(δ / yf) - yϕ * _l1mx(δ / yϕ)
             else
+                # Exact cancellation-free identity:
+                # y*log(μ/y) - (y+ϕ)*log((μ+ϕ)/(y+ϕ)) = y*log1p(ϕ*(μ-y)/(y*(μ+ϕ))) - ϕ*log((μ+ϕ)/(y+ϕ))
+                r_nb = (δ / yf) * (ϕf / (μf + ϕf))
+                t1 = _primal_f64(r_nb) > -0.5 ?
+                     (yf * log1p(r_nb)) :
+                     (yf * (log(μf) - log(yf) - (log(μf + ϕf) - log(yϕ))))
                 t2 = abs(_primal_f64(δ)) < 0.5 * (yp + ϕp) ?
-                     yϕ * log1p(δ / yϕ) :
-                     yϕ * (log(μf + ϕf) - log(yϕ))
-                yf * (log(μf) - log(yf)) - t2
+                     ϕf * log1p(δ / yϕ) :
+                     ϕf * (log(μf + ϕf) - log(yϕ))
+                t1 - t2
             end
             # Variance at y is y * (y + ϕ) / ϕ => -0.5 * log(2π * y * (y + ϕ) / ϕ)
             half_log = T(0.5) * (log(T(2π)) + (ϕp >= yp ? (log(yf) + log1p(yf / ϕf)) :
@@ -529,7 +549,7 @@ end
             yϕ = yf + ϕf
             lg_diff = (ϕf - one(T)) * log(yf) + (yϕ - T(0.5)) * log1p(ϕf / yf) - ϕf +
                       _stirling_B(yϕ) - _stirling_B(yf)
-            return lg_diff - SpecialFunctions.loggamma(ϕf) - ϕf * _log1p_ratio(μf, ϕf) - yf * log1p(ϕf / μf)
+            return lg_diff - SpecialFunctions.loggamma(ϕf) - ϕf * _log1p_ratio(μf, ϕf) - yf * _log1p_ratio(ϕf, μf)
         end
     elseif ϕp > 1e12 * max(1.0, yp * yp, μp * μp)
         return yf * log(μf) - μf - SpecialFunctions.loggamma(yf + one(T))

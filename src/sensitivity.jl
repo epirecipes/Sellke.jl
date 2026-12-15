@@ -95,11 +95,27 @@ function _auto_sobol_lanes(prob::SellkeProblem)::Vector{Symbol}
        any(g -> length(g.outcome_nets) > 1, plan.groups)
         push!(lanes, :branch)
     end
+    if !isempty(plan.entry_rxs) || prob.report.level === :rtc
+        push!(lanes, :channel)
+    end
+    if prob.initial_condition !== :fresh && !(prob.initial_condition isa InitialHistory)
+        push!(lanes, :init)
+    end
     if any(s -> (sp = _species_spec(ad, s); sp !== nothing && sp.susceptibility !== nothing), sc.driven)
         push!(lanes, :het_sus)
     end
-    if any(s -> (sp = _species_spec(ad, s); sp !== nothing && sp.infectivity !== nothing), sc.autonomous)
+    if any(s -> (sp = _species_spec(ad, s); sp !== nothing && sp.infectivity !== nothing), sc.autonomous) ||
+       any(s -> (sp = _species_spec(ad, s); sp !== nothing && sp.infectivity !== nothing), sc.driven)
         push!(lanes, :het_inf)
+    end
+    if _has_problem_interventions(prob)
+        ivs = _resolve_problem_interventions(prob, ScheduledIntervention[])
+        if any(iv -> iv.carry_autonomous, ivs)
+            push!(lanes, :carry)
+        end
+        if any(iv -> !isempty(iv.state_pulses), ivs)
+            push!(lanes, :pulse)
+        end
     end
     return lanes
 end
@@ -107,7 +123,7 @@ end
 function _select_coupled_alg(prob::SellkeProblem, alg)
     !(alg isa SellkeAuto) && return alg
     # For well-mixed :counts problems without flows/interventions/kernels/het_sus/thresh,
-    # SellkeOrderStat gives exact Fréchet–Hoeffding monotone coupling!
+    # SellkeOrderStat gives pathwise monotone (comonotonic order-statistic) coupling!
     if !_has_problem_flow(prob) && !_has_problem_interventions(prob) &&
        !_has_infectivity_kernels(prob.report.structural.adapted) &&
        !_has_susceptibility_kernels(prob.report.structural.adapted) &&
@@ -403,8 +419,8 @@ end
 
 Run prospective Sellke-coupled counterfactual simulations comparing `prob_alt` against
 `prob_base` under shared `SellkeNoise(seed, rep)` across `rep = 1:n_replicates`.
-Automatically uses `SellkeOrderStat` when both models qualify for monotone
-Fréchet–Hoeffding coupling, or entity-keyed `SellkeIndividual`/`SellkeHybrid`/`SellkeNetwork`
+Automatically uses `SellkeOrderStat` when both models qualify for pathwise monotone
+(comonotonic order-statistic) coupling, or entity-keyed `SellkeIndividual`/`SellkeHybrid`/`SellkeNetwork`
 when interventions or structure require individual identity.
 """
 function compare_interventions(prob_base::SellkeProblem, prob_alt::SellkeProblem, summary_fn;
@@ -505,7 +521,8 @@ function _reconstruct_ages_at(prob::SellkeProblem, sol::SellkeSolution, t_int::F
     u_int = sol(t_int)
     t0 = prob.tspan[1]
     auto_specs = compile_autonomous_exits(prob.report)
-    has_nonexp = _get_cached_has_nonexp(prob.report)
+    inf_kernels = _get_cached_infectivity_kernels(prob.report)
+    needs_exact_ages = _get_cached_has_nonexp(prob.report) || _has_infectivity_kernels(ad)
     plan = _get_cached_driven_plan(prob.report, prob.exit_grouping)
 
     # Preserve non-fresh initial ages from prob.initial_condition if InitialHistory was provided
@@ -542,8 +559,8 @@ function _reconstruct_ages_at(prob::SellkeProblem, sol::SellkeSolution, t_int::F
 
     ev = sol.events
     has_eids = length(ev.entity_ids) == length(ev.times)
-    if has_nonexp && !has_eids && !allow_approximate_ages
-        throw(ArgumentError("`retrospective_counterfactual` on non-Markovian models requires entity-level event histories (`SellkeIndividual` / `SellkeHybrid` with `save_events = true`), or pass `allow_approximate_ages = true` for FIFO approximation."))
+    if needs_exact_ages && !has_eids && !allow_approximate_ages
+        throw(ArgumentError("`retrospective_counterfactual` on non-Markovian or `@infectivity` models requires entity-level event histories (`SellkeIndividual` / `SellkeHybrid` with `save_events = true`), or pass `allow_approximate_ages = true` for FIFO approximation."))
     end
 
     for k in eachindex(ev.times)
@@ -579,8 +596,9 @@ function _reconstruct_ages_at(prob::SellkeProblem, sol::SellkeSolution, t_int::F
     for a in sc.autonomous
         cnt = u_int[a]
         cnt == 0 && continue
-        # Only active non-absorbing autonomous stages need age conditioning
-        (haskey(auto_specs, a) && _is_active_auto_spec(auto_specs[a])) || continue
+        # Active non-absorbing autonomous stages or compartments carrying @infectivity kernels need age conditioning
+        has_ik_a = inf_kernels !== nothing && haskey(inf_kernels, a)
+        ((haskey(auto_specs, a) && _is_active_auto_spec(auto_specs[a])) || has_ik_a) || continue
         d = active_by_id[a]
         q = queues[a]
         ages = Float64[]
@@ -589,7 +607,7 @@ function _reconstruct_ages_at(prob::SellkeProblem, sol::SellkeSolution, t_int::F
                 push!(ages, max(0.0, t_int - t_ent))
             end
             sort!(ages)
-        elseif allow_approximate_ages || !has_nonexp
+        elseif allow_approximate_ages || !needs_exact_ages
             for i in 1:min(cnt, length(q))
                 push!(ages, max(0.0, t_int - q[end - i + 1]))
             end
@@ -654,8 +672,9 @@ function retrospective_counterfactual(prob::SellkeProblem,
     if observed_sol.observation_mode !== :full_events && !allow_approximate_ages
         throw(ArgumentError("`retrospective_counterfactual` requires an `observed_sol` saved at full event resolution (`saveat = nothing`), or pass `allow_approximate_ages = true` to accept piecewise-constant state interpolation."))
     end
-    if _get_cached_has_nonexp(prob.report) && observed_sol.events === nothing && !allow_approximate_ages
-        throw(ArgumentError("`retrospective_counterfactual` on non-Markovian models requires `observed_sol` simulated with `save_events = true` (or pass `allow_approximate_ages = true` to restart ages as `:fresh`)."))
+    needs_exact_ages_prob = _get_cached_has_nonexp(prob.report) || _has_infectivity_kernels(prob.report.structural.adapted)
+    if needs_exact_ages_prob && observed_sol.events === nothing && !allow_approximate_ages
+        throw(ArgumentError("`retrospective_counterfactual` on non-Markovian or `@infectivity` models requires `observed_sol` simulated with `save_events = true` (or pass `allow_approximate_ages = true` to restart ages as `:fresh`)."))
     end
 
     u_int = observed_sol(t_int)
@@ -681,11 +700,13 @@ function retrospective_counterfactual(prob::SellkeProblem,
     base_post_ivs = ScheduledIntervention[]
     pre_param_updates = Dict{Symbol, Float64}()
     has_noncarry_pre_update = false
+    t_pre_init = prevfloat(t_int)
     for iv in base_ivs_compiled
         if iv.time > t_int
             push!(base_post_ivs, iv)
         elseif !isempty(iv.updates)
-            push!(base_post_ivs, ScheduledIntervention(iv.time, iv.updates;
+            # Timestamp strictly < t_int so SellkeHybrid pre-applies active pre-t_int parameters BEFORE founder sampling!
+            push!(base_post_ivs, ScheduledIntervention(min(iv.time, t_pre_init), iv.updates;
                                                        state_pulses = StatePulse[],
                                                        carry_autonomous = false))
             if !iv.carry_autonomous
@@ -696,36 +717,38 @@ function retrospective_counterfactual(prob::SellkeProblem,
             end
         end
     end
-    # Reject mixed-epoch non-exponential dwell laws created by pre-t_int `carry_autonomous = false`
-    # parameter shifts when active occupants exist at t_int (InitialHistory carries ages under a single parameter epoch).
-    if has_noncarry_pre_update && !allow_approximate_ages && _get_cached_has_nonexp(prob.report) && ic_hist !== nothing
+    # Reject mixed-epoch dwell laws (including :markov compartments whose recovery rate shifted!)
+    # created by pre-t_int `carry_autonomous = false` parameter shifts when active occupants exist at t_int.
+    if has_noncarry_pre_update && !allow_approximate_ages
         ad_chk = prob.report.structural.adapted
+        sc_chk = prob.report.structural
         auto_base = compile_autonomous_exits(prob.report)
         p_shifted = copy(prob.report.param_values)
         for (k, v) in pre_param_updates
             pi = findfirst(==(k), ad_chk.parameter_names)
             pi !== nothing && (p_shifted[ad_chk.parameters[pi]] = v)
         end
-        rep_shifted = classify_params(prob.report.structural, p_shifted; equivalence = prob.equivalence)
+        rep_shifted = classify_params(sc_chk, p_shifted; equivalence = prob.equivalence)
         auto_shifted = compile_autonomous_exits(rep_shifted)
-        for (sp_nm, ages) in ic_hist.ages
-            isempty(ages) && continue
-            sp_i = findfirst(==(sp_nm), ad_chk.species_names)
-            sp_i === nothing && continue
+        for sp_i in sc_chk.autonomous
+            u_int[sp_i] > 0 || continue
             s_old = get(auto_base, sp_i, nothing)
             s_new = get(auto_shifted, sp_i, nothing)
-            if s_old !== nothing && s_new !== nothing && s_old.policy !== :markov && s_old.policy !== :absorbing &&
+            s_old === nothing && s_new === nothing && continue
+            if s_old !== nothing && s_new !== nothing &&
+               !(s_old.policy === :absorbing && s_new.policy === :absorbing) &&
                !_auto_specs_equal(s_old, s_new)
-                throw(ArgumentError("`retrospective_counterfactual` cannot reconstruct mixed-epoch non-exponential dwell laws for active occupants in `:$sp_nm` after a pre-`t_intervene` `carry_autonomous = false` parameter shift; use `carry_autonomous = true` or pass `allow_approximate_ages = true`."))
+                sp_nm = ad_chk.species_names[sp_i]
+                throw(ArgumentError("`retrospective_counterfactual` cannot reconstruct mixed-epoch dwell laws for active occupants in `:$sp_nm` after a pre-`t_intervene` `carry_autonomous = false` parameter shift; use `carry_autonomous = true` or pass `allow_approximate_ages = true`."))
             end
         end
     end
     prob_post_base = SciMLBase.remake(prob; u0 = u_int, tspan = (t_int, t1),
                                       initial_condition = ic_eff,
                                       interventions = isempty(base_post_ivs) ? nothing : base_post_ivs)
-    # Propagate active pre-t_int parameter shifts from `observed_sol` onto `prob_post_alt` unless
-    # explicitly overridden by `alt_interventions` at t <= t_int. Always compile `alt_interventions`
-    # against `prob.report.param_values` for consistency regardless of whether `inherited` is empty.
+    # Propagate active pre-t_int parameter shifts from `observed_sol` onto `prob_post_alt` at `prevfloat(t_int)`
+    # (strictly before `t_int`) unless overridden strictly before `t_int`, so founders at `t_int` inherit the exact
+    # pre-`t_int` parameter regime while `alt_interventions` at `t == t_int` execute AFTER founders!
     alt_post_ivs = if isempty(pre_param_updates)
         alt_interventions
     else
@@ -737,19 +760,19 @@ function retrospective_counterfactual(prob::SellkeProblem,
                                             interventions = alt_interventions)
             _resolve_problem_interventions(prob_alt_tmp, ScheduledIntervention[])
         end
-        alt_pre_keys = Set{Symbol}()
+        alt_strict_pre_keys = Set{Symbol}()
         for iv in alt_compiled
-            if iv.time <= t_int
+            if iv.time < t_int
                 for (k, _) in iv.updates
-                    push!(alt_pre_keys, k)
+                    push!(alt_strict_pre_keys, k)
                 end
             end
         end
-        inherited = Pair{Symbol, Float64}[k => v for (k, v) in pre_param_updates if !(k in alt_pre_keys)]
+        inherited = Pair{Symbol, Float64}[k => v for (k, v) in pre_param_updates if !(k in alt_strict_pre_keys)]
         if isempty(inherited)
             isempty(alt_compiled) ? nothing : alt_compiled
         else
-            combined = vcat([ScheduledIntervention(t_int, inherited;
+            combined = vcat([ScheduledIntervention(t_pre_init, inherited;
                                                    state_pulses = StatePulse[],
                                                    carry_autonomous = false)],
                             alt_compiled)
@@ -961,7 +984,7 @@ end
 Empirically compare variance reduction across coupling schemes on a paired
 intervention contrast `Δ = f_state(u_alt(T)) - f_state(u_base(T))`:
 - `:independent`: independent random streams (reference `VRF ≈ 1.0`)
-- `:order_stat`: Fréchet–Hoeffding order-statistic Sellke coupling (`SellkeOrderStat`)
+- `:order_stat`: pathwise monotone (comonotonic order-statistic) Sellke coupling (`SellkeOrderStat`)
 - `:individual`: entity-keyed individual Sellke coupling (`SellkeIndividual` / `SellkeHybrid`)
 - `:split`: Anderson (2012) split-coupled Poisson clocks (`simulate_split_coupled`, Markovian only)
 """

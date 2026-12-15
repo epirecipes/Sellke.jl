@@ -512,10 +512,11 @@ end
                           seed = 1, kwargs...) -> NCPInferenceResult
 
 Native discrete-time episode-based non-centered MCMC (`§8.1`): simulates
-`SellkeDiscrete(; dt = dt)` deterministically from a parameter-independent
-`GaussianSellkeNoise` episode tape `z ~ N(0, I_D)` and alternates prior-reversible
-preconditioned Crank–Nicolson (pCN) proposals `z' = ρ z + √(1 - ρ²) ν` on the
-episode tape with adaptive non-centered parameter updates on `θ`.
+`SellkeDiscrete(; dt = dt, hazard_mode = hazard_mode, within_step = within_step)`
+(defaulting to `within_step = :ordered` so all step events follow a fixed deterministic
+ordering) from a parameter-independent `GaussianSellkeNoise` episode tape `z ~ N(0, I_D)`
+and alternates prior-reversible preconditioned Crank–Nicolson (pCN) proposals
+`z' = ρ z + √(1 - ρ²) ν` on the episode tape with adaptive non-centered parameter updates on `θ`.
 """
 function discrete_episode_mcmc(prob::SellkeProblem,
                                priors::AbstractVector{<:Pair{Symbol, <:UnivariateDistribution}},

@@ -91,36 +91,75 @@ SellkeDiscrete(dt::Real; kwargs...) = SellkeDiscrete(; dt = dt, kwargs...)
 
 struct _DiscreteProbRxInfo
     is_linear_pairwise::Bool
-    donor_sp::Int          # > 0 if h_r(u) = coeff * u[donor_sp]
-    coeff::Float64         # constant per-contact probability p ∈ [0, 1]
-    log_escape::Float64    # -log1p(-coeff) (or Inf if coeff == 1.0)
+    donor_sps::Vector{Int}          # non-source donor species indices for linear sum Σ p_j(t) * u_eff[donor_sps[j]]
+    coeffs::Vector{Float64}         # constant per-contact probabilities (when !time_dep)
+    log_escapes::Vector{Float64}    # -log1p(-coeffs[j]) (or Inf if coeffs[j] == 1.0)
+    time_dep::Bool
+    coeff_fns::Vector{Any}          # scalar t -> p_j(t) functions (when time_dep)
 end
 
 function _build_discrete_prob_info(adapted::AdaptedSystem, sc::StructuralClassification,
                                    driven_rx_list::Vector{Int},
                                    param_values::Dict{Any, Float64})::Vector{_DiscreteProbRxInfo}
     sps = adapted.species
-    auto_set = Set(sc.autonomous)
     subs_map = Dict{Any, Any}(p => v for (p, v) in param_values)
+    zero_sp_map = Dict{Any, Any}(sp => 0 for sp in sps)
     infos = Vector{_DiscreteProbRxInfo}(undef, length(driven_rx_list))
     for (k, r_idx) in enumerate(driven_rx_list)
+        src_sp = sc.reaction_sources[r_idx]
         h_sub = Symbolics.substitute(sc.per_capita_hazards[r_idx], subs_map)
         vars = Symbolics.get_variables(h_sub)
-        deps = [si for (si, sp) in enumerate(sps) if (si in auto_set) && any(v -> isequal(v, sp), vars)]
+        deps = [si for (si, sp) in enumerate(sps) if si != src_sp && any(v -> isequal(v, sp), vars)]
+        depends_on_src = src_sp !== nothing && any(v -> isequal(v, sps[src_sp]), vars)
         matched = false
-        if length(deps) == 1 && !adapted.reactions[r_idx].time_dependent
-            c_sp = deps[1]
-            ok, coeff_ex = _linear_factor_in(h_sub, sps[c_sp])
-            coeff = ok ? _extract_const_float(coeff_ex) : nothing
-            if coeff !== nothing && isfinite(coeff)
-                (0.0 <= coeff <= 1.0) ||
-                    throw(DomainError(coeff, "SellkeDiscrete(hazard_mode=:probability): per-contact probability for reaction `$(adapted.reactions[r_idx].id)` must lie in [0, 1]; got $coeff."))
-                infos[k] = _DiscreteProbRxInfo(true, c_sp, coeff, reed_frost_rate(coeff))
-                matched = true
+        if !isempty(deps) && !depends_on_src
+            h_zero = Symbolics.substitute(h_sub, zero_sp_map)
+            if _is_symbolically_zero(h_zero)
+                is_td = adapted.reactions[r_idx].time_dependent
+                all_lin = true
+                donor_sps = Int[]
+                coeffs = Float64[]
+                log_escs = Float64[]
+                coeff_fns = Any[]
+                for c_sp in deps
+                    dc = Symbolics.derivative(h_sub, sps[c_sp])
+                    dvars = Symbolics.get_variables(dc)
+                    if any(sp -> any(v -> isequal(v, sp), dvars), sps)
+                        all_lin = false
+                        break
+                    end
+                    if !is_td
+                        cv = _extract_const_float(dc)
+                        if cv === nothing || !isfinite(cv)
+                            all_lin = false
+                            break
+                        end
+                        (0.0 <= cv <= 1.0) ||
+                            throw(DomainError(cv, "SellkeDiscrete(hazard_mode=:probability): per-contact probability for reaction `$(adapted.reactions[r_idx].id)` must lie in [0, 1]; got $cv."))
+                        push!(donor_sps, c_sp)
+                        push!(coeffs, cv)
+                        push!(log_escs, reed_frost_rate(cv))
+                    else
+                        fn_t = Symbolics.build_function(dc, adapted.iv; expression = Val(false))
+                        push!(donor_sps, c_sp)
+                        push!(coeff_fns, fn_t)
+                    end
+                end
+                if all_lin
+                    recon = if !is_td
+                        sum(coeffs[j] * sps[donor_sps[j]] for j in eachindex(donor_sps))
+                    else
+                        sum(Symbolics.derivative(h_sub, sps[c_sp]) * sps[c_sp] for c_sp in donor_sps)
+                    end
+                    if _is_symbolically_zero(Symbolics.expand(h_sub - recon))
+                        infos[k] = _DiscreteProbRxInfo(true, donor_sps, coeffs, log_escs, is_td, coeff_fns)
+                        matched = true
+                    end
+                end
             end
         end
         if !matched
-            infos[k] = _DiscreteProbRxInfo(false, 0, 0.0, 0.0)
+            infos[k] = _DiscreteProbRxInfo(false, Int[], Float64[], Float64[], false, Any[])
         end
     end
     return infos
@@ -151,10 +190,12 @@ end
 @inline function _quantize_dwell_to_grid(τ::Float64, dt::Float64, rounding::Symbol)::Float64
     !isfinite(τ) && return Inf
     τ <= 0.0 && return 0.0
+    q_raw = τ / dt
     steps = if rounding === :ceil
-        max(1.0, ceil(τ / dt - 1e-12))
+        tol_q = max(1e-12, 16.0 * eps(max(1.0, q_raw)))
+        max(1.0, ceil(q_raw - tol_q))
     else
-        max(1.0, round(τ / dt))
+        max(1.0, round(q_raw))
     end
     return steps * dt
 end
@@ -353,12 +394,12 @@ function _eval_discrete_step_hazards!(
     has_het_inf::Bool,
     kernels::K,
     active_inf_map::AM,
-    l1::L1
+    l1::L1,
+    het_rx_mode::Vector{Int} = plan.het_rx_mode
 ) where {FH, FB, FE, K, AM, L1 <: Union{Nothing, Level1Data}}
     _update_kernel_u_eff!(u_counts, u_eff, u, inf_dists, has_het_inf, kernels, active_inf_map, t)
     groups = plan.groups
     grp_rx_pos = plan.grp_rx_pos
-    het_rx_mode = plan.het_rx_mode
     nG = length(groups)
     has_driven_rxs = !isempty(plan.driven_rx_list)
     has_entries = !isempty(plan.entry_rxs)
@@ -429,20 +470,7 @@ function _eval_discrete_step_hazards!(
             end
         end
         # Store per-reaction log-escape hazard in h_buf for multi-outcome weighting
-        @inbounds for k in eachindex(pinfo)
-            pi = pinfo[k]
-            if pi.is_linear_pairwise
-                ue = u_eff[pi.donor_sp]
-                h_buf[k] = ue > 0.0 ? (pi.coeff == 1.0 ? Inf : pi.log_escape * ue) : 0.0
-            else
-                pk = h_buf[k]
-                if !isfinite(pk) || pk < -1e-12 || pk > 1.0 + 1e-12
-                    throw(DomainError(pk, "SellkeDiscrete(hazard_mode=:probability): step probability must lie in [0, 1]; got $pk at t=$t, u=$u."))
-                end
-                pk_c = clamp(pk, 0.0, 1.0)
-                h_buf[k] = pk_c == 1.0 ? Inf : (pk_c > 0.0 ? -log1p(-pk_c) : 0.0)
-            end
-        end
+        # Only validate/use reactions belonging to currently populated source compartments (u[src_sp] > 0)
         @inbounds for g_id in 1:nG
             grp = groups[g_id]
             if u[grp.src_sp] == 0
@@ -450,8 +478,41 @@ function _eval_discrete_step_hazards!(
             else
                 acc = 0.0
                 rpos = grp_rx_pos[g_id]
-                for k in eachindex(rpos)
-                    acc += h_buf[rpos[k]]
+                for rk_i in eachindex(rpos)
+                    k = rpos[rk_i]
+                    pi = pinfo[k]
+                    hk = if pi.is_linear_pairwise
+                        acc_lin = 0.0
+                        if !pi.time_dep
+                            for j in eachindex(pi.donor_sps)
+                                ue = u_eff[pi.donor_sps[j]]
+                                if ue > 0.0
+                                    acc_lin += pi.coeffs[j] == 1.0 ? Inf : pi.log_escapes[j] * ue
+                                end
+                            end
+                        else
+                            for j in eachindex(pi.donor_sps)
+                                ue = u_eff[pi.donor_sps[j]]
+                                ue > 0.0 || continue
+                                pj = Float64(pi.coeff_fns[j](t))
+                                if !isfinite(pj) || pj < -1e-12 || pj > 1.0 + 1e-12
+                                    throw(DomainError(pj, "SellkeDiscrete(hazard_mode=:probability): time-varying per-contact probability must lie in [0, 1]; got $pj at t=$t."))
+                                end
+                                pj_c = clamp(pj, 0.0, 1.0)
+                                acc_lin += pj_c == 1.0 ? Inf : (pj_c > 0.0 ? (-log1p(-pj_c)) * ue : 0.0)
+                            end
+                        end
+                        acc_lin
+                    else
+                        pk = h_buf[k]
+                        if !isfinite(pk) || pk < -1e-12 || pk > 1.0 + 1e-12
+                            throw(DomainError(pk, "SellkeDiscrete(hazard_mode=:probability): step probability must lie in [0, 1]; got $pk at t=$t, u=$u."))
+                        end
+                        pk_c = clamp(pk, 0.0, 1.0)
+                        pk_c == 1.0 ? Inf : (pk_c > 0.0 ? -log1p(-pk_c) : 0.0)
+                    end
+                    h_buf[k] = hk
+                    acc += hk
                 end
                 ΔΛ[g_id] = acc
             end
@@ -854,7 +915,7 @@ function _validate_discrete_prob_auto_exits(adapted::AdaptedSystem, sc::Structur
 end
 
 @inline function _discrete_time_tol(t_ref::Float64, dt::Float64)::Float64
-    return min(1e-9 * dt, 16.0 * eps(max(abs(t_ref), dt)))
+    return min(0.25 * dt, max(16.0 * eps(max(abs(t_ref), dt)), 1e-12 * dt))
 end
 
 function _discrete_wellmixed_inner_loop!(
@@ -911,7 +972,9 @@ function _discrete_wellmixed_inner_loop!(
     dwell_rounding::Symbol,
     rebase_every::Int,
     maxevents::Int,
-    st::_DiscreteLoopState
+    st::_DiscreteLoopState,
+    het_rx_mode::Vector{Int},
+    driven_inf_weights::Vector{Dict{UInt64, Float64}}
 )::Bool where {FH, FB, FE, K, AM, L1 <: Union{Nothing, Level1Data}}
     groups = plan.groups
     groups_by_class = plan.groups_by_class
@@ -1017,32 +1080,54 @@ function _discrete_wellmixed_inner_loop!(
         if t_next <= t
             throw(DomainError(dt, "SellkeDiscrete time step dt=$dt is below Float64 resolution at t=$t (t_next == t); cannot advance toward t_end=$t_end."))
         end
+        tol_t_step = _discrete_time_tol(max(abs(t_next), abs(t0)), dt)
+        is_partial_final = isfinite(t_end) && step_dt < dt - tol_t_step
+        # In :probability (discrete-generation) mode, a partial remainder < dt before the next
+        # generation tick does not fire a full generation transition; advance time holding state constant.
+        if is_partial_final && hazard_mode === :probability
+            if save_grid !== nothing
+                while save_cursor <= length(save_grid) && save_grid[save_cursor] <= t_next + tol_t_step
+                    push!(ts, save_grid[save_cursor])
+                    push!(us, copy(u))
+                    save_cursor += 1
+                end
+                st.save_cursor = save_cursor
+            elseif isempty(ts) || ts[end] < t_next
+                push!(ts, t_next)
+                push!(us, copy(u))
+            end
+            st.t = t_next
+            return true
+        end
 
         # 1. Evaluate start-of-step hazards ΔΛ[1..nG] and entry rates at (u, u_eff, t)
         _eval_discrete_step_hazards!(
             ΔΛ, h_buf, h_alt_buf, entry_rates, u_counts, u_eff, u, t, step_dt,
             hazard_mode, prob_info, driven_h_eval, driven_het_base_eval, entry_eval,
-            plan, inf_dists, has_het_inf, kernel_vec, active_inf_pool, l1_arg
+            plan, inf_dists, has_het_inf, kernel_vec, active_inf_pool, l1_arg, het_rx_mode
         )
         if use_l1_B && tree !== nothing && !isempty(driven_rx_list)
             if !has_het_inf && K === Nothing
                 driven_h_eval.eval!(h_buf, u_counts, t)
             else
                 _eval_driven_hazards_het!(h_buf, h_alt_buf, driven_h_eval,
-                                          driven_het_base_eval, plan.het_rx_mode,
+                                          driven_het_base_eval, het_rx_mode,
                                           u_counts, u_eff, t)
             end
         end
 
-        # Check extinction under t_end == Inf
+        # Check extinction under t_end == Inf (accounting for immune susceptibles with Q == Inf)
         if !isfinite(t_end)
             if isempty(event_heap) && !has_entries && !has_time_dep &&
                (AM === Nothing || isempty(active_inf_pool.eids))
                 any_pos = false
                 @inbounds for g_id in 1:nG
                     if ΔΛ[g_id] > 0.0
-                        any_pos = true
-                        break
+                        grp_chk = groups[g_id]
+                        if isfinite(_peek_group_threshold(pools[grp_chk.class_idx], grp_chk.group_local))
+                            any_pos = true
+                            break
+                        end
                     end
                 end
                 if !any_pos && st.iv_cursor > length(ivs)
@@ -1062,9 +1147,10 @@ function _discrete_wellmixed_inner_loop!(
             end
         end
 
-        # Flush saveat strictly before t_next
+        # Flush saveat strictly before t_next (with tolerance so grid-aligned points get post-step state)
+        tol_t_sv = _discrete_time_tol(max(abs(t_next), abs(t0)), dt)
         if save_grid !== nothing
-            while st.save_cursor <= length(save_grid) && save_grid[st.save_cursor] < t_next
+            while st.save_cursor <= length(save_grid) && save_grid[st.save_cursor] < t_next - tol_t_sv
                 push!(ts, save_grid[st.save_cursor])
                 push!(us, copy(u))
                 st.save_cursor += 1
@@ -1103,6 +1189,14 @@ function _discrete_wellmixed_inner_loop!(
                     q_top = _peek_group_threshold(pool, 1)
                     (isfinite(q_top) && q_top <= Λ_lim) || break
                     _, eid = _pop_group_individual!(pool, 1, noise)
+                    if has_het_inf && inf_dists[grp.src_sp] !== nothing && !_has_kernel(kernel_vec, grp.src_sp)
+                        w_old = pop!(driven_inf_weights[grp.src_sp], eid, 1.0)
+                        u_eff[grp.src_sp] = (u[grp.src_sp] <= 1) ? 0.0 : max(0.0, u_eff[grp.src_sp] - w_old)
+                    end
+                    if AM !== Nothing && _has_kernel(kernel_vec, grp.src_sp)
+                        _remove_active_infective!(active_inf_pool, eid)
+                        pop!(driven_inf_weights[grp.src_sp], eid, 1.0)
+                    end
                     n_out = length(grp.outcome_nets)
                     out_idx = 1
                     if n_out > 1
@@ -1232,7 +1326,15 @@ function _discrete_wellmixed_inner_loop!(
 
                     for (_, ag, _, g_id) in crossed_list
                         grp = groups[g_id]
-                        eid = pack_entity_id(c_idx, ag)
+                        eid = pack_entity_id(pool.class_idx, ag)
+                        if has_het_inf && inf_dists[grp.src_sp] !== nothing && !_has_kernel(kernel_vec, grp.src_sp)
+                            w_old = pop!(driven_inf_weights[grp.src_sp], eid, 1.0)
+                            u_eff[grp.src_sp] = (u[grp.src_sp] <= 1) ? 0.0 : max(0.0, u_eff[grp.src_sp] - w_old)
+                        end
+                        if AM !== Nothing && _has_kernel(kernel_vec, grp.src_sp)
+                            _remove_active_infective!(active_inf_pool, eid)
+                            pop!(driven_inf_weights[grp.src_sp], eid, 1.0)
+                        end
                         n_out = length(grp.outcome_nets)
                         out_idx = 1
                         if n_out > 1
@@ -1327,10 +1429,6 @@ function _discrete_wellmixed_inner_loop!(
         end
 
         # 3. Autonomous exits scheduled to complete on or before t_next
-        # On a partial final step (step_dt < dt) in :exp_survival mode, Markov clocks also fire if
-        # their exact continuous raw_time <= t_end (matching SellkeChainBinomial's 1 - exp(-γ*step_dt)).
-        tol_t_step = _discrete_time_tol(max(abs(t_next), abs(t0)), dt)
-        is_partial_final = isfinite(t_end) && step_dt < dt - tol_t_step && hazard_mode === :exp_survival
         drain_lim = is_partial_final ? (t + dt + tol_t_step) : (t_next + tol_t_step)
         deferred_partial = is_partial_final ? _AutoEvent[] : nothing
         while !isempty(event_heap) && first(event_heap).time <= drain_lim
@@ -1338,7 +1436,10 @@ function _discrete_wellmixed_inner_loop!(
             if is_partial_final && ev.time > t_next + tol_t_step
                 ep_idx = clamp(ev.spec_epoch, 1, length(epoch_specs))
                 sp_ev = epoch_specs[ep_idx][ev.src_u]
-                if !(sp_ev !== nothing && sp_ev.policy === :markov && ev.raw_time <= t_end + tol_t_step)
+                is_mem_exp = sp_ev !== nothing &&
+                             (sp_ev.policy === :markov ||
+                              (sp_ev.policy === :competing && !sp_ev.has_time_dep && all(d -> d isa Exponential, sp_ev.dists)))
+                if !(is_mem_exp && ev.raw_time <= t_end + tol_t_step)
                     push!(deferred_partial::Vector{_AutoEvent}, ev)
                     continue
                 end
@@ -1502,7 +1603,112 @@ function _discrete_wellmixed_inner_loop!(
             end
         end
         for dest_c in pending_reentries
-            _insert_reentrant!(pools[dest_c], Λ, groups_by_class[dest_c], noise)
+            eid_d = _insert_reentrant!(pools[dest_c], Λ, groups_by_class[dest_c], noise)
+            dest_sp = pools[dest_c].src_sp
+            has_k_d = _has_kernel(kernel_vec, dest_sp)
+            d_inf_d = has_het_inf ? inf_dists[dest_sp] : nothing
+            if d_inf_d !== nothing || has_k_d
+                ι_d = d_inf_d === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_INF, d_inf_d, eid_d, dest_sp, 1)
+                driven_inf_weights[dest_sp][eid_d] = ι_d
+                if d_inf_d !== nothing && !has_k_d
+                    u_eff[dest_sp] += ι_d
+                end
+                if has_k_d && AM !== Nothing
+                    _add_active_infective!(active_inf_pool, eid_d, dest_sp, t_next, 0.0, ι_d)
+                end
+            end
+        end
+
+        # 5b. Drain newly committed instantaneous zero-duration exits (e.g. Dirac(0.0)) at t_next immediately
+        zero_hops = 0
+        while !isempty(event_heap) && first(event_heap).time <= t_next + tol_t_step &&
+              first(event_heap).enter_time >= t_next - tol_t_step
+            zero_hops += 1
+            zero_hops > 100_000 && error("SellkeDiscrete: zero-duration autonomous exit cascade exceeded 100,000 hops at t=$t_next (possible zero-sojourn cycle).")
+            ev = pop!(event_heap)
+            fired_rx = ev.rx_idx
+            rx = reactions[fired_rx]
+            @inbounds for (si, dn) in rx.net
+                u[si] += dn
+            end
+            st.n_events += 1
+            step_events += 1
+            if save_events
+                push!(ev_times::Vector{Float64}, t_next)
+                push!(ev_rxs::Vector{Int}, fired_rx)
+            end
+            if has_het_inf && inf_dists[ev.src_u] !== nothing && !_has_kernel(kernel_vec, ev.src_u)
+                u_eff[ev.src_u] = u[ev.src_u] == 0 ? 0.0 : max(0.0, u_eff[ev.src_u] - ev.infectivity)
+            end
+            if AM !== Nothing
+                _remove_active_infective!(active_inf_pool, ev.entity_id)
+            end
+            ev_nid = 0
+            if tree !== nothing
+                ev_nid = get(tree.node_of_eid, ev.entity_id, 0)
+                if ev_nid > 0 && haskey(tree.fenwick_pools, ev.src_u)
+                    _fenwick_remove!(tree.fenwick_pools[ev.src_u], ev_nid)
+                end
+            end
+            dest = ev.dest_v
+            if dest != 0
+                if is_auto[dest]
+                    spec = auto_exits_vec[dest]
+                    has_k_dest = _has_kernel(kernel_vec, dest)
+                    ι = (!has_het_inf || inf_dists[dest] === nothing) ? 1.0 :
+                        draw_from_dist(noise, LANE_HET_INF, inf_dists[dest], ev.entity_id, dest, 1)
+                    if has_het_inf && inf_dists[dest] !== nothing && !has_k_dest
+                        u_eff[dest] += ι
+                    end
+                    if has_k_dest && AM !== Nothing
+                        _add_active_infective!(active_inf_pool, ev.entity_id, dest, t_next, 0.0, ι)
+                    end
+                    if tree !== nothing && ev_nid > 0
+                        if tree.in_inf_subsystem[dest]
+                            _fenwick_insert!(tree.fenwick_pools[dest], ev_nid, ι)
+                        else
+                            tree.t_rec_time[ev_nid] = t_next
+                            delete!(tree.node_of_eid, ev.entity_id)
+                        end
+                    end
+                    if !_is_auto_spec_inactive(spec)
+                        next_hop = ev.hop_step + 1
+                        τ_d, τ_raw, u_next, rx_next = _sample_discrete_hop_with_raw(noise, spec, ev.entity_id, next_hop, dt, hazard_mode, dwell_rounding, t_next)
+                        if isfinite(τ_d)
+                            st.ev_seq += 1
+                            push!(event_heap, _AutoEvent(t_next + τ_d, st.ev_seq, ev.entity_id, dest, u_next, rx_next, next_hop, ι, t_next, 0.0, t_next + τ_raw, st.cur_epoch))
+                        elseif track_absorbing[dest]
+                            push!(absorbing_occ[dest], (ev.entity_id, ι, t_next, 0.0, next_hop, st.cur_epoch))
+                        end
+                    elseif track_absorbing[dest]
+                        push!(absorbing_occ[dest], (ev.entity_id, ι, t_next, 0.0, ev.hop_step + 1, st.cur_epoch))
+                    end
+                else
+                    if tree !== nothing && ev_nid > 0
+                        tree.t_rec_time[ev_nid] = t_next
+                        delete!(tree.node_of_eid, ev.entity_id)
+                    end
+                    dest_c = driven_to_class_vec[dest]
+                    if dest_c != 0
+                        eid_d = _insert_reentrant!(pools[dest_c], Λ, groups_by_class[dest_c], noise)
+                        has_k_d = _has_kernel(kernel_vec, dest)
+                        d_inf_d = has_het_inf ? inf_dists[dest] : nothing
+                        if d_inf_d !== nothing || has_k_d
+                            ι_d = d_inf_d === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_INF, d_inf_d, eid_d, dest, 1)
+                            driven_inf_weights[dest][eid_d] = ι_d
+                            if d_inf_d !== nothing && !has_k_d
+                                u_eff[dest] += ι_d
+                            end
+                            if has_k_d && AM !== Nothing
+                                _add_active_infective!(active_inf_pool, eid_d, dest, t_next, 0.0, ι_d)
+                            end
+                        end
+                    end
+                end
+            elseif tree !== nothing && ev_nid > 0
+                tree.t_rec_time[ev_nid] = t_next
+                delete!(tree.node_of_eid, ev.entity_id)
+            end
         end
 
         st.t = t_next
@@ -1635,7 +1841,7 @@ function _simulate_discrete_wellmixed(report::CompilationReport,
         u_eff[i] = fv
     end
     if has_het_inf || kernel_vec !== nothing
-        for u_idx in plan.active_auto
+        for u_idx in 1:n_sp
             if inf_dists[u_idx] !== nothing || _has_kernel(kernel_vec, u_idx)
                 u_eff[u_idx] = 0.0
             end
@@ -1643,8 +1849,9 @@ function _simulate_discrete_wellmixed(report::CompilationReport,
     end
     active_inf_pool = kernel_vec === nothing ? nothing : _ActiveInfectivePool()
     raw_sev = zeros(Float64, n_sp)
+    het_rx_mode = copy(plan.het_rx_mode)
 
-    # Driven class pools
+    # Driven class pools (force :per_agent on driven species carrying [infectivity]/@infectivity)
     nD = length(active_driven)
     nG = length(groups)
     Λ = zeros(Float64, nG)
@@ -1663,8 +1870,36 @@ function _simulate_discrete_wellmixed(report::CompilationReport,
     for ts_idx in transfer_srcs
         track_absorbing[ts_idx] = true
     end
+    fpa_disc = copy(transfer_srcs)
+    driven_inf_weights = [Dict{UInt64, Float64}() for _ in 1:n_sp]
+    for d_sp in active_driven
+        if (has_het_inf && inf_dists[d_sp] !== nothing) || _has_kernel(kernel_vec, d_sp)
+            push!(fpa_disc, d_sp)
+        end
+    end
     pools = _init_driven_pools(active_driven, groups, groups_by_class, u0, sus_dists, noise, report.equivalence;
-                               force_per_agent_species = transfer_srcs)
+                               force_per_agent_species = fpa_disc,
+                               struct_driven = sc.driven)
+    if has_het_inf || kernel_vec !== nothing
+        for c_idx in 1:nD
+            d_sp = active_driven[c_idx]
+            has_k_d = _has_kernel(kernel_vec, d_sp)
+            d_inf_d = has_het_inf ? inf_dists[d_sp] : nothing
+            (d_inf_d !== nothing || has_k_d) || continue
+            nc_p = pools[c_idx].class_idx
+            for ag in 1:u0[d_sp]
+                eid_ag = pack_entity_id(nc_p, ag)
+                ι_ag = d_inf_d === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_INF, d_inf_d, eid_ag, d_sp, 1)
+                driven_inf_weights[d_sp][eid_ag] = ι_ag
+                if d_inf_d !== nothing && !has_k_d
+                    u_eff[d_sp] += ι_ag
+                end
+                if has_k_d
+                    _add_active_infective!(active_inf_pool, eid_ag, d_sp, t0, 0.0, ι_ag)
+                end
+            end
+        end
+    end
 
     # Optional TransmissionTree tracking (allocated only when requested)
     tree = nothing
@@ -1672,9 +1907,20 @@ function _simulate_discrete_wellmixed(report::CompilationReport,
         if kernel_vec !== nothing
             @warn "TransmissionTree disabled (returning `nothing`): age-of-infection @infectivity kernels are not yet supported by TransmissionTree donor attribution."
         else
-            ok_lin, rx_donor_sp, why = _get_cached_donor_linearity(active_report, groups, exit_grouping)
+            ok_lin, rx_donor_sp_raw, why = _get_cached_donor_linearity(active_report, groups, exit_grouping)
             if ok_lin
-                in_inf_sub = _compute_infectious_subsystem(sc, auto_exits_vec, groups, entry_rxs, rx_donor_sp)
+                rx_donor_sp = copy(rx_donor_sp_raw)
+                in_inf_sub = _compute_infectious_subsystem(sc, auto_exits_vec, groups, entry_rxs, rx_donor_sp, plan.active_auto)
+                for grp in groups
+                    in_inf_sub[grp.src_sp] && continue
+                    for r_idx in grp.rx_idxs
+                        haskey(rx_donor_sp, r_idx) && continue
+                        d_r = sc.reaction_dests[r_idx]
+                        if d_r !== nothing && in_inf_sub[d_r]
+                            rx_donor_sp[r_idx] = 0
+                        end
+                    end
+                end
                 fenwick_pools = Dict{Int, _FenwickPool}()
                 for u_idx in plan.active_auto
                     if in_inf_sub[u_idx]
@@ -1805,7 +2051,8 @@ function _simulate_discrete_wellmixed(report::CompilationReport,
             h_buf, h_alt_buf, entry_rates, outcome_w,
             crossed_map, crossed_list, pending_tree_inserts, pending_auto_events, pending_reentries,
             ts, us, save_grid, save_events, ev_times, ev_rxs,
-            ivs, t0, t_end, dt, hazard_mode, within_step, dwell_rounding, rebase_every, maxevents, st
+            ivs, t0, t_end, dt, hazard_mode, within_step, dwell_rounding, rebase_every, maxevents, st,
+            het_rx_mode, driven_inf_weights
         )
         paused_iv || break
 
@@ -1879,12 +2126,21 @@ function _simulate_discrete_wellmixed(report::CompilationReport,
                 end
                 if has_het_inf || kernel_vec !== nothing
                     iv_plan = iv_plan_cached !== nothing ? iv_plan_cached : _get_cached_driven_plan(iv_rep, exit_grouping)
-                    driven_het_base_eval = iv_plan.driven_het_base_eval
+                    if iv_plan.driven_rx_list == driven_rx_list
+                        driven_het_base_eval = iv_plan.driven_het_base_eval
+                        copyto!(het_rx_mode, iv_plan.het_rx_mode)
+                    else
+                        driven_het_base_eval, new_hrm = _compile_het_base_for_rx_list(
+                            adapted, sc, driven_rx_list, cur_pvals, inf_dists, kernel_vec
+                        )
+                        copyto!(het_rx_mode, new_hrm)
+                    end
                     if length(h_alt_buf) < length(driven_rx_list)
                         resize!(h_alt_buf, length(driven_rx_list))
                     end
                 else
                     driven_het_base_eval = driven_h_eval
+                    fill!(het_rx_mode, 0)
                 end
             end
             if !isempty(iv.state_pulses)
@@ -2423,8 +2679,24 @@ function _simulate_discrete_network_graph(report::CompilationReport,
             throw(DomainError(dt, "SellkeDiscrete time step dt=$dt is below Float64 resolution at t=$t (t_next == t); cannot advance toward t_end=$t_end."))
         end
 
+        tol_sv_net = _discrete_time_tol(max(abs(t_next), abs(t0)), dt)
+        is_partial_final_net = isfinite(t_end) && step_dt < dt - tol_sv_net
+        if is_partial_final_net && hazard_mode === :probability
+            if save_grid !== nothing
+                while save_cursor <= length(save_grid) && save_grid[save_cursor] <= t_next + tol_sv_net
+                    push!(ts, save_grid[save_cursor])
+                    push!(us, copy(u))
+                    save_cursor += 1
+                end
+            elseif isempty(ts) || ts[end] < t_next
+                push!(ts, t_next)
+                push!(us, copy(u))
+            end
+            t = t_next
+            break
+        end
         if save_grid !== nothing
-            while save_cursor <= length(save_grid) && save_grid[save_cursor] < t_next
+            while save_cursor <= length(save_grid) && save_grid[save_cursor] < t_next - tol_sv_net
                 push!(ts, save_grid[save_cursor])
                 push!(us, copy(u))
                 save_cursor += 1
@@ -2606,7 +2878,7 @@ function _simulate_discrete_network_graph(report::CompilationReport,
                 throw(ArgumentError("Internal error: failed to attribute an active infectious donor for node $i_star at t=$t_next."))
 
             cands = cands_by_comp[donor_c]
-            eid = pack_entity_id(1 + reentry_count[i_star], i_star)
+            eid = _pack_node_visit_eid(1 + reentry_count[i_star], i_star)
             chosen_rx, _, dest = _pick_net_cand(cands, donor_w, eid)
 
             @inbounds for (si, dn) in adapted.reactions[chosen_rx].net
@@ -2648,15 +2920,17 @@ function _simulate_discrete_network_graph(report::CompilationReport,
         end
 
         # 3. Process autonomous exits due on or before t_next
-        tol_t_net = _discrete_time_tol(max(abs(t_next), abs(t0)), dt)
-        is_partial_final_net = isfinite(t_end) && step_dt < dt - tol_t_net && hazard_mode === :exp_survival
+        tol_t_net = tol_sv_net
         drain_lim_net = is_partial_final_net ? (t + dt + tol_t_net) : (t_next + tol_t_net)
         deferred_partial_net = is_partial_final_net ? _NetAutoEvent[] : nothing
         while !isempty(event_heap) && first(event_heap).time <= drain_lim_net
             ev = pop!(event_heap)
             if is_partial_final_net && ev.time > t_next + tol_t_net
                 sp_ev = auto_exits_vec[ev.src_u]
-                if !(sp_ev !== nothing && sp_ev.policy === :markov && ev.raw_time <= t_end + tol_t_net)
+                is_mem_exp = sp_ev !== nothing &&
+                             (sp_ev.policy === :markov ||
+                              (sp_ev.policy === :competing && !sp_ev.has_time_dep && all(d -> d isa Exponential, sp_ev.dists)))
+                if !(is_mem_exp && ev.raw_time <= t_end + tol_t_net)
                     push!(deferred_partial_net::Vector{_NetAutoEvent}, ev)
                     continue
                 end
@@ -2839,6 +3113,93 @@ function _simulate_discrete_network_graph(report::CompilationReport,
         for ev_new in pending_auto_events
             push!(event_heap, ev_new)
         end
+        # Drain newly scheduled zero-duration exits (e.g. Dirac(0.0)) at t_next immediately
+        z_net = 0
+        while !isempty(event_heap) && first(event_heap).time <= t_next + tol_t_net &&
+              first(event_heap).raw_time <= t_next + tol_t_net
+            z_net += 1
+            z_net > 100_000 && error("SellkeDiscrete(Network): zero-duration exit cascade exceeded 100,000 hops at t=$t_next.")
+            ev = pop!(event_heap)
+            j = ev.node
+            fired_rx = ev.rx_idx
+            @inbounds for (si, dn) in adapted.reactions[fired_rx].net
+                u[si] += dn
+            end
+            n_events += 1
+            if save_events
+                push!(ev_times::Vector{Float64}, t_next)
+                push!(ev_rxs::Vector{Int}, fired_rx)
+            end
+            κ_old = κ_vec[ev.src_u]
+            if κ_old > 0.0
+                w_old = κ_old * ev.infectivity
+                if has_global
+                    glob_I_eff = max(0.0, glob_I_eff - w_old)
+                end
+                for (nb, w_edge) in net.out_neighbors[j]
+                    if node_comp[nb] == s_sp
+                        λ_in[nb] = max(0.0, λ_in[nb] - w_old * w_edge)
+                        inf_nb_count[nb] -= 1
+                        if inf_nb_count[nb] <= 0
+                            inf_nb_count[nb] = 0
+                            λ_in[nb] = 0.0
+                        end
+                    end
+                end
+            end
+            dest = ev.dest_v
+            if dest != 0 && is_auto[dest]
+                node_comp[j] = dest
+                eid_j = node_eid[j]
+                d_inf = inf_dists[dest]
+                ι_new = d_inf === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_INF, d_inf, eid_j, dest, 1)
+                node_ι[j] = ι_new
+                κ_new = κ_vec[dest]
+                if κ_new > 0.0
+                    w_new = κ_new * ι_new
+                    if has_global
+                        glob_I_eff += w_new
+                    end
+                    for (nb, w_edge) in net.out_neighbors[j]
+                        if node_comp[nb] == s_sp
+                            λ_in[nb] += w_new * w_edge
+                            inf_nb_count[nb] += 1
+                            if !in_exposed[nb]
+                                in_exposed[nb] = true
+                                push!(exposed_nodes, nb)
+                            end
+                        end
+                    end
+                end
+                if save_transmission_tree && active_tree_nid[j] > 0 && !in_inf_sub[dest]
+                    t_rec_time[active_tree_nid[j]] = t_next
+                    active_tree_nid[j] = 0
+                end
+                spec = auto_exits_vec[dest]
+                if spec !== nothing && spec.policy !== :absorbing
+                    next_hop = ev.hop_step + 1
+                    τ_d, τ_raw, u_next, rx_next = _sample_discrete_hop_with_raw(noise, spec, eid_j, next_hop, dt, hazard_mode, dwell_rounding, t_next)
+                    if isfinite(τ_d)
+                        ev_seq += 1
+                        push!(event_heap, _NetAutoEvent(t_next + τ_d, ev_seq, j, dest, u_next, rx_next, next_hop, ι_new, t_next + τ_raw))
+                    end
+                end
+            else
+                if save_transmission_tree && active_tree_nid[j] > 0
+                    t_rec_time[active_tree_nid[j]] = t_next
+                    active_tree_nid[j] = 0
+                end
+                if dest == s_sp
+                    node_comp[j] = s_sp
+                    reentry_count[j] += 1
+                    α = d_sus === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_SUS, d_sus, 1, reentry_count[j], j)
+                    e = draw_exp(noise, LANE_REENTRY, 1, reentry_count[j], j)
+                    Q[j] = α > 0.0 ? (A[j] + e / α) : Inf
+                else
+                    node_comp[j] = 0
+                end
+            end
+        end
 
         t = t_next
         if save_grid === nothing
@@ -2947,9 +3308,11 @@ function _simulate_discrete_households(report::CompilationReport,
     A_glob = 0.0
     I_eff_tot = 0.0
     I_eff_tot_by_c = zeros(Float64, n_inf_c)
+    inf_cnt_tot_by_c = zeros(Int, n_inf_c)
     A_hh = zeros(Float64, H)
     I_eff_hh = zeros(Float64, H)
     I_eff_hh_by_c = zeros(Float64, n_inf_c, H)
+    inf_cnt_hh_by_c = zeros(Int, n_inf_c, H)
     inf_cnt_hh = zeros(Int, H)
     hh_susc_lists = [Int[] for _ in 1:H]
     hh_cursor = ones(Int, H)
@@ -3042,6 +3405,8 @@ function _simulate_discrete_households(report::CompilationReport,
             w_add = rk * ι
             I_eff_hh_by_c[ci, h] += w_add
             I_eff_tot_by_c[ci] += w_add
+            inf_cnt_hh_by_c[ci, h] += 1
+            inf_cnt_tot_by_c[ci] += 1
             I_eff_hh[h] += w_add
             I_eff_tot += w_add
             inf_cnt_hh[h] += 1
@@ -3169,8 +3534,10 @@ function _simulate_discrete_households(report::CompilationReport,
             if rk_old > 0.0
                 ci_old = comp_to_inf_idx[ev.src_u]
                 w_sub = rk_old * ev.infectivity
-                I_eff_hh_by_c[ci_old, h] = max(0.0, I_eff_hh_by_c[ci_old, h] - w_sub)
-                I_eff_tot_by_c[ci_old] = max(0.0, I_eff_tot_by_c[ci_old] - w_sub)
+                inf_cnt_hh_by_c[ci_old, h] = max(0, inf_cnt_hh_by_c[ci_old, h] - 1)
+                inf_cnt_tot_by_c[ci_old] = max(0, inf_cnt_tot_by_c[ci_old] - 1)
+                I_eff_hh_by_c[ci_old, h] = inf_cnt_hh_by_c[ci_old, h] == 0 ? 0.0 : max(0.0, I_eff_hh_by_c[ci_old, h] - w_sub)
+                I_eff_tot_by_c[ci_old] = inf_cnt_tot_by_c[ci_old] == 0 ? 0.0 : max(0.0, I_eff_tot_by_c[ci_old] - w_sub)
                 I_eff_hh[h] = max(0.0, I_eff_hh[h] - w_sub)
                 I_eff_tot = max(0.0, I_eff_tot - w_sub)
                 inf_cnt_hh[h] -= 1
@@ -3188,6 +3555,8 @@ function _simulate_discrete_households(report::CompilationReport,
                     w_add = rk_new * ι_new
                     I_eff_hh_by_c[ci_new, h] += w_add
                     I_eff_tot_by_c[ci_new] += w_add
+                    inf_cnt_hh_by_c[ci_new, h] += 1
+                    inf_cnt_tot_by_c[ci_new] += 1
                     I_eff_hh[h] += w_add
                     I_eff_tot += w_add
                     inf_cnt_hh[h] += 1
@@ -3257,8 +3626,24 @@ function _simulate_discrete_households(report::CompilationReport,
             throw(DomainError(dt, "SellkeDiscrete time step dt=$dt is below Float64 resolution at t=$t (t_next == t); cannot advance toward t_end=$t_end."))
         end
 
+        tol_sv_hh = _discrete_time_tol(max(abs(t_next), abs(t0)), dt)
+        is_partial_final_hh = isfinite(t_end) && step_dt < dt - tol_sv_hh
+        if is_partial_final_hh && hazard_mode === :probability
+            if save_grid !== nothing
+                while save_cursor <= length(save_grid) && save_grid[save_cursor] <= t_next + tol_sv_hh
+                    push!(ts, save_grid[save_cursor])
+                    push!(us, copy(u))
+                    save_cursor += 1
+                end
+            elseif isempty(ts) || ts[end] < t_next
+                push!(ts, t_next)
+                push!(us, copy(u))
+            end
+            t = t_next
+            break
+        end
         if save_grid !== nothing
-            while save_cursor <= length(save_grid) && save_grid[save_cursor] < t_next
+            while save_cursor <= length(save_grid) && save_grid[save_cursor] < t_next - tol_sv_hh
                 push!(ts, save_grid[save_cursor])
                 push!(us, copy(u))
                 save_cursor += 1
@@ -3330,10 +3715,12 @@ function _simulate_discrete_households(report::CompilationReport,
             if hazard_mode === :probability
                 p_l = hh.β_local / hh_denom[h]
                 (0.0 <= p_l <= 1.0) || throw(DomainError(p_l, "Local per-contact probability must lie in [0, 1]; got $p_l."))
-                if p_l == 1.0 && I_eff_hh[h] > 0.0
-                    step_inf_h = true
-                elseif p_l > 0.0
-                    A_hh[h] += (-log1p(-p_l)) * I_eff_hh[h]
+                if I_eff_hh[h] > 0.0
+                    if p_l == 1.0
+                        step_inf_h = true
+                    elseif p_l > 0.0
+                        A_hh[h] += (-log1p(-p_l)) * I_eff_hh[h]
+                    end
                 end
             else
                 A_hh[h] += (hh.β_local / hh_denom[h]) * I_eff_hh[h] * step_dt
@@ -3350,14 +3737,17 @@ function _simulate_discrete_households(report::CompilationReport,
 
         # 4. Process autonomous exits scheduled on or before t_next
         tol_t_hh = _discrete_time_tol(max(abs(t_next), abs(t0)), dt)
-        is_partial_final_hh = isfinite(t_end) && step_dt < dt - tol_t_hh && hazard_mode === :exp_survival
+        is_partial_final_hh = isfinite(t_end) && step_dt < dt - tol_t_hh
         drain_lim_hh = is_partial_final_hh ? (t + dt + tol_t_hh) : (t_next + tol_t_hh)
         deferred_partial_hh = is_partial_final_hh ? _NetAutoEvent[] : nothing
         while !isempty(event_heap) && first(event_heap).time <= drain_lim_hh
             ev = pop!(event_heap)
             if is_partial_final_hh && ev.time > t_next + tol_t_hh
                 sp_ev = auto_exits_vec[ev.src_u]
-                if !(sp_ev !== nothing && sp_ev.policy === :markov && ev.raw_time <= t_end + tol_t_hh)
+                is_mem_exp = sp_ev !== nothing &&
+                             (sp_ev.policy === :markov ||
+                              (sp_ev.policy === :competing && !sp_ev.has_time_dep && all(d -> d isa Exponential, sp_ev.dists)))
+                if !(is_mem_exp && ev.raw_time <= t_end + tol_t_hh)
                     push!(deferred_partial_hh::Vector{_NetAutoEvent}, ev)
                     continue
                 end
@@ -3377,8 +3767,10 @@ function _simulate_discrete_households(report::CompilationReport,
             if rk_old > 0.0
                 ci_old = comp_to_inf_idx[ev.src_u]
                 w_sub = rk_old * ev.infectivity
-                I_eff_hh_by_c[ci_old, h] = max(0.0, I_eff_hh_by_c[ci_old, h] - w_sub)
-                I_eff_tot_by_c[ci_old] = max(0.0, I_eff_tot_by_c[ci_old] - w_sub)
+                inf_cnt_hh_by_c[ci_old, h] = max(0, inf_cnt_hh_by_c[ci_old, h] - 1)
+                inf_cnt_tot_by_c[ci_old] = max(0, inf_cnt_tot_by_c[ci_old] - 1)
+                I_eff_hh_by_c[ci_old, h] = inf_cnt_hh_by_c[ci_old, h] == 0 ? 0.0 : max(0.0, I_eff_hh_by_c[ci_old, h] - w_sub)
+                I_eff_tot_by_c[ci_old] = inf_cnt_tot_by_c[ci_old] == 0 ? 0.0 : max(0.0, I_eff_tot_by_c[ci_old] - w_sub)
                 I_eff_hh[h] = max(0.0, I_eff_hh[h] - w_sub)
                 I_eff_tot = max(0.0, I_eff_tot - w_sub)
                 inf_cnt_hh[h] -= 1
@@ -3396,6 +3788,8 @@ function _simulate_discrete_households(report::CompilationReport,
                     w_add = rk_new * ι_new
                     I_eff_hh_by_c[ci_new, h] += w_add
                     I_eff_tot_by_c[ci_new] += w_add
+                    inf_cnt_hh_by_c[ci_new, h] += 1
+                    inf_cnt_tot_by_c[ci_new] += 1
                     I_eff_hh[h] += w_add
                     I_eff_tot += w_add
                     inf_cnt_hh[h] += 1
@@ -3433,7 +3827,7 @@ function _simulate_discrete_households(report::CompilationReport,
 
         # 5. Apply new infections at t_next (choosing exact donor compartment & reaction)
         for (h, i_star) in pending_inf
-            eid = pack_entity_id(1 + reentry_count[i_star], i_star)
+            eid = _pack_node_visit_eid(1 + reentry_count[i_star], i_star)
             l_rate_h = if hazard_mode === :probability
                 p_l = hh.β_local / hh_denom[h]
                 p_l == 1.0 ? Inf : (p_l > 0.0 ? -log1p(-p_l) : 0.0)
@@ -3461,6 +3855,8 @@ function _simulate_discrete_households(report::CompilationReport,
                     w_add = rk * ι_new
                     I_eff_hh_by_c[ci, h] += w_add
                     I_eff_tot_by_c[ci] += w_add
+                    inf_cnt_hh_by_c[ci, h] += 1
+                    inf_cnt_tot_by_c[ci] += 1
                     I_eff_hh[h] += w_add
                     I_eff_tot += w_add
                     inf_cnt_hh[h] += 1
@@ -3494,6 +3890,84 @@ function _simulate_discrete_households(report::CompilationReport,
         end
         for ev_new in pending_auto_events
             push!(event_heap, ev_new)
+        end
+        # Drain newly scheduled zero-duration exits (e.g. Dirac(0.0)) at t_next immediately
+        z_hh = 0
+        while !isempty(event_heap) && first(event_heap).time <= t_next + tol_t_hh &&
+              first(event_heap).raw_time <= t_next + tol_t_hh
+            z_hh += 1
+            z_hh > 100_000 && error("SellkeDiscrete(Households): zero-duration exit cascade exceeded 100,000 hops at t=$t_next.")
+            ev = pop!(event_heap)
+            j = ev.node
+            h = hh.household_of[j]
+            fired_rx = ev.rx_idx
+            @inbounds for (si, dn) in adapted.reactions[fired_rx].net
+                u[si] += dn
+            end
+            n_events += 1
+            if save_events
+                push!(ev_times::Vector{Float64}, t_next)
+                push!(ev_rxs::Vector{Int}, fired_rx)
+            end
+            rk_old = rel_κ_vec[ev.src_u]
+            if rk_old > 0.0
+                ci_old = comp_to_inf_idx[ev.src_u]
+                w_sub = rk_old * ev.infectivity
+                inf_cnt_hh_by_c[ci_old, h] = max(0, inf_cnt_hh_by_c[ci_old, h] - 1)
+                inf_cnt_tot_by_c[ci_old] = max(0, inf_cnt_tot_by_c[ci_old] - 1)
+                I_eff_hh_by_c[ci_old, h] = inf_cnt_hh_by_c[ci_old, h] == 0 ? 0.0 : max(0.0, I_eff_hh_by_c[ci_old, h] - w_sub)
+                I_eff_tot_by_c[ci_old] = inf_cnt_tot_by_c[ci_old] == 0 ? 0.0 : max(0.0, I_eff_tot_by_c[ci_old] - w_sub)
+                I_eff_hh[h] = max(0.0, I_eff_hh[h] - w_sub)
+                I_eff_tot = max(0.0, I_eff_tot - w_sub)
+                inf_cnt_hh[h] -= 1
+            end
+            dest = ev.dest_v
+            if dest != 0 && is_auto[dest]
+                node_comp[j] = dest
+                eid_j = node_eid[j]
+                d_inf = inf_dists[dest]
+                ι_new = d_inf === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_INF, d_inf, eid_j, dest, 1)
+                node_ι[j] = ι_new
+                rk_new = rel_κ_vec[dest]
+                if rk_new > 0.0
+                    ci_new = comp_to_inf_idx[dest]
+                    w_add = rk_new * ι_new
+                    I_eff_hh_by_c[ci_new, h] += w_add
+                    I_eff_tot_by_c[ci_new] += w_add
+                    inf_cnt_hh_by_c[ci_new, h] += 1
+                    inf_cnt_tot_by_c[ci_new] += 1
+                    I_eff_hh[h] += w_add
+                    I_eff_tot += w_add
+                    inf_cnt_hh[h] += 1
+                    _activate_hh!(h)
+                end
+                spec = auto_exits_vec[dest]
+                if spec !== nothing && spec.policy !== :absorbing
+                    next_hop = ev.hop_step + 1
+                    τ_d, τ_raw, u_next, rx_next = _sample_discrete_hop_with_raw(noise, spec, eid_j, next_hop, dt, hazard_mode, dwell_rounding, t_next)
+                    if isfinite(τ_d)
+                        ev_seq += 1
+                        push!(event_heap, _NetAutoEvent(t_next + τ_d, ev_seq, j, dest, u_next, rx_next, next_hop, ι_new, t_next + τ_raw))
+                    end
+                end
+            elseif dest == s_sp
+                node_comp[j] = s_sp
+                reentry_count[j] += 1
+                α = d_sus === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_SUS, d_sus, 1, reentry_count[j], j)
+                e = draw_exp(noise, LANE_REENTRY, 1, reentry_count[j], j)
+                Q[j] = α > 0.0 ? (A_glob + A_hh[h] + e / α) : Inf
+                _insert_hh_reentrant!(h, j)
+            else
+                node_comp[j] = 0
+            end
+            if inf_cnt_hh[h] <= 0
+                inf_cnt_hh[h] = 0
+                I_eff_hh[h] = 0.0
+                @inbounds for ci in 1:n_inf_c
+                    I_eff_hh_by_c[ci, h] = 0.0
+                end
+                _deactivate_hh!(h)
+            end
         end
 
         t = t_next

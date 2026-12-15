@@ -92,9 +92,14 @@ function _sellke_spec_equal(a, b)::Bool
     a == b && return true
     # Structural comparison fallback for specs carrying equivalent closures/labels
     if hasproperty(a, :label) && hasproperty(a, :source) && hasproperty(a, :param_syms)
-        same_basic = (getproperty(a, :label) == getproperty(b, :label)) &&
-                     (getproperty(a, :source) == getproperty(b, :source)) &&
+        lbl_a = getproperty(a, :label)
+        lbl_b = getproperty(b, :label)
+        (lbl_a == lbl_b && lbl_a != "parametric") || return false
+        same_basic = (getproperty(a, :source) == getproperty(b, :source)) &&
                      (getproperty(a, :param_syms) == getproperty(b, :param_syms))
+        if hasproperty(a, :dist_fn)
+            (getproperty(a, :dist_fn) === getproperty(b, :dist_fn) || getproperty(a, :dist_fn) == getproperty(b, :dist_fn)) || return false
+        end
         if hasproperty(a, :dest)
             return same_basic && (getproperty(a, :dest) == getproperty(b, :dest))
         elseif hasproperty(a, :dests)

@@ -103,10 +103,30 @@ end
 
 @inline function _dist_surv_at(d::UnivariateDistribution, a::Float64)::Float64
     a < 0.0 && return 1.0
-    if d isa Dirac
-        return a < Float64(d.value) ? 1.0 : 0.0
+    return _safe_ccdf(d, a)
+end
+
+@inline function _is_purely_discrete_dist(d::UnivariateDistribution)::Bool
+    d isa DiscreteUnivariateDistribution && return true
+    if d isa Distributions.LocationScale
+        return _is_purely_discrete_dist(d.ρ)
+    elseif d isa Distributions.Truncated
+        return _is_purely_discrete_dist(d.untruncated)
+    elseif d isa Distributions.Censored
+        return _is_purely_discrete_dist(d.uncensored)
     end
-    return Float64(Distributions.ccdf(d, a))
+    return false
+end
+
+@inline function _has_discrete_atoms_dist(d::UnivariateDistribution)::Bool
+    _is_purely_discrete_dist(d) && return true
+    d isa Distributions.Censored && return true
+    if d isa Distributions.MixtureModel
+        return any(_has_discrete_atoms_dist, Distributions.components(d))
+    elseif d isa Distributions.LocationScale
+        return _has_discrete_atoms_dist(d.ρ)
+    end
+    return false
 end
 
 function _competing_interval_weights!(w::Vector{Float64},
@@ -116,7 +136,7 @@ function _competing_interval_weights!(w::Vector{Float64},
     n_routes = length(dists)
     fill!(w, 0.0)
     a1 <= a0 && return nothing
-    has_disc = any(d -> d isa DiscreteUnivariateDistribution, dists)
+    has_disc = any(_has_discrete_atoms_dist, dists)
     if !has_disc
         for r in 1:n_routes
             dr = dists[r]
@@ -133,7 +153,7 @@ function _competing_interval_weights!(w::Vector{Float64},
         return nothing
     end
 
-    # Collect all discrete atoms in [a0, a1] (include 0 only when requested; for initial cohorts, t=0 is routed via p_init0)
+    # Collect all discrete/boundary atoms in [a0, a1] (include 0 only when requested; for initial cohorts, t=0 is routed via p_init0)
     raw_atoms = Float64[]
     _collect_discrete_atoms!(raw_atoms, dists, a1)
     atoms = Float64[]
@@ -145,10 +165,9 @@ function _competing_interval_weights!(w::Vector{Float64},
     sort!(atoms)
     unique!(atoms)
 
-    # 1. Exact discrete/Dirac atom winning probabilities with first-index tie-breaking matching runtime `<`
+    # 1. Exact discrete/Dirac/Censored atom winning probabilities with first-index tie-breaking matching runtime `<`
     for ta in atoms
         for k in 1:n_routes
-            dists[k] isa DiscreteUnivariateDistribution || continue
             pk = _atom_prob_comp(dists[k], ta)
             pk <= 0.0 && continue
             for j in 1:n_routes
@@ -171,22 +190,22 @@ function _competing_interval_weights!(w::Vector{Float64},
         hi_k = knots[ki + 1]
         hi_k <= lo_k && continue
         mid_k = 0.5 * (lo_k + hi_k)
-        # Discrete survival is constant on (lo_k, hi_k)
+        # Purely discrete survival is constant on (lo_k, hi_k)
         disc_surv = 1.0
         for j in 1:n_routes
-            dists[j] isa DiscreteUnivariateDistribution || continue
+            _is_purely_discrete_dist(dists[j]) || continue
             disc_surv *= _surv_strict_comp(dists[j], mid_k)
             disc_surv == 0.0 && break
         end
         disc_surv == 0.0 && continue
         for r in 1:n_routes
-            dists[r] isa DiscreteUnivariateDistribution && continue
-            s0 = _dist_surv_at(dists[r], lo_k)
-            s1 = _dist_surv_at(dists[r], hi_k)
+            _is_purely_discrete_dist(dists[r]) && continue
+            s0 = _surv_strict_comp(dists[r], lo_k)
+            s1 = _surv_inclusive_comp(dists[r], hi_k)
             other = disc_surv
             for l in 1:n_routes
-                (l == r || dists[l] isa DiscreteUnivariateDistribution) && continue
-                other *= 0.5 * (_dist_surv_at(dists[l], lo_k) + _dist_surv_at(dists[l], hi_k))
+                (l == r || _is_purely_discrete_dist(dists[l])) && continue
+                other *= 0.5 * (_surv_strict_comp(dists[l], lo_k) + _surv_inclusive_comp(dists[l], hi_k))
             end
             w[r] += max(0.0, s0 - s1) * other
         end
@@ -204,7 +223,16 @@ function _build_auto_volterra_kernel(sp_idx::Int, spec::CompiledAutonomousExit,
     dest_raw = is_branch ? spec.branch_dest_idxs : spec.dest_idxs
     rx_raw = is_branch ? spec.branch_rx_idxs : spec.rx_idxs
     probs = is_branch ? spec.branch_probs : ones(Float64, length(dists))
-    isempty(dists) && return nothing
+    if isempty(dists)
+        inf_fn === nothing && return nothing
+        S_init = ones(Float64, n_steps + 1)
+        S_mid  = ones(Float64, n_steps)
+        K_init = Float64[max(0.0, Float64(inf_fn(d * h))) for d in 0:n_steps]
+        K_mid  = Float64[max(0.0, Float64(inf_fn((d - 0.5) * h))) for d in 1:n_steps]
+        return _AutoVolterraKernel(sp_idx, Int[], Vector{Pair{Int, Int}}[], S_init, S_mid,
+                                   Float64[], zeros(Float64, n_steps, 0), zeros(Float64, n_steps, 0),
+                                   K_init, K_mid, true)
+    end
 
     n_routes = length(dists)
     dests_clean = Int[d === nothing ? 0 : Int(d) for d in dest_raw]
@@ -329,6 +357,9 @@ function _build_auto_volterra_kernel(sp_idx::Int, spec::CompiledAutonomousExit,
 end
 
 function _volterra_ineligible_reason(prob::SellkeProblem)::Union{Nothing, String}
+    t0, t1 = prob.tspan
+    (isfinite(t0) && isfinite(t1) && t1 > t0) ||
+        return "Volterra FLLN/FCLT converters require a finite positive time horizon `tspan = (t0, t1)` with `t1 > t0`; got `$(prob.tspan)`."
     _has_problem_flow(prob) &&
         return "Volterra FLLN/FCLT converters do not support `@flow` / `ContinuousFlow` models; use `SellkeHybrid`."
     _has_problem_interventions(prob) &&
@@ -401,10 +432,10 @@ function _extract_volterra_setup(prob::SellkeProblem, dt::Real)
     auto_specs = compile_autonomous_exits(prob.report)
     inf_kernels = _get_cached_infectivity_kernels(prob.report)
 
-    # Build kernels for all non-absorbing autonomous compartments
+    # Build kernels for all active autonomous compartments (including compartments made autonomous by Pass-2 zero-rate pruning)
     counter_set = Set(sc.counter_indices)
     kernels = Dict{Int, _AutoVolterraKernel}()
-    for a in sc.autonomous
+    for a in plan.active_auto
         haskey(auto_specs, a) || continue
         inf_fn = (inf_kernels !== nothing && haskey(inf_kernels, a)) ? inf_kernels[a] : nothing
         k = _build_auto_volterra_kernel(a, auto_specs[a], n_steps, h, inf_fn, ad, counter_set)
@@ -920,6 +951,18 @@ function to_volterra_fclt(prob::SellkeProblem;
         return nothing
     end
 
+    # Precompute per-step diagonal self-drain rates r_diag[n, sp] and driven exit groupings
+    # so stiff driven exits (r_diag * h > 1) use exact exponential-Euler damping + Binomial/Multinomial noise!
+    r_diag_mat = zeros(Float64, n_steps, n_sp)
+    drx_by_src = [Int[] for _ in 1:n_sp]
+    for pos in 1:n_drx
+        sp_s = rx_src[pos]
+        push!(drx_by_src[sp_s], pos)
+        for n in 1:n_steps
+            r_diag_mat[n, sp_s] += max(0.0, J_raw[n, pos, sp_s])
+        end
+    end
+
     # Simulate M independent exact linearized SVIE Gaussian fluctuation paths
     for m_idx in 1:M
         δu = zeros(Float64, n_sp)
@@ -976,7 +1019,7 @@ function to_volterra_fclt(prob::SellkeProblem;
         end
 
         for n in 1:n_steps
-            # 1. Linearized driven flux perturbation + Poissonian Brownian noise
+            # 1. Exponential-Euler stabilized linearized driven flux perturbation + exact Binomial/Multinomial noise
             δ_rx = zeros(Float64, n_drx)
             for pos in 1:n_drx
                 lin = 0.0
@@ -989,8 +1032,36 @@ function to_volterra_fclt(prob::SellkeProblem;
                         lin += J_raw[n, pos, k] * δu[k]
                     end
                 end
-                bar_flux = max(0.0, flln.driven_flux[n, pos])
-                δ_rx[pos] = lin * h + sqrt(bar_flux) * randn(rng)
+                x_diag = r_diag_mat[n, rx_src[pos]] * h
+                phi1 = x_diag > 1e-8 ? (-expm1(-x_diag) / x_diag) : (1.0 - 0.5 * x_diag + (x_diag * x_diag) / 6.0)
+                δ_rx[pos] = phi1 * lin * h
+            end
+            for sp_s in 1:n_sp
+                plist = drx_by_src[sp_s]
+                isempty(plist) && continue
+                x_diag = r_diag_mat[n, sp_s] * h
+                exp_neg_x = exp(-x_diag)
+                if length(plist) == 1
+                    pos = plist[1]
+                    bar_flux = max(0.0, flln.driven_flux[n, pos])
+                    if bar_flux > 0.0
+                        δ_rx[pos] += sqrt(bar_flux * exp_neg_x) * randn(rng)
+                    end
+                else
+                    bar_tot = 0.0
+                    for pos in plist
+                        bar_tot += max(0.0, flln.driven_flux[n, pos])
+                    end
+                    bar_tot > 0.0 || continue
+                    np = length(plist)
+                    shares = Float64[max(0.0, flln.driven_flux[n, pos]) / bar_tot for pos in plist]
+                    z_tot = sqrt(bar_tot * exp_neg_x) * randn(rng)
+                    noise_vec = Float64[shares[j] * z_tot for j in 1:np]
+                    _add_cohort_multinomial_noise!(noise_vec, np, bar_tot, shares, rng)
+                    for j in 1:np
+                        δ_rx[plist[j]] += noise_vec[j]
+                    end
+                end
             end
 
             δu_next = copy(δu)
@@ -1023,7 +1094,7 @@ function to_volterra_fclt(prob::SellkeProblem;
                 tot_δ_out_dest = zeros(Float64, nd)
                 if nd == 1
                     tot_δ_out_dest[1] += δ_ex_i
-                else
+                elseif nd > 1
                     dsi_row = @view dest_share_init[a][n, :]
                     for di in 1:nd
                         tot_δ_out_dest[di] += dsi_row[di] * δ_ex_i
@@ -1047,7 +1118,7 @@ function to_volterra_fclt(prob::SellkeProblem;
                     coh_a[j] -= δ_ex_m
                     if nd == 1
                         tot_δ_out_dest[1] += δ_ex_m
-                    else
+                    elseif nd > 1
                         dsm_row = @view dsm_mat[d, :]
                         for di in 1:nd
                             tot_δ_out_dest[di] += dsm_row[di] * δ_ex_m

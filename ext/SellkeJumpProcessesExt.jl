@@ -12,13 +12,13 @@ function _compile_scalar_propensity(ad::Sellke.AdaptedSystem, rx::Sellke.Adapted
         fn = Base.@lock Sellke._SYMBOLICS_LOCK begin
             Symbolics.build_function(rx.propensity_expr, ad.species, ad.iv; expression = Val(false))
         end
-        return (u, t) -> Float64(fn(u, t))
+        return (u, t) -> fn(u, t)
     else
         fn = Base.@lock Sellke._SYMBOLICS_LOCK begin
             Symbolics.build_function(rx.propensity_expr, ad.species, ad.parameters, ad.iv;
                                      expression = Val(false))
         end
-        return (u, t) -> Float64(fn(u, p_vec, t))
+        return (u, t) -> fn(u, p_vec, t)
     end
 end
 
@@ -118,20 +118,21 @@ function _build_jump_problem(prob::Sellke.SellkeProblem,
         prop_r = _compile_scalar_propensity(ad_low, rx_r, p_vec)
         rate_fn = (u, p, t) -> begin
             xd = @view u[1:n_sp]
-            rv = max(0.0, prop_r(xd, t))
+            rv_raw = prop_r(xd, t)
+            rv = rv_raw > zero(rv_raw) ? rv_raw : zero(rv_raw)
             if hm !== nothing && gid_r > 0
                 xc = @view u[(n_sp + 1):(n_sp + n_xc)]
                 mv = if is_exp
                     xd_o = Vector{eltype(u)}(undef, n_orig)
                     Sellke._project_expanded_state!(xd_o, xd, stage_to_orig)
-                    Float64(hm(xc, xd_o, gid_r, t))
+                    hm(xc, xd_o, gid_r, t)
                 else
-                    Float64(hm(xc, xd, gid_r, t))
+                    hm(xc, xd, gid_r, t)
                 end
                 if !isfinite(mv) || mv < -1e-12
                     throw(DomainError(mv, "ContinuousFlow hazard_multiplier returned invalid value $mv at t=$t for group $gid_r."))
                 end
-                rv = mv > 0.0 ? rv * mv : 0.0
+                rv = mv > zero(mv) ? rv * mv : zero(rv * mv)
             end
             return rv
         end
@@ -146,7 +147,7 @@ function _build_jump_problem(prob::Sellke.SellkeProblem,
             end
             return nothing
         end
-        push!(vrjs, JumpProcesses.VariableRateJump(rate_fn, affect_fn!))
+        push!(vrjs, JumpProcesses.VariableRateJump(rate_fn, affect_fn!; save_positions = save_positions))
     end
 
     return JumpProcesses.JumpProblem(ode_prob, aggregator, vrjs...;
@@ -201,23 +202,41 @@ function SciMLBase.solve(prob::Sellke.SellkeProblem,
                          max_stages::Int = 50,
                          continuous_flow::Union{Nothing, Sellke.ContinuousFlow} = nothing,
                          force_counts::Bool = false,
-                         save_positions::Tuple{Bool, Bool} = (true, true),
+                         save_positions::Union{Nothing, Tuple{Bool, Bool}} = nothing,
                          stepper = JumpProcesses.SSAStepper(),
                          rng = nothing,
+                         seed::Union{Nothing, Integer} = nothing,
                          kwargs...)
     tr = Sellke._analyze_conversion_traits(prob; continuous_flow = continuous_flow)
     if stepper isa JumpProcesses.SSAStepper && (tr.time_dependent || tr.has_continuous_flow)
         throw(ArgumentError("`SSAStepper()` cannot integrate time-varying `VariableRateJump`s or `ContinuousFlow`. Pass an ODE solver via `stepper = Tsit5()`, convert with `JumpProblem(prob, alg)`, or solve with `SellkeHybrid(...)`."))
     end
-    use_rng = rng === nothing ? Random.Xoshiro(Sellke._noise_seed(prob.noise) ⊻ (Sellke._noise_replicate(prob.noise) * 0x9e3779b97f4a7c15)) : rng
+    use_rng = if rng !== nothing
+        rng
+    elseif seed !== nothing
+        Random.Xoshiro(UInt64(seed))
+    else
+        Random.Xoshiro(Sellke._noise_seed(prob.noise) ⊻ (Sellke._noise_replicate(prob.noise) * 0x9e3779b97f4a7c15))
+    end
+    merged_kw = if !isempty(prob.kwargs)
+        kw_dict = Dict{Symbol, Any}(pairs(prob.kwargs))
+        for (k, v) in kwargs
+            kw_dict[k] = v
+        end
+        (; kw_dict...)
+    else
+        kwargs
+    end
+    has_saveat = haskey(merged_kw, :saveat) && merged_kw[:saveat] !== nothing
+    sp_use = save_positions !== nothing ? save_positions : (has_saveat ? (false, false) : (true, true))
     jprob = JumpProcesses.JumpProblem(prob, alg;
                                       expand_erlang = expand_erlang,
                                       approximate = approximate,
                                       max_stages = max_stages,
                                       continuous_flow = continuous_flow,
                                       force_counts = force_counts,
-                                      save_positions = save_positions)
-    return SciMLBase.solve(jprob, stepper; rng = use_rng, kwargs...)
+                                      save_positions = sp_use)
+    return SciMLBase.solve(jprob, stepper; rng = use_rng, merged_kw...)
 end
 
 function __init__()

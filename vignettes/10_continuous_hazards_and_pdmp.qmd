@@ -55,7 +55,8 @@ s_chv  = solve(prob, SellkeHybrid(CHVInversion(phantom_rate = 0.2));            
 s_thin = solve(prob, SellkeHybrid(ThinningInversion((xc, u, t1, t2) -> (β * (1 + ε) / N) * u[1] * u[2] + 1e-9)); noise = tape)
 
 @assert s_cal.u == s_ana.u == s_quad.u
-max_dt = maximum(abs.(s_cal.events.times .- s_ana.events.times))
+max_dt = max(maximum(abs.(s_cal.events.times .- s_ana.events.times)),
+             maximum(abs.(s_quad.events.times .- s_ana.events.times)))
 println("Pathwise CalendarTime == Analytic == Quadrature(QuadGK): max |Δt| = ", round(max_dt; sigdigits = 2))
 println("CHV null jumps: ", s_chv.hybrid_metadata.n_null_jumps, " | Thinning rejected jumps: ", s_thin.hybrid_metadata.n_null_jumps)
 ```
