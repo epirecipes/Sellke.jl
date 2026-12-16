@@ -13,15 +13,79 @@
 @inline function _safe_div(a::Real, b::Real)
     T = typeof(float(a) / float(b))
     bp = _primal_f64(b)
-    return bp == 0.0 ? zero(T) : convert(T, float(a) / float(b))
+    return (bp == 0.0 || !isfinite(bp)) ? zero(T) : convert(T, float(a) / float(b))
 end
 Symbolics.@register_symbolic _safe_div(a, b)
-function Symbolics.derivative(::typeof(_safe_div), args::NTuple{2, Any}, ::Val{1})
-    return _safe_div(1.0, args[2])
+Symbolics.@register_derivative _safe_div(a, b) 1 _safe_div(1.0, b)
+Symbolics.@register_derivative _safe_div(a, b) 2 -_safe_div(_safe_div(a, b), b)
+
+@inline function _safe_log_prod(w::Real, m::Real)
+    wp = _primal_f64(w)
+    mp = _primal_f64(m)
+    (wp > 0.0 && mp > 0.0) || return -Inf
+    (isinf(wp) || isinf(mp)) && return Inf
+    return log(wp) + log(mp)
 end
-function Symbolics.derivative(::typeof(_safe_div), args::NTuple{2, Any}, ::Val{2})
-    return -_safe_div(_safe_div(args[1], args[2]), args[2])
+Symbolics.@register_symbolic _safe_log_prod(w, m)
+Symbolics.@register_derivative _safe_log_prod(w, m) 1 0.0
+Symbolics.@register_derivative _safe_log_prod(w, m) 2 0.0
+
+@inline function _safe_ldexp_scale(x::Real, sh::Int)
+    s = sh
+    val = float(x)
+    while s > 500
+        val *= ldexp(1.0, 500)
+        s -= 500
+    end
+    while s < -500
+        val *= ldexp(1.0, -500)
+        s += 500
+    end
+    return val * ldexp(1.0, s)
 end
+
+@inline function _safe_scaled_prod(w::Real, m::Real, L::Real)
+    T = promote_type(typeof(float(w)), typeof(float(m)), typeof(float(L)))
+    Lp = _primal_f64(L)
+    isfinite(Lp) || return zero(T)
+    wp = _primal_f64(w)
+    mp = _primal_f64(m)
+    e_tot = floor(Int, Lp / log(2.0))
+    rem_scale = exp(-(Lp - Float64(e_tot) * log(2.0)))
+    ew = (wp > 0.0 && isfinite(wp)) ? clamp(exponent(wp), -1000, 1000) : 0
+    em = (mp > 0.0 && isfinite(mp)) ? clamp(exponent(mp), -1000, 1000) : 0
+    sh_w = -ew
+    sh_m = -e_tot - sh_w
+    if em + sh_m < -1020
+        sh_m = -1020 - em
+        sh_w = -e_tot - sh_m
+    elseif em + sh_m > 1020
+        sh_m = 1020 - em
+        sh_w = -e_tot - sh_m
+    end
+    return convert(T, (_safe_ldexp_scale(convert(T, w), sh_w) * _safe_ldexp_scale(convert(T, m), sh_m)) * rem_scale)
+end
+Symbolics.@register_symbolic _safe_scaled_prod(w, m, L)
+Symbolics.@register_derivative _safe_scaled_prod(w, m, L) 1 _safe_scaled_prod(1.0, m, L)
+Symbolics.@register_derivative _safe_scaled_prod(w, m, L) 2 _safe_scaled_prod(w, 1.0, L)
+Symbolics.@register_derivative _safe_scaled_prod(w, m, L) 3 -_safe_scaled_prod(w, m, L)
+
+@inline function _safe_scaled_div(a::Real, b::Real, L::Real)
+    T = promote_type(typeof(float(a)), typeof(float(b)), typeof(float(L)))
+    Lp = _primal_f64(L)
+    bp = _primal_f64(b)
+    if !isfinite(Lp) || !isfinite(bp) || bp == 0.0
+        return zero(T)
+    end
+    e_tot = floor(Int, Lp / log(2.0))
+    rem_scale = exp(-(Lp - Float64(e_tot) * log(2.0)))
+    q = convert(T, a) / convert(T, b)
+    return convert(T, _safe_ldexp_scale(q, -e_tot) * rem_scale)
+end
+Symbolics.@register_symbolic _safe_scaled_div(a, b, L)
+Symbolics.@register_derivative _safe_scaled_div(a, b, L) 1 _safe_scaled_div(1.0, b, L)
+Symbolics.@register_derivative _safe_scaled_div(a, b, L) 2 -_safe_div(_safe_scaled_div(a, b, L), b)
+Symbolics.@register_derivative _safe_scaled_div(a, b, L) 3 -_safe_scaled_div(a, b, L)
 
 const _SELLKE_DSL_TAG_COUNTER = Threads.Atomic{Int}(0)
 
@@ -1310,14 +1374,14 @@ function _parse_sellke_block(block_ex::Expr)
                 elseif length(b_tags) == 1
                     :(ifelse(($(b_w_exprs[i])) > 0.0, 1.0 / ($(b_mean_exprs[i])), 0.0))
                 else
-                    # Overflow/underflow-free & ForwardDiff-safe (including w_i = 0) equivalent of
-                    # w_i / sum_j(w_j * m_j): scale by w_max and m_max through opaque `_safe_div`
-                    # so Symbolics cannot reassociate ratios back into overflowing products!
-                    w_max_ex = foldl((a, b) -> :(max($a, $b)), b_w_exprs)
-                    m_max_ex = foldl((a, b) -> :(max($a, $b)), b_mean_exprs)
-                    d_terms = Any[:(__sellke_sdiv__($(b_w_exprs[j]), $w_max_ex) * __sellke_sdiv__($(b_mean_exprs[j]), $m_max_ex)) for j in eachindex(b_tags)]
+                    # Jointly log-exponent-scaled equivalent of w_i / sum_j(w_j * m_j):
+                    # overflow-free, underflow-free, infinite-mean-safe, ForwardDiff-safe at w_i = 0,
+                    # and Symbolics-7 differentiable via @register_derivative.
+                    L_terms = Any[:(__sellke_lprod__($(b_w_exprs[j]), $(b_mean_exprs[j]))) for j in eachindex(b_tags)]
+                    L_max_ex = foldl((a, b) -> :(max($a, $b)), L_terms)
+                    d_terms = Any[:(__sellke_sprod__($(b_w_exprs[j]), $(b_mean_exprs[j]), $L_max_ex)) for j in eachindex(b_tags)]
                     denom_ex = Expr(:call, :+, d_terms...)
-                    :(__sellke_sdiv__(__sellke_sdiv__(__sellke_sdiv__($(b_w_exprs[i]), $w_max_ex), $denom_ex), $m_max_ex))
+                    :(__sellke_sdivL__($(b_w_exprs[i]), $denom_ex, $L_max_ex))
                 end
                 meta_vec = _merge_misc_bracket(nothing, b_tags[i], nothing)
                 push!(catalyst_stmts, Expr(:tuple, q_ex, b_rx_exprs[i], meta_vec))
@@ -1548,7 +1612,10 @@ function _emit_sellke_network(cat_call, parsed)
     wrapped_cat = Expr(:let,
                        Expr(:block,
                             Expr(:(=), esc(:__sellke_gamma__), GlobalRef(SpecialFunctions, :gamma)),
-                            Expr(:(=), esc(:__sellke_sdiv__), GlobalRef(Sellke, :_safe_div))),
+                            Expr(:(=), esc(:__sellke_sdiv__), GlobalRef(Sellke, :_safe_div)),
+                            Expr(:(=), esc(:__sellke_lprod__), GlobalRef(Sellke, :_safe_log_prod)),
+                            Expr(:(=), esc(:__sellke_sprod__), GlobalRef(Sellke, :_safe_scaled_prod)),
+                            Expr(:(=), esc(:__sellke_sdivL__), GlobalRef(Sellke, :_safe_scaled_div))),
                        esc(cat_call))
     has_any_meta = !isempty(parsed.rx_spec_exprs) || !isempty(parsed.sp_spec_exprs) ||
                    !isempty(parsed.notes) || parsed.flow_spec_ex !== nothing ||

@@ -74,6 +74,21 @@ Build an exact synchronous discrete-time binomial SIR transition matrix `P`
 derivative matrices `∂P / ∂β`, `∂P / ∂γ` over all states `(S, I, R)` with
 `S + I + R = N` and `S <= S0`.
 """
+@inline function _dm_safe_prod3(a::Float64, b::Float64, c::Float64)::Float64
+    (a == 0.0 || b == 0.0 || c == 0.0) && return 0.0
+    ab = a * b
+    if isfinite(ab) && ab != 0.0
+        abc = ab * c
+        if isfinite(abc) && abc != 0.0
+            return abc
+        end
+    end
+    ma, ea = frexp(a)
+    mb, eb = frexp(b)
+    mc, ec = frexp(c)
+    return ldexp((ma * mb) * mc, ea + eb + ec)
+end
+
 function build_discrete_sir_oracle(S0::Int, I0::Int, β::Real, γ::Real;
                                    N::Int = S0 + I0, dt::Real = 1.0,
                                    max_states::Int = 5000)::ExactDiscreteOracle
@@ -105,11 +120,10 @@ function build_discrete_sir_oracle(S0::Int, I0::Int, β::Real, γ::Real;
     pR = -expm1(-γf * dtf)
     dpR_dγ = dtf * exp(-γf * dtf)
 
-    β_dt = βf * dtf
     for (idx, (s, i, r)) in enumerate(states)
-        hI = (N > 0 && i > 0) ? (β_dt * (Float64(i) / Float64(N))) : 0.0
+        hI = (N > 0 && i > 0) ? _dm_safe_prod3(βf, dtf, Float64(i) / Float64(N)) : 0.0
         pI = -expm1(-hI)
-        dpI_dβ = (N > 0 && i > 0) ? ((Float64(i) * (dtf / Float64(N))) * exp(-hI)) : 0.0
+        dpI_dβ = (N > 0 && i > 0) ? _dm_safe_prod3(Float64(i) / Float64(N), dtf, exp(-hI)) : 0.0
         for c in 0:s
             pc, dpc_dpI = _binom_pmf_and_dp(s, c, pI)
             dpc_dβ = dpc_dpI * dpI_dβ
@@ -276,13 +290,12 @@ function discrete_score_gradient(S0::Int, I0::Int, β::Real, γ::Real, K::Int;
     vals = Vector{Float64}(undef, n_replicates)
     scores = Vector{Float64}(undef, n_replicates)
 
-    β_dt = βf * dtf
     for r in 1:n_replicates
         rng = Random.Xoshiro((seed % UInt64) * 0x9e3779b97f4a7c15 + UInt64(r))
         s, i, rec = S0, I0, R0_init
         sc = 0.0
         for _ in 1:K
-            hI = i > 0 ? (β_dt * (Float64(i) / Float64(N))) : 0.0
+            hI = i > 0 ? _dm_safe_prod3(βf, dtf, Float64(i) / Float64(N)) : 0.0
             pI = -expm1(-hI)
             c = (s > 0 && pI > 0.0) ? rand(rng, Distributions.Binomial(s, pI)) : 0
             d = (i > 0 && pR > 0.0) ? rand(rng, Distributions.Binomial(i, pR)) : 0
@@ -365,17 +378,16 @@ function discrete_weak_derivative_gradient(S0::Int, I0::Int, β::Real, γ::Real,
     st_hist = Vector{Tuple{Int, Int, Int}}(undef, K)
     w_hist = Vector{Float64}(undef, K)
 
-    β_dt = βf * dtf
     for r in 1:n_replicates
         rng = Random.Xoshiro((seed % UInt64) * 0xbf58476d1ce4e5b9 + UInt64(r))
         s, i, rec = S0, I0, R0_init
         W_tot = 0.0
         for k in 1:K
             st_hist[k] = (s, i, rec)
-            hI = i > 0 ? (β_dt * (Float64(i) / Float64(N))) : 0.0
+            hI = i > 0 ? _dm_safe_prod3(βf, dtf, Float64(i) / Float64(N)) : 0.0
             pI = -expm1(-hI)
             wk = if param === :β
-                (s > 0 && i > 0) ? Float64(s) * (Float64(i) * (dtf / Float64(N))) * exp(-hI) : 0.0
+                (s > 0 && i > 0) ? _dm_safe_prod3(Float64(s) * (Float64(i) / Float64(N)), dtf, exp(-hI)) : 0.0
             else
                 i > 0 ? Float64(i) * dpR_dγ : 0.0
             end
@@ -408,7 +420,7 @@ function discrete_weak_derivative_gradient(S0::Int, I0::Int, β::Real, γ::Real,
         end
 
         sk, ik, rk = st_hist[k_star]
-        hI = ik > 0 ? (β_dt * (Float64(ik) / Float64(N))) : 0.0
+        hI = ik > 0 ? _dm_safe_prod3(βf, dtf, Float64(ik) / Float64(N)) : 0.0
         pI = -expm1(-hI)
         sgn = w_hist[k_star] >= 0.0 ? 1.0 : -1.0
 
@@ -427,8 +439,8 @@ function discrete_weak_derivative_gradient(S0::Int, I0::Int, β::Real, γ::Real,
 
         # Propagate (X^+, X^-) comonotonically from k_star + 1 to K
         for _ in (k_star + 1):K
-            pIp = ip > 0 ? -expm1(-(β_dt * (Float64(ip) / Float64(N)))) : 0.0
-            pIm = im > 0 ? -expm1(-(β_dt * (Float64(im) / Float64(N)))) : 0.0
+            pIp = ip > 0 ? -expm1(-_dm_safe_prod3(βf, dtf, Float64(ip) / Float64(N))) : 0.0
+            pIm = im > 0 ? -expm1(-_dm_safe_prod3(βf, dtf, Float64(im) / Float64(N))) : 0.0
             cp, cm = _coupled_binomial_pair(sp, pIp, sm, pIm, rng)
             dp, dm = _coupled_binomial_pair(ip, pR,  im, pR,  rng)
             sp -= cp; ip += cp - dp; rp += dp
@@ -767,7 +779,6 @@ function verify_discrete_dkw_coverage(S0::Int, I0::Int, β::Real, γ::Real, K::I
     βf, γf, dtf = Float64(β), Float64(γ), Float64(dt)
     pR = -expm1(-γf * dtf)
 
-    β_dt = βf * dtf
     sup_errs = Vector{Float64}(undef, n_replicates)
     covered = 0
     for r in 1:n_replicates
@@ -776,7 +787,7 @@ function verify_discrete_dkw_coverage(S0::Int, I0::Int, β::Real, γ::Real, K::I
         H = 0.0
         sup_e = 0.0
         for _ in 1:K
-            hI = i > 0 ? (β_dt * (Float64(i) / Float64(N))) : 0.0
+            hI = i > 0 ? _dm_safe_prod3(βf, dtf, Float64(i) / Float64(N)) : 0.0
             pI = -expm1(-hI)
             c = (s > 0 && pI > 0.0) ? rand(rng, Distributions.Binomial(s, pI)) : 0
             d = (i > 0 && pR > 0.0) ? rand(rng, Distributions.Binomial(i, pR)) : 0
@@ -838,20 +849,43 @@ function discrete_fluctuation_covariance(s0::Real, i0::Real, β::Real, γ::Real,
     V1 = v1 * v1'
     V2 = v2 * v2'
 
-    β_dt = βf * dtf
     for k in 1:K
         s = s_vec[k]; i = i_vec[k]; r = r_vec[k]
-        hI = i > 0.0 ? (β_dt * i) : 0.0
+        hI = i > 0.0 ? _dm_safe_prod3(βf, dtf, i) : 0.0
         p = -expm1(-hI)
         surv_p = exp(-hI)
-        dp_di = (surv_p == 0.0 || β_dt == 0.0) ? 0.0 : (β_dt * surv_p)
+        dp_di = (surv_p == 0.0 || βf == 0.0) ? 0.0 : _dm_safe_prod3(βf, dtf, surv_p)
+        s_dp_di = (s == 0.0 || dp_di == 0.0) ? 0.0 : (isfinite(dp_di) ? (s * dp_di) : _dm_safe_prod3(s * βf, dtf, surv_p))
 
         # Jacobian DF(x) of F(s, i, r) = (s * surv_p, i * surv_q + s * p, r + i * q)
-        DF = [surv_p    -s * dp_di            0.0;
-              p          surv_q + s * dp_di   0.0;
-              0.0        q                    1.0]
+        DF = [surv_p    -s_dp_di            0.0;
+              p          surv_q + s_dp_di   0.0;
+              0.0        q                  1.0]
         V = s * p * surv_p * V1 .+ i * q * surv_q * V2
-        Σ = DF * Σ * DF' .+ V
+        if all(iszero, Σ)
+            Σ = copy(V)
+        else
+            # Skip zero entries in Σ so Inf * 0.0 never produces NaN when Σ has structural zeros
+            tmp = zeros(Float64, 3, 3)
+            @inbounds for a in 1:3, c in 1:3
+                acc = 0.0
+                for b in 1:3
+                    Σ[b, c] == 0.0 && continue
+                    acc += DF[a, b] * Σ[b, c]
+                end
+                tmp[a, c] = acc
+            end
+            Σ_new = copy(V)
+            @inbounds for a in 1:3, d in 1:3
+                acc = 0.0
+                for c in 1:3
+                    tmp[a, c] == 0.0 && continue
+                    acc += tmp[a, c] * DF[d, c]
+                end
+                Σ_new[a, d] += acc
+            end
+            Σ = Σ_new
+        end
 
         s_vec[k + 1] = s * surv_p
         i_vec[k + 1] = i * surv_q + s * p

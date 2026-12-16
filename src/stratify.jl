@@ -566,11 +566,26 @@ function stratify(rn::ReactionSystem, strata::Pair{Symbol, <:AbstractVector};
     new_obs = Symbolics.Equation[]
     if !isempty(orig_obs)
         agg_sub = Dict{Any, Any}(adapted.species[i] => sum(sp_mat[i, :]) for i in 1:n_sp)
-        split_param_syms = Set{Any}(adapted.parameters[j] for j in 1:n_p if adapted.parameter_names[j] in split_set)
-        for eq in orig_obs
-            rhs_vars = Symbolics.get_variables(eq.rhs)
-            if any(v -> any(sp -> isequal(Symbolics.unwrap(v), Symbolics.unwrap(sp)), split_param_syms), rhs_vars)
-                @warn "stratify: dropping observable `$(eq.lhs)` because its expression references a split parameter in `split_params`."
+        forbidden_syms = Set{Any}(Symbolics.unwrap(adapted.parameters[j]) for j in 1:n_p if adapted.parameter_names[j] in split_set)
+        # Transitive closure: if observable Foo is dropped (depends on a split parameter),
+        # any downstream observable Bar ~ Foo + ... must also be dropped.
+        dropped = falses(length(orig_obs))
+        changed = true
+        while changed
+            changed = false
+            for (oi, eq) in enumerate(orig_obs)
+                dropped[oi] && continue
+                rhs_vars = Symbolics.get_variables(eq.rhs)
+                if any(v -> any(fs -> isequal(Symbolics.unwrap(v), fs), forbidden_syms), rhs_vars)
+                    dropped[oi] = true
+                    push!(forbidden_syms, Symbolics.unwrap(eq.lhs))
+                    changed = true
+                end
+            end
+        end
+        for (oi, eq) in enumerate(orig_obs)
+            if dropped[oi]
+                @warn "stratify: dropping observable `$(eq.lhs)` because its expression depends on a split parameter in `split_params`."
                 continue
             end
             push!(new_obs, eq.lhs ~ Symbolics.substitute(eq.rhs, agg_sub))

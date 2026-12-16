@@ -82,7 +82,7 @@ function _merge_remake_u0(prob::SellkeProblem, u0_update)::Vector{Int}
         u0_update = [u0_update]
     end
     if u0_update isa AbstractVector{<:Pair} || u0_update isa AbstractDict || u0_update isa Tuple{Vararg{Pair}}
-        vmap = Base.@lock _SYMBOLICS_LOCK Catalyst.symmap_to_varmap(adapted.system, u0_update)
+        vmap = Base.@lock _SYMBOLICS_LOCK _symmap_to_varmap(adapted.system, u0_update)
         merged = copy(prob.u0)
         for (k, v) in vmap
             if !(v isa Real) || !isfinite(Float64(v)) || !isinteger(v) || v < 0
@@ -104,12 +104,14 @@ function _merge_remake_params(prob::SellkeProblem, p_update)
     if p_update isa Pair
         p_update = [p_update]
     end
-    if p_update isa Dict{Any, Float64} && length(p_update) == length(adapted.parameters)
+    if p_update isa Dict{Any, Float64} &&
+       length(p_update) == length(adapted.parameters) &&
+       all(p -> haskey(p_update, p) && isfinite(p_update[p]), adapted.parameters)
         return p_update
     end
     # Attempt direct full resolution first; if missing keys, merge onto existing param_values
     if p_update isa AbstractVector{<:Pair} || p_update isa AbstractDict || p_update isa Tuple{Vararg{Pair}}
-        vmap = Catalyst.symmap_to_varmap(adapted.system, p_update)
+        vmap = _symmap_to_varmap(adapted.system, p_update)
         merged = copy(prob.report.param_values)
         for (k, v) in vmap
             (v isa Real && isfinite(Float64(v))) ||
@@ -869,15 +871,16 @@ function SciMLBase.solve(prob::SellkeProblem, alg = SellkeAuto();
         if rng_kw === nothing && seed === nothing && !(tape isa SellkeNoise)
             throw(ArgumentError("`prob.noise` (`$(typeof(tape))`) is not a standard PRNG `SellkeNoise` tape and cannot be consumed by aggregate `SellkeChainBinomial()`; use `SellkeDiscrete()` or pass explicit `rng` / `seed`."))
         end
+        cb_rng = rng_kw !== nothing ? rng_kw :
+                 Random.Xoshiro(_noise_seed(tape) ⊻ (_noise_replicate(tape) * 0x9e3779b97f4a7c15))
         dprob = SciMLBase.DiscreteProblem(prob;
                                           dt = something(resolved_alg.dt, 1.0),
                                           hazard_mode = resolved_alg.hazard_mode === nothing ? :exp_survival : resolved_alg.hazard_mode,
                                           expand_erlang = resolved_alg.expand_erlang,
                                           approximate = resolved_alg.approximate,
                                           max_stages = resolved_alg.max_stages,
-                                          force_counts = resolved_alg.force_counts)
-        cb_rng = rng_kw !== nothing ? rng_kw :
-                 Random.Xoshiro(_noise_seed(tape) ⊻ (_noise_replicate(tape) * 0x9e3779b97f4a7c15))
+                                          force_counts = resolved_alg.force_counts,
+                                          rng = cb_rng)
         kw_filtered = Base.structdiff(NamedTuple(kwargs), (rng = nothing,))
         return SciMLBase.solve(dprob, resolved_alg; saveat = saveat_eff, rng = cb_rng, kw_filtered...)
     elseif resolved_alg isa SellkeFinalSize

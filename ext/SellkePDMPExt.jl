@@ -148,7 +148,7 @@ function _to_pdmp_problem_impl(prob::Sellke.SellkeProblem;
             rv = rv_raw > 0.0 ? rv_raw : 0.0
             if hm !== nothing && rx_gid[r] > 0
                 mv = Float64(hm(xc, xd_cf, rx_gid[r], t))
-                if !isfinite(mv) || (!(hm isa Sellke._FlowHazardMult) && mv < -1e-12)
+                if !isfinite(mv) || ((!(hm isa Sellke._FlowHazardMult) || !issum) && mv < -1e-12)
                     throw(DomainError(mv, "ContinuousFlow hazard_multiplier returned invalid value $mv at t=$t for group $(rx_gid[r])."))
                 end
                 rv = mv > 0.0 ? rv * mv : 0.0

@@ -288,15 +288,10 @@ function mean_sus_inf_product(m::BivariateTraitLaplace)
     return m.inf_mean * (1.0 + m.corr / m.sus_shape)
 end
 
-"""
-    survival_laplace(m::AbstractSusceptibilityMap, H::Real)
-
-Evaluate the generalized Sellke survival probability `S(H) / S₀ = L_A(H)` (or `F̄_Q(H)`).
-"""
 @inline function _log1p_ratio_safe(num::Real, den::Real)
     T = promote_type(typeof(float(num)), typeof(float(den)))
     nf, df = convert(T, num), convert(T, den)
-    _primal_f64(nf) == 0.0 && return zero(T)
+    (nf isa AbstractFloat && nf == 0.0) && return zero(T)
     r = nf / df
     if isfinite(_primal_f64(r)) && _primal_f64(r) > -1.0
         return log1p(r)
@@ -304,6 +299,47 @@ Evaluate the generalized Sellke survival probability `S(H) / S₀ = L_A(H)` (or 
     return log(df + nf) - log(df)
 end
 
+@inline function _gamma_eff_hazard(mean_a::Real, k::Real, H::Real)
+    T = promote_type(typeof(float(mean_a)), typeof(float(k)), typeof(float(H)))
+    af, kf, Hf = convert(T, mean_a), convert(T, k), convert(T, H)
+    if isinf(_primal_f64(Hf)) && _primal_f64(Hf) > 0.0
+        return zero(T)
+    elseif Hf isa AbstractFloat && Hf == 0.0
+        return af
+    end
+    u = af * Hf
+    up = _primal_f64(u)
+    kp = _primal_f64(kf)
+    if isfinite(up) && up <= kp
+        return af / (one(T) + u / kf)
+    else
+        return kf / (kf / af + Hf)
+    end
+end
+
+@inline function _gamma_d2_factor(mean_a::Real, k::Real, H::Real)
+    T = promote_type(typeof(float(mean_a)), typeof(float(k)), typeof(float(H)))
+    af, kf, Hf = convert(T, mean_a), convert(T, k), convert(T, H)
+    if isinf(_primal_f64(Hf)) && _primal_f64(Hf) > 0.0
+        return zero(T)
+    end
+    h_eff = _gamma_eff_hazard(af, kf, Hf)
+    u = af * Hf
+    up = _primal_f64(u)
+    kp = _primal_f64(kf)
+    a_over_d = if isfinite(up) && up <= kp
+        (af / kf) / (one(T) + u / kf)
+    else
+        one(T) / (kf / af + Hf)
+    end
+    return h_eff * (h_eff + a_over_d)
+end
+
+"""
+    survival_laplace(m::AbstractSusceptibilityMap, H::Real)
+
+Evaluate the generalized Sellke survival probability `S(H) / S₀ = L_A(H)` (or `F̄_Q(H)`).
+"""
 survival_laplace(::HomogeneousSusceptibility, H::Real) = exp(-H)
 survival_laplace(m::GammaFrailty, H::Real) = exp(-m.k * _log1p_ratio_safe(m.mean_a * H, m.k))
 @inline function _ig_log_r(m::InverseGaussianFrailty, Hf::Real)
@@ -351,14 +387,19 @@ function survival_laplace(m::DegreePGF, H::Real)
         return exp(-λ * (-expm1(-Hf)))
     elseif d isa NegativeBinomial
         r, p = Distributions.params(d)
-        _primal_f64(p) == 1.0 && return one(promote_type(typeof(Hf), typeof(float(r)), typeof(float(p))))
+        T = promote_type(typeof(Hf), typeof(float(r)), typeof(float(p)))
+        (p isa AbstractFloat && p == 1.0) && return one(T)
         em = -expm1(-Hf)
         return exp(-r * _log1p_ratio_safe((one(p) - p) * em, p))
     elseif d isa Binomial
         n, p = Distributions.params(d)
-        (n == 0 || p == zero(p)) && return one(Hf)
-        p == one(p) && return exp(-n * Hf)
-        return exp(n * log1p(p * expm1(-Hf)))
+        T = promote_type(typeof(Hf), typeof(float(p)))
+        (n == 0 || (p isa AbstractFloat && p == 0.0)) && return one(T)
+        (p isa AbstractFloat && p == 1.0) && return convert(T, exp(-n * Hf))
+        if isinf(_primal_f64(Hf)) && _primal_f64(Hf) > 0.0 && _primal_f64(p) == 1.0
+            return zero(T)
+        end
+        return convert(T, exp(n * log1p(p * expm1(-Hf))))
     elseif d isa Geometric
         p = Distributions.succprob(d)
         q = one(p) - p
@@ -367,10 +408,11 @@ function survival_laplace(m::DegreePGF, H::Real)
     else # DiscreteNonParametric
         xs = Distributions.support(d)
         ps = Distributions.probs(d)
-        acc = zero(Hf)
+        T = promote_type(typeof(Hf), float(eltype(xs)), float(eltype(ps)))
+        acc = zero(T)
         @inbounds for i in eachindex(xs)
-            ps[i] == 0 && continue
-            acc += xs[i] == 0 ? ps[i] : (ps[i] * exp(-xs[i] * Hf))
+            (ps[i] isa Union{AbstractFloat, Integer} && ps[i] == 0) && continue
+            acc += (xs[i] isa Union{AbstractFloat, Integer} && xs[i] == 0) ? convert(T, ps[i]) : (convert(T, ps[i]) * exp(-convert(T, xs[i]) * Hf))
         end
         return acc
     end
@@ -439,16 +481,21 @@ function survival_laplace_deriv(m::DegreePGF, H::Real)
         return -λ * x * survival_laplace(m, Hf)
     elseif d isa NegativeBinomial
         r, p = Distributions.params(d)
-        _primal_f64(p) == 1.0 && return zero(promote_type(typeof(Hf), typeof(float(r)), typeof(float(p))))
+        T = promote_type(typeof(Hf), typeof(float(r)), typeof(float(p)))
+        (p isa AbstractFloat && p == 1.0) && return zero(T)
         q = one(p) - p
         em = -expm1(-Hf)
         denom = p + q * em
-        return -(r * q * x / denom) * exp(-r * _log1p_ratio_safe(q * em, p))
+        return convert(T, -(r * q * x / denom) * exp(-r * _log1p_ratio_safe(q * em, p)))
     elseif d isa Binomial
         n, p = Distributions.params(d)
-        (n == 0 || p == zero(p)) && return zero(Hf)
-        p == one(p) && return -n * exp(-n * Hf)
-        return -n * p * exp(-Hf + (n - 1) * log1p(p * expm1(-Hf)))
+        T = promote_type(typeof(Hf), typeof(float(p)))
+        (n == 0 || (p isa AbstractFloat && p == 0.0)) && return zero(T)
+        (p isa AbstractFloat && p == 1.0) && return convert(T, -n * exp(-n * Hf))
+        if isinf(_primal_f64(Hf)) && _primal_f64(Hf) > 0.0 && _primal_f64(p) == 1.0
+            return zero(T)
+        end
+        return convert(T, -n * p * exp(-Hf + (n - 1) * log1p(p * expm1(-Hf))))
     elseif d isa Geometric
         p = Distributions.succprob(d)
         q = one(p) - p
@@ -457,10 +504,11 @@ function survival_laplace_deriv(m::DegreePGF, H::Real)
     else
         xs = Distributions.support(d)
         ps = Distributions.probs(d)
-        acc = zero(Hf)
+        T = promote_type(typeof(Hf), float(eltype(xs)), float(eltype(ps)))
+        acc = zero(T)
         @inbounds for i in eachindex(xs)
-            (ps[i] == 0 || xs[i] == 0) && continue
-            acc -= ps[i] * xs[i] * exp(-xs[i] * Hf)
+            ((ps[i] isa Union{AbstractFloat, Integer} && ps[i] == 0) || (xs[i] isa Union{AbstractFloat, Integer} && xs[i] == 0)) && continue
+            acc -= convert(T, ps[i]) * convert(T, xs[i]) * exp(-convert(T, xs[i]) * Hf)
         end
         return acc
     end
@@ -485,9 +533,7 @@ function _survival_laplace_d2(m::HomogeneousSusceptibility, H::Real)
     return exp(-H)
 end
 function _survival_laplace_d2(m::GammaFrailty, H::Real)
-    denom = m.k + m.mean_a * H
-    a_over_d = m.mean_a / denom
-    return m.k * (m.k + one(m.k)) * (a_over_d * a_over_d) * exp(-m.k * _log1p_ratio_safe(m.mean_a * H, m.k))
+    return _gamma_d2_factor(m.mean_a, m.k, H) * exp(-m.k * _log1p_ratio_safe(m.mean_a * H, m.k))
 end
 function _survival_laplace_d2(m::InverseGaussianFrailty, H::Real)
     Hf = float(H)
@@ -504,9 +550,7 @@ function _survival_laplace_d2(m::InverseGaussianFrailty, H::Real)
     return convert(T, (heff * heff + v_rem) * L)
 end
 function _survival_laplace_d2(m::TweedieFrailty, H::Real)
-    denom = m.k + m.mean_active * H
-    a_over_d = m.mean_active / denom
-    return (one(m.p_immune) - m.p_immune) * m.k * (m.k + one(m.k)) * (a_over_d * a_over_d) *
+    return (one(m.p_immune) - m.p_immune) * _gamma_d2_factor(m.mean_active, m.k, H) *
            exp(-m.k * _log1p_ratio_safe(m.mean_active * H, m.k))
 end
 function _survival_laplace_d2(m::AllOrNothingVaccine, H::Real)
@@ -530,23 +574,28 @@ function _survival_laplace_d2(m::DegreePGF, H::Real)
         return (λ * x + (λ * x)^2) * L
     elseif d isa NegativeBinomial
         r, p = Distributions.params(d)
-        _primal_f64(p) == 1.0 && return zero(promote_type(typeof(Hf), typeof(float(r)), typeof(float(p))))
+        T = promote_type(typeof(Hf), typeof(float(r)), typeof(float(p)))
+        (p isa AbstractFloat && p == 1.0) && return zero(T)
         q = one(p) - p
         em = -expm1(-Hf)
         denom = p + q * em
         L = exp(-r * _log1p_ratio_safe(q * em, p))
         heff = r * q * x / denom
         var_rem = r * q * x / (denom * denom)
-        return (heff^2 + var_rem) * L
+        return convert(T, (heff^2 + var_rem) * L)
     elseif d isa Binomial
         n, p = Distributions.params(d)
-        (n == 0 || _primal_f64(p) == 0.0) && return zero(promote_type(typeof(Hf), typeof(float(p))))
+        T = promote_type(typeof(Hf), typeof(float(p)))
+        (n == 0 || (p isa AbstractFloat && p == 0.0)) && return zero(T)
         nf = float(n)
-        _primal_f64(p) == 1.0 && return (nf * nf) * exp(-nf * Hf)
+        (p isa AbstractFloat && p == 1.0) && return convert(T, (nf * nf) * exp(-nf * Hf))
+        if isinf(_primal_f64(Hf)) && _primal_f64(Hf) > 0.0 && _primal_f64(p) == 1.0
+            return zero(T)
+        end
         L = exp(nf * log1p(p * expm1(-Hf)))
         heff = effective_hazard(m, Hf)
         var_rem = remaining_susceptibility_var(m, Hf)
-        return (heff^2 + var_rem) * L
+        return convert(T, (heff^2 + var_rem) * L)
     elseif d isa Geometric
         p = Distributions.succprob(d)
         q = one(p) - p
@@ -561,9 +610,9 @@ function _survival_laplace_d2(m::DegreePGF, H::Real)
         T = promote_type(typeof(Hf), float(eltype(xs)), float(eltype(ps)))
         acc = zero(T)
         @inbounds for i in eachindex(xs)
-            (_primal_f64(ps[i]) == 0.0 || _primal_f64(xs[i]) == 0.0) && continue
+            ((ps[i] isa Union{AbstractFloat, Integer} && ps[i] == 0) || (xs[i] isa Union{AbstractFloat, Integer} && xs[i] == 0)) && continue
             xi = convert(T, xs[i])
-            acc += ps[i] * (xi * xi) * exp(-xi * Hf)
+            acc += convert(T, ps[i]) * (xi * xi) * exp(-xi * Hf)
         end
         return acc
     end
@@ -579,9 +628,7 @@ function _survival_laplace_d2(m::BivariateTraitLaplace, H::Real)
         return acc
     end
     k = m.sus_shape
-    denom = k + Hf
-    inv_d = inv(denom)
-    return k * (k + 1.0) * (inv_d * inv_d) * exp(-k * _log1p_ratio_safe(Hf, k))
+    return _gamma_d2_factor(one(k), k, Hf) * exp(-k * _log1p_ratio_safe(Hf, k))
 end
 
 """
@@ -624,9 +671,7 @@ function infectivity_laplace_deriv(m::BivariateTraitLaplace, H::Real)
     end
     k = m.sus_shape
     lg = _log1p_ratio_safe(Hf, k)
-    denom = k + Hf
-    inv_d = inv(denom)
-    term_corr = m.corr == 0.0 ? zero(Hf) : (m.corr * k * (k + 1.0) * (inv_d * inv_d) * exp(-k * lg))
+    term_corr = (m.corr isa AbstractFloat && m.corr == 0.0) ? zero(Hf) : (m.corr * _gamma_d2_factor(one(k), k, Hf) * exp(-k * lg))
     return -m.inf_mean * ((1.0 - m.corr) * exp(-(k + 1.0) * lg) + term_corr)
 end
 
@@ -646,15 +691,20 @@ function excess_degree_pgf(m::DegreePGF, H::Real)
         return exp(-λ * (-expm1(-Hf)))
     elseif d isa NegativeBinomial
         r, p = Distributions.params(d)
-        _primal_f64(p) == 1.0 && return one(promote_type(typeof(Hf), typeof(float(r)), typeof(float(p))))
+        T = promote_type(typeof(Hf), typeof(float(r)), typeof(float(p)))
+        (p isa AbstractFloat && p == 1.0) && return one(T)
         em = -expm1(-Hf)
-        return exp(-(r + 1) * _log1p_ratio_safe((one(p) - p) * em, p))
+        return convert(T, exp(-(r + 1) * _log1p_ratio_safe((one(p) - p) * em, p)))
     elseif d isa Binomial
         n, p = Distributions.params(d)
-        n >= 1 || return zero(Hf)
-        (n == 1 || p == zero(p)) && return one(Hf)
-        p == one(p) && return exp(-(n - 1) * Hf)
-        return exp((n - 1) * log1p(p * expm1(-Hf)))
+        T = promote_type(typeof(Hf), typeof(float(p)))
+        n >= 1 || return zero(T)
+        (n == 1 || (p isa AbstractFloat && p == 0.0)) && return one(T)
+        (p isa AbstractFloat && p == 1.0) && return convert(T, exp(-(n - 1) * Hf))
+        if isinf(_primal_f64(Hf)) && _primal_f64(Hf) > 0.0 && _primal_f64(p) == 1.0
+            return zero(T)
+        end
+        return convert(T, exp((n - 1) * log1p(p * expm1(-Hf))))
     elseif d isa Geometric
         p = Distributions.succprob(d)
         q = one(p) - p
@@ -685,7 +735,7 @@ function effective_hazard(m::AbstractSusceptibilityMap, H::Real)
     _primal_f64(L) > 0.0 ? -survival_laplace_deriv(m, H) / L : zero(float(H))
 end
 effective_hazard(::HomogeneousSusceptibility, H::Real) = one(float(H))
-effective_hazard(m::GammaFrailty, H::Real) = (m.mean_a * m.k) / (m.k + m.mean_a * H)
+effective_hazard(m::GammaFrailty, H::Real) = _gamma_eff_hazard(m.mean_a, m.k, H)
 function effective_hazard(m::InverseGaussianFrailty, H::Real)
     Hf = float(H)
     T = promote_type(typeof(Hf), typeof(m.mean_a), typeof(m.σ2))
@@ -723,8 +773,7 @@ end
 function effective_hazard(m::TweedieFrailty, H::Real)
     Hf = float(H)
     T = promote_type(typeof(Hf), typeof(m.p_immune), typeof(m.k), typeof(m.mean_active))
-    h_act = (isinf(_primal_f64(Hf)) && _primal_f64(Hf) > 0.0) ? zero(T) :
-            convert(T, (m.mean_active * m.k) / (m.k + m.mean_active * Hf))
+    h_act = convert(T, _gamma_eff_hazard(m.mean_active, m.k, Hf))
     if m.p_immune isa AbstractFloat && m.p_immune <= 0.0
         return h_act
     end
@@ -814,8 +863,18 @@ function effective_hazard(m::DegreePGF, H::Real)
     elseif d isa Binomial
         n, p = Distributions.params(d)
         T = promote_type(typeof(Hf), typeof(float(p)))
-        _primal_f64(p) == 0.0 && return zero(T)
-        _primal_f64(p) == 1.0 && return convert(T, n)
+        (p isa AbstractFloat && p == 0.0) && return zero(T)
+        (p isa AbstractFloat && p == 1.0) && return convert(T, n)
+        pp = _primal_f64(p)
+        if pp <= 0.0 || pp >= 1.0
+            if isinf(_primal_f64(Hf)) && _primal_f64(Hf) > 0.0
+                return pp >= 1.0 ? convert(T, n) : zero(T)
+            end
+            x = exp(-Hf)
+            w1 = convert(T, p) * x
+            w0 = one(T) - convert(T, p)
+            return convert(T, n) * (w1 / (w1 + w0))
+        end
         lw1 = convert(T, log(p) - Hf)
         lw0 = convert(T, log1p(-p))
         m_max = _primal_f64(lw1) >= _primal_f64(lw0) ? lw1 : lw0
@@ -847,22 +906,27 @@ function effective_hazard(m::DegreePGF, H::Real)
         if isinf(_primal_f64(Hf)) && _primal_f64(Hf) > 0.0
             return convert(T, xmin_p)
         end
-        lws = Vector{T}(undef, length(xs))
+        log_w_max = -Inf
         for i in eachindex(xs)
-            if _primal_f64(ps[i]) > 0.0
-                dx_i = convert(T, xs[i]) - convert(T, xmin_p)
-                lws[i] = _primal_f64(dx_i) == 0.0 ? convert(T, log(ps[i])) : convert(T, log(ps[i]) - dx_i * Hf)
-            else
-                lws[i] = convert(T, -Inf)
+            pi_p = _primal_f64(ps[i])
+            if pi_p > 0.0
+                lw_p = log(pi_p) - (_primal_f64(xs[i]) - xmin_p) * _primal_f64(Hf)
+                lw_p > log_w_max && (log_w_max = lw_p)
             end
         end
-        m_idx = argmax(_primal_f64.(lws))
-        m_max = lws[m_idx]
-        isfinite(_primal_f64(m_max)) || return zero(T)
+        isfinite(log_w_max) || return zero(T)
         num = zero(T); den = zero(T)
         for i in eachindex(xs)
-            isfinite(_primal_f64(lws[i])) || continue
-            wi = exp(lws[i] - m_max)
+            psi = ps[i]
+            pi_p = _primal_f64(psi)
+            (psi isa AbstractFloat && pi_p <= 0.0) && continue
+            dx_i = convert(T, xs[i]) - convert(T, xmin_p)
+            e_i = -dx_i * Hf
+            wi = if pi_p > 0.0
+                exp(log(convert(T, psi)) + e_i - convert(T, log_w_max))
+            else
+                convert(T, psi) * exp(e_i - convert(T, log_w_max))
+            end
             den += wi
             num += convert(T, xs[i]) * wi
         end
@@ -1031,7 +1095,18 @@ function remaining_susceptibility_var(m::DegreePGF, H::Real)
     elseif d isa Binomial
         n, p = Distributions.params(d)
         T = promote_type(typeof(Hf), typeof(float(p)))
-        (_primal_f64(p) == 0.0 || _primal_f64(p) == 1.0) && return zero(T)
+        (p isa AbstractFloat && (p == 0.0 || p == 1.0)) && return zero(T)
+        pp = _primal_f64(p)
+        if pp <= 0.0 || pp >= 1.0
+            if isinf(_primal_f64(Hf)) && _primal_f64(Hf) > 0.0
+                return zero(T)
+            end
+            x = exp(-Hf)
+            w1 = convert(T, p) * x
+            w0 = one(T) - convert(T, p)
+            pt = w1 / (w1 + w0)
+            return convert(T, n) * pt * (one(T) - pt)
+        end
         lw1 = convert(T, log(p) - Hf)
         lw0 = convert(T, log1p(-p))
         m_max = _primal_f64(lw1) >= _primal_f64(lw0) ? lw1 : lw0
@@ -1064,30 +1139,40 @@ function remaining_susceptibility_var(m::DegreePGF, H::Real)
         if isinf(_primal_f64(Hf)) && _primal_f64(Hf) > 0.0
             return zero(T)
         end
-        lws = Vector{T}(undef, length(xs))
+        log_w_max = -Inf
         for i in eachindex(xs)
-            if _primal_f64(ps[i]) > 0.0
-                dx_i = convert(T, xs[i]) - convert(T, xmin_p)
-                lws[i] = _primal_f64(dx_i) == 0.0 ? convert(T, log(ps[i])) : convert(T, log(ps[i]) - dx_i * Hf)
-            else
-                lws[i] = convert(T, -Inf)
+            pi_p = _primal_f64(ps[i])
+            if pi_p > 0.0
+                lw_p = log(pi_p) - (_primal_f64(xs[i]) - xmin_p) * _primal_f64(Hf)
+                lw_p > log_w_max && (log_w_max = lw_p)
             end
         end
-        m_idx = argmax(_primal_f64.(lws))
-        m_max = lws[m_idx]
-        isfinite(_primal_f64(m_max)) || return zero(T)
+        isfinite(log_w_max) || return zero(T)
         m1 = zero(T); den = zero(T)
+        ws = Vector{T}(undef, length(xs))
         for i in eachindex(xs)
-            isfinite(_primal_f64(lws[i])) || continue
-            wi = exp(lws[i] - m_max)
+            psi = ps[i]
+            pi_p = _primal_f64(psi)
+            if psi isa AbstractFloat && pi_p <= 0.0
+                ws[i] = zero(T)
+                continue
+            end
+            dx_i = convert(T, xs[i]) - convert(T, xmin_p)
+            e_i = -dx_i * Hf
+            wi = if pi_p > 0.0
+                exp(log(convert(T, psi)) + e_i - convert(T, log_w_max))
+            else
+                convert(T, psi) * exp(e_i - convert(T, log_w_max))
+            end
+            ws[i] = wi
             den += wi
             m1 += convert(T, xs[i]) * wi
         end
         μ_t = m1 / den
         v_acc = zero(T)
         for i in eachindex(xs)
-            isfinite(_primal_f64(lws[i])) || continue
-            wi = exp(lws[i] - m_max)
+            wi = ws[i]
+            (wi isa AbstractFloat && wi == 0.0) && continue
             dx = convert(T, xs[i]) - μ_t
             v_acc += wi * dx * dx
         end

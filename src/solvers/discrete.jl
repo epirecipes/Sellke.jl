@@ -21,6 +21,24 @@ function reed_frost_rate(p::Real)::Float64
     return pf == 1.0 ? Inf : -log1p(-pf)
 end
 
+@inline function _build_discrete_step_range(t0::Float64, dt::Float64, t_end::Float64)
+    if isfinite(t_end)
+        span = t_end - t0
+        if isfinite(span) && span >= 0.0 && (span / dt) < 9.0e15
+            return t0:dt:t_end
+        end
+    end
+    return nothing
+end
+
+@inline function _discrete_step_time(step_range, t0::Float64, dt::Float64, step_idx::Int, t_end::Float64)::Float64
+    if step_range !== nothing && step_idx + 1 <= length(step_range)
+        return min(t_end, Float64(step_range[step_idx + 1]))
+    end
+    t_cand = t0 + Float64(step_idx) * dt
+    return isfinite(t_end) ? min(t_end, t_cand) : t_cand
+end
+
 """
     SellkeDiscrete(; dt = 1.0,
                      hazard_mode = :exp_survival,
@@ -436,9 +454,15 @@ function _eval_discrete_step_hazards!(
             else
                 acc = 0.0
                 for c_col in 1:n_inf
-                    acc += l1_B[a, c_col] * u_eff[l1_inf[c_col]]
+                    # Multiply by step_dt before summing across infectious compartments to avoid
+                    # recoverable overflow when rates are ~1e308 and step_dt is ~1e-310.
+                    bc = l1_B[a, c_col]
+                    ue = u_eff[l1_inf[c_col]]
+                    if bc > 0.0 && ue > 0.0
+                        acc += (bc * step_dt) * ue
+                    end
                 end
-                ΔΛ[a] = acc > 0.0 ? acc * step_dt : 0.0
+                ΔΛ[a] = acc > 0.0 ? acc : 0.0
             end
         end
     elseif hazard_mode === :exp_survival
@@ -464,10 +488,10 @@ function _eval_discrete_step_hazards!(
                         error("Invalid per-capita hazard $hr for reaction #$(grp.rx_idxs[k]) at t=$t, u=$u.")
                     end
                     if hr > 0.0
-                        acc += hr
+                        acc += hr * step_dt
                     end
                 end
-                ΔΛ[g_id] = acc * step_dt
+                ΔΛ[g_id] = acc
             end
         end
     else
@@ -1175,6 +1199,7 @@ function _discrete_wellmixed_inner_loop!(
     use_l1_B = L1 !== Nothing
 
     horizon_ref = isfinite(t_end) ? max(0.0, t_end - t0) : dt
+    step_range_wm = _build_discrete_step_range(t0, dt, t_end)
     while st.t < t_end - _discrete_time_tol(max(abs(st.t), abs(t0)), dt, horizon_ref)
         t = st.t
         # 0. Drain any instantaneous (zero-duration) autonomous exits already due at t before evaluating hazards
@@ -1194,7 +1219,7 @@ function _discrete_wellmixed_inner_loop!(
         st.step_idx += 1
         step_idx = st.step_idx
         step_dt = isfinite(t_end) ? min(dt, t_end - t) : dt
-        t_next = isfinite(t_end) ? min(t_end, t0 + Float64(step_idx) * dt) : (t0 + Float64(step_idx) * dt)
+        t_next = _discrete_step_time(step_range_wm, t0, dt, step_idx, t_end)
         if t_next <= t
             throw(DomainError(dt, "SellkeDiscrete time step dt=$dt is below Float64 resolution at t=$t (t_next == t); cannot advance toward t_end=$t_end."))
         end
@@ -1208,7 +1233,7 @@ function _discrete_wellmixed_inner_loop!(
                 raw_sev[si] += Float64(u[si]) * step_dt
             end
             if save_grid !== nothing
-                while st.save_cursor <= length(save_grid) && save_grid[st.save_cursor] < t_next - tol_t_step
+                while st.save_cursor <= length(save_grid) && save_grid[st.save_cursor] < t_next
                     push!(ts, save_grid[st.save_cursor])
                     push!(us, copy(u))
                     st.save_cursor += 1
@@ -1265,10 +1290,9 @@ function _discrete_wellmixed_inner_loop!(
             end
         end
 
-        # Flush saveat strictly before t_next (with tolerance so grid-aligned points get post-step state)
-        tol_t_sv = _discrete_time_tol(max(abs(t_next), abs(t0)), dt, horizon_ref)
+        # Flush saveat strictly before t_next (exact comparison against transition timestamp)
         if save_grid !== nothing
-            while st.save_cursor <= length(save_grid) && save_grid[st.save_cursor] < t_next - tol_t_sv
+            while st.save_cursor <= length(save_grid) && save_grid[st.save_cursor] < t_next
                 push!(ts, save_grid[st.save_cursor])
                 push!(us, copy(u))
                 st.save_cursor += 1
@@ -1306,6 +1330,10 @@ function _discrete_wellmixed_inner_loop!(
                 while true
                     q_top = _peek_group_threshold(pool, 1)
                     (isfinite(q_top) && q_top <= Λ_lim) || break
+                    if st.n_events >= maxevents
+                        st.retcode = SciMLBase.ReturnCode.MaxIters
+                        break
+                    end
                     _, eid = _pop_group_individual!(pool, 1, noise)
                     if has_het_inf && inf_dists[grp.src_sp] !== nothing && !_has_kernel(kernel_vec, grp.src_sp)
                         w_old = pop!(driven_inf_weights[grp.src_sp], eid, 1.0)
@@ -1451,6 +1479,10 @@ function _discrete_wellmixed_inner_loop!(
                     sort!(crossed_list)
 
                     for (_, ag, _, g_id) in crossed_list
+                        if st.n_events >= maxevents
+                            st.retcode = SciMLBase.ReturnCode.MaxIters
+                            break
+                        end
                         grp = groups[g_id]
                         eid = pack_entity_id(pool.class_idx, ag)
                         if has_het_inf && inf_dists[grp.src_sp] !== nothing && !_has_kernel(kernel_vec, grp.src_sp)
@@ -1565,6 +1597,10 @@ function _discrete_wellmixed_inner_loop!(
         drain_lim = is_partial_final ? (t + dt + tol_t_step) : (t_next + tol_t_step)
         deferred_partial = is_partial_final ? _AutoEvent[] : nothing
         while !isempty(event_heap) && first(event_heap).time <= drain_lim
+            if st.n_events >= maxevents
+                st.retcode = SciMLBase.ReturnCode.MaxIters
+                break
+            end
             ev = pop!(event_heap)
             if is_partial_final && ev.time > t_next + tol_t_step
                 if !(ev.raw_time <= t_end + tol_t_step)
@@ -1666,6 +1702,10 @@ function _discrete_wellmixed_inner_loop!(
                 rx = reactions[r_idx]
                 dest = sc.reaction_dests[r_idx]
                 for _ in 1:m_arr
+                    if st.n_events >= maxevents
+                        st.retcode = SciMLBase.ReturnCode.MaxIters
+                        break
+                    end
                     @inbounds for (si, dn) in rx.net
                         u[si] += dn
                     end
@@ -1773,7 +1813,7 @@ function _discrete_wellmixed_inner_loop!(
             push!(ts, t_next)
             push!(us, copy(u))
         else
-            while st.save_cursor <= length(save_grid) && save_grid[st.save_cursor] <= t_next + tol_t_step
+            while st.save_cursor <= length(save_grid) && save_grid[st.save_cursor] <= t_next
                 push!(ts, save_grid[st.save_cursor])
                 push!(us, copy(u))
                 st.save_cursor += 1
@@ -1786,7 +1826,7 @@ function _discrete_wellmixed_inner_loop!(
             st.rebase_count = div(st.n_events, rebase_every)
         end
 
-        if st.n_events >= maxevents && t_next < t_end - tol_t_step
+        if st.retcode == SciMLBase.ReturnCode.MaxIters || (st.n_events >= maxevents && t_next < t_end - tol_t_step)
             st.retcode = SciMLBase.ReturnCode.MaxIters
             return false
         end
@@ -2222,7 +2262,7 @@ function _simulate_discrete_wellmixed(report::CompilationReport,
         push!(ts, t0)
         push!(us, copy(u))
     else
-        while save_cursor <= length(save_grid) && save_grid[save_cursor] <= t0 + tol_t0
+        while save_cursor <= length(save_grid) && save_grid[save_cursor] <= t0
             push!(ts, save_grid[save_cursor])
             push!(us, copy(u))
             save_cursor += 1
@@ -2270,14 +2310,14 @@ function _simulate_discrete_wellmixed(report::CompilationReport,
             push!(ts, t_cur)
             push!(us, copy(u))
         else
-            while st.save_cursor <= length(save_grid) && save_grid[st.save_cursor] <= t_cur + tol_t_cur
+            while st.save_cursor <= length(save_grid) && save_grid[st.save_cursor] <= t_cur
                 push!(ts, save_grid[st.save_cursor])
                 push!(us, copy(u))
                 st.save_cursor += 1
             end
         end
 
-        if st.n_events >= maxevents && t_cur < t_end - tol_t_cur
+        if st.retcode == SciMLBase.ReturnCode.MaxIters || (st.n_events >= maxevents && t_cur < t_end - tol_t_cur)
             st.retcode = SciMLBase.ReturnCode.MaxIters
             break
         end
@@ -2356,14 +2396,35 @@ function _simulate_discrete_network_graph(report::CompilationReport,
     nparams = _get_cached_network_params(report)
     s_sp = nparams.s_sp
     κ_vec_raw = nparams.κ_vec
+    rx_for_comp = nparams.rx_for_comp
+    n_sp = length(sps)
+    κ_scale = 1.0
     κ_vec = if normalize_κ
-        max_κ = isempty(κ_vec_raw) ? 1.0 : maximum(κ_vec_raw)
-        max_κ > 0.0 ? (κ_vec_raw ./ max_κ) : copy(κ_vec_raw)
+        _compute_rel_κ_vec(rx_for_comp, n_sp)
+    elseif hazard_mode !== :probability && any(!isfinite, κ_vec_raw)
+        max_c = 0.0
+        for cands in values(rx_for_comp)
+            for (_, coeff, _) in cands
+                coeff > max_c && (max_c = coeff)
+            end
+        end
+        if max_c > 0.0
+            κ_scale = max_c
+            kv = zeros(Float64, n_sp)
+            for (c, cands) in rx_for_comp
+                s = 0.0
+                for (_, coeff, _) in cands
+                    coeff > 0.0 && (s += coeff / max_c)
+                end
+                kv[c] = s
+            end
+            kv
+        else
+            κ_vec_raw
+        end
     else
         κ_vec_raw
     end
-    rx_for_comp = nparams.rx_for_comp
-    n_sp = length(sps)
     cands_by_comp = [get(rx_for_comp, ci, Tuple{Int, Float64, Union{Int, Nothing}}[]) for ci in 1:n_sp]
     is_auto = nparams.is_auto
     auto_exits_vec = _get_cached_auto_exits_vec(report)
@@ -2473,16 +2534,18 @@ function _simulate_discrete_network_graph(report::CompilationReport,
                     return p_base == 1.0 ? Inf : (ι * (-log1p(-p_base)))
                 end
                 h_tot = 0.0
+                has_one = false
                 @inbounds for (_, coeff_r, _) in cands
                     p_r = coeff_r * w
                     (0.0 <= p_r <= 1.0) ||
                         throw(DomainError(p_r, "SellkeDiscrete(hazard_mode=:probability): edge transmission probability must lie in [0, 1]; got $p_r."))
-                    p_r == 1.0 && return Inf
-                    if p_r > 0.0
+                    if p_r == 1.0
+                        has_one = true
+                    elseif p_r > 0.0 && !has_one
                         h_tot += -log1p(-p_r)
                     end
                 end
-                return ι * h_tot
+                return has_one ? Inf : (ι * h_tot)
             end
         else
             return κ_c * w * ι
@@ -2497,7 +2560,9 @@ function _simulate_discrete_network_graph(report::CompilationReport,
             h_tot = 0.0
             @inbounds for (_, coeff_r, _) in cands
                 p_r = coeff_r * donor_w
-                if p_r >= 1.0
+                (0.0 <= p_r <= 1.0) ||
+                    throw(DomainError(p_r, "SellkeDiscrete(hazard_mode=:probability): edge transmission probability must lie in [0, 1]; got $p_r."))
+                if p_r == 1.0
                     n_ones += 1
                 elseif p_r > 0.0
                     h_tot += -log1p(-p_r)
@@ -2507,7 +2572,7 @@ function _simulate_discrete_network_graph(report::CompilationReport,
                 pick_k = min(n_ones, floor(Int, draw_uniform(noise, LANE_BRANCH, eid, 1, 1) * n_ones) + 1)
                 seen = 0
                 @inbounds for cand in cands
-                    if cand[2] * donor_w >= 1.0
+                    if cand[2] * donor_w == 1.0
                         seen += 1
                         seen == pick_k && return cand
                     end
@@ -2792,6 +2857,7 @@ function _simulate_discrete_network_graph(report::CompilationReport,
     end
 
     horizon_net = isfinite(t_end) ? max(0.0, t_end - t0) : dt
+    step_range_net = _build_discrete_step_range(t0, dt, t_end)
     while retcode == SciMLBase.ReturnCode.Success && t < t_end - _discrete_time_tol(max(abs(t), abs(t0)), dt, horizon_net)
         # 0. Drain any instantaneous (zero-duration) autonomous exits already due at t before evaluating hazards
         _drain_net_due!(t)
@@ -2817,7 +2883,7 @@ function _simulate_discrete_network_graph(report::CompilationReport,
         end
         step_idx += 1
         step_dt = isfinite(t_end) ? min(dt, t_end - t) : dt
-        t_next = isfinite(t_end) ? min(t_end, t0 + Float64(step_idx) * dt) : (t0 + Float64(step_idx) * dt)
+        t_next = _discrete_step_time(step_range_net, t0, dt, step_idx, t_end)
         if t_next <= t
             throw(DomainError(dt, "SellkeDiscrete time step dt=$dt is below Float64 resolution at t=$t (t_next == t); cannot advance toward t_end=$t_end."))
         end
@@ -2826,7 +2892,7 @@ function _simulate_discrete_network_graph(report::CompilationReport,
         is_partial_final_net = isfinite(t_end) && step_dt < dt - tol_sv_net
         if is_partial_final_net && hazard_mode === :probability
             if save_grid !== nothing
-                while save_cursor <= length(save_grid) && save_grid[save_cursor] <= t_next + tol_sv_net
+                while save_cursor <= length(save_grid) && save_grid[save_cursor] <= t_next
                     push!(ts, save_grid[save_cursor])
                     push!(us, copy(u))
                     save_cursor += 1
@@ -2839,7 +2905,7 @@ function _simulate_discrete_network_graph(report::CompilationReport,
             break
         end
         if save_grid !== nothing
-            while save_cursor <= length(save_grid) && save_grid[save_cursor] < t_next - tol_sv_net
+            while save_cursor <= length(save_grid) && save_grid[save_cursor] < t_next
                 push!(ts, save_grid[save_cursor])
                 push!(us, copy(u))
                 save_cursor += 1
@@ -2852,7 +2918,7 @@ function _simulate_discrete_network_graph(report::CompilationReport,
         empty!(pending_tree_nids)
 
         # 1. Advance pressure on all exposed susceptibles; collect those crossing Q[i]
-        scale_dt = hazard_mode === :probability ? 1.0 : step_dt
+        scale_dt = hazard_mode === :probability ? 1.0 : (step_dt * κ_scale)
         λ_glob_cur = λ_glob_tot_ref[]
         inf_glob_inf_cur = inf_glob_inf_count_ref[]
         if has_glob
@@ -3024,6 +3090,10 @@ function _simulate_discrete_network_graph(report::CompilationReport,
             eid = _pack_node_visit_eid(1 + reentry_count[i_star], i_star)
             chosen_rx, _, dest = _pick_net_cand(cands, donor_w, eid)
 
+            if n_events >= maxevents
+                retcode = SciMLBase.ReturnCode.MaxIters
+                break
+            end
             @inbounds for (si, dn) in adapted.reactions[chosen_rx].net
                 u[si] += dn
             end
@@ -3067,6 +3137,10 @@ function _simulate_discrete_network_graph(report::CompilationReport,
         drain_lim_net = is_partial_final_net ? (t + dt + tol_t_net) : (t_next + tol_t_net)
         deferred_partial_net = is_partial_final_net ? _NetAutoEvent[] : nothing
         while !isempty(event_heap) && first(event_heap).time <= drain_lim_net
+            if n_events >= maxevents
+                retcode = SciMLBase.ReturnCode.MaxIters
+                break
+            end
             ev = pop!(event_heap)
             if is_partial_final_net && ev.time > t_next + tol_t_net
                 if !(ev.raw_time <= t_end + tol_t_net)
@@ -3405,14 +3479,14 @@ function _simulate_discrete_network_graph(report::CompilationReport,
             push!(ts, t)
             push!(us, copy(u))
         else
-            while save_cursor <= length(save_grid) && save_grid[save_cursor] <= t + _discrete_time_tol(max(abs(t), abs(t0)), dt, horizon_net)
+            while save_cursor <= length(save_grid) && save_grid[save_cursor] <= t
                 push!(ts, save_grid[save_cursor])
                 push!(us, copy(u))
                 save_cursor += 1
             end
         end
 
-        if n_events >= maxevents && t < t_end - _discrete_time_tol(max(abs(t), abs(t0)), dt, horizon_net)
+        if retcode == SciMLBase.ReturnCode.MaxIters || (n_events >= maxevents && t < t_end - _discrete_time_tol(max(abs(t), abs(t0)), dt, horizon_net))
             retcode = SciMLBase.ReturnCode.MaxIters
             break
         end
@@ -3486,11 +3560,7 @@ function _simulate_discrete_households(report::CompilationReport,
     for (ci, c_sp) in enumerate(inf_comps)
         comp_to_inf_idx[c_sp] = ci
     end
-    max_κ = isempty(κ_by_comp) ? 1.0 : maximum(values(κ_by_comp))
-    rel_κ_vec = zeros(Float64, n_sp)
-    for (c, v) in κ_by_comp
-        rel_κ_vec[c] = max_κ > 0.0 ? v / max_κ : 0.0
-    end
+    rel_κ_vec = _compute_rel_κ_vec(rx_for_comp, n_sp)
 
     Q = Vector{Float64}(undef, N)
     node_eid = Vector{UInt64}(undef, N)
@@ -3831,6 +3901,7 @@ function _simulate_discrete_households(report::CompilationReport,
     end
 
     horizon_hh = isfinite(t_end) ? max(0.0, t_end - t0) : dt
+    step_range_hh = _build_discrete_step_range(t0, dt, t_end)
     while retcode == SciMLBase.ReturnCode.Success && t < t_end - _discrete_time_tol(max(abs(t), abs(t0)), dt, horizon_hh)
         # 0. Drain any instantaneous (zero-duration) autonomous exits already due at t before evaluating hazards
         _drain_hh_due!(t)
@@ -3857,7 +3928,7 @@ function _simulate_discrete_households(report::CompilationReport,
         end
         step_idx += 1
         step_dt = isfinite(t_end) ? min(dt, t_end - t) : dt
-        t_next = isfinite(t_end) ? min(t_end, t0 + Float64(step_idx) * dt) : (t0 + Float64(step_idx) * dt)
+        t_next = _discrete_step_time(step_range_hh, t0, dt, step_idx, t_end)
         if t_next <= t
             throw(DomainError(dt, "SellkeDiscrete time step dt=$dt is below Float64 resolution at t=$t (t_next == t); cannot advance toward t_end=$t_end."))
         end
@@ -3866,7 +3937,7 @@ function _simulate_discrete_households(report::CompilationReport,
         is_partial_final_hh = isfinite(t_end) && step_dt < dt - tol_sv_hh
         if is_partial_final_hh && hazard_mode === :probability
             if save_grid !== nothing
-                while save_cursor <= length(save_grid) && save_grid[save_cursor] <= t_next + tol_sv_hh
+                while save_cursor <= length(save_grid) && save_grid[save_cursor] <= t_next
                     push!(ts, save_grid[save_cursor])
                     push!(us, copy(u))
                     save_cursor += 1
@@ -3879,7 +3950,7 @@ function _simulate_discrete_households(report::CompilationReport,
             break
         end
         if save_grid !== nothing
-            while save_cursor <= length(save_grid) && save_grid[save_cursor] < t_next - tol_sv_hh
+            while save_cursor <= length(save_grid) && save_grid[save_cursor] < t_next
                 push!(ts, save_grid[save_cursor])
                 push!(us, copy(u))
                 save_cursor += 1
@@ -3977,6 +4048,10 @@ function _simulate_discrete_households(report::CompilationReport,
         drain_lim_hh = is_partial_final_hh ? (t + dt + tol_t_hh) : (t_next + tol_t_hh)
         deferred_partial_hh = is_partial_final_hh ? _NetAutoEvent[] : nothing
         while !isempty(event_heap) && first(event_heap).time <= drain_lim_hh
+            if n_events >= maxevents
+                retcode = SciMLBase.ReturnCode.MaxIters
+                break
+            end
             ev = pop!(event_heap)
             if is_partial_final_hh && ev.time > t_next + tol_t_hh
                 if !(ev.raw_time <= t_end + tol_t_hh)
@@ -4081,6 +4156,10 @@ function _simulate_discrete_households(report::CompilationReport,
 
         # 5. Apply new infections at t_next (choosing exact donor compartment & reaction)
         for (h, i_star) in pending_inf
+            if n_events >= maxevents
+                retcode = SciMLBase.ReturnCode.MaxIters
+                break
+            end
             eid = _pack_node_visit_eid(1 + reentry_count[i_star], i_star)
             l_rate_h = if hazard_mode === :probability
                 p_l = hh.β_local / hh_denom[h]
@@ -4260,13 +4339,13 @@ function _simulate_discrete_households(report::CompilationReport,
             push!(ts, t)
             push!(us, copy(u))
         else
-            while save_cursor <= length(save_grid) && save_grid[save_cursor] <= t + _discrete_time_tol(max(abs(t), abs(t0)), dt, horizon_hh)
+            while save_cursor <= length(save_grid) && save_grid[save_cursor] <= t
                 push!(ts, save_grid[save_cursor])
                 push!(us, copy(u))
                 save_cursor += 1
             end
         end
-        if n_events >= maxevents && t < t_end - _discrete_time_tol(max(abs(t), abs(t0)), dt, horizon_hh)
+        if retcode == SciMLBase.ReturnCode.MaxIters || (n_events >= maxevents && t < t_end - _discrete_time_tol(max(abs(t), abs(t0)), dt, horizon_hh))
             retcode = SciMLBase.ReturnCode.MaxIters
             break
         end

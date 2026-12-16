@@ -1218,24 +1218,36 @@ function _classify_params_impl(sc::StructuralClassification, pmap;
     P_mat  = zeros(Float64, nD, nU + 1)
     for a_local in 1:nD
         K = K_mats[a_local]
+        if any(!isfinite, K)
+            l1_ok = false
+            push!(reasons, "L1.5: aggregate infection coefficient overflowed Float64 for `$(sp_names[active_driven[a_local]])`.")
+            continue
+        end
         for c in 1:nU
             B_full[a_local, c] = sum(@view K[c, :])
+        end
+        if any(!isfinite, @view B_full[a_local, :])
+            l1_ok = false
+            push!(reasons, "L1.5: aggregate row hazard sum overflowed Float64 for `$(sp_names[active_driven[a_local]])`.")
+            continue
         end
         nz_rows = [i for i in 1:nU if B_full[a_local, i] > 0.0]
         if !isempty(nz_rows)
             # Pick highest-magnitude nonzero row as reference routing vector
             ref_row = nz_rows[argmax([B_full[a_local, r] for r in nz_rows])]
-            ref_sum = B_full[a_local, ref_row]
+            ref_max = maximum(@view K[ref_row, :])
+            ref_sum_s = sum(K[ref_row, d] / ref_max for d in 1:(nU + 1))
             for d in 1:(nU + 1)
-                P_mat[a_local, d] = K[ref_row, d] / ref_sum
+                P_mat[a_local, d] = (K[ref_row, d] / ref_max) / ref_sum_s
             end
             if length(nz_rows) >= 2
                 rank1_ok = true
                 for r in nz_rows
                     r == ref_row && continue
-                    rs = B_full[a_local, r]
+                    rmax = maximum(@view K[r, :])
+                    rsum_s = sum(K[r, d] / rmax for d in 1:(nU + 1))
                     for d in 1:(nU + 1)
-                        if abs(K[r, d] / rs - P_mat[a_local, d]) > 1e-10
+                        if abs((K[r, d] / rmax) / rsum_s - P_mat[a_local, d]) > 1e-10
                             rank1_ok = false
                             break
                         end

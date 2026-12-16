@@ -82,6 +82,7 @@ function _order_stat_inner_loop!(
     rebase_count = 0
     retcode = SciMLBase.ReturnCode.Success
     entry_agent_seq = 0
+    group_h_scale = ones(Float64, nG)
 
     while t <= t_end
         if !has_het_inf
@@ -112,11 +113,13 @@ function _order_stat_inner_loop!(
             end
         end
         @inbounds for g_id in 1:nG
+            group_h_scale[g_id] = 1.0
             grp = groups[g_id]
             if u[grp.src_sp] == 0
                 group_h[g_id] = 0.0
             else
                 acc = 0.0
+                h_max = 0.0
                 rpos = grp_rx_pos[g_id]
                 for k in eachindex(rpos)
                     hr = h_buf[rpos[k]]
@@ -125,9 +128,20 @@ function _order_stat_inner_loop!(
                     end
                     if hr > 0.0
                         acc += hr
+                        hr > h_max && (h_max = hr)
                     end
                 end
-                group_h[g_id] = acc
+                if !isfinite(acc) && h_max > 0.0
+                    acc_s = 0.0
+                    for k in eachindex(rpos)
+                        hr = h_buf[rpos[k]]
+                        hr > 0.0 && (acc_s += hr / h_max)
+                    end
+                    group_h[g_id] = acc_s
+                    group_h_scale[g_id] = h_max
+                else
+                    group_h[g_id] = acc
+                end
             end
         end
 
@@ -148,7 +162,8 @@ function _order_stat_inner_loop!(
                 grp_l = groups[g_id]
                 group_B[g_id] = draw_exp(noise, LANE_Q_ORD, group_noise_cls[g_id], grp_l.group_local - 1, group_fire_idx[g_id])
             end
-            dt_g = group_B[g_id] / (Float64(na) * hg)
+            hs = group_h_scale[g_id]
+            dt_g = hs == 1.0 ? ((group_B[g_id] / Float64(na)) / hg) : (((group_B[g_id] / Float64(na)) / hg) / hs)
             if dt_g < dt_drv
                 dt_drv = dt_g
                 g_star = g_id
@@ -236,10 +251,12 @@ function _order_stat_inner_loop!(
             @inbounds for g_id in 1:nG
                 hg = group_h[g_id]
                 if hg > 0.0
-                    group_Λ[g_id] += hg * dt_min
+                    hs = group_h_scale[g_id]
+                    dΛ_g = hs == 1.0 ? (hg * dt_min) : ((hs * dt_min) * hg)
+                    group_Λ[g_id] += dΛ_g
                     na = u[groups[g_id].src_sp]
                     if na > 0 && isfinite(group_B[g_id])
-                        val = group_B[g_id] - Float64(na) * hg * dt_min
+                        val = group_B[g_id] - Float64(na) * dΛ_g
                         group_B[g_id] = val < 0.0 ? 0.0 : val
                     end
                 end

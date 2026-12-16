@@ -409,8 +409,9 @@ function _dopri5_integrate!(ws::_DOPRI5Workspace, rhs!::FR, y0::Vector{Float64},
             r = e / sc
             err_norm += r * r
         end
+        h_floor = max(16.0 * eps(max(abs(t), abs(t1))), floatmin(Float64))
         if !finite_ok || !isfinite(err_norm)
-            if h <= max(1e-14, 16.0 * eps(max(1.0, abs(t))))
+            if h <= h_floor
                 return (t = t, y = y, hit = false, status = :failed)
             end
             h *= 0.25
@@ -418,7 +419,7 @@ function _dopri5_integrate!(ws::_DOPRI5Workspace, rhs!::FR, y0::Vector{Float64},
         end
         err_norm = sqrt(err_norm * inv_n)
 
-        if err_norm <= 1.0 || h <= max(1e-14, 16.0 * eps(max(1.0, abs(t))))
+        if err_norm <= 1.0 || h <= h_floor
             # Step accepted — check stopping condition on [t, t + h]
             if FS !== Nothing
                 g0 = stop_cond(y, t)
@@ -459,8 +460,8 @@ function _dopri5_integrate!(ws::_DOPRI5Workspace, rhs!::FR, y0::Vector{Float64},
                     # respecting abstol cleanly without a 1.0 floor.
                     lo, hi = 0.0, 1.0
                     glo, ghi = g0, g1
-                    tol_g = max(1e-14, min(abstol * 1e-4, 1e-12 * max(1.0, abs(g1 - g0))))
-                    tol_t = max(1e-14, 16.0 * eps(max(1.0, abs(t))))
+                    tol_g = min(abstol * 1e-4, 1e-12 * max(abs(g1 - g0), abstol))
+                    tol_t = max(16.0 * eps(max(abs(t), abs(t + h))), 1e-14 * h)
                     for _ in 1:35
                         _dopri5_trial_step!(yinterp, k2, k3, k4, k5, k6, k7, ytmp, rhs!, y, k1, t, θ_cur * h)
                         gm = stop_cond(yinterp, t + θ_cur * h)
@@ -498,7 +499,7 @@ function _dopri5_integrate!(ws::_DOPRI5Workspace, rhs!::FR, y0::Vector{Float64},
         end
     end
 
-    tol_end = min(0.01 * max(0.0, t1 - t0), max(1e-12, 16.0 * eps(max(1.0, abs(t1)))))
+    tol_end = min(0.01 * max(0.0, t1 - t0), max(16.0 * eps(max(abs(t0), abs(t1))), 1e-12 * max(abs(t0), abs(t1), t1 - t0)))
     if t < t1 - tol_end
         return (t = t, y = y, hit = false, status = :failed)
     end
@@ -1397,6 +1398,13 @@ end
                 end
                 acc *= m > 0.0 ? m : 0.0
             end
+            if !isfinite(acc)
+                if trial_stage
+                    gh[g_id] = NaN
+                    return nothing
+                end
+                throw(DomainError(acc, "Aggregate per-capita hazard overflowed Float64 for group $g_id at t=$t_cur."))
+            end
             gh[g_id] = acc
         end
     end
@@ -2192,7 +2200,8 @@ function _step_chv!(
         e_star = 0
         if λ_tot > 0.0
             null_draw_seq += 1
-            u_pick = draw_uniform(noise, LANE_NULL, null_draw_seq, 0, 1) * max(λ_tot, 1e-14)
+            λ_sel = pr_eff > 0.0 ? λ_tot : max(λ_tot, 1e-14)
+            u_pick = draw_uniform(noise, LANE_NULL, null_draw_seq, 0, 1) * λ_sel
             acc = 0.0
             picked = false
             @inbounds for g in 1:nG
@@ -2295,6 +2304,7 @@ end
             acc = mv > 0.0 ? acc * mv : 0.0
         end
     end
+    isfinite(acc) || throw(DomainError(acc, "Aggregate per-capita hazard overflowed Float64 in QuadratureInversion at t=$s for group $(qi.g)."))
     return acc
 end
 
@@ -2413,7 +2423,7 @@ function _step_thinning!(
                                       cflow, groups, grp_rx_pos, has_driven_rxs, has_entries,
                                       inf_dists, has_het_inf, kernel_vec, active_inf_pool)
                 λ_chk0 = _total_hybrid_rate(u, groups, gh_tmp, er_tmp, 0.0)
-                if λ_chk0 > 1e-12
+                if λ_chk0 > 0.0
                     throw(DomainError(λ_chk0, "ThinningInversion bound violation at window start t=$t_win_start: true hazard λ=$λ_chk0 > upper bound λ_bar=0.0."))
                 end
                 t_cand = Inf
@@ -2453,7 +2463,7 @@ function _step_thinning!(
                                           cflow, groups, grp_rx_pos, has_driven_rxs, has_entries,
                                           inf_dists, has_het_inf, kernel_vec, active_inf_pool)
                     λ_chkm = _total_hybrid_rate(u, groups, gh_tmp, er_tmp, 0.0)
-                    if λ_chkm > 1e-12
+                    if λ_chkm > 0.0
                         throw(DomainError(λ_chkm, "ThinningInversion bound violation at window midpoint t=$t_mid: true hazard λ=$λ_chkm > upper bound λ_bar=0.0."))
                     end
                 end
@@ -2462,7 +2472,7 @@ function _step_thinning!(
                                       cflow, groups, grp_rx_pos, has_driven_rxs, has_entries,
                                       inf_dists, has_het_inf, kernel_vec, active_inf_pool)
                 λ_chk1 = _total_hybrid_rate(u, groups, gh_tmp, er_tmp, 0.0)
-                if λ_chk1 > 1e-12
+                if λ_chk1 > 0.0
                     throw(DomainError(λ_chk1, "ThinningInversion bound violation at window end t=$t_seg_cap: true hazard λ=$λ_chk1 > upper bound λ_bar=0.0."))
                 end
             end
@@ -2817,11 +2827,11 @@ function _hybrid_inner_loop!(
                         acc_hi = tot_inc
                         atol_t = inv_alg.abstol
                         rtol_t = inv_alg.reltol
-                        tol_h = max(atol_t, rtol_t * max(Δ, 1.0))
+                        tol_h = max(atol_t, rtol_t * max(Δ, 0.0))
                         for _ in 1:80
-                            ulp_t = 16.0 * eps(max(abs(lo), abs(hi), 1.0))
+                            ulp_t = max(16.0 * eps(max(abs(lo), abs(hi))), floatmin(Float64))
                             if hi - lo <= ulp_t ||
-                               (hi - lo <= max(atol_t, rtol_t * max(0.0, hi - t)) &&
+                               (hi - lo <= max(atol_t, rtol_t * max(abs(lo), abs(hi), hi - t)) &&
                                 abs(acc_hi - acc_lo) <= tol_h)
                                 break
                             end
@@ -2922,6 +2932,18 @@ function _hybrid_inner_loop!(
         if event_kind === :null
             st.n_null_jumps += 1
             continue
+        end
+
+        if st.n_events >= maxevents && (event_kind === :driven || event_kind === :entry || event_kind === :auto)
+            if save_grid !== nothing
+                while st.save_cursor <= length(save_grid) && save_grid[st.save_cursor] <= t
+                    push!(ts, save_grid[st.save_cursor])
+                    push!(us, copy(u))
+                    st.save_cursor += 1
+                end
+            end
+            st.retcode = SciMLBase.ReturnCode.MaxIters
+            return false
         end
 
         fired_rx = 0
@@ -3140,6 +3162,17 @@ function _hybrid_inner_loop!(
                 end
                 return true  # pause for ScheduledIntervention parameter update
             elseif !isempty(event_heap) && t_auto <= t_end && t_auto <= t_save && t_auto <= t_bp
+                if st.n_events >= maxevents
+                    if save_grid !== nothing
+                        while st.save_cursor <= length(save_grid) && save_grid[st.save_cursor] <= t
+                            push!(ts, save_grid[st.save_cursor])
+                            push!(us, copy(u))
+                            st.save_cursor += 1
+                        end
+                    end
+                    st.retcode = SciMLBase.ReturnCode.MaxIters
+                    return false
+                end
                 ev = pop!(event_heap)
                 fired_rx = ev.rx_idx
                 fired_eid = ev.entity_id

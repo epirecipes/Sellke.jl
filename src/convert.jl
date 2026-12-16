@@ -210,10 +210,12 @@ function _is_exact_erlang(d::UnivariateDistribution)
     elseif d isa Gamma
         kf = Float64(Distributions.shape(d))
         θ = Float64(Distributions.scale(d))
-        kr = round(Int, kf)
-        if isfinite(kf) && kr >= 1 && isapprox(kf, Float64(kr); atol = 1e-12, rtol = 0.0) &&
-           isfinite(θ) && θ > 0.0
-            return (ok = true, k = kr, rate = 1.0 / θ)
+        if isfinite(kf) && kf >= 1.0 && kf < 9.0e15
+            kr = round(Int, kf)
+            if kr >= 1 && isapprox(kf, Float64(kr); atol = 1e-12, rtol = 0.0) &&
+               isfinite(θ) && θ > 0.0
+                return (ok = true, k = kr, rate = 1.0 / θ)
+            end
         end
         return (ok = false, k = 0, rate = 0.0)
     end
@@ -1847,7 +1849,7 @@ function SciMLBase.ODEProblem(prob::SellkeProblem;
     # Validate accepted-state hazard multipliers at initial condition t0 (and on accepted ODE steps
     # for declarative `_FlowHazardMult`, while clamping transient RK trial-stage undershoots in RHS).
     used_gids = sort!(unique(g for g in rx_gid if g > 0))
-    function _validate_accepted_hm(u_acc, t_acc)
+    function _validate_accepted_hm(u_acc, t_acc, neg_tol::Float64 = 1e-12)
         hm === nothing && return nothing
         xd_a = @view u_acc[1:n_sp]
         xc_a = @view u_acc[(n_sp + 1):(n_sp + n_xc)]
@@ -1857,7 +1859,7 @@ function SciMLBase.ODEProblem(prob::SellkeProblem;
             xd_hm_a = (hm isa _FlowHazardMult && hm.use_raw_xd[gid]) ? xd_cf_a : xd_cf_eff_a
             mv = hm(xc_a, xd_hm_a, gid, t_acc)
             mv_p = _primal_f64(mv)
-            if !isfinite(mv_p) || mv_p < -1e-12
+            if !isfinite(mv_p) || mv_p < -neg_tol
                 throw(DomainError(mv, "ContinuousFlow hazard_multiplier returned invalid value $mv at t=$t_acc for group $gid."))
             end
         end
@@ -1905,13 +1907,26 @@ function SciMLBase.ODEProblem(prob::SellkeProblem;
         return nothing
     end
 
-    if hm isa _FlowHazardMult && !isempty(used_gids) && !haskey(kwargs, :callback)
+    if hm isa _FlowHazardMult && !isempty(used_gids)
         hm_cb = SciMLBase.DiscreteCallback(
             (u, t, integrator) -> true,
-            integrator -> _validate_accepted_hm(integrator.u, integrator.t);
+            integrator -> begin
+                nt = (hasproperty(integrator, :opts) && hasproperty(integrator.opts, :abstol)) ?
+                     max(1e-12, 100.0 * Float64(maximum(integrator.opts.abstol))) : 1e-12
+                _validate_accepted_hm(integrator.u, integrator.t, nt)
+                if !(integrator isa NamedTuple)
+                    try SciMLBase.u_modified!(integrator, false) catch end
+                end
+            end;
             save_positions = (false, false),
         )
-        return SciMLBase.ODEProblem(_coupled_ode_rhs!, u0_full, prob.tspan; callback = hm_cb, kwargs...)
+        if haskey(kwargs, :callback) && kwargs[:callback] !== nothing
+            cb_comb = SciMLBase.CallbackSet(hm_cb, kwargs[:callback])
+            kw_nocb = Base.structdiff(NamedTuple(kwargs), (callback = nothing,))
+            return SciMLBase.ODEProblem(_coupled_ode_rhs!, u0_full, prob.tspan; callback = cb_comb, kw_nocb...)
+        end
+        kw_nocb = haskey(kwargs, :callback) ? Base.structdiff(NamedTuple(kwargs), (callback = nothing,)) : NamedTuple(kwargs)
+        return SciMLBase.ODEProblem(_coupled_ode_rhs!, u0_full, prob.tspan; callback = hm_cb, kw_nocb...)
     end
     return SciMLBase.ODEProblem(_coupled_ode_rhs!, u0_full, prob.tspan; kwargs...)
 end
@@ -1996,6 +2011,7 @@ struct _ChainBinomialParams{CP, RNG}
     species_names::Vector{Symbol}
     rng::RNG
     rng_lock::ReentrantLock
+    last_t::Base.RefValue{Float64}
 end
 
 function _build_all_discrete_prob_info(ad::AdaptedSystem, sc::StructuralClassification,
@@ -2051,16 +2067,34 @@ function _chain_binomial_step!(u_next::AbstractVector{Int}, u::AbstractVector{In
                                cb::_ChainBinomialParams, t::Real)
     n_sp = cb.n_sp
     n_rx = cb.n_rx
-    dt = cb.dt
+    dt_nom = cb.dt
     rng = cb.rng
     rates = cb.rates_buf
     counts = cb.rx_counts
     fill!(counts, 0)
 
-    # SciML DiscreteProblem / FunctionMap passes t = t_{n+1} = t_n + dt; evaluate hazards at step start t_n = t - dt
-    t_eval = Float64(t) - dt
-    if abs(t_eval - cb.t0) <= 4.0 * eps(max(abs(cb.t0), dt))
+    # SciML DiscreteProblem / FunctionMap passes t = t_{n+1}; infer actual step width `dt`
+    # so shortened final steps, tstops, and custom `FunctionMap(; dt=...)` steps stay exact!
+    t_f = Float64(t)
+    tol_t = max(1e-12 * dt_nom, 8.0 * eps(max(abs(cb.t0), abs(t_f), dt_nom)))
+    prev_t = cb.last_t[]
+    t_eval = if t_f > prev_t && (t_f - prev_t) <= dt_nom + tol_t
+        prev_t
+    elseif t_f > cb.t0
+        max(cb.t0, t_f - dt_nom)
+    else
+        cb.t0
+    end
+    if abs(t_eval - cb.t0) <= 4.0 * eps(max(abs(cb.t0), dt_nom))
         t_eval = cb.t0
+    end
+    dt = max(0.0, t_f - t_eval)
+    cb.last_t[] = t_f
+    if dt <= 0.0 || (cb.hazard_mode === :probability && dt < dt_nom - tol_t)
+        @inbounds for i in 1:n_sp
+            u_next[i] = u[i]
+        end
+        return u_next
     end
     cb.cp(rates, u, t_eval)
 
@@ -2362,6 +2396,9 @@ function SciMLBase.DiscreteProblem(prob::SellkeProblem;
         end
         uv
     end
+    if rng === nothing && !(prob.noise isa SellkeNoise)
+        throw(ArgumentError("`prob.noise` (`$(typeof(prob.noise))`) is not a standard PRNG `SellkeNoise` tape and cannot be consumed by `DiscreteProblem`; use `SellkeDiscrete()` or pass an explicit `rng`."))
+    end
     use_rng = rng === nothing ? Random.Xoshiro(_noise_seed(prob.noise) ⊻ (_noise_replicate(prob.noise) * 0x9e3779b97f4a7c15)) : rng
     has_nonexp_or_ov = tr.has_nonexp || tr.has_any_auto_override
     prob_info_fn = () -> begin
@@ -2382,6 +2419,7 @@ function SciMLBase.DiscreteProblem(prob::SellkeProblem;
         tpl.species_names,
         use_rng,
         ReentrantLock(),
+        Ref(Float64(prob.tspan[1])),
     )
 
     return SciMLBase.DiscreteProblem(_chain_binomial_step!, u0_vec, prob.tspan, cb; dt = dtf, kwargs...)
@@ -2479,7 +2517,7 @@ function SciMLBase.solve(dprob::SciMLBase.DiscreteProblem, alg::SellkeChainBinom
             p.out_rxs, p.entry_rxs, p.nets, p.substrates, pinfo_use, p.prob_info_fn,
             similar(p.rates_buf), similar(p.h_buf), similar(p.p_buf),
             similar(p.m_buf), similar(p.rx_counts), p.species_names, run_rng,
-            p.rng_lock,
+            p.rng_lock, Ref(Float64(dprob.tspan[1])),
         )
     else
         p
@@ -2523,7 +2561,7 @@ function SciMLBase.solve(dprob::SciMLBase.DiscreteProblem, alg::SellkeChainBinom
         push!(ts, t0)
         push!(us, copy(u_cur))
     else
-        while next_save_idx <= length(save_times) && save_times[next_save_idx] <= t0 + tol_sv
+        while next_save_idx <= length(save_times) && save_times[next_save_idx] <= t0
             push!(ts, save_times[next_save_idx])
             push!(us, copy(u_cur))
             next_save_idx += 1
@@ -2531,9 +2569,10 @@ function SciMLBase.solve(dprob::SciMLBase.DiscreteProblem, alg::SellkeChainBinom
     end
 
     t_cur = t0
+    step_range_cb = _build_discrete_step_range(t0, dt_use, t1)
     for step in 1:total_steps
         is_last_partial = (step > n_full)
-        t_next = is_last_partial ? t1 : min(t1, t0 + step * dt_use)
+        t_next = is_last_partial ? t1 : _discrete_step_time(step_range_cb, t0, dt_use, step, t1)
         # In :probability (discrete-generation) mode, a partial remainder < dt before the next
         # generation tick does not execute a full generation transition; advance time with state unchanged.
         if is_last_partial && p_run isa _ChainBinomialParams && p_run.hazard_mode === :probability
@@ -2544,9 +2583,12 @@ function SciMLBase.solve(dprob::SciMLBase.DiscreteProblem, alg::SellkeChainBinom
                     p_run.cp, p_run.n_sp, p_run.n_rx, t_next - t_cur, p_run.t0, p_run.hazard_mode,
                     p_run.out_rxs, p_run.entry_rxs, p_run.nets, p_run.substrates, p_run.prob_info, p_run.prob_info_fn,
                     p_run.rates_buf, p_run.h_buf, p_run.p_buf, p_run.m_buf, p_run.rx_counts,
-                    p_run.species_names, p_run.rng, p_run.rng_lock,
+                    p_run.species_names, p_run.rng, p_run.rng_lock, Ref(t_cur),
                 )
             else
+                if p_run isa _ChainBinomialParams
+                    p_run.last_t[] = t_cur
+                end
                 p_run
             end
             if SciMLBase.isinplace(dprob)
@@ -2559,12 +2601,12 @@ function SciMLBase.solve(dprob::SciMLBase.DiscreteProblem, alg::SellkeChainBinom
             push!(ts, t_next)
             push!(us, copy(u_next))
         else
-            while next_save_idx <= length(save_times) && save_times[next_save_idx] < t_next - tol_sv
+            while next_save_idx <= length(save_times) && save_times[next_save_idx] < t_next
                 push!(ts, save_times[next_save_idx])
                 push!(us, copy(u_cur))
                 next_save_idx += 1
             end
-            while next_save_idx <= length(save_times) && save_times[next_save_idx] <= t_next + tol_sv
+            while next_save_idx <= length(save_times) && save_times[next_save_idx] <= t_next
                 push!(ts, save_times[next_save_idx])
                 push!(us, copy(u_next))
                 next_save_idx += 1

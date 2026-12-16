@@ -226,20 +226,26 @@ function _build_tilted_dwell(d::UnivariateDistribution, μ_target::Float64,
     if d isa Exponential
         θ0 = Float64(Distributions.scale(d))
         θ_new = θ0 * ratio
+        isfinite(θ_new) || return (d_tilt = d, tilt_param = 0.0, tilted = false)
         η = (1.0 - 1.0 / ratio) / θ0
         return (d_tilt = Exponential(θ_new), tilt_param = η, tilted = true)
     elseif d isa Gamma || d isa Erlang
         α = Float64(Distributions.shape(d))
         θ0 = Float64(Distributions.scale(d))
         θ_new = θ0 * ratio
+        isfinite(θ_new) || return (d_tilt = d, tilt_param = 0.0, tilted = false)
         η = (1.0 - 1.0 / ratio) / θ0
         return (d_tilt = Gamma(α, θ_new), tilt_param = η, tilted = true)
     elseif d isa LogNormal
         δ = log(ratio)
-        return (d_tilt = LogNormal(d.μ + δ, d.σ), tilt_param = δ, tilted = true)
+        μ_new = d.μ + δ
+        isfinite(μ_new) || return (d_tilt = d, tilt_param = 0.0, tilted = false)
+        return (d_tilt = LogNormal(μ_new, d.σ), tilt_param = δ, tilted = true)
     elseif d isa Weibull
         α, θ0 = Float64(Distributions.shape(d)), Float64(Distributions.scale(d))
-        return (d_tilt = Weibull(α, θ0 * ratio), tilt_param = log(ratio), tilted = true)
+        θ_new = θ0 * ratio
+        isfinite(θ_new) || return (d_tilt = d, tilt_param = 0.0, tilted = false)
+        return (d_tilt = Weibull(α, θ_new), tilt_param = log(ratio), tilted = true)
     else
         return (d_tilt = d, tilt_param = 0.0, tilted = false)
     end

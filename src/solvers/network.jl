@@ -244,14 +244,48 @@ end
 # Also supports optional O(N) two-level global mixing (`β_global > 0`) for MultiLayer!
 # ---------------------------------------------------------------------------
 
+# Overflow-safe max-scaled relative compartment infectivities for Households/MultiLayer/normalized contact
+function _compute_rel_κ_vec(rx_for_comp::Dict{Int, Vector{Tuple{Int, Float64, Union{Int, Nothing}}}}, n_sp::Int)::Vector{Float64}
+    rel_κ = zeros(Float64, n_sp)
+    max_coeff = 0.0
+    for cands in values(rx_for_comp)
+        for (_, coeff, _) in cands
+            coeff > max_coeff && (max_coeff = coeff)
+        end
+    end
+    max_coeff > 0.0 || return rel_κ
+    max_scaled = 0.0
+    for (c, cands) in rx_for_comp
+        s = 0.0
+        for (_, coeff, _) in cands
+            coeff > 0.0 && (s += coeff / max_coeff)
+        end
+        rel_κ[c] = s
+        s > max_scaled && (max_scaled = s)
+    end
+    if max_scaled > 0.0
+        @inbounds for i in 1:n_sp
+            rel_κ[i] /= max_scaled
+        end
+    end
+    return rel_κ
+end
+
 @inline function _draw_weighted_cand(noise::AbstractSellkeNoise,
                                      cands::Vector{Tuple{Int, Float64, Union{Int, Nothing}}},
                                      eid::UInt64, sub_id::Integer, step::Integer)
     n = length(cands)
     n == 1 && return @inbounds cands[1]
+    w_max = 0.0
+    @inbounds for k in 1:n
+        wk = cands[k][2]
+        wk > w_max && (w_max = wk)
+    end
+    w_max > 0.0 || error("Weighted candidate draw requires strictly positive weight sum.")
     tot = 0.0
     @inbounds for k in 1:n
-        tot += cands[k][2]
+        wk = cands[k][2]
+        wk > 0.0 && (tot += wk / w_max)
     end
     tot > 0.0 || error("Weighted candidate draw requires strictly positive weight sum.")
     u = draw_uniform(noise, LANE_BRANCH, eid, sub_id, step) * tot
@@ -261,7 +295,7 @@ end
         wk = cands[k][2]
         if wk > 0.0
             last_pos = k
-            acc += wk
+            acc += wk / w_max
             if u <= acc
                 return cands[k]
             end
@@ -310,6 +344,7 @@ function _simulate_network_graph(report::CompilationReport,
     adapted = sc.adapted
     validate_initial_history(initial_condition, adapted, u0)
     sps = adapted.species_names
+    n_sp = length(sps)
     N = net.N
     t0, t_end = tspan
     (isfinite(t0) && t_end >= t0) ||
@@ -317,9 +352,30 @@ function _simulate_network_graph(report::CompilationReport,
 
     nparams = _get_cached_network_params(report)
     s_sp = nparams.s_sp
+    κ_scale = 1.0
     κ_vec = if normalize_κ
-        mk = maximum(nparams.κ_vec; init = 0.0)
-        mk > 0.0 ? (nparams.κ_vec ./ mk) : nparams.κ_vec
+        _compute_rel_κ_vec(nparams.rx_for_comp, n_sp)
+    elseif any(!isfinite, nparams.κ_vec)
+        max_c = 0.0
+        for cands in values(nparams.rx_for_comp)
+            for (_, coeff, _) in cands
+                coeff > max_c && (max_c = coeff)
+            end
+        end
+        if max_c > 0.0
+            κ_scale = max_c
+            kv = zeros(Float64, n_sp)
+            for (c, cands) in nparams.rx_for_comp
+                s = 0.0
+                for (_, coeff, _) in cands
+                    coeff > 0.0 && (s += coeff / max_c)
+                end
+                kv[c] = s
+            end
+            kv
+        else
+            nparams.κ_vec
+        end
     else
         nparams.κ_vec
     end
@@ -480,7 +536,8 @@ function _simulate_network_graph(report::CompilationReport,
     if !has_global
         for i in 1:N
             if node_comp[i] == s_sp && λ_in[i] > 0.0 && isfinite(Q[i])
-                update!(heap, handles[i], t0 + Q[i] / λ_in[i])
+                dt_i = κ_scale == 1.0 ? (Q[i] / λ_in[i]) : ((Q[i] / λ_in[i]) / κ_scale)
+                update!(heap, handles[i], t0 + dt_i)
             end
         end
     else
@@ -517,7 +574,7 @@ function _simulate_network_graph(report::CompilationReport,
             if !has_global
                 dt_i = t_now - t_last[i]
                 if dt_i > 0.0 && λ_in[i] > 0.0
-                    A[i] += λ_in[i] * dt_i
+                    A[i] += κ_scale == 1.0 ? (λ_in[i] * dt_i) : ((κ_scale * dt_i) * λ_in[i])
                 end
                 t_last[i] = t_now
             end
@@ -531,7 +588,12 @@ function _simulate_network_graph(report::CompilationReport,
                 λ_in[i] = (λ_new > 0.0 && !(Δw < 0.0 && λ_new <= 1e-12 * max(1.0, -Δw))) ? λ_new : _recompute_λ_in(i)
             end
             if !has_global
-                t_proj = (λ_in[i] > 0.0 && isfinite(Q[i])) ? (t_now + max(0.0, Q[i] - A[i]) / λ_in[i]) : Inf
+                t_proj = if λ_in[i] > 0.0 && isfinite(Q[i])
+                    rem_q = max(0.0, Q[i] - A[i])
+                    t_now + (κ_scale == 1.0 ? (rem_q / λ_in[i]) : ((rem_q / λ_in[i]) / κ_scale))
+                else
+                    Inf
+                end
                 update!(heap, handles[i], t_proj)
             else
                 if inf_nb_count[i] > 0 && λ_in[i] > 0.0
@@ -575,7 +637,8 @@ function _simulate_network_graph(report::CompilationReport,
             if λ_glob > 0.0
                 q_top, i_top = top_with_handle(heap)
                 if isfinite(q_top)
-                    t_inf = t + max(0.0, q_top - A_glob) / λ_glob
+                    rem_g = max(0.0, q_top - A_glob)
+                    t_inf = t + (κ_scale == 1.0 ? (rem_g / λ_glob) : ((rem_g / λ_glob) / κ_scale))
                     i_star = i_top
                 end
             end
@@ -584,7 +647,8 @@ function _simulate_network_graph(report::CompilationReport,
                 i_l = active_local_nodes[idx_l]
                 λ_i = λ_glob + λ_in[i_l]
                 if λ_i > 0.0 && isfinite(Q[i_l])
-                    t_l = t + max(0.0, Q[i_l] - A_glob - A[i_l]) / λ_i
+                    rem_l = max(0.0, Q[i_l] - A_glob - A[i_l])
+                    t_l = t + (κ_scale == 1.0 ? (rem_l / λ_i) : ((rem_l / λ_i) / κ_scale))
                     if t_l < t_inf
                         t_inf = t_l
                         i_star = i_l
@@ -640,11 +704,11 @@ function _simulate_network_graph(report::CompilationReport,
             dt_step = t_next - t
             if dt_step > 0.0
                 if λ_glob > 0.0
-                    A_glob += λ_glob * dt_step
+                    A_glob += κ_scale == 1.0 ? (λ_glob * dt_step) : ((κ_scale * dt_step) * λ_glob)
                 end
                 @inbounds for idx_l in eachindex(active_local_nodes)
                     i_l = active_local_nodes[idx_l]
-                    A[i_l] += λ_in[i_l] * dt_step
+                    A[i_l] += κ_scale == 1.0 ? (λ_in[i_l] * dt_step) : ((κ_scale * dt_step) * λ_in[i_l])
                 end
             end
         end
@@ -810,7 +874,8 @@ function _simulate_network_graph(report::CompilationReport,
                 λ_in[j] = λ_j
                 inf_nb_count[j] = cnt_j
                 if !has_global
-                    update!(heap, handles[j], (λ_j > 0.0 && isfinite(Q[j])) ? (t + Q[j] / λ_j) : Inf)
+                    t_re = (λ_j > 0.0 && isfinite(Q[j])) ? (t + (κ_scale == 1.0 ? (Q[j] / λ_j) : ((Q[j] / λ_j) / κ_scale))) : Inf
+                    update!(heap, handles[j], t_re)
                 else
                     if cnt_j > 0 && λ_j > 0.0 && isfinite(Q[j])
                         _add_active_local!(j)
@@ -920,11 +985,7 @@ function _simulate_households(report::CompilationReport,
     for (ci, c_sp) in enumerate(inf_comps)
         comp_to_inf_idx[c_sp] = ci
     end
-    max_κ = isempty(κ_by_comp) ? 1.0 : maximum(values(κ_by_comp))
-    rel_κ_vec = zeros(Float64, n_sp)
-    for (c, v) in κ_by_comp
-        rel_κ_vec[c] = max_κ > 0.0 ? v / max_κ : 0.0
-    end
+    rel_κ_vec = _compute_rel_κ_vec(rx_for_comp, n_sp)
 
     # Per-node Sellke thresholds Q[i], entity IDs, and re-entry counts
     Q = Vector{Float64}(undef, N)

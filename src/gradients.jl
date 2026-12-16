@@ -295,10 +295,6 @@ function score_function_gradient(prob::SellkeProblem, param::Symbol, f;
     pidx = findfirst(==(param), ad.parameter_names)
     pidx === nothing && throw(ArgumentError("Parameter :$param not found in $(ad.parameter_names)."))
     pval = pvec[pidx]
-    h = max(fd_eps, fd_eps * abs(pval))
-
-    p_hi = [ad.parameter_names[i] => (i == pidx ? pval + h : pvec[i]) for i in eachindex(ad.parameter_names)]
-    p_lo = [ad.parameter_names[i] => (i == pidx ? pval - h : pvec[i]) for i in eachindex(ad.parameter_names)]
 
     is_markov = _is_pure_markov(prob)
     is_time_dep = !ad.is_autonomous || any(rx -> rx.time_dependent, ad.reactions)
@@ -731,7 +727,6 @@ function auxiliary_path_gradient(prob::SellkeProblem, param::Symbol, f_state;
     pidx = findfirst(==(param), ad.parameter_names)
     pidx === nothing && throw(ArgumentError("Parameter :$param not found in $(ad.parameter_names)."))
     pval = pvec[pidx]
-    h = max(fd_eps, fd_eps * abs(pval))
 
     rgf!, has_params = _get_param_propensity_rgf(ad)
     deriv_rgf! = _compile_param_propensity_deriv_rgf(ad, pidx)

@@ -9,8 +9,8 @@
 Abstract supertype for population contact / mixing structures in `Sellke.jl`:
 - `WellMixed()`
 - `NetworkContact(adj)` (and `NetworkContact(g::Graphs.AbstractGraph)` via `SellkeGraphsExt`)
-- `Households(sizes, β_global, β_local)`
-- `MultiLayer(layers)`
+- `Households(sizes; β_global = 0.0, β_local = 1.0, freq_dep_local = true)`
+- `MultiLayer(N, layers; β_global = 0.0)`
 - `SpatialKernel(coords, kernel; cutoff = Inf)`
 """
 abstract type AbstractContactStructure end

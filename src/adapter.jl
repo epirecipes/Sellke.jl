@@ -456,8 +456,37 @@ Resolves a user parameter mapping (vector of `Pair`s, `Dict`, or `Tuple` of `Pai
 using `Catalyst.symmap_to_varmap` and validates that all system parameters are bound
 to finite `Float64` values.
 """
+function _symmap_to_varmap(sys, mp)
+    if (mp isa AbstractDict && !(mp isa AbstractDict{Symbol})) ||
+       (mp isa AbstractVector{<:Pair} && !(mp isa AbstractVector{<:Pair{Symbol}})) ||
+       (mp isa Tuple{Vararg{Pair}} && !(mp isa Tuple{Vararg{Pair{Symbol}}}))
+        sym_pairs = Pair{Symbol, Any}[]
+        other_pairs = Pair{Any, Any}[]
+        for (k, v) in mp
+            if k isa Symbol
+                push!(sym_pairs, k => v)
+            else
+                push!(other_pairs, k => v)
+            end
+        end
+        isempty(sym_pairs) && return Catalyst.symmap_to_varmap(sys, mp)
+        v_sym = Catalyst.symmap_to_varmap(sys, sym_pairs)
+        isempty(other_pairs) && return v_sym
+        v_other = Catalyst.symmap_to_varmap(sys, other_pairs)
+        out = Pair{Any, Any}[]
+        for (k, v) in v_sym
+            push!(out, k => v)
+        end
+        for (k, v) in v_other
+            push!(out, k => v)
+        end
+        return out
+    end
+    return Catalyst.symmap_to_varmap(sys, mp)
+end
+
 function resolve_parameters(adapted::AdaptedSystem, pmap)
-    vmap = Catalyst.symmap_to_varmap(adapted.system, pmap)
+    vmap = _symmap_to_varmap(adapted.system, pmap)
     pdict = Dict{Any, Float64}()
     for (k, v) in vmap
         if !(v isa Real) || !isfinite(Float64(v))
@@ -525,7 +554,7 @@ validating non-negativity and exact integer values (accepting integral floats su
 `99.0` and falling back to Catalyst defaults for omitted species).
 """
 function resolve_u0(adapted::AdaptedSystem, u0map)
-    vmap = Catalyst.symmap_to_varmap(adapted.system, u0map)
+    vmap = _symmap_to_varmap(adapted.system, u0map)
     udict = Dict{Int, Int}()
     for (k, v) in vmap
         if !(v isa Real) || !isfinite(Float64(v)) || !isinteger(v) || v < 0
@@ -609,7 +638,14 @@ Binds parameter values to the cached Pass-1 runtime-parameter propensity evaluat
 `eval!(out, u, t)` without recompiling `RuntimeGeneratedFunction`s across parameter sets.
 """
 function compile_propensities(adapted::AdaptedSystem, pmap)
-    pdict = pmap isa Dict{Any, Float64} ? pmap : resolve_parameters(adapted, pmap)
+    pdict = if pmap isa Dict{Any, Float64} &&
+               length(pmap) == length(adapted.parameters) &&
+               all(p -> haskey(pmap, p) && isfinite(pmap[p]), adapted.parameters)
+        _validate_param_bounds(adapted, pmap)
+        pmap
+    else
+        resolve_parameters(adapted, pmap)
+    end
     rgf!, has_params = _get_param_propensity_rgf(adapted)
     p_vec = Float64[pdict[p] for p in adapted.parameters]
     return CompiledPropensities(adapted, pdict, _ParamBoundPropEval(rgf!, p_vec, has_params))

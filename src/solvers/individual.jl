@@ -1363,6 +1363,7 @@ function _individual_inner_loop!(
     entry_agent_seq = 0
     reactions = adapted.reactions
     species_names = adapted.species_names
+    group_h_scale = ones(Float64, nG)
 
     while t <= t_end
         if !has_het_inf
@@ -1390,6 +1391,7 @@ function _individual_inner_loop!(
             l1_B = l1.B
             n_inf = length(l1_inf)
             @inbounds for a in 1:nD
+                group_h_scale[a] = 1.0
                 if u[l1_classes[a]] == 0
                     group_h[a] = 0.0
                 else
@@ -1397,7 +1399,26 @@ function _individual_inner_loop!(
                     for c_col in 1:n_inf
                         acc += l1_B[a, c_col] * u_eff[l1_inf[c_col]]
                     end
-                    group_h[a] = acc
+                    if !isfinite(acc)
+                        h_max = 0.0
+                        for c_col in 1:n_inf
+                            t_c = l1_B[a, c_col] * u_eff[l1_inf[c_col]]
+                            isfinite(t_c) && t_c > h_max && (h_max = t_c)
+                        end
+                        if h_max > 0.0
+                            acc_s = 0.0
+                            for c_col in 1:n_inf
+                                t_c = l1_B[a, c_col] * u_eff[l1_inf[c_col]]
+                                t_c > 0.0 && (acc_s += t_c / h_max)
+                            end
+                            group_h[a] = acc_s
+                            group_h_scale[a] = h_max
+                        else
+                            group_h[a] = acc
+                        end
+                    else
+                        group_h[a] = acc
+                    end
                 end
             end
         else
@@ -1411,11 +1432,13 @@ function _individual_inner_loop!(
                 end
             end
             @inbounds for g_id in 1:nG
+                group_h_scale[g_id] = 1.0
                 grp = groups[g_id]
                 if u[grp.src_sp] == 0
                     group_h[g_id] = 0.0
                 else
                     acc = 0.0
+                    h_max = 0.0
                     rpos = grp_rx_pos[g_id]
                     for k in eachindex(rpos)
                         hr = h_buf[rpos[k]]
@@ -1424,9 +1447,20 @@ function _individual_inner_loop!(
                         end
                         if hr > 0.0
                             acc += hr
+                            hr > h_max && (h_max = hr)
                         end
                     end
-                    group_h[g_id] = acc
+                    if !isfinite(acc) && h_max > 0.0
+                        acc_s = 0.0
+                        for k in eachindex(rpos)
+                            hr = h_buf[rpos[k]]
+                            hr > 0.0 && (acc_s += hr / h_max)
+                        end
+                        group_h[g_id] = acc_s
+                        group_h_scale[g_id] = h_max
+                    else
+                        group_h[g_id] = acc
+                    end
                 end
             end
         end
@@ -1449,7 +1483,8 @@ function _individual_inner_loop!(
             grp = groups[g_id]
             q_next = _peek_group_threshold(pools[grp.class_idx], grp.group_local)
             isfinite(q_next) || continue
-            dt_g = max(0.0, (q_next - Λ[g_id]) / hg)
+            hs = group_h_scale[g_id]
+            dt_g = hs == 1.0 ? max(0.0, (q_next - Λ[g_id]) / hg) : max(0.0, ((q_next - Λ[g_id]) / hg) / hs)
             if dt_g < dt_drv
                 dt_drv = dt_g
                 g_star = g_id
@@ -1550,7 +1585,8 @@ function _individual_inner_loop!(
             @inbounds for g_id in 1:nG
                 hg = group_h[g_id]
                 if hg > 0.0
-                    Λ[g_id] += hg * dt_min
+                    hs = group_h_scale[g_id]
+                    Λ[g_id] += hs == 1.0 ? (hg * dt_min) : ((hs * dt_min) * hg)
                 end
             end
             @inbounds for u_idx in auto_list
@@ -1966,7 +2002,7 @@ function _simulate_individual(report::CompilationReport,
         n_idx = findfirst(==(:N), adapted.parameter_names)
         if n_idx !== nothing
             N_val = report.param_values[adapted.parameters[n_idx]]
-            if isapprox(N_val, round(N_val)) && round(Int, N_val) != sum(u0)
+            if isfinite(N_val) && isapprox(N_val, round(N_val)) && round(N_val) != Float64(sum(u0))
                 @warn "Parameter `N` ($N_val) does not match sum(u0) ($(sum(u0))) on a model with conservation laws."
             end
         end

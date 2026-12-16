@@ -309,16 +309,24 @@ function lognormal_mean_cv(μ::Real, cv::Real)
     cvp = _primal_val(cv)
     (isfinite(μp) && μp > 0) || throw(DomainError(μ, "lognormal_mean_cv requires mean μ > 0."))
     (isfinite(cvp) && cvp > 0) || throw(DomainError(cv, "lognormal_mean_cv requires cv > 0."))
-    μf = float(μ)
-    cvf = float(cv)
-    s2 = if _primal_f64(cvf) > 1e150
+    T = promote_type(typeof(float(μ)), typeof(float(cv)))
+    μf = convert(T, μ)
+    cvf = convert(T, cv)
+    F = typeof(_primal_val(cvf))
+    if cvp > sqrt(floatmax(F)) / 4
         inv_cv = inv(cvf)
-        2 * log(cvf) + log1p(inv_cv * inv_cv)
+        s2 = 2 * log(cvf) + log1p(inv_cv * inv_cv)
+        σ_ln = sqrt(s2)
+        μ_ln = log(μf) - convert(T, 0.5) * s2
+    elseif cvp < sqrt(eps(F))
+        c2 = cvf * cvf
+        σ_ln = cvf * (one(T) - convert(T, 0.25) * c2)
+        μ_ln = log(μf) - convert(T, 0.5) * c2
     else
-        log1p(cvf * cvf)
+        s2 = log1p(cvf * cvf)
+        σ_ln = sqrt(s2)
+        μ_ln = log(μf) - convert(T, 0.5) * s2
     end
-    σ_ln = sqrt(s2)
-    μ_ln = log(μf) - 0.5 * s2
     return LogNormal(μ_ln, σ_ln)
 end
 
@@ -333,7 +341,22 @@ function lognormal_mean_sd(μ::Real, σ::Real)
     σp = _primal_val(σ)
     (isfinite(μp) && μp > 0) || throw(DomainError(μ, "lognormal_mean_sd requires mean μ > 0."))
     (isfinite(σp) && σp > 0) || throw(DomainError(σ, "lognormal_mean_sd requires sd σ > 0."))
-    return lognormal_mean_cv(μ, float(σ) / float(μ))
+    T = promote_type(typeof(float(μ)), typeof(float(σ)))
+    μf = convert(T, μ)
+    σf = convert(T, σ)
+    cv = σf / μf
+    cvp = _primal_val(cv)
+    if isfinite(cvp) && cvp > 0
+        return lognormal_mean_cv(μf, cv)
+    end
+    log_cv = log(σf) - log(μf)
+    if _primal_val(log_cv) > 0
+        s2 = 2 * log_cv + log1p(exp(-2 * log_cv))
+        σ_ln = sqrt(s2)
+        μ_ln = log(μf) - convert(T, 0.5) * s2
+        return LogNormal(μ_ln, σ_ln)
+    end
+    throw(DomainError(cv, "lognormal_mean_sd ratio σ/μ underflowed below representable precision."))
 end
 
 # ---------------------------------------------------------------------------
@@ -675,6 +698,46 @@ end
         t <= lo && return -Inf
         t > hi && return 0.0
         return _safe_logcdf_strict(d.uncensored, t)
+    elseif d isa Distributions.Truncated
+        lo = _bound_lo(d.lower)
+        hi = _bound_hi(d.upper)
+        t <= lo && return -Inf
+        t > hi && return 0.0
+        u = d.untruncated
+        tp = Float64(d.tp)
+        logZ = if tp > 1e-200
+            log(tp)
+        else
+            ls_lo_z = isfinite(lo) ? _safe_logsurv_inclusive(u, lo) : 0.0
+            ls_hi_z = isfinite(hi) ? _safe_logccdf(u, hi) : -Inf
+            if isfinite(ls_lo_z) && ls_lo_z < -0.5 && (!isfinite(ls_hi_z) || ls_hi_z < ls_lo_z)
+                isfinite(ls_hi_z) ? (ls_lo_z + log(-expm1(ls_hi_z - ls_lo_z))) : ls_lo_z
+            else
+                lc_hi_z = isfinite(hi) ? Float64(Distributions.logcdf(u, hi)) : 0.0
+                lc_lo_z = isfinite(lo) ? _safe_logcdf_strict(u, lo) : -Inf
+                if isfinite(lc_hi_z) && (!isfinite(lc_lo_z) || lc_lo_z < lc_hi_z)
+                    isfinite(lc_lo_z) ? (lc_hi_z + log(-expm1(lc_lo_z - lc_hi_z))) : lc_hi_z
+                else
+                    -Inf
+                end
+            end
+        end
+        isfinite(logZ) || return -Inf
+        lc_t = _safe_logcdf_strict(u, t)
+        if lc_t <= -0.5
+            isfinite(lc_t) || return -Inf
+            lc_lo = isfinite(lo) ? _safe_logcdf_strict(u, lo) : -Inf
+            !isfinite(lc_lo) && return min(0.0, lc_t - logZ)
+            lc_lo >= lc_t && return -Inf
+            return min(0.0, lc_t + log(-expm1(lc_lo - lc_t)) - logZ)
+        else
+            ls_lo = isfinite(lo) ? _safe_logsurv_inclusive(u, lo) : 0.0
+            isfinite(ls_lo) || return -Inf
+            ls_t = _safe_logsurv_inclusive(u, t)
+            !isfinite(ls_t) && return min(0.0, ls_lo - logZ)
+            ls_t >= ls_lo && return -Inf
+            return min(0.0, ls_lo + log(-expm1(ls_t - ls_lo)) - logZ)
+        end
     elseif d isa Distributions.LocationScale
         μ_ls = Float64(d.μ)
         σ_ls = Float64(d.σ)
@@ -2103,7 +2166,7 @@ function _safe_quantile_right(d::UnivariateDistribution, q::Float64; logq::Float
             return μ_ls + σ_ls * _safe_quantile_right(d.ρ, qc; logq = logq)
         else
             u_back = isfinite(logq) ? -expm1(logq) : (1.0 - qc)
-            e_back = isfinite(logq) ? (logq < -0.6931471805599453 ? -log1p(-exp(logq)) : -log(-expm1(logq))) : NaN
+            e_back = isfinite(logq) ? -logq : NaN
             return μ_ls + σ_ls * _safe_quantile(d.ρ, u_back; e = e_back)
         end
     elseif d isa Distributions.DiscreteNonParametric
@@ -2131,7 +2194,19 @@ function _safe_quantile_right(d::UnivariateDistribution, q::Float64; logq::Float
         else
             _safe_quantile(d, qc)
         end
-        while isfinite(k) && (!isfinite(max_k) || k < max_k) && (k + 1.0 > k) && _safe_cdf(d, k) <= qc
+        while isfinite(k) && (!isfinite(max_k) || k < max_k) && (k + 1.0 > k)
+            cond = if isfinite(logq)
+                lc_k = if k >= Float64(typemax(Int) - 1024)
+                    lcc_k = _safe_logccdf(d, k)
+                    isfinite(lcc_k) ? (lcc_k < -0.5 ? log1p(-exp(lcc_k)) : log(-expm1(lcc_k))) : 0.0
+                else
+                    try Float64(Distributions.logcdf(d, k)) catch; -Inf end
+                end
+                lc_k <= logq
+            else
+                _safe_cdf(d, k) <= qc
+            end
+            cond || break
             k += 1.0
         end
         return k
@@ -2390,11 +2465,14 @@ function sample_conditional_residual(noise::AbstractSellkeNoise, d::UnivariateDi
             end
             u_draw = draw_uniform(noise, lane, entity_id, sub_id, step)
             target_lcdf = lc_surv + log(clamp(u_draw, nextfloat(0.0), prevfloat(1.0)))
-            val_sub = try
-                Float64(Distributions.invlogcdf(d.ρ, target_lcdf))
-            catch
-                p_sub = clamp(exp(target_lcdf), nextfloat(0.0), prevfloat(1.0))
-                Float64(Distributions.quantile(d.ρ, p_sub))
+            p_sub = exp(target_lcdf)
+            val_sub = if target_lcdf > -0.6931471805599453
+                _safe_quantile(d.ρ, clamp(p_sub, nextfloat(0.0), prevfloat(1.0)); e = -log(-expm1(target_lcdf)))
+            elseif p_sub > 0.0 && !_dist_has_atoms(d.ρ)
+                val_lc = try Float64(Distributions.invlogcdf(d.ρ, target_lcdf)) catch; NaN end
+                isfinite(val_lc) ? val_lc : _safe_quantile(d.ρ, clamp(p_sub, nextfloat(0.0), prevfloat(1.0)))
+            else
+                _safe_quantile_right(d.ρ, clamp(p_sub, 0.0, prevfloat(1.0)); logq = target_lcdf)
             end
             return max(0.0, μ_ls + σ_ls * val_sub - age)
         else
@@ -2877,7 +2955,7 @@ function _sample_euler_lotka_single(noise::AbstractSellkeNoise, d::UnivariateDis
         if !isfinite(sc_d)
             return e_draw / r
         end
-        return (e_draw * sc_d) / (1.0 + r * sc_d)
+        return (r * sc_d > 1.0) ? (e_draw / (r + 1.0 / sc_d)) : ((e_draw * sc_d) / (1.0 + r * sc_d))
     elseif d isa Dirac
         tau = Float64(d.value)
         tau > 0.0 || throw(ArgumentError("Stationary/growth initial age distribution is undefined for zero-duration dwell `Dirac($tau)` (zero normalizing integral)."))
@@ -2991,7 +3069,7 @@ function _integrate_exp_surv(d::UnivariateDistribution, r::Float64)::Float64
     end
     if d isa Exponential
         sc_d = Float64(scale(d))
-        return isinf(sc_d) ? (1.0 / r) : (sc_d / (1.0 + r * sc_d))
+        return isinf(sc_d) ? (1.0 / r) : ((r * sc_d > 1.0) ? (1.0 / (r + 1.0 / sc_d)) : (sc_d / (1.0 + r * sc_d)))
     elseif d isa Dirac
         return -expm1(-r * Float64(d.value)) / r
     elseif d isa DiscreteNonParametric

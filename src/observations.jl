@@ -545,15 +545,38 @@ end
 @inline function _logpmf_negbin_logmean(y::Real, log_μ::Real, ϕ::Real)
     T = promote_type(typeof(y), typeof(log_μ), typeof(ϕ), Float64)
     yp = _primal_val(y)
-    if !isfinite(yp) || !isinteger(yp) || yp < 0
+    ϕp = _primal_val(ϕ)
+    lμp = _primal_val(log_μ)
+    if !isfinite(yp) || !isinteger(yp) || yp < 0 || isnan(ϕp) || ϕp <= 0 || isnan(lμp)
         return convert(T, -Inf)
     end
     yf, lμ, ϕf = convert(T, y), convert(T, log_μ), convert(T, ϕ)
     lϕ = log(ϕf)
     diff_l = lμ - lϕ
-    log_sum = _primal_val(diff_l) >= 0 ? (lμ + log1p(exp(-diff_l))) : (lϕ + log1p(exp(diff_l)))
+    # lϕ - log_sum = -log1p(exp(diff_l)) = -(diff_l + log1p(exp(-diff_l))) when diff_l >= 0
+    neg_l1p = _primal_val(diff_l) >= 0 ? -(diff_l + log1p(exp(-diff_l))) : -log1p(exp(diff_l))
+    if yp == 0
+        return ϕf * neg_l1p
+    end
+    lμ_minus_sum = _primal_val(diff_l) >= 0 ? -log1p(exp(-diff_l)) : (diff_l - log1p(exp(diff_l)))
+    if yp <= 1024 && ϕp > 1e5 * max(one(yp), yp)
+        yi = Int(yp)
+        # Rising-factorial form: ∑_{j=0}^{y-1} log(ϕ + j) - loggamma(y+1) = y*log(ϕ) + ∑ log1p(j/ϕ) - loggamma(y+1)
+        # Combined with ϕ*(lϕ - log_sum) + y*(lμ - log_sum) = y*lμ + (ϕ+y)*neg_l1p + ∑ log1p(j/ϕ) - loggamma(y+1)
+        acc = yf * lμ - SpecialFunctions.loggamma(yf + one(T)) + (ϕf + yf) * neg_l1p
+        for j in 0:(yi - 1)
+            acc += log1p(T(j) / ϕf)
+        end
+        return acc
+    elseif yp > 1024 && ϕp > 1e5 * yp
+        # Stirling rising-factorial log(Γ(ϕ+y)/Γ(ϕ)) = y*log(ϕ) + (ϕ+y-1/2)*log1p(y/ϕ) - y + _stirling_corr(ϕ+y) - _stirling_corr(ϕ)
+        r_yϕ = yf / ϕf
+        log_rf = yf * lϕ + (ϕf + yf - T(0.5)) * log1p(r_yϕ) - yf +
+                 _stirling_corr(ϕf + yf) - _stirling_corr(ϕf)
+        return log_rf - SpecialFunctions.loggamma(yf + one(T)) + ϕf * neg_l1p + yf * lμ_minus_sum
+    end
     return SpecialFunctions.loggamma(ϕf + yf) - SpecialFunctions.loggamma(ϕf) -
-           SpecialFunctions.loggamma(yf + one(T)) + ϕf * (lϕ - log_sum) + yf * (lμ - log_sum)
+           SpecialFunctions.loggamma(yf + one(T)) + ϕf * neg_l1p + yf * lμ_minus_sum
 end
 
 @inline function _logpmf_negbin_mean_disp(y::Real, μ::Real, ϕ::Real)

@@ -22,6 +22,8 @@ struct TimeSpan <: AbstractInterventionSupport
     function TimeSpan(lo::Real, hi::Real)
         l = Float64(lo)
         h = Float64(hi)
+        l == 0.0 && (l = 0.0)
+        h == 0.0 && (h = 0.0)
         (isfinite(l) && h > l) ||
             throw(ArgumentError("TimeSpan requires finite lo and hi > lo; got ($lo, $hi)."))
         return new(l, h)
@@ -32,6 +34,7 @@ struct TimeInstant <: AbstractInterventionSupport
     t::Float64
     function TimeInstant(t::Real)
         tv = Float64(t)
+        tv == 0.0 && (tv = 0.0)
         isfinite(tv) || throw(ArgumentError("TimeInstant requires finite time; got $t."))
         return new(tv)
     end
@@ -479,16 +482,53 @@ function _apply_param_atoms_to_value(base_val::Float64, atoms::Vector{Interventi
             v = a.effect.value
         end
     end
-    scale_prod = 1.0
+    # Exponent-scaled multiplication of base value `v` and all ScaleEffect factors prevents
+    # intermediate underflow/overflow (e.g., 1e300 * 1e-200 * 1e-200 == 1e-100).
     add_sum = 0.0
+    has_scale = false
     for a in atoms
         if a.effect isa ScaleEffect
-            scale_prod *= a.effect.factor
+            has_scale = true
         elseif a.effect isa AddEffect
             add_sum += a.effect.delta
         end
     end
-    v = v * scale_prod + add_sum
+    if has_scale
+        if v == 0.0 || !isfinite(v)
+            scale_prod = 1.0
+            for a in atoms
+                if a.effect isa ScaleEffect
+                    scale_prod *= a.effect.factor
+                end
+            end
+            v = v * scale_prod
+        else
+            m_acc, e_acc = frexp(v)
+            zero_scale = false
+            for a in atoms
+                if a.effect isa ScaleEffect
+                    fac = a.effect.factor
+                    if fac == 0.0
+                        zero_scale = true
+                        break
+                    elseif !isfinite(fac)
+                        m_acc *= fac
+                        e_acc = 0
+                    else
+                        mf, ef = frexp(fac)
+                        m_acc *= mf
+                        e_acc += ef
+                        if isfinite(m_acc) && m_acc != 0.0
+                            m_acc, e_adj = frexp(m_acc)
+                            e_acc += e_adj
+                        end
+                    end
+                end
+            end
+            v = zero_scale ? 0.0 : ldexp(m_acc, e_acc)
+        end
+    end
+    v = v + add_sum
     for a in atoms
         if a.effect isa FloorEffect
             v = max(v, a.effect.limit)

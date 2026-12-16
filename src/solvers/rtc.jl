@@ -406,7 +406,7 @@ function simulate_rtc(report::CompilationReport, u0map, tspan::Tuple{<:Real, <:R
         n_idx = findfirst(==(:N), adapted.parameter_names)
         if n_idx !== nothing
             N_val = report.param_values[adapted.parameters[n_idx]]
-            if isapprox(N_val, round(N_val)) && round(Int, N_val) != sum(u)
+            if isfinite(N_val) && isapprox(N_val, round(N_val)) && round(N_val) != Float64(sum(u))
                 @warn "Parameter `N` ($N_val) does not match sum(u0) ($(sum(u))) on a model with conservation laws."
             end
         end

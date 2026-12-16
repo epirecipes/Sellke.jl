@@ -107,19 +107,37 @@ function gaussian_noise_dim(prob::SellkeProblem; extra::Integer = 0)
     auto_specs = compile_autonomous_exits(prob.report)
     plan = _get_cached_driven_plan(prob.report, prob.exit_grouping)
     n_classes = max(1, length(sc.driven))
-    # Count structural maximum driven exit groups per class (even if a base parameter is 0 and pruned in Pass 2!)
+    # Count structural maximum driven exit groups per class (even if a base parameter is 0 and pruned in Pass 2!).
+    # Mirror `_build_driven_exit_groups`: each `@flow`-multiplied or custom-threshold reaction forms its own group.
+    fspec_meta = ad.system_metadata === nothing ? nothing : ad.system_metadata.flow_spec
     struct_max_g = 1
     for d_sp in sc.driven
-        cnt_r = count(r -> sc.reaction_sources[r] == d_sp, eachindex(ad.reactions))
-        if prob.exit_grouping === :combined
-            struct_max_g = max(struct_max_g, cnt_r > 0 ? 1 : 0)
-        elseif prob.exit_grouping === :role
-            n_inf_r = count(r -> sc.reaction_sources[r] == d_sp && _is_driven_rx_infection(sc, ad, r), eachindex(ad.reactions))
-            n_oth_r = cnt_r - n_inf_r
-            struct_max_g = max(struct_max_g, (n_inf_r > 0 ? 1 : 0) + n_oth_r)
-        else
-            struct_max_g = max(struct_max_g, cnt_r)
+        n_sep = 0
+        n_reg = 0
+        n_reg_inf = 0
+        for r in eachindex(ad.reactions)
+            sc.reaction_sources[r] == d_sp || continue
+            m = ad.reactions[r].misc
+            is_flow_rx = fspec_meta !== nothing && m isa NamedTuple && haskey(m, :sellke_rx) &&
+                         haskey(fspec_meta.rx_multipliers, m.sellke_rx)
+            has_thresh = m isa NamedTuple && haskey(m, :sellke_threshold) && m.sellke_threshold !== nothing
+            if is_flow_rx || has_thresh
+                n_sep += 1
+            else
+                n_reg += 1
+                if prob.exit_grouping === :role && _is_driven_rx_infection(sc, ad, r)
+                    n_reg_inf += 1
+                end
+            end
         end
+        g_sp = if prob.exit_grouping === :combined
+            n_sep + (n_reg > 0 ? 1 : 0)
+        elseif prob.exit_grouping === :role
+            n_sep + (n_reg_inf > 0 ? 1 : 0) + (n_reg - n_reg_inf)
+        else
+            n_sep + n_reg
+        end
+        struct_max_g = max(struct_max_g, g_sp)
     end
     n_groups_per_class = max(1, struct_max_g, isempty(plan.groups_by_class) ? 1 : maximum(length, plan.groups_by_class))
     class_stride = isempty(sc.driven) ? max(1, sum(Int, prob.u0)) :

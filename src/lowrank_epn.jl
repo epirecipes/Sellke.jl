@@ -128,14 +128,26 @@ function _balance_lowrank_factors(W_sus::Matrix{Float64}, W_inf::Matrix{Float64}
     for r in 1:R
         ms = 0.0
         mi = 0.0
+        min_s = Inf
+        min_i = Inf
         @inbounds for i in 1:N
             ws = W_sus[i, r]
             wi = W_inf[i, r]
-            ws > ms && (ms = ws)
-            wi > mi && (mi = wi)
+            if ws > 0.0
+                ws > ms && (ms = ws)
+                ws < min_s && (min_s = ws)
+            end
+            if wi > 0.0
+                wi > mi && (mi = wi)
+                wi < min_i && (min_i = wi)
+            end
         end
         if ms > 0.0 && mi > 0.0 && isfinite(ms) && isfinite(mi)
-            sh = div(exponent(mi) - exponent(ms), 2)
+            sh_raw = div(exponent(mi) - exponent(ms), 2)
+            # Clamp shift so NO positive entry in either factor overflows or underflows to 0.0!
+            sh_lo = max(-1020 - exponent(min_s), exponent(mi) - 1020)
+            sh_hi = min(1020 - exponent(ms), exponent(min_i) + 1020)
+            sh = sh_lo <= sh_hi ? clamp(sh_raw, sh_lo, sh_hi) : 0
             if abs(sh) > 64
                 shifts[r] = sh
                 need_bal = true
@@ -388,7 +400,7 @@ function simulate_lowrank(lr::LowRankContact,
                     n_I -= 1; n_R += 1
                     rec_fired_tie = true
                     @inbounds for r in 1:R
-                        V[r] = max(0.0, V[r] - lr.W_inf[j, r])
+                        V[r] = max(0.0, V[r] - W_inf[j, r])
                     end
                 end
             end
@@ -419,7 +431,7 @@ function simulate_lowrank(lr::LowRankContact,
                     rec_t[j] = t
                     n_I -= 1; n_R += 1
                     @inbounds for r in 1:R
-                        V[r] = max(0.0, V[r] - lr.W_inf[j, r])
+                        V[r] = max(0.0, V[r] - W_inf[j, r])
                     end
                 end
             end

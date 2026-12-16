@@ -150,12 +150,25 @@ function _competing_interval_weights!(w::Vector{Float64},
         return nothing
     end
 
-    # Collect all discrete/boundary atoms in [a0, a1] (include 0 only when requested; for initial cohorts, t=0 is routed via p_init0)
+    # Collect all discrete/boundary atoms in [a0, a1], snapping interval edges with the exact same
+    # 16*eps tolerance used by `_dist_surv_at` / `_affine_inv_snap` so atoms on step boundaries are never lost.
+    tol_a0 = 16.0 * eps(max(abs(a0), 0.0))
+    tol_a1 = 16.0 * eps(max(abs(a1), 0.0))
     raw_atoms = Float64[]
-    _collect_discrete_atoms!(raw_atoms, dists, a1)
+    _collect_discrete_atoms!(raw_atoms, dists, a1 + tol_a1)
+    a0_eff = a0
+    a1_eff = a1
+    for ta in raw_atoms
+        if abs(ta - a0) <= tol_a0 && ta > a0_eff
+            a0_eff = ta
+        end
+        if abs(ta - a1) <= tol_a1 && ta > a1_eff
+            a1_eff = ta
+        end
+    end
     atoms = Float64[]
     for ta in raw_atoms
-        if ((a0 == 0.0 && include_zero) ? (ta >= 0.0) : (ta > a0)) && ta <= a1
+        if ((a0 == 0.0 && include_zero) ? (ta >= 0.0) : (ta > a0_eff)) && ta <= a1_eff
             push!(atoms, ta)
         end
     end
