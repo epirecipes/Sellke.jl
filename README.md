@@ -38,8 +38,10 @@ julia --project=. -e 'using Pkg; Pkg.test()'
 julia --project=. -e 'using Pkg; Pkg.test(; test_args = ["../benchmark/benchmarks.jl"])'
 julia --project=. -e 'using Pkg; Pkg.test(; test_args = ["../benchmark/sciml_comparison.jl"])'
 
-# External reference benchmarks (isolated environments for PDMP.jl & DelaySSAToolkit.jl):
+# External reference benchmarks (isolated environments for PDMP.jl & DelaySSAToolkit.jl; instantiate once):
+julia --project=benchmark/env_pdmp  -e 'using Pkg; Pkg.instantiate()'
 julia --project=benchmark/env_pdmp  benchmark/run_pdmp_ref.jl
+julia --project=benchmark/env_delay -e 'using Pkg; Pkg.instantiate()'
 julia --project=benchmark/env_delay benchmark/run_delay_ref.jl
 julia --project=. -e 'using Pkg; Pkg.test(; test_args = ["../benchmark/run_sellke_ref.jl"])'
 ```

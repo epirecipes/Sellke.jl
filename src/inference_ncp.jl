@@ -597,10 +597,8 @@ function _make_bijection(d::UnivariateDistribution)::_PriorBijection
     end
     lo = Float64(Distributions.minimum(d))
     hi = Float64(Distributions.maximum(d))
-    if _dist_has_atoms(d) && ((isfinite(lo) && _atom_prob_comp(d, lo) > 0.0) ||
-                              (isfinite(hi) && _atom_prob_comp(d, hi) > 0.0) ||
-                              d isa Distributions.Censored)
-        throw(ArgumentError("Sellke NCP/SMC/ASIS continuous parameter bijections do not support priors with boundary point masses (e.g. `Censored` distributions); got `$(typeof(d))`."))
+    if _dist_has_atoms(d)
+        throw(ArgumentError("Sellke NCP/SMC/ASIS continuous parameter bijections do not support priors with discrete point masses (e.g. `Censored`, `Dirac`, or atomic mixtures); got `$(typeof(d))`."))
     end
     return _PriorBijection(lo, hi)
 end
@@ -1616,15 +1614,23 @@ function _centered_or_asis_mcmc(prob::SellkeProblem,
         acc_c = false
         if isfinite(lp_prop)
             path_ll_prop = eval_path_ll(sol_cur, θ_prop)
-            log_α = (path_ll_prop + lp_prop + lj_prop) - (path_ll_cur + lp_cur + lj_cur)
+            pr_prop = SciMLBase.remake(prob; p = _make_pmap(θ_prop))
+            sol_prop_view = SellkeSolution(sol_cur.t, sol_cur.u, pr_prop, sol_cur.alg, sol_cur.retcode,
+                                           sol_cur.species_names, sol_cur.events, sol_cur.n_events,
+                                           sol_cur.rebase_count, sol_cur.min_margin, sol_cur.severity,
+                                           sol_cur.final_pressure, sol_cur.noise, pr_prop.report,
+                                           sol_cur.transmission_tree, sol_cur.hybrid_metadata, sol_cur.observation_mode)
+            obs_ll_prop = Float64(loglik_fn(sol_prop_view))
+            log_α = isfinite(obs_ll_prop) ?
+                    ((obs_ll_prop + path_ll_prop + lp_prop + lj_prop) - (ll_cur + path_ll_cur + lp_cur + lj_cur)) :
+                    -Inf
             if isfinite(log_α) && log(rand(rng)) < log_α
                 η_cur = η_prop
                 θ_cur = θ_prop
                 lp_cur = lp_prop
                 lj_cur = lj_prop
                 # Exact inverse-Sellke threshold reconstruction for θ_prop on fixed trajectory sol_cur
-                pr_new = SciMLBase.remake(prob; p = _make_pmap(θ_cur))
-                _reconstruct_orderstat_thresholds!(z_cur, dims, pr_new, sol_cur, rng)
+                _reconstruct_orderstat_thresholds!(z_cur, dims, pr_prop, sol_cur, rng)
                 sol_re, ll_re = sim_and_ll(θ_cur, z_cur)
                 replay_ok = (sol_re.n_events == sol_cur.n_events) &&
                             (sol_re.u[end] == sol_cur.u[end]) &&

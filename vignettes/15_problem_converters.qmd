@@ -333,7 +333,7 @@ println("Coupled ContinuousFlow ODE final [S,I,R,xc] = ", round.(u_cf_end; digit
 @assert length(u_cf_end) == 4
 ```
 
-If `PiecewiseDeterministicMarkovProcesses.jl` is loaded in your environment, the same call lowers directly via `to_pdmp_problem(prob_markov; continuous_flow = cf, phantom_rate = 0.2)` (where `phantom_rate > 0` appends a zero-stoichiometry null-jump channel so `PDMP.CHV` never divides by zero upon epidemic extinction $I = 0$).
+In an environment where `PiecewiseDeterministicMarkovProcesses.jl` is installed and loaded alongside a compatible `JumpProcesses.jl` version, the same call lowers directly via `to_pdmp_problem(prob_markov; continuous_flow = cf, phantom_rate = 0.2)` (where `phantom_rate > 0` appends a zero-stoichiometry null-jump channel so `PDMP.CHV` never divides by zero upon epidemic extinction $I = 0$).
 
 ## References
 

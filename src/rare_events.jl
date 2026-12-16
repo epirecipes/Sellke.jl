@@ -899,12 +899,21 @@ function rare_event_exceedance_posterior(S0::Integer, I0::Integer,
         end
         Q_prev = 0.0
         β_crit = 0.0
+        strict_zero = false
         for m in 1:kf
             rem = Float64(s0 - m + 1)
             Q_m = Q_prev + draw_exp(noise, LANE_Q_ORD, 1, 0, m) / rem
-            req = cum_τ > 0.0 ? (Nf * Q_m / cum_τ) : Inf
-            if req > β_crit
-                β_crit = req
+            if isinf(cum_τ)
+                # Inf * β >= Q_m holds iff β > 0 (since β == 0 yields 0 < Q_m a.s.)
+                if β_crit == 0.0
+                    strict_zero = true
+                end
+            else
+                req = cum_τ > 0.0 ? (Nf * Q_m / cum_τ) : Inf
+                if req > β_crit
+                    β_crit = req
+                    strict_zero = false
+                end
             end
             Q_prev = Q_m
             if m < kf
@@ -913,14 +922,12 @@ function rare_event_exceedance_posterior(S0::Integer, I0::Integer,
         end
         log_est[rep] = if !isfinite(β_crit)
             -Inf
-        elseif beta_prior isa Dirac
-            Float64(beta_prior.value) >= β_crit ? 0.0 : -Inf
-        elseif beta_prior isa DiscreteUnivariateDistribution
-            p_ge = clamp(Float64(Distributions.ccdf(beta_prior, β_crit)) +
-                         Float64(Distributions.pdf(beta_prior, β_crit)), 0.0, 1.0)
-            p_ge > 0.0 ? log(p_ge) : Float64(Distributions.logccdf(beta_prior, β_crit))
+        elseif strict_zero
+            _safe_logccdf(beta_prior, 0.0)
+        elseif _dist_has_atoms(beta_prior)
+            _safe_logsurv_inclusive(beta_prior, β_crit)
         else
-            Float64(Distributions.logccdf(beta_prior, β_crit))
+            _safe_logccdf(beta_prior, β_crit)
         end
     end
     return _summarize_rare_estimates(log_est, :beta_rb, 0.0, kf)
@@ -945,9 +952,15 @@ function rare_event_exceedance_posterior(prob::SellkeProblem, k::Integer,
     plan = _get_cached_driven_plan(prob.report, prob.exit_grouping)
     auto_specs = compile_autonomous_exits(prob.report)
     counter_set = Set(sc.counter_indices)
-    abs_sp = findfirst(k -> k != s_idx && k != p.i_idx && !(k in counter_set) &&
-                            (!haskey(auto_specs, k) || !_is_active_auto_spec(auto_specs[k])),
-                       1:length(ad.species))
+    abs_sp = if p.r_idx !== nothing && p.r_idx != s_idx && p.r_idx != p.i_idx &&
+                !(p.r_idx in counter_set) &&
+                (!haskey(auto_specs, p.r_idx) || !_is_active_auto_spec(auto_specs[p.r_idx]))
+        p.r_idx
+    else
+        findfirst(k -> k != s_idx && k != p.i_idx && !(k in counter_set) &&
+                       (!haskey(auto_specs, k) || !_is_active_auto_spec(auto_specs[k])),
+                  1:length(ad.species))
+    end
     _verify_symbolic_sir_linearity(prob, plan, s_idx, p.i_idx, abs_sp, Float64(p.N),
                                    "rare_event_exceedance_posterior"; keep_param = pidx)
     # Structural check that `param` does not appear in any autonomous dwell spec or rate leaving `p.i_idx`

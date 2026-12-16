@@ -80,6 +80,9 @@ function _extract_network_infection_params(report::CompilationReport)
     end
 
     active_driven = [d for d in sc.driven if any(r -> sc.reaction_sources[r] == d, report.active_reactions)]
+    if isempty(active_driven) && length(sc.driven) == 1
+        active_driven = [sc.driven[1]]
+    end
     length(active_driven) == 1 ||
         throw(ArgumentError("SellkeNetwork currently requires a single susceptible (driven) compartment; got $(adapted.species_names[active_driven])."))
     s_sp = active_driven[1]
@@ -267,6 +270,29 @@ end
     return @inbounds cands[last_pos]
 end
 
+function _founder_occ_order(N::Int, node_comp::Vector{Int}, s_sp::Int, explicit_init::Vector{Int})::Vector{Int}
+    occ_of_node = zeros(Int, N)
+    occ_cnt = Dict{Int, Int}()
+    if !isempty(explicit_init)
+        for j in explicit_init
+            c = node_comp[j]
+            c == s_sp && continue
+            occ = get(occ_cnt, c, 0) + 1
+            occ_cnt[c] = occ
+            occ_of_node[j] = occ
+        end
+    end
+    for j in 1:N
+        occ_of_node[j] > 0 && continue
+        c = node_comp[j]
+        c == s_sp && continue
+        occ = get(occ_cnt, c, 0) + 1
+        occ_cnt[c] = occ
+        occ_of_node[j] = occ
+    end
+    return occ_of_node
+end
+
 function _simulate_network_graph(report::CompilationReport,
                                  u0::Vector{Int},
                                  tspan::Tuple{Float64, Float64},
@@ -403,7 +429,7 @@ function _simulate_network_graph(report::CompilationReport,
     # Initialize autonomous founders & their initial outgoing neighbor hazards
     event_heap = BinaryMinHeap{_NetAutoEvent}()
     ev_seq = 0
-    occ_counter = Dict{Int, Int}()
+    occ_of_node = _founder_occ_order(N, node_comp, s_sp, explicit_init)
     for j in 1:N
         c = node_comp[j]
         c == s_sp && continue
@@ -435,8 +461,7 @@ function _simulate_network_graph(report::CompilationReport,
             active_tree_nid[j] = nid
         end
         if spec !== nothing && spec.policy !== :absorbing
-            occ = get(occ_counter, c, 0) + 1
-            occ_counter[c] = occ
+            occ = occ_of_node[j]
             τ, dest, rx_idx = sample_initial_autonomous_hop(noise, spec, initial_condition, sps[c], occ, eid, t0)
             if isfinite(τ)
                 ev_seq += 1
@@ -994,7 +1019,7 @@ function _simulate_households(report::CompilationReport,
     event_heap = BinaryMinHeap{_NetAutoEvent}()
     ev_seq = 0
     node_ι = ones(Float64, N)
-    occ_counter = Dict{Int, Int}()
+    occ_of_node = _founder_occ_order(N, node_comp, s_sp, explicit_init)
     for j in 1:N
         c = node_comp[j]
         c == s_sp && continue
@@ -1017,8 +1042,7 @@ function _simulate_households(report::CompilationReport,
         end
         spec = auto_exits_vec[c]
         if spec !== nothing && spec.policy !== :absorbing
-            occ = get(occ_counter, c, 0) + 1
-            occ_counter[c] = occ
+            occ = occ_of_node[j]
             τ, dest, rx_idx = sample_initial_autonomous_hop(noise, spec, initial_condition, sps[c], occ, eid, t0)
             if isfinite(τ)
                 ev_seq += 1

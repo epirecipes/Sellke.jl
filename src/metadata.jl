@@ -97,15 +97,39 @@ function _sellke_spec_equal(a, b)::Bool
         (lbl_a == lbl_b && lbl_a != "parametric") || return false
         same_basic = (getproperty(a, :source) == getproperty(b, :source)) &&
                      (getproperty(a, :param_syms) == getproperty(b, :param_syms))
+        same_basic || return false
+        if hasproperty(a, :rx_tag)
+            getproperty(a, :rx_tag) == getproperty(b, :rx_tag) || return false
+        end
+        if hasproperty(a, :rx_tags)
+            getproperty(a, :rx_tags) == getproperty(b, :rx_tags) || return false
+        end
+        if hasproperty(a, :time_dependent)
+            getproperty(a, :time_dependent) == getproperty(b, :time_dependent) || return false
+        end
         if hasproperty(a, :dist_fn)
             (getproperty(a, :dist_fn) === getproperty(b, :dist_fn) || getproperty(a, :dist_fn) == getproperty(b, :dist_fn)) || return false
         end
-        if hasproperty(a, :dest)
-            return same_basic && (getproperty(a, :dest) == getproperty(b, :dest))
-        elseif hasproperty(a, :dests)
-            return same_basic && (getproperty(a, :dests) == getproperty(b, :dests))
+        if hasproperty(a, :explicit_mean_rate)
+            ea, eb = getproperty(a, :explicit_mean_rate), getproperty(b, :explicit_mean_rate)
+            (ea === eb || ea == eb) || return false
         end
-        return same_basic
+        if hasproperty(a, :weight_fns)
+            wa, wb = getproperty(a, :weight_fns), getproperty(b, :weight_fns)
+            length(wa) == length(wb) || return false
+            all(i -> wa[i] === wb[i] || wa[i] == wb[i], eachindex(wa)) || return false
+        end
+        if hasproperty(a, :dist_fns)
+            da, db = getproperty(a, :dist_fns), getproperty(b, :dist_fns)
+            length(da) == length(db) || return false
+            all(i -> da[i] === db[i] || da[i] == db[i], eachindex(da)) || return false
+        end
+        if hasproperty(a, :dest)
+            return getproperty(a, :dest) == getproperty(b, :dest)
+        elseif hasproperty(a, :dests)
+            return getproperty(a, :dests) == getproperty(b, :dests)
+        end
+        return true
     end
     return false
 end

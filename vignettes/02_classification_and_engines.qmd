@@ -9,7 +9,7 @@ engine: julia
 Not every reaction network admits a time-free final-size Sellke representation. `Sellke.jl` uses a **two-pass symbolic classifier** (`classify` / `analyze_sellke`):
 
 - **Pass 1 (Structural):** Partitions species into *driven* compartments $D$ (exited via state-dependent hazards) and *autonomous* compartments $U$ (exited via independent sojourn clocks), classifying reactions structurally into driven, autonomous, entry, and general-RTC tiers.
-- **Pass 2 (Parametric):** Substitutes numeric parameters, prunes zero-rate channels (remembering them so `remake` revalidates!), proves conditions `L1.0`–`L1.7` (linearity $\partial^2 h/\partial x_i \partial x_j \equiv 0$, rank-1 routing via row-normalized matrix comparison, Tarjan SCC finite-infectiousness, and conservation-law normalizers), and selects the fastest mathematically valid engine while **never silently downgrading** the requested equivalence contract.
+- **Pass 2 (Parametric):** Substitutes numeric parameters, prunes zero-rate channels (remembering them so `remake` revalidates!), and proves conditions `L1.0`–`L1.7` (linearity $\partial^2 h/\partial x_i \partial x_j \equiv 0$, rank-1 routing via row-normalized matrix comparison, Tarjan SCC finite-infectiousness, and conservation-law normalizers). At solve time, `SellkeAuto()` selects a valid trajectory engine (`SellkeIndividual`, `SellkeHybrid`, `SellkeWaning`, or `SellkeRTC`; `SellkeOrderStat()` can be requested explicitly for `:counts` Level-1/Level-2 models) while **never silently downgrading** the requested equivalence contract.
 
 ```{julia}
 using Catalyst

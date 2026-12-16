@@ -341,6 +341,10 @@ function score_function_gradient(prob::SellkeProblem, param::Symbol, f;
                           end
                           ok_m
                       end
+    if !(is_markov || is_markov_inhom) &&
+       !(prob.initial_condition === :fresh || prob.initial_condition isa InitialHistory)
+        throw(ArgumentError("`score_function_gradient` on non-Markovian models requires deterministic initial conditions (`:fresh` or `InitialHistory`); got `$(typeof(prob.initial_condition))`. Use `coupled_fd_gradient`."))
+    end
     use_alg = if alg isa SellkeAuto
         if is_markov && prob.equivalence === :counts && prob.report.level !== :rtc
             SellkeOrderStat()

@@ -613,6 +613,7 @@ function _analyze_conversion_traits(prob::SellkeProblem;
     erlang_reasons_st = String[]
     erlang_reasons_fl = String[]
     has_nonexp_init_occ = false
+    has_time_dep_auto = false
 
     for u in sc.autonomous
         spec = auto_exits[u]
@@ -625,6 +626,7 @@ function _analyze_conversion_traits(prob::SellkeProblem;
             end
         end
         if spec.has_time_dep
+            has_time_dep_auto = true
             erlang_st = false
             erlang_fl = false
             push!(erlang_reasons_st, "Compartment `$(ad.species_names[u])` has enabling-time-dependent `~ Dist(t)` dwell.")
@@ -702,6 +704,7 @@ function _analyze_conversion_traits(prob::SellkeProblem;
     return (
         has_nonexp = has_nonexp_eff,
         has_any_auto_override = has_nonexp,
+        has_time_dep_auto = has_time_dep_auto,
         erlang_expandable_stochastic = has_nonexp_eff ? erlang_st : true,
         erlang_expandable_fluid = has_nonexp_eff ? erlang_fl : true,
         erlang_reasons_stochastic = erlang_reasons_st,
@@ -767,6 +770,7 @@ function convertible_types(prob::SellkeProblem;
         tr.has_heterogeneity      && push!(blockers, "Individual susceptibility/infectivity heterogeneity cannot be represented in count-level `JumpProblem`.")
         !(contact isa WellMixed)  && push!(blockers, "Structured contact `$(nameof(tr.contact_type))` is not lowered; use `SellkeNetwork()` or `SellkeDiscrete()` (already faster than per-edge SSA).")
         tr.non_fresh_ic_on_nonexp && push!(blockers, "Non-`:fresh` initial condition `$(prob.initial_condition)` on non-exponential compartment(s) cannot be represented with fixed integer `u0`.")
+        (tr.has_cf_jump_affect && tr.has_nonexp) && push!(blockers, "`ContinuousFlow` with `jump_affect!` cannot be lowered alongside non-exponential stage expansion (expanded state/reaction indices differ from the original model); use `SellkeHybrid`.")
         if tr.has_nonexp && !tr.erlang_expandable_stochastic
             append!(blockers, tr.erlang_reasons_stochastic)
             push!(blockers, "For an approximate conversion, pass `approximate = :markov_surrogate` or `approximate = :erlang`.")
@@ -852,6 +856,7 @@ function convertible_types(prob::SellkeProblem;
         tr.has_heterogeneity      && push!(blockers, "Individual susceptibility/infectivity heterogeneity cannot be represented in `PDMPProblem`.")
         !(contact isa WellMixed)  && push!(blockers, "Structured contact `$(nameof(tr.contact_type))` is not lowered to `PDMPProblem`.")
         tr.non_fresh_ic_on_nonexp && push!(blockers, "Non-`:fresh` initial condition `$(prob.initial_condition)` on non-exponential compartment(s) cannot be represented in `PDMPProblem`.")
+        (tr.has_cf_jump_affect && tr.has_nonexp) && push!(blockers, "`ContinuousFlow` with `jump_affect!` cannot be lowered alongside non-exponential stage expansion (expanded state/reaction indices differ from the original model); use `SellkeHybrid`.")
         if tr.has_nonexp && !tr.erlang_expandable_stochastic
             append!(blockers, tr.erlang_reasons_stochastic)
             push!(blockers, "For an approximate conversion, pass `approximate = :markov_surrogate` or `approximate = :erlang`.")
@@ -1003,6 +1008,12 @@ function _validate_conversion_common(prob::SellkeProblem, tr, target_name::Strin
     if tr.has_continuous_flow && !allow_continuous_flow
         throw(ArgumentError("Cannot convert to `$target_name`: `ContinuousFlow` is not supported by this target."))
     end
+    if tr.has_cf_jump_affect && tr.has_nonexp
+        throw(ArgumentError("Cannot convert to `$target_name`: `ContinuousFlow` with `jump_affect!` cannot be lowered alongside non-exponential stage expansion; use `SellkeHybrid`."))
+    end
+    if tr.has_time_dep_auto
+        throw(ArgumentError("Cannot convert to `$target_name`: enabling-time-dependent `~ Dist(t)` passage times cannot be represented by a stationary Markov or Erlang surrogate; use `SellkeHybrid` or `SellkeDiscrete`."))
+    end
 
     if require_single_substrate && tr.multi_consumed_substrate
         throw(ArgumentError("Cannot convert to `$target_name`: reaction consumes >1 substrate simultaneously, which cannot be factored into per-compartment binomial draws."))
@@ -1059,13 +1070,16 @@ function _het_mean_scale_for_rx(ad::AdaptedSystem, sc::StructuralClassification,
     # Apply [infectivity] donor multipliers ONLY to infection reactions and never to self-exits (`si != src`)
     subs_needed = Dict{Any, Any}()
     if is_inf_rx
-        cat_set = Set{Int}(si for (si, _) in rx.catalysts)
+        cat_mult = Dict{Int, Int}()
+        for (si, st) in rx.catalysts
+            cat_mult[si] = get(cat_mult, si, 0) + st
+        end
         for si in eachindex(ad.species)
             si == src && continue
             has_inf_het[si] || continue
             inf_means[si] == 1.0 && continue
-            if si in cat_set
-                scale *= inf_means[si]
+            if haskey(cat_mult, si)
+                scale *= inf_means[si]^cat_mult[si]
             else
                 # Check if rate_expr depends on species si (rate-expression donor like β * I / (S + I + R))
                 rvars = Symbolics.get_variables(rx.rate_expr)
@@ -1918,6 +1932,8 @@ struct _ChainBinomialParams{CP, RNG}
     entry_rxs::Vector{Int}
     # Net stoichiometry per reaction
     nets::Vector{Vector{Pair{Int, Int}}}
+    # Required substrates (species_idx => stoich) per reaction
+    substrates::Vector{Vector{Pair{Int, Int}}}
     # Precomputed Reed-Frost / probability info per reaction (length n_rx, used in :probability mode)
     prob_info::Vector{_DiscreteProbRxInfo}
     # Lazy builder for :probability mode when overriding an :exp_survival DiscreteProblem
@@ -1975,6 +1991,13 @@ end
     return nothing
 end
 
+@inline function _cb_rx_enabled(subs::Vector{Pair{Int, Int}}, u::AbstractVector{Int})::Bool
+    @inbounds for (si, st) in subs
+        u[si] < st && return false
+    end
+    return true
+end
+
 function _chain_binomial_step!(u_next::AbstractVector{Int}, u::AbstractVector{Int},
                                cb::_ChainBinomialParams, t::Real)
     n_sp = cb.n_sp
@@ -2001,11 +2024,11 @@ function _chain_binomial_step!(u_next::AbstractVector{Int}, u::AbstractVector{In
         nr == 0 && continue
 
         if cb.hazard_mode === :exp_survival
-            inv_us = 1.0 / us
+            us_f = Float64(us)
             H_tot = 0.0
             for k in 1:nr
                 r_idx = rxs[k]
-                hr = max(0.0, rates[r_idx] * inv_us)
+                hr = _cb_rx_enabled(cb.substrates[r_idx], u) ? max(0.0, rates[r_idx] / us_f) : 0.0
                 cb.h_buf[k] = hr
                 H_tot += hr
             end
@@ -2022,9 +2045,13 @@ function _chain_binomial_step!(u_next::AbstractVector{Int}, u::AbstractVector{In
             # hazard_mode === :probability (exact Reed-Frost / survival-linked probabilities)
             Λ_tot = 0.0
             n_inf = 0
-            inv_us = 1.0 / us
+            us_f = Float64(us)
             for k in 1:nr
                 r_idx = rxs[k]
+                if !_cb_rx_enabled(cb.substrates[r_idx], u)
+                    cb.h_buf[k] = 0.0
+                    continue
+                end
                 info = cb.prob_info[r_idx]
                 lam = if info.is_linear_pairwise
                     l_acc = 0.0
@@ -2056,7 +2083,7 @@ function _chain_binomial_step!(u_next::AbstractVector{Int}, u::AbstractVector{In
                     end
                     l_acc
                 else
-                    p_val = rates[r_idx] * inv_us
+                    p_val = rates[r_idx] / us_f
                     (isfinite(p_val) && 0.0 <= p_val <= 1.0) ||
                         throw(DomainError(p_val, "DiscreteProblem(hazard_mode=:probability): per-capita probability must lie in [0, 1]; got $p_val."))
                     reed_frost_rate(p_val)
@@ -2102,6 +2129,7 @@ function _chain_binomial_step!(u_next::AbstractVector{Int}, u::AbstractVector{In
 
     # 2. Sample pure entry reactions (births, immigration, shedding) via Poisson(a_r * dt)
     @inbounds for r_idx in cb.entry_rxs
+        _cb_rx_enabled(cb.substrates[r_idx], u) || continue
         lam = max(0.0, rates[r_idx]) * dt
         if lam > 0.0
             counts[r_idx] = rand(rng, Poisson(lam))
@@ -2146,6 +2174,7 @@ function _get_cached_discrete_template(prob::SellkeProblem, hm::Symbol, expand_e
         out_rxs = [Int[] for _ in 1:n_sp]
         entry_rxs = Int[]
         nets = [rx.net for rx in ad_low.reactions]
+        substrates = [rx.substrates for rx in ad_low.reactions]
         for (r_idx, rx) in enumerate(ad_low.reactions)
             src = 0
             for (si, dn) in rx.net
@@ -2188,7 +2217,7 @@ function _get_cached_discrete_template(prob::SellkeProblem, hm::Symbol, expand_e
             end
         end
         tpl = (cp = cp, n_sp = n_sp, n_rx = n_rx, out_rxs = out_rxs, entry_rxs = entry_rxs,
-               nets = nets, prob_info = prob_info, max_out = max_out,
+               nets = nets, substrates = substrates, prob_info = prob_info, max_out = max_out,
                species_names = copy(ad_low.species_names), expanded = low.expanded,
                first_stage_idx = first_stage_idx, branch_entry_stages = branch_entry_stages,
                ad_low = ad_low, sc_low = sc_low, param_values = rep_low.param_values)
@@ -2291,7 +2320,7 @@ function SciMLBase.DiscreteProblem(prob::SellkeProblem;
 
     cb = _ChainBinomialParams(
         tpl.cp, tpl.n_sp, tpl.n_rx, dtf, Float64(prob.tspan[1]), hm,
-        tpl.out_rxs, tpl.entry_rxs, tpl.nets, tpl.prob_info, prob_info_fn,
+        tpl.out_rxs, tpl.entry_rxs, tpl.nets, tpl.substrates, tpl.prob_info, prob_info_fn,
         Vector{Float64}(undef, tpl.n_rx),
         Vector{Float64}(undef, tpl.max_out),
         Vector{Float64}(undef, tpl.max_out),
@@ -2389,7 +2418,7 @@ function SciMLBase.solve(dprob::SciMLBase.DiscreteProblem, alg::SellkeChainBinom
         end
         _ChainBinomialParams(
             p.cp, p.n_sp, p.n_rx, dt_use, Float64(dprob.tspan[1]), hm_use,
-            p.out_rxs, p.entry_rxs, p.nets, pinfo_use, p.prob_info_fn,
+            p.out_rxs, p.entry_rxs, p.nets, p.substrates, pinfo_use, p.prob_info_fn,
             similar(p.rates_buf), similar(p.h_buf), similar(p.p_buf),
             similar(p.m_buf), similar(p.rx_counts), p.species_names, run_rng,
             p.rng_lock,
@@ -2402,14 +2431,20 @@ function SciMLBase.solve(dprob::SciMLBase.DiscreteProblem, alg::SellkeChainBinom
     t1 = Float64(dprob.tspan[2])
     (isfinite(t0) && isfinite(t1) && t1 >= t0) ||
         throw(ArgumentError("SellkeChainBinomial requires finite tspan `(t0, t1)` with `t1 >= t0`."))
-    tol_rem = max(1e-12 * dt_use, 4.0 * eps(max(abs(t0), abs(t1))))
-    tol_sv  = min(0.25 * dt_use, max(1e-12 * dt_use, 4.0 * eps(max(abs(t0), abs(t1), abs(dt_use)))))
-    n_full = max(0, floor(Int, (t1 - t0 + tol_rem) / dt_use))
-    while (t0 + Float64(n_full + 1) * dt_use) <= t1 + tol_rem
-        n_full += 1
+    ΔT = t1 - t0
+    tol_rem = min(0.25 * dt_use, max(1e-12 * dt_use, 4.0 * eps(max(abs(t0), abs(t1), abs(dt_use)))))
+    tol_sv  = tol_rem
+    if ΔT == 0.0
+        n_full = 0
+        has_partial = false
+    else
+        n_full = max(0, floor(Int, (ΔT + tol_rem) / dt_use))
+        while Float64(n_full + 1) * dt_use <= ΔT + tol_rem
+            n_full += 1
+        end
+        rem_dt = ΔT - Float64(n_full) * dt_use
+        has_partial = rem_dt > tol_rem
     end
-    rem_dt = t1 - (t0 + Float64(n_full) * dt_use)
-    has_partial = rem_dt > tol_rem
     total_steps = n_full + (has_partial ? 1 : 0)
 
     u_cur = copy(dprob.u0)
@@ -2448,7 +2483,7 @@ function SciMLBase.solve(dprob::SciMLBase.DiscreteProblem, alg::SellkeChainBinom
             p_step = if is_last_partial && p_run isa _ChainBinomialParams
                 _ChainBinomialParams(
                     p_run.cp, p_run.n_sp, p_run.n_rx, t_next - t_cur, p_run.t0, p_run.hazard_mode,
-                    p_run.out_rxs, p_run.entry_rxs, p_run.nets, p_run.prob_info, p_run.prob_info_fn,
+                    p_run.out_rxs, p_run.entry_rxs, p_run.nets, p_run.substrates, p_run.prob_info, p_run.prob_info_fn,
                     p_run.rates_buf, p_run.h_buf, p_run.p_buf, p_run.m_buf, p_run.rx_counts,
                     p_run.species_names, p_run.rng, p_run.rng_lock,
                 )

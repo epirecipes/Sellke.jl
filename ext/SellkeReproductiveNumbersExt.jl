@@ -51,7 +51,9 @@ function _validate_ngm_support(prob::Sellke.SellkeProblem, fname::String)
         for r in spec.rx_idxs; push!(kept_rxs, r); end
         for r in spec.branch_rx_idxs; push!(kept_rxs, r); end
         for r in spec.ext_rx_idxs; push!(kept_rxs, r); end
-        for r_idx in rep.active_reactions
+        check_rxs = isempty(spec.zero_branch_rx_idxs) ? rep.active_reactions :
+                    union(rep.active_reactions, spec.zero_branch_rx_idxs)
+        for r_idx in check_rxs
             sc.reaction_sources[r_idx] == u_idx || continue
             r_idx in kept_rxs && continue
             cat_rate = Base.@lock Sellke._SYMBOLICS_LOCK begin

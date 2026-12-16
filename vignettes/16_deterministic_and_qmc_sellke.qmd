@@ -105,7 +105,7 @@ end
 
 ## 3. Non-Markovian Models & Time-Varying `@interventions`
 
-Both `deterministic_sellke` and `continuum_sellke` work seamlessly on non-exponential `@sellke_network` models, and `deterministic_sellke` automatically dispatches to `SellkeHybrid` when `@interventions` are present:
+Both `deterministic_sellke` and `continuum_sellke` work seamlessly on single-susceptible, single-exit SIR/renewal non-exponential `@sellke_network` models, and `deterministic_sellke` (which also handles multi-stage and multi-group networks) automatically dispatches to `SellkeHybrid` when `@interventions` are present:
 
 ```{julia}
 sir_gamma = @sellke_network begin

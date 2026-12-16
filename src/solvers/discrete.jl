@@ -168,11 +168,7 @@ function _build_discrete_prob_info(adapted::AdaptedSystem, sc::StructuralClassif
                     end
                 end
                 if all_lin
-                    recon = if !is_td
-                        sum(coeffs[j] * sps[donor_sps[j]] for j in eachindex(donor_sps))
-                    else
-                        sum(Symbolics.derivative(h_sub, sps[c_sp]) * sps[c_sp] for c_sp in donor_sps)
-                    end
+                    recon = sum(Symbolics.derivative(h_sub, sps[c_sp]) * sps[c_sp] for c_sp in donor_sps)
                     if _is_symbolically_zero(Symbolics.expand(h_sub - recon))
                         infos[k] = _DiscreteProbRxInfo(true, donor_sps, coeffs, log_escs, is_td, coeff_fns)
                         matched = true
@@ -916,10 +912,17 @@ function _drain_discrete_zero_exits!(
     save_events::Bool, ev_times, ev_rxs, maxevents::Int, st::_DiscreteLoopState
 )::Int
     drained = 0
+    zero_hops = Dict{UInt64, Int}()
     while !isempty(event_heap) && first(event_heap).time <= t_now + tol_t &&
           (!require_same_enter || first(event_heap).enter_time >= t_now - tol_t)
+        if st.n_events >= maxevents
+            st.retcode = SciMLBase.ReturnCode.MaxIters
+            break
+        end
         ev = pop!(event_heap)
-        ev.hop_step > 10_000 && error("SellkeDiscrete: per-entity zero-duration autonomous exit cascade exceeded 10,000 hops at t=$t_now (possible zero-sojourn cycle).")
+        zh = get(zero_hops, ev.entity_id, 0) + 1
+        zh > 10_000 && error("SellkeDiscrete: per-entity zero-duration autonomous exit cascade exceeded 10,000 consecutive hops at t=$t_now (possible zero-sojourn cycle).")
+        zero_hops[ev.entity_id] = zh
         fired_rx = ev.rx_idx
         rx = reactions[fired_rx]
         @inbounds for (si, dn) in rx.net
@@ -1416,7 +1419,8 @@ function _discrete_wellmixed_inner_loop!(
                         (isfinite(q_top) && q_top <= Λ_lim) || break
                         pop!(h_g)
                         score = if within_step === :substep
-                            isfinite(Δg) ? clamp((q_top - Λ_old[g_id]) / Δg, 0.0, 1.0) : 0.0
+                            isfinite(Δg) ? clamp((q_top - Λ_old[g_id]) / Δg, 0.0, 1.0) :
+                                           -draw_uniform(noise, LANE_Q_IND, pack_entity_id(pool.class_idx, ag), g_loc, st.step_idx + 1)
                         else
                             Float64(g_loc)
                         end
@@ -1546,12 +1550,7 @@ function _discrete_wellmixed_inner_loop!(
         while !isempty(event_heap) && first(event_heap).time <= drain_lim
             ev = pop!(event_heap)
             if is_partial_final && ev.time > t_next + tol_t_step
-                ep_idx = clamp(ev.spec_epoch, 1, length(epoch_specs))
-                sp_ev = epoch_specs[ep_idx][ev.src_u]
-                is_mem_exp = sp_ev !== nothing &&
-                             (sp_ev.policy === :markov ||
-                              (sp_ev.policy === :competing && !sp_ev.has_time_dep && all(d -> d isa Exponential, sp_ev.dists)))
-                if !(is_mem_exp && ev.raw_time <= t_end + tol_t_step)
+                if !(ev.raw_time <= t_end + tol_t_step)
                     push!(deferred_partial::Vector{_AutoEvent}, ev)
                     continue
                 end
@@ -1568,7 +1567,22 @@ function _discrete_wellmixed_inner_loop!(
                 push!(ev_rxs::Vector{Int}, fired_rx)
             end
             if has_het_inf && inf_dists[ev.src_u] !== nothing && !_has_kernel(kernel_vec, ev.src_u)
-                u_eff[ev.src_u] = u[ev.src_u] == 0 ? 0.0 : max(0.0, u_eff[ev.src_u] - ev.infectivity)
+                u_eff_new = u[ev.src_u] == 0 ? 0.0 : max(0.0, u_eff[ev.src_u] - ev.infectivity)
+                if u_eff_new > 0.0 && u_eff_new <= 1e-12 * max(1.0, ev.infectivity)
+                    # Recompute exact u_eff[ev.src_u] to eliminate floating-point cancellation dust
+                    acc_ue = 0.0
+                    for ev_live in event_heap.valtree
+                        ev_live.src_u == ev.src_u && (acc_ue += ev_live.infectivity)
+                    end
+                    for occ_a in absorbing_occ[ev.src_u]
+                        acc_ue += occ_a[2]
+                    end
+                    for w_dr in values(driven_inf_weights[ev.src_u])
+                        acc_ue += w_dr
+                    end
+                    u_eff_new = acc_ue
+                end
+                u_eff[ev.src_u] = u_eff_new
             end
             if AM !== Nothing
                 _remove_active_infective!(active_inf_pool, ev.entity_id)
@@ -1743,6 +1757,9 @@ function _discrete_wellmixed_inner_loop!(
         )
 
         st.t = t_next
+        if st.retcode == SciMLBase.ReturnCode.MaxIters
+            return false
+        end
 
         # Pause for any ScheduledIntervention occurring on (t_prev, t_next]
         if st.iv_cursor <= length(ivs) && ivs[st.iv_cursor].time <= t_next + tol_t_step
@@ -1837,6 +1854,9 @@ function _simulate_discrete_wellmixed(report::CompilationReport,
     elseif !isempty(iv_touched_params) && !isempty(report.pruned_reactions)
         active_report = _get_cached_iv_epoch_report(report, report.param_values, iv_touched_params)
     end
+    if active_report.level === :rtc || active_report.level === :unsupported
+        throw(ArgumentError("SellkeDiscrete requires a `:final_size` or `:trajectory` model after applying intervention-touched parameters; got `:$(active_report.level)`."))
+    end
 
     auto_exits_vec = _get_cached_auto_exits_vec(active_report)
     _validate_discrete_prob_auto_exits(adapted, sc, auto_exits_vec, hazard_mode)
@@ -1926,7 +1946,8 @@ function _simulate_discrete_wellmixed(report::CompilationReport,
                     u_eff[d_sp] += ι_ag
                 end
                 if has_k_d
-                    _add_active_infective!(active_inf_pool, eid_ag, d_sp, t0, 0.0, ι_ag)
+                    a_init_d = _sample_inactive_initial_age(noise, initial_condition, adapted.species_names[d_sp], ag, eid_ag, d_sp, t0)
+                    _add_active_infective!(active_inf_pool, eid_ag, d_sp, t0, a_init_d, ι_ag)
                 end
             end
         end
@@ -1979,10 +2000,13 @@ function _simulate_discrete_wellmixed(report::CompilationReport,
         spec = auto_exits_vec[u_idx]
         has_k = _has_kernel(kernel_vec, u_idx)
         if _should_skip_pruned_driven_founder(u_idx, struct_driven_set, spec, (has_het_inf && inf_dists[u_idx] !== nothing) || has_k)
-            if tree !== nothing && tree.in_inf_subsystem[u_idx]
-                s_cls = something(findfirst(==(u_idx), sc.driven), 1)
-                for occ_idx in 1:u0[u_idx]
-                    eid_pd = pack_entity_id(s_cls, occ_idx)
+            s_cls = something(findfirst(==(u_idx), sc.driven), 1)
+            for occ_idx in 1:u0[u_idx]
+                eid_pd = pack_entity_id(s_cls, occ_idx)
+                if track_absorbing[u_idx] && (!isempty(ivs) || tree !== nothing)
+                    push!(absorbing_occ[u_idx], (eid_pd, 1.0, t0, 0.0, 1, 1))
+                end
+                if tree !== nothing && tree.in_inf_subsystem[u_idx]
                     nid = length(tree.t_node_ids) + 1
                     push!(tree.t_node_ids, nid)
                     push!(tree.t_infector, 0)
@@ -2043,6 +2067,7 @@ function _simulate_discrete_wellmixed(report::CompilationReport,
 
     st = _DiscreteLoopState(t0, 0, ev_seq, 0, 1, 1, 0, 0, SciMLBase.ReturnCode.Success, 1)
     epoch_specs = Vector{Vector{Union{Nothing, CompiledAutonomousExit}}}([auto_exits_vec])
+    epoch_times = Float64[t0]
 
     ev_times = save_events ? Float64[] : nothing
     ev_rxs   = save_events ? Int[]     : nothing
@@ -2077,6 +2102,7 @@ function _simulate_discrete_wellmixed(report::CompilationReport,
                 auto_exits_vec = _get_cached_auto_exits_vec(iv_rep)
                 _validate_discrete_prob_auto_exits(adapted, sc, auto_exits_vec, hazard_mode)
                 push!(epoch_specs, auto_exits_vec)
+                push!(epoch_times, t_cur)
                 st.cur_epoch = length(epoch_specs)
                 sus_dists, inf_dists = _get_cached_het_dists(iv_rep)
                 has_het_inf = any(!isnothing, inf_dists)
@@ -2097,7 +2123,8 @@ function _simulate_discrete_wellmixed(report::CompilationReport,
                 if iv.carry_autonomous && !isempty(event_heap)
                     event_heap, dropped_occ = _carry_event_heap(
                         event_heap, epoch_specs, st.cur_epoch, t_cur, noise, st.iv_cursor;
-                        dt = dt, dwell_rounding = dwell_rounding, hazard_mode = hazard_mode
+                        dt = dt, dwell_rounding = dwell_rounding, hazard_mode = hazard_mode,
+                        epoch_times = epoch_times
                     )
                     for (src_u, eid_d, ι_d, t_ent_d, init_a_d, hop_d, occ_ep_d) in dropped_occ
                         if track_absorbing[src_u]
@@ -2113,7 +2140,17 @@ function _simulate_discrete_wellmixed(report::CompilationReport,
                 iv_plan_cached = nothing
                 if hazard_mode === :probability
                     iv_plan_cached = _get_cached_driven_plan(iv_rep, exit_grouping)
-                    prob_info = _get_cached_discrete_prob_info(iv_rep, iv_plan_cached, exit_grouping)
+                    prob_info = if iv_plan_cached.driven_rx_list == driven_rx_list
+                        _get_cached_discrete_prob_info(iv_rep, iv_plan_cached, exit_grouping)
+                    else
+                        _build_discrete_prob_info(adapted, sc, driven_rx_list, cur_pvals)
+                    end
+                end
+                if tree !== nothing
+                    ok_t_iv, rxd_iv, _ = _get_cached_donor_linearity(iv_rep, groups, exit_grouping)
+                    if ok_t_iv
+                        merge!(tree.rx_donor_sp, rxd_iv)
+                    end
                 end
                 k_new = _get_cached_infectivity_kernels(iv_rep)
                 kernel_vec = _kernels_to_vec(k_new, n_sp)
@@ -2506,7 +2543,7 @@ function _simulate_discrete_network_graph(report::CompilationReport,
     # Initialize founders
     event_heap = BinaryMinHeap{_NetAutoEvent}()
     ev_seq = 0
-    occ_counter = Dict{Int, Int}()
+    occ_of_node = _founder_occ_order(N, node_comp, s_sp, alg.initial_infected)
     for j in 1:N
         c = node_comp[j]
         c == s_sp && continue
@@ -2548,8 +2585,7 @@ function _simulate_discrete_network_graph(report::CompilationReport,
             active_tree_nid[j] = nid
         end
         if spec !== nothing && spec.policy !== :absorbing
-            occ = get(occ_counter, c, 0) + 1
-            occ_counter[c] = occ
+            occ = occ_of_node[j]
             τ_disc, τ_raw, d_int, rx_idx, _ = _sample_discrete_initial_hop_with_age_raw(
                 noise, spec, initial_condition, sps[c], occ, eid,
                 dt, hazard_mode, dwell_rounding, t0
@@ -2562,21 +2598,6 @@ function _simulate_discrete_network_graph(report::CompilationReport,
     end
 
     u = copy(u0)
-    save_grid = _build_save_grid(saveat, t0, t_end)
-    save_cursor = 1
-    ts = Float64[]
-    us = Vector{Vector{Int}}()
-    if save_grid === nothing
-        push!(ts, t0)
-        push!(us, copy(u))
-    else
-        while save_cursor <= length(save_grid) && save_grid[save_cursor] <= t0
-            push!(ts, save_grid[save_cursor])
-            push!(us, copy(u))
-            save_cursor += 1
-        end
-    end
-
     ev_times = save_events ? Float64[] : nothing
     ev_rxs   = save_events ? Int[]     : nothing
 
@@ -2590,18 +2611,25 @@ function _simulate_discrete_network_graph(report::CompilationReport,
     n_events = 0
     retcode = SciMLBase.ReturnCode.Success
 
-    while t < t_end - _discrete_time_tol(max(abs(t), abs(t0)), dt)
-        # 0. Drain any instantaneous (zero-duration) autonomous exits already due at t before evaluating hazards
-        while !isempty(event_heap) && first(event_heap).time <= t
+    function _drain_net_due!(t_cur::Float64)
+        zero_hops_n = Dict{Int, Int}()
+        while !isempty(event_heap) && first(event_heap).time <= t_cur
+            if n_events >= maxevents
+                retcode = SciMLBase.ReturnCode.MaxIters
+                break
+            end
             ev = pop!(event_heap)
             j = ev.node
+            zh = get(zero_hops_n, j, 0) + 1
+            zh > 10_000 && error("SellkeDiscrete(Network): per-entity zero-duration exit cascade exceeded 10,000 consecutive hops at t=$t_cur.")
+            zero_hops_n[j] = zh
             fired_rx = ev.rx_idx
             @inbounds for (si, dn) in adapted.reactions[fired_rx].net
                 u[si] += dn
             end
             n_events += 1
             if save_events
-                push!(ev_times::Vector{Float64}, t)
+                push!(ev_times::Vector{Float64}, t_cur)
                 push!(ev_rxs::Vector{Int}, fired_rx)
             end
             κ_old = κ_vec[ev.src_u]
@@ -2609,12 +2637,12 @@ function _simulate_discrete_network_graph(report::CompilationReport,
             if dest == 0
                 node_comp[j] = 0
                 if save_transmission_tree && active_tree_nid[j] > 0
-                    t_rec_time[active_tree_nid[j]] = t
+                    t_rec_time[active_tree_nid[j]] = t_cur
                     active_tree_nid[j] = 0
                 end
             elseif dest == s_sp
                 if save_transmission_tree && active_tree_nid[j] > 0
-                    t_rec_time[active_tree_nid[j]] = t
+                    t_rec_time[active_tree_nid[j]] = t_cur
                     active_tree_nid[j] = 0
                 end
                 node_comp[j] = s_sp
@@ -2634,15 +2662,15 @@ function _simulate_discrete_network_graph(report::CompilationReport,
                 node_ι[j] = ι_new
                 spec = auto_exits_vec[dest]
                 if save_transmission_tree && active_tree_nid[j] > 0 && !in_inf_sub[dest]
-                    t_rec_time[active_tree_nid[j]] = t
+                    t_rec_time[active_tree_nid[j]] = t_cur
                     active_tree_nid[j] = 0
                 end
                 if spec !== nothing && spec.policy !== :absorbing
                     next_hop = ev.hop_step + 1
-                    τ_d, τ_raw, u_next, rx_next = _sample_discrete_hop_with_raw(noise, spec, eid, next_hop, dt, hazard_mode, dwell_rounding, t)
+                    τ_d, τ_raw, u_next, rx_next = _sample_discrete_hop_with_raw(noise, spec, eid, next_hop, dt, hazard_mode, dwell_rounding, t_cur)
                     if isfinite(τ_d)
                         ev_seq += 1
-                        push!(event_heap, _NetAutoEvent(t + τ_d, ev_seq, j, dest, u_next, rx_next, next_hop, ι_new, t + τ_raw))
+                        push!(event_heap, _NetAutoEvent(t_cur + τ_d, ev_seq, j, dest, u_next, rx_next, next_hop, ι_new, t_cur + τ_raw))
                     end
                 end
             end
@@ -2727,6 +2755,29 @@ function _simulate_discrete_network_graph(report::CompilationReport,
                 break
             end
         end
+    end
+
+    # Drain instantaneous (zero-duration) founder exits at t0 BEFORE recording initial right-continuous state
+    _drain_net_due!(t0)
+
+    save_grid = _build_save_grid(saveat, t0, t_end)
+    save_cursor = 1
+    ts = Float64[]
+    us = Vector{Vector{Int}}()
+    if save_grid === nothing
+        push!(ts, t0)
+        push!(us, copy(u))
+    else
+        while save_cursor <= length(save_grid) && save_grid[save_cursor] <= t0
+            push!(ts, save_grid[save_cursor])
+            push!(us, copy(u))
+            save_cursor += 1
+        end
+    end
+
+    while retcode == SciMLBase.ReturnCode.Success && t < t_end - _discrete_time_tol(max(abs(t), abs(t0)), dt)
+        # 0. Drain any instantaneous (zero-duration) autonomous exits already due at t before evaluating hazards
+        _drain_net_due!(t)
         retcode == SciMLBase.ReturnCode.MaxIters && break
 
         if !isfinite(t_end)
@@ -3001,11 +3052,7 @@ function _simulate_discrete_network_graph(report::CompilationReport,
         while !isempty(event_heap) && first(event_heap).time <= drain_lim_net
             ev = pop!(event_heap)
             if is_partial_final_net && ev.time > t_next + tol_t_net
-                sp_ev = auto_exits_vec[ev.src_u]
-                is_mem_exp = sp_ev !== nothing &&
-                             (sp_ev.policy === :markov ||
-                              (sp_ev.policy === :competing && !sp_ev.has_time_dep && all(d -> d isa Exponential, sp_ev.dists)))
-                if !(is_mem_exp && ev.raw_time <= t_end + tol_t_net)
+                if !(ev.raw_time <= t_end + tol_t_net)
                     push!(deferred_partial_net::Vector{_NetAutoEvent}, ev)
                     continue
                 end
@@ -3189,11 +3236,18 @@ function _simulate_discrete_network_graph(report::CompilationReport,
             push!(event_heap, ev_new)
         end
         # Drain newly scheduled zero-duration exits (e.g. Dirac(0.0)) at t_next immediately
+        zero_hops_end_n = Dict{Int, Int}()
         while !isempty(event_heap) && first(event_heap).time <= t_next + tol_t_net &&
               first(event_heap).raw_time <= t_next + tol_t_net
+            if n_events >= maxevents
+                retcode = SciMLBase.ReturnCode.MaxIters
+                break
+            end
             ev = pop!(event_heap)
-            ev.hop_step > 10_000 && error("SellkeDiscrete(Network): per-entity zero-duration exit cascade exceeded 10,000 hops at t=$t_next.")
             j = ev.node
+            zh = get(zero_hops_end_n, j, 0) + 1
+            zh > 10_000 && error("SellkeDiscrete(Network): per-entity zero-duration exit cascade exceeded 10,000 consecutive hops at t=$t_next.")
+            zero_hops_end_n[j] = zh
             fired_rx = ev.rx_idx
             @inbounds for (si, dn) in adapted.reactions[fired_rx].net
                 u[si] += dn
@@ -3517,7 +3571,7 @@ function _simulate_discrete_households(report::CompilationReport,
     event_heap = BinaryMinHeap{_NetAutoEvent}()
     ev_seq = 0
     node_ι = ones(Float64, N)
-    occ_counter = Dict{Int, Int}()
+    occ_of_node = _founder_occ_order(N, node_comp, s_sp, alg.initial_infected)
     for j in 1:N
         c = node_comp[j]
         c == s_sp && continue
@@ -3542,8 +3596,7 @@ function _simulate_discrete_households(report::CompilationReport,
         end
         spec = auto_exits_vec[c]
         if spec !== nothing && spec.policy !== :absorbing
-            occ = get(occ_counter, c, 0) + 1
-            occ_counter[c] = occ
+            occ = occ_of_node[j]
             τ_disc, τ_raw, d_int, rx_idx, _ = _sample_discrete_initial_hop_with_age_raw(
                 noise, spec, initial_condition, sps[c], occ, eid,
                 dt, hazard_mode, dwell_rounding, t0
@@ -3617,21 +3670,6 @@ function _simulate_discrete_households(report::CompilationReport,
     end
 
     u = copy(u0)
-    save_grid = _build_save_grid(saveat, t0, t_end)
-    save_cursor = 1
-    ts = Float64[]
-    us = Vector{Vector{Int}}()
-    if save_grid === nothing
-        push!(ts, t0)
-        push!(us, copy(u))
-    else
-        while save_cursor <= length(save_grid) && save_grid[save_cursor] <= t0
-            push!(ts, save_grid[save_cursor])
-            push!(us, copy(u))
-            save_cursor += 1
-        end
-    end
-
     ev_times = save_events ? Float64[] : nothing
     ev_rxs   = save_events ? Int[]     : nothing
     pending_inf = Tuple{Int, Int}[]            # (h, i_star)
@@ -3643,11 +3681,18 @@ function _simulate_discrete_households(report::CompilationReport,
     n_events = 0
     retcode = SciMLBase.ReturnCode.Success
 
-    while t < t_end - _discrete_time_tol(max(abs(t), abs(t0)), dt)
-        # 0. Drain any instantaneous (zero-duration) autonomous exits already due at t before evaluating hazards
-        while !isempty(event_heap) && first(event_heap).time <= t
+    function _drain_hh_due!(t_cur::Float64)
+        zero_hops_h = Dict{Int, Int}()
+        while !isempty(event_heap) && first(event_heap).time <= t_cur
+            if n_events >= maxevents
+                retcode = SciMLBase.ReturnCode.MaxIters
+                break
+            end
             ev = pop!(event_heap)
             j = ev.node
+            zh = get(zero_hops_h, j, 0) + 1
+            zh > 10_000 && error("SellkeDiscrete(Households): per-entity zero-duration exit cascade exceeded 10,000 consecutive hops at t=$t_cur.")
+            zero_hops_h[j] = zh
             h = hh.household_of[j]
             fired_rx = ev.rx_idx
             @inbounds for (si, dn) in adapted.reactions[fired_rx].net
@@ -3655,7 +3700,7 @@ function _simulate_discrete_households(report::CompilationReport,
             end
             n_events += 1
             if save_events
-                push!(ev_times::Vector{Float64}, t)
+                push!(ev_times::Vector{Float64}, t_cur)
                 push!(ev_rxs::Vector{Int}, fired_rx)
             end
             rk_old = rel_κ_vec[ev.src_u]
@@ -3667,7 +3712,19 @@ function _simulate_discrete_households(report::CompilationReport,
                 I_eff_hh_by_c[ci_old, h] = inf_cnt_hh_by_c[ci_old, h] == 0 ? 0.0 : max(0.0, I_eff_hh_by_c[ci_old, h] - w_sub)
                 I_eff_tot_by_c[ci_old] = inf_cnt_tot_by_c[ci_old] == 0 ? 0.0 : max(0.0, I_eff_tot_by_c[ci_old] - w_sub)
                 I_eff_hh[h] = max(0.0, I_eff_hh[h] - w_sub)
+                if I_eff_hh[h] > 0.0 && I_eff_hh[h] <= 1e-12 * max(1.0, w_sub)
+                    acc_h = 0.0
+                    for j_m in hh.members[h]
+                        j_m == j && continue
+                        cm = node_comp[j_m]
+                        (cm > 0 && rel_κ_vec[cm] > 0.0) && (acc_h += rel_κ_vec[cm] * node_ι[j_m])
+                    end
+                    I_eff_hh[h] = acc_h
+                end
                 I_eff_tot = max(0.0, I_eff_tot - w_sub)
+                if I_eff_tot > 0.0 && I_eff_tot <= 1e-12 * max(1.0, w_sub)
+                    I_eff_tot = sum(I_eff_hh[ha] for ha in active_hhs_vec; init = 0.0)
+                end
                 inf_cnt_hh[h] -= 1
             end
             dest = ev.dest_v
@@ -3693,10 +3750,10 @@ function _simulate_discrete_households(report::CompilationReport,
                 spec = auto_exits_vec[dest]
                 if spec !== nothing && spec.policy !== :absorbing
                     next_hop = ev.hop_step + 1
-                    τ_d, τ_raw, u_next, rx_next = _sample_discrete_hop_with_raw(noise, spec, eid, next_hop, dt, hazard_mode, dwell_rounding, t)
+                    τ_d, τ_raw, u_next, rx_next = _sample_discrete_hop_with_raw(noise, spec, eid, next_hop, dt, hazard_mode, dwell_rounding, t_cur)
                     if isfinite(τ_d)
                         ev_seq += 1
-                        push!(event_heap, _NetAutoEvent(t + τ_d, ev_seq, j, dest, u_next, rx_next, next_hop, ι_new, t + τ_raw))
+                        push!(event_heap, _NetAutoEvent(t_cur + τ_d, ev_seq, j, dest, u_next, rx_next, next_hop, ι_new, t_cur + τ_raw))
                     end
                 end
             elseif dest == s_sp
@@ -3726,6 +3783,29 @@ function _simulate_discrete_households(report::CompilationReport,
                 break
             end
         end
+    end
+
+    # Drain instantaneous (zero-duration) founder exits at t0 BEFORE recording initial right-continuous state
+    _drain_hh_due!(t0)
+
+    save_grid = _build_save_grid(saveat, t0, t_end)
+    save_cursor = 1
+    ts = Float64[]
+    us = Vector{Vector{Int}}()
+    if save_grid === nothing
+        push!(ts, t0)
+        push!(us, copy(u))
+    else
+        while save_cursor <= length(save_grid) && save_grid[save_cursor] <= t0
+            push!(ts, save_grid[save_cursor])
+            push!(us, copy(u))
+            save_cursor += 1
+        end
+    end
+
+    while retcode == SciMLBase.ReturnCode.Success && t < t_end - _discrete_time_tol(max(abs(t), abs(t0)), dt)
+        # 0. Drain any instantaneous (zero-duration) autonomous exits already due at t before evaluating hazards
+        _drain_hh_due!(t)
         retcode == SciMLBase.ReturnCode.MaxIters && break
 
         if !isfinite(t_end)
@@ -3871,11 +3951,7 @@ function _simulate_discrete_households(report::CompilationReport,
         while !isempty(event_heap) && first(event_heap).time <= drain_lim_hh
             ev = pop!(event_heap)
             if is_partial_final_hh && ev.time > t_next + tol_t_hh
-                sp_ev = auto_exits_vec[ev.src_u]
-                is_mem_exp = sp_ev !== nothing &&
-                             (sp_ev.policy === :markov ||
-                              (sp_ev.policy === :competing && !sp_ev.has_time_dep && all(d -> d isa Exponential, sp_ev.dists)))
-                if !(is_mem_exp && ev.raw_time <= t_end + tol_t_hh)
+                if !(ev.raw_time <= t_end + tol_t_hh)
                     push!(deferred_partial_hh::Vector{_NetAutoEvent}, ev)
                     continue
                 end
@@ -3900,7 +3976,19 @@ function _simulate_discrete_households(report::CompilationReport,
                 I_eff_hh_by_c[ci_old, h] = inf_cnt_hh_by_c[ci_old, h] == 0 ? 0.0 : max(0.0, I_eff_hh_by_c[ci_old, h] - w_sub)
                 I_eff_tot_by_c[ci_old] = inf_cnt_tot_by_c[ci_old] == 0 ? 0.0 : max(0.0, I_eff_tot_by_c[ci_old] - w_sub)
                 I_eff_hh[h] = max(0.0, I_eff_hh[h] - w_sub)
+                if I_eff_hh[h] > 0.0 && I_eff_hh[h] <= 1e-12 * max(1.0, w_sub)
+                    acc_h = 0.0
+                    for j_m in hh.members[h]
+                        j_m == j && continue
+                        cm = node_comp[j_m]
+                        (cm > 0 && rel_κ_vec[cm] > 0.0) && (acc_h += rel_κ_vec[cm] * node_ι[j_m])
+                    end
+                    I_eff_hh[h] = acc_h
+                end
                 I_eff_tot = max(0.0, I_eff_tot - w_sub)
+                if I_eff_tot > 0.0 && I_eff_tot <= 1e-12 * max(1.0, w_sub)
+                    I_eff_tot = sum(I_eff_hh[ha] for ha in active_hhs_vec; init = 0.0)
+                end
                 inf_cnt_hh[h] -= 1
             end
             dest = ev.dest_v
@@ -4020,11 +4108,18 @@ function _simulate_discrete_households(report::CompilationReport,
             push!(event_heap, ev_new)
         end
         # Drain newly scheduled zero-duration exits (e.g. Dirac(0.0)) at t_next immediately
+        zero_hops_end_h = Dict{Int, Int}()
         while !isempty(event_heap) && first(event_heap).time <= t_next + tol_t_hh &&
               first(event_heap).raw_time <= t_next + tol_t_hh
+            if n_events >= maxevents
+                retcode = SciMLBase.ReturnCode.MaxIters
+                break
+            end
             ev = pop!(event_heap)
-            ev.hop_step > 10_000 && error("SellkeDiscrete(Households): per-entity zero-duration exit cascade exceeded 10,000 hops at t=$t_next.")
             j = ev.node
+            zh = get(zero_hops_end_h, j, 0) + 1
+            zh > 10_000 && error("SellkeDiscrete(Households): per-entity zero-duration exit cascade exceeded 10,000 consecutive hops at t=$t_next.")
+            zero_hops_end_h[j] = zh
             h = hh.household_of[j]
             fired_rx = ev.rx_idx
             @inbounds for (si, dn) in adapted.reactions[fired_rx].net

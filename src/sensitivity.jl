@@ -514,15 +514,18 @@ function Base.show(io::IO, r::RetrospectiveResult)
 end
 
 function _reconstruct_ages_at(prob::SellkeProblem, sol::SellkeSolution, t_int::Float64;
-                              allow_approximate_ages::Bool = false)
+                              allow_approximate_ages::Bool = false,
+                              auto_specs_override::Union{Nothing, Dict{Int, CompiledAutonomousExit}} = nothing)
     sol.events === nothing && return nothing
     sc = prob.report.structural
     ad = sc.adapted
     u_int = sol(t_int)
     t0 = prob.tspan[1]
-    auto_specs = compile_autonomous_exits(prob.report)
+    auto_specs = auto_specs_override !== nothing ? auto_specs_override : compile_autonomous_exits(prob.report)
     inf_kernels = _get_cached_infectivity_kernels(prob.report)
-    needs_exact_ages = _get_cached_has_nonexp(prob.report) || _has_infectivity_kernels(ad)
+    has_nonexp_eff = _get_cached_has_nonexp(prob.report) ||
+                     any(sp -> sp.policy !== :markov && sp.policy !== :absorbing, values(auto_specs))
+    needs_exact_ages = has_nonexp_eff || _has_infectivity_kernels(ad)
     plan = _get_cached_driven_plan(prob.report, prob.exit_grouping)
 
     # Preserve non-fresh initial ages from prob.initial_condition if InitialHistory was provided
@@ -666,6 +669,12 @@ function retrospective_counterfactual(prob::SellkeProblem,
     if !isempty(_compile_driven_thresholds(prob.report))
         throw(ArgumentError("`retrospective_counterfactual` requires standard Exp(1) driven Sellke thresholds (not custom `[threshold]` distributions)."))
     end
+    if observed_sol.alg isa SellkeNetwork
+        throw(ArgumentError("`retrospective_counterfactual` currently supports well-mixed continuous-time models only; structured network/household trajectories cannot be reconstructed from aggregate counts."))
+    end
+    if observed_sol.alg isa SellkeDiscrete
+        throw(ArgumentError("`retrospective_counterfactual` requires a continuous-time well-mixed `observed_sol`; discrete-time `SellkeDiscrete` trajectories are not supported."))
+    end
     if _has_problem_flow(prob)
         throw(ArgumentError("`retrospective_counterfactual` does not currently support `@flow` / `ContinuousFlow` problems because continuous state `xc(t_intervene)` is not transferred into the post-intervention `remake`."))
     end
@@ -681,13 +690,65 @@ function retrospective_counterfactual(prob::SellkeProblem,
     if observed_sol.observation_mode !== :full_events && !allow_approximate_ages
         throw(ArgumentError("`retrospective_counterfactual` requires an `observed_sol` saved at full event resolution (`saveat = nothing`), or pass `allow_approximate_ages = true` to accept piecewise-constant state interpolation."))
     end
-    needs_exact_ages_prob = _get_cached_has_nonexp(prob.report) || _has_infectivity_kernels(prob.report.structural.adapted)
+
+    # Track chronological pre-t_int parameter epochs so we validate active ages against `auto_final`
+    # and reject per-species mixed-epoch dwell laws or absorbing->non-Markovian reactivations.
+    base_ivs_compiled = _solution_interventions(observed_sol)
+    ad_chk = prob.report.structural.adapted
+    sc_chk = prob.report.structural
+    auto_prev = compile_autonomous_exits(prob.report)
+    p_running = copy(prob.report.param_values)
+    sp_is_mixed = Dict{Int, Bool}()
+    sp_was_reactivated = Dict{Int, Bool}()
+    for iv in base_ivs_compiled
+        iv.time > t_int && break
+        isempty(iv.updates) && continue
+        for (k, v) in iv.updates
+            pi = findfirst(==(k), ad_chk.parameter_names)
+            pi !== nothing && (p_running[ad_chk.parameters[pi]] = v)
+        end
+        rep_ep = classify_params(sc_chk, p_running; equivalence = prob.equivalence)
+        auto_cur = compile_autonomous_exits(rep_ep)
+        for sp_i in sc_chk.autonomous
+            s_prev = get(auto_prev, sp_i, nothing)
+            s_cur = get(auto_cur, sp_i, nothing)
+            (s_prev === nothing || s_cur === nothing) && continue
+            if !(s_prev.policy === :absorbing && s_cur.policy === :absorbing) &&
+               !_auto_specs_equal(s_prev, s_cur)
+                if !iv.carry_autonomous
+                    sp_is_mixed[sp_i] = true
+                elseif s_prev.policy === :absorbing && s_cur.policy !== :absorbing && s_cur.policy !== :markov
+                    sp_was_reactivated[sp_i] = true
+                end
+            end
+        end
+        auto_prev = auto_cur
+    end
+    auto_final = auto_prev
+
+    needs_exact_ages_prob = _get_cached_has_nonexp(prob.report) ||
+                            any(sp -> sp.policy !== :markov && sp.policy !== :absorbing, values(auto_final)) ||
+                            _has_infectivity_kernels(prob.report.structural.adapted)
     if needs_exact_ages_prob && observed_sol.events === nothing && !allow_approximate_ages
         throw(ArgumentError("`retrospective_counterfactual` on non-Markovian or `@infectivity` models requires `observed_sol` simulated with `save_events = true` (or pass `allow_approximate_ages = true` to restart ages as `:fresh`)."))
     end
 
     u_int = observed_sol(t_int)
-    ic_hist = _reconstruct_ages_at(prob, observed_sol, t_int; allow_approximate_ages = allow_approximate_ages)
+    if !allow_approximate_ages
+        for sp_i in sc_chk.autonomous
+            u_int[sp_i] > 0 || continue
+            sp_nm = ad_chk.species_names[sp_i]
+            if get(sp_is_mixed, sp_i, false)
+                throw(ArgumentError("`retrospective_counterfactual` cannot reconstruct mixed-epoch dwell laws for active occupants in `:$sp_nm` after a pre-`t_intervene` `carry_autonomous = false` parameter shift; use `carry_autonomous = true` or pass `allow_approximate_ages = true`."))
+            elseif get(sp_was_reactivated, sp_i, false)
+                throw(ArgumentError("`retrospective_counterfactual` cannot reconstruct exact conditional ages for active occupants in `:$sp_nm` that were reactivated from an absorbing epoch into a non-Markovian dwell law before `t_intervene`; pass `allow_approximate_ages = true` to override."))
+            end
+        end
+    end
+
+    ic_hist = _reconstruct_ages_at(prob, observed_sol, t_int;
+                                   allow_approximate_ages = allow_approximate_ages,
+                                   auto_specs_override = auto_final)
     res_audit = if observed_sol.observation_mode === :full_events && observed_sol.events !== nothing
         try
             sellke_residuals(observed_sol)
@@ -705,10 +766,8 @@ function retrospective_counterfactual(prob::SellkeProblem,
     # Strip already-applied state pulses at t <= t_int from baseline continuation (since u_int = observed_sol(t_int)
     # is right-continuous and already includes any pulse at t_int), while retaining active parameter shifts at t <= t_int
     # from BOTH problem-level and algorithm-level interventions on `observed_sol`.
-    base_ivs_compiled = _solution_interventions(observed_sol)
     base_post_ivs = ScheduledIntervention[]
     pre_param_updates = Dict{Symbol, Float64}()
-    has_noncarry_pre_update = false
     t_pre_init = prevfloat(t_int)
     for iv in base_ivs_compiled
         if iv.time > t_int
@@ -718,46 +777,8 @@ function retrospective_counterfactual(prob::SellkeProblem,
             push!(base_post_ivs, ScheduledIntervention(min(iv.time, t_pre_init), iv.updates;
                                                        state_pulses = StatePulse[],
                                                        carry_autonomous = false))
-            if !iv.carry_autonomous
-                has_noncarry_pre_update = true
-            end
             for (k, v) in iv.updates
                 pre_param_updates[k] = v
-            end
-        end
-    end
-    # Reject mixed-epoch dwell laws (including temporary change-and-reset sequences and :markov
-    # compartments whose recovery rate shifted!) created by ANY pre-t_int `carry_autonomous = false`
-    # parameter shift when active occupants exist at t_int.
-    if has_noncarry_pre_update && !allow_approximate_ages
-        ad_chk = prob.report.structural.adapted
-        sc_chk = prob.report.structural
-        auto_base = compile_autonomous_exits(prob.report)
-        p_running = copy(prob.report.param_values)
-        epoch_autos = Dict{Int, CompiledAutonomousExit}[auto_base]
-        for iv in base_ivs_compiled
-            iv.time > t_int && break
-            isempty(iv.updates) && continue
-            for (k, v) in iv.updates
-                pi = findfirst(==(k), ad_chk.parameter_names)
-                pi !== nothing && (p_running[ad_chk.parameters[pi]] = v)
-            end
-            rep_ep = classify_params(sc_chk, p_running; equivalence = prob.equivalence)
-            push!(epoch_autos, compile_autonomous_exits(rep_ep))
-        end
-        auto_final = epoch_autos[end]
-        for sp_i in sc_chk.autonomous
-            u_int[sp_i] > 0 || continue
-            s_fin = get(auto_final, sp_i, nothing)
-            for auto_ep in epoch_autos
-                s_ep = get(auto_ep, sp_i, nothing)
-                s_ep === nothing && s_fin === nothing && continue
-                if s_ep !== nothing && s_fin !== nothing &&
-                   !(s_ep.policy === :absorbing && s_fin.policy === :absorbing) &&
-                   !_auto_specs_equal(s_ep, s_fin)
-                    sp_nm = ad_chk.species_names[sp_i]
-                    throw(ArgumentError("`retrospective_counterfactual` cannot reconstruct mixed-epoch dwell laws for active occupants in `:$sp_nm` after a pre-`t_intervene` `carry_autonomous = false` parameter shift; use `carry_autonomous = true` or pass `allow_approximate_ages = true`."))
-                end
             end
         end
     end
@@ -903,8 +924,14 @@ function simulate_split_coupled(prob_base::SellkeProblem, prob_alt::SellkeProble
 
         tot = 0.0
         @inbounds for r in 1:n_rx
-            a = ra[r] > 0.0 ? ra[r] : 0.0
-            b = rb[r] > 0.0 ? rb[r] : 0.0
+            a_raw = ra[r]
+            b_raw = rb[r]
+            (isfinite(a_raw) && a_raw >= -1e-12) ||
+                throw(DomainError(a_raw, "simulate_split_coupled: invalid propensity for base reaction $r at t=$t."))
+            (isfinite(b_raw) && b_raw >= -1e-12) ||
+                throw(DomainError(b_raw, "simulate_split_coupled: invalid propensity for alt reaction $r at t=$t."))
+            a = a_raw > 0.0 ? a_raw : 0.0
+            b = b_raw > 0.0 ? b_raw : 0.0
             ra[r] = a
             rb[r] = b
             tot += max(a, b)
@@ -1034,6 +1061,8 @@ function compare_couplings(prob_base::SellkeProblem, prob_alt::SellkeProblem,
                        !isempty(_compile_driven_thresholds(prob_alt.report)) ||
                        prob_base.equivalence !== :counts || prob_alt.equivalence !== :counts
 
+    saveat_b = isfinite(prob_base.tspan[2]) ? Float64[prob_base.tspan[2]] : nothing
+    saveat_a = isfinite(prob_alt.tspan[2]) ? Float64[prob_alt.tspan[2]] : nothing
     for cpl in couplings
         t0 = time()
         yb = Vector{Float64}(undef, M)
@@ -1049,8 +1078,8 @@ function compare_couplings(prob_base::SellkeProblem, prob_alt::SellkeProblem,
             alg = has_iv_or_flow ? SellkeHybrid() : (needs_individual ? SellkeIndividual() : SellkeOrderStat())
             for r in 1:M
                 n_r = SellkeNoise(seed, r)
-                sb = solve(remake(prob_base; noise = n_r), alg)
-                sa = solve(remake(prob_alt;  noise = n_r), alg)
+                sb = solve(remake(prob_base; noise = n_r), alg; saveat = saveat_b)
+                sa = solve(remake(prob_alt;  noise = n_r), alg; saveat = saveat_a)
                 if sb.retcode !== SciMLBase.ReturnCode.Success || sa.retcode !== SciMLBase.ReturnCode.Success
                     throw(ErrorException("compare_couplings(:order_stat): simulation terminated early (base=$(sb.retcode), alt=$(sa.retcode)); increase `maxevents`."))
                 end
@@ -1062,8 +1091,8 @@ function compare_couplings(prob_base::SellkeProblem, prob_alt::SellkeProblem,
                                    SellkeIndividual(; force_per_agent = true)
             for r in 1:M
                 n_r = SellkeNoise(seed, r)
-                sb = solve(remake(prob_base; noise = n_r), alg)
-                sa = solve(remake(prob_alt;  noise = n_r), alg)
+                sb = solve(remake(prob_base; noise = n_r), alg; saveat = saveat_b)
+                sa = solve(remake(prob_alt;  noise = n_r), alg; saveat = saveat_a)
                 if sb.retcode !== SciMLBase.ReturnCode.Success || sa.retcode !== SciMLBase.ReturnCode.Success
                     throw(ErrorException("compare_couplings(:individual): simulation terminated early (base=$(sb.retcode), alt=$(sa.retcode)); increase `maxevents`."))
                 end
@@ -1074,8 +1103,8 @@ function compare_couplings(prob_base::SellkeProblem, prob_alt::SellkeProblem,
             alg = has_iv_or_flow ? SellkeHybrid() : (needs_individual ? SellkeIndividual() : SellkeOrderStat())
             seed_alt = (seed % UInt64) ⊻ 0x517cc1b727220a95
             for r in 1:M
-                sb = solve(remake(prob_base; noise = SellkeNoise(seed, r)), alg)
-                sa = solve(remake(prob_alt;  noise = SellkeNoise(seed_alt, r)), alg)
+                sb = solve(remake(prob_base; noise = SellkeNoise(seed, r)), alg; saveat = saveat_b)
+                sa = solve(remake(prob_alt;  noise = SellkeNoise(seed_alt, r)), alg; saveat = saveat_a)
                 if sb.retcode !== SciMLBase.ReturnCode.Success || sa.retcode !== SciMLBase.ReturnCode.Success
                     throw(ErrorException("compare_couplings(:independent): simulation terminated early (base=$(sb.retcode), alt=$(sa.retcode)); increase `maxevents`."))
                 end

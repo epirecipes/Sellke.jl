@@ -500,6 +500,77 @@ end
 @inline _bound_lo(x)::Float64 = x === nothing ? -Inf : Float64(x)
 @inline _bound_hi(x)::Float64 = x === nothing ? Inf : Float64(x)
 
+@inline function _safe_logcdf_strict(d::UnivariateDistribution, t::Float64)::Float64
+    if d isa Dirac
+        return t > Float64(d.value) ? 0.0 : -Inf
+    elseif d isa Distributions.Censored
+        lo = _bound_lo(d.lower)
+        hi = _bound_hi(d.upper)
+        t <= lo && return -Inf
+        t > hi && return 0.0
+        return _safe_logcdf_strict(d.uncensored, t)
+    elseif d isa Distributions.LocationScale
+        μ_ls = Float64(d.μ)
+        σ_ls = Float64(d.σ)
+        if σ_ls > 0.0
+            return _safe_logcdf_strict(d.ρ, (t - μ_ls) / σ_ls)
+        elseif σ_ls < 0.0
+            return _safe_logccdf(d.ρ, (t - μ_ls) / σ_ls)
+        else
+            return t > μ_ls ? 0.0 : -Inf
+        end
+    elseif d isa Distributions.MixtureModel
+        ps = Distributions.probs(d)
+        cs = Distributions.components(d)
+        m = -Inf
+        lws = Vector{Float64}(undef, length(cs))
+        @inbounds for i in eachindex(cs)
+            pi = Float64(ps[i])
+            lw = pi > 0.0 ? (log(pi) + _safe_logcdf_strict(cs[i], t)) : -Inf
+            lws[i] = lw
+            lw > m && (m = lw)
+        end
+        isfinite(m) || return -Inf
+        acc = 0.0
+        @inbounds for lw in lws
+            isfinite(lw) && (acc += exp(lw - m))
+        end
+        return min(0.0, m + log(acc))
+    elseif d isa Distributions.DiscreteNonParametric
+        xs = Distributions.support(d)
+        ps = Distributions.probs(d)
+        acc = 0.0
+        @inbounds for i in eachindex(xs)
+            if Float64(xs[i]) < t
+                acc += Float64(ps[i])
+            end
+        end
+        return acc > 0.0 ? log(clamp(acc, 0.0, 1.0)) : -Inf
+    elseif d isa DiscreteUnivariateDistribution && !(d isa Distributions.Truncated)
+        k_prev = isinteger(t) ? (t - 1.0) : floor(t)
+        return Float64(Distributions.logcdf(d, k_prev))
+    elseif !_dist_has_atoms(d)
+        return Float64(Distributions.logcdf(d, t))
+    else
+        p = clamp(Float64(Distributions.cdf(d, t)) - _atom_prob_comp(d, t), 0.0, 1.0)
+        return p > 0.0 ? log(p) : -Inf
+    end
+end
+
+@inline function _safe_logsurv_inclusive(d::UnivariateDistribution, t::Float64)::Float64
+    lc = _safe_logccdf(d, t)
+    pa = _dist_has_atoms(d) ? _atom_prob_comp(d, t) : 0.0
+    if pa > 0.0
+        lp = log(pa)
+        if isfinite(lc)
+            m = max(lc, lp)
+            return min(0.0, m + log1p(exp(min(lc, lp) - m)))
+        end
+        return min(0.0, lp)
+    end
+    return lc
+end
+
 @inline function _safe_ccdf(d::UnivariateDistribution, t::Float64)::Float64
     if d isa Dirac
         return t < Float64(d.value) ? 1.0 : 0.0
@@ -516,15 +587,19 @@ end
         t < _bound_lo(d.lower) && return 1.0
         t >= _bound_hi(d.upper) && return 0.0
         return _safe_ccdf(d.uncensored, t)
-    elseif d isa Distributions.Truncated{<:DiscreteUnivariateDistribution}
+    elseif d isa Distributions.Truncated
         lo = _bound_lo(d.lower)
         hi = _bound_hi(d.upper)
         t < lo && return 1.0
         t >= hi && return 0.0
+        tp = Float64(d.tp)
+        if tp <= 1e-12
+            lc = _safe_logccdf(d, t)
+            return isfinite(lc) ? clamp(exp(lc), 0.0, 1.0) : 0.0
+        end
         s_t = _safe_ccdf(d.untruncated, t)
         s_hi = isfinite(hi) ? _safe_ccdf(d.untruncated, hi) : 0.0
-        tp = Float64(d.tp)
-        return tp > 0.0 ? clamp((s_t - s_hi) / tp, 0.0, 1.0) : 0.0
+        return clamp((s_t - s_hi) / tp, 0.0, 1.0)
     elseif d isa Distributions.LocationScale
         μ_ls = Float64(d.μ)
         σ_ls = Float64(d.σ)
@@ -532,8 +607,9 @@ end
             return _safe_ccdf(d.ρ, (t - μ_ls) / σ_ls)
         elseif σ_ls < 0.0
             u = (t - μ_ls) / σ_ls
-            # P(μ + σX > t) = P(X < u) = 1 - P(X >= u)
-            return clamp(1.0 - _surv_inclusive_comp(d.ρ, u), 0.0, 1.0)
+            # P(μ + σX > t) = P(X < u) evaluated directly without 1 - S cancellation
+            lc = _safe_logcdf_strict(d.ρ, u)
+            return isfinite(lc) ? clamp(exp(lc), 0.0, 1.0) : 0.0
         else
             return t < μ_ls ? 1.0 : 0.0
         end
@@ -549,26 +625,54 @@ end
     return Float64(Distributions.ccdf(d, t))
 end
 
+@inline function _safe_cdf(d::UnivariateDistribution, t::Float64)::Float64
+    s = _safe_ccdf(d, t)
+    if s >= 0.5 && !(d isa Distributions.Truncated || d isa Distributions.LocationScale ||
+                     d isa Distributions.Censored || d isa Distributions.MixtureModel)
+        c = try Float64(Distributions.cdf(d, t)) catch; NaN end
+        if isfinite(c) && 0.0 <= c <= 1.0
+            return c
+        end
+    end
+    return clamp(1.0 - s, 0.0, 1.0)
+end
+
 @inline function _safe_logccdf(d::UnivariateDistribution, t::Float64)::Float64
     if d isa Dirac
         return t < Float64(d.value) ? 0.0 : -Inf
+    elseif d isa Distributions.MixtureModel
+        ps = Distributions.probs(d)
+        cs = Distributions.components(d)
+        m = -Inf
+        lws = Vector{Float64}(undef, length(cs))
+        @inbounds for i in eachindex(cs)
+            pi = Float64(ps[i])
+            lw = pi > 0.0 ? (log(pi) + _safe_logccdf(cs[i], t)) : -Inf
+            lws[i] = lw
+            lw > m && (m = lw)
+        end
+        isfinite(m) || return -Inf
+        acc = 0.0
+        @inbounds for lw in lws
+            isfinite(lw) && (acc += exp(lw - m))
+        end
+        return min(0.0, m + log(acc))
     elseif d isa Distributions.Censored
         t < _bound_lo(d.lower) && return 0.0
         t >= _bound_hi(d.upper) && return -Inf
         return _safe_logccdf(d.uncensored, t)
-    elseif d isa Distributions.Truncated{<:ContinuousUnivariateDistribution}
+    elseif d isa Distributions.Truncated
         lo = _bound_lo(d.lower)
         hi = _bound_hi(d.upper)
-        t <= lo && return 0.0
+        t < lo && return 0.0
+        if t == lo && !_dist_has_atoms(d.untruncated)
+            return 0.0
+        end
         t >= hi && return -Inf
         lc_t = _safe_logccdf(d.untruncated, t)
         isfinite(lc_t) || return -Inf
-        lc_lo = isfinite(lo) ? _safe_logccdf(d.untruncated, lo) : 0.0
-        if !isfinite(hi)
-            isfinite(lc_lo) || return -Inf
-            return min(0.0, lc_t - lc_lo)
-        end
-        lc_hi = _safe_logccdf(d.untruncated, hi)
+        lc_lo = isfinite(lo) ? _safe_logsurv_inclusive(d.untruncated, lo) : 0.0
+        lc_hi = isfinite(hi) ? _safe_logccdf(d.untruncated, hi) : -Inf
         tp = Float64(d.tp)
         l_tp = if tp > 1e-200
             log(tp)
@@ -584,17 +688,15 @@ end
             return min(0.0, lc_t + log(-expm1(diff_hi)) - l_tp)
         end
         return min(0.0, lc_t - l_tp)
-    elseif d isa Distributions.Truncated{<:DiscreteUnivariateDistribution}
-        s = _safe_ccdf(d, t)
-        return s > 0.0 ? log(s) : -Inf
     elseif d isa Distributions.LocationScale
         μ_ls = Float64(d.μ)
         σ_ls = Float64(d.σ)
         if σ_ls > 0.0
             return _safe_logccdf(d.ρ, (t - μ_ls) / σ_ls)
+        elseif σ_ls < 0.0
+            return _safe_logcdf_strict(d.ρ, (t - μ_ls) / σ_ls)
         else
-            s = _safe_ccdf(d, t)
-            return s > 0.0 ? log(s) : -Inf
+            return t < μ_ls ? 0.0 : -Inf
         end
     elseif d isa DiscreteUnivariateDistribution && !(d isa Distributions.DiscreteNonParametric) && t >= Float64(typemax(Int) - 1024)
         if d isa Geometric
@@ -625,6 +727,17 @@ end
         return Float64(d.σ) > 0.0 ? _prob_at_inf(d.ρ) : 0.0
     elseif d isa Distributions.Censored
         return isinf(_bound_hi(d.upper)) ? _prob_at_inf(d.uncensored) : 0.0
+    elseif d isa Distributions.Truncated
+        isinf(_bound_hi(d.upper)) || return 0.0
+        p_u = _prob_at_inf(d.untruncated)
+        p_u > 0.0 || return 0.0
+        tp = Float64(d.tp)
+        if tp > 1e-200
+            return clamp(p_u / tp, 0.0, 1.0)
+        end
+        lo = _bound_lo(d.lower)
+        lc_lo = isfinite(lo) ? _safe_logsurv_inclusive(d.untruncated, lo) : 0.0
+        return isfinite(lc_lo) ? clamp(exp(log(p_u) - lc_lo), 0.0, 1.0) : 1.0
     elseif d isa Distributions.MixtureModel
         ps = Distributions.probs(d)
         cs = Distributions.components(d)
@@ -644,8 +757,7 @@ end
 @inline function _surv_inclusive_comp(d::UnivariateDistribution, t::Float64)::Float64
     if d isa Dirac
         return t <= Float64(d.value) ? 1.0 : 0.0
-    elseif d isa Distributions.Censored || d isa Distributions.MixtureModel ||
-           d isa Distributions.LocationScale || d isa DiscreteUnivariateDistribution
+    elseif _dist_has_atoms(d)
         return clamp(_surv_strict_comp(d, t) + _atom_prob_comp(d, t), 0.0, 1.0)
     end
     return _surv_strict_comp(d, t)
@@ -682,7 +794,15 @@ end
         hi = _bound_hi(d.upper)
         (t >= lo && t <= hi) || return 0.0
         tp = Float64(d.tp)
-        return tp > 0.0 ? clamp(_atom_prob_comp(d.untruncated, t) / tp, 0.0, 1.0) : 0.0
+        p_u = _atom_prob_comp(d.untruncated, t)
+        p_u > 0.0 || return 0.0
+        if tp > 1e-200
+            return clamp(p_u / tp, 0.0, 1.0)
+        end
+        lc_lo = isfinite(lo) ? _safe_logsurv_inclusive(d.untruncated, lo) : 0.0
+        lc_hi = isfinite(hi) ? _safe_logccdf(d.untruncated, hi) : -Inf
+        l_tp = isfinite(lc_lo) ? ((isfinite(lc_hi) && lc_hi < lc_lo) ? (lc_lo + log(-expm1(lc_hi - lc_lo))) : lc_lo) : -Inf
+        return isfinite(l_tp) ? clamp(exp(log(p_u) - l_tp), 0.0, 1.0) : 0.0
     elseif d isa Distributions.LocationScale
         μ_ls = Float64(d.μ)
         σ_ls = Float64(d.σ)
@@ -690,7 +810,31 @@ end
             return t == μ_ls ? 1.0 : 0.0
         end
         if _dist_has_atoms(d.ρ)
-            return _atom_prob_comp(d.ρ, (t - μ_ls) / σ_ls)
+            u = (t - μ_ls) / σ_ls
+            p = _atom_prob_comp(d.ρ, u)
+            if p > 0.0
+                return p
+            end
+            # Forward-lattice check: recover exact atoms lost to 1-ULP affine inversion rounding
+            k = round(u)
+            if isfinite(k) && abs(u - k) <= 16.0 * eps(max(1.0, abs(u))) &&
+               abs(μ_ls + σ_ls * k - t) <= 16.0 * eps(max(1.0, abs(t)))
+                pk = _atom_prob_comp(d.ρ, k)
+                pk > 0.0 && return pk
+            end
+            if d.ρ isa Distributions.DiscreteNonParametric
+                tol_t = 16.0 * eps(max(1.0, abs(t)))
+                xs = Distributions.support(d.ρ)
+                ps = Distributions.probs(d.ρ)
+                acc = 0.0
+                @inbounds for i in eachindex(xs)
+                    xi = Float64(xs[i])
+                    if isfinite(xi) && abs(μ_ls + σ_ls * xi - t) <= tol_t
+                        acc += Float64(ps[i])
+                    end
+                end
+                return clamp(acc, 0.0, 1.0)
+            end
         end
         return 0.0
     elseif d isa Distributions.DiscreteNonParametric
@@ -770,28 +914,28 @@ end
     (x <= 0.0 ? 0 : floor(Int, x))
 
 function _collect_discrete_atoms!(atoms::Vector{Float64}, dists::AbstractVector{<:UnivariateDistribution},
-                                  t_cap::Float64)
+                                  t_cap::Float64, lo_min::Float64 = 0.0)
     has_int_disc = false
     for d in dists
         if d isa Dirac
             v = Float64(d.value)
-            if isfinite(v) && 0.0 <= v <= t_cap
+            if isfinite(v) && lo_min <= v <= t_cap
                 push!(atoms, v)
             end
         elseif d isa Distributions.Censored
             lo = _bound_lo(d.lower)
             hi = _bound_hi(d.upper)
-            if isfinite(lo) && 0.0 <= lo <= t_cap && Float64(Distributions.cdf(d.uncensored, lo)) > 0.0
+            if isfinite(lo) && lo_min <= lo <= t_cap && Float64(Distributions.cdf(d.uncensored, lo)) > 0.0
                 push!(atoms, lo)
             end
-            if isfinite(hi) && 0.0 <= hi <= t_cap && _surv_inclusive_comp(d.uncensored, hi) > 0.0
+            if isfinite(hi) && lo_min <= hi <= t_cap && _surv_inclusive_comp(d.uncensored, hi) > 0.0
                 push!(atoms, hi)
             end
             if _dist_has_atoms(d.uncensored)
                 sub_atoms = Float64[]
-                _collect_discrete_atoms!(sub_atoms, UnivariateDistribution[d.uncensored], min(t_cap, hi))
+                _collect_discrete_atoms!(sub_atoms, UnivariateDistribution[d.uncensored], min(t_cap, hi), max(lo_min, lo))
                 for ta in sub_atoms
-                    if ta > lo && ta < hi && 0.0 <= ta <= t_cap
+                    if ta > lo && ta < hi && lo_min <= ta <= t_cap
                         push!(atoms, ta)
                     end
                 end
@@ -802,16 +946,16 @@ function _collect_discrete_atoms!(atoms::Vector{Float64}, dists::AbstractVector{
             for i in eachindex(cs)
                 Float64(ps[i]) > 0.0 || continue
                 _dist_has_atoms(cs[i]) || continue
-                _collect_discrete_atoms!(atoms, UnivariateDistribution[cs[i]], t_cap)
+                _collect_discrete_atoms!(atoms, UnivariateDistribution[cs[i]], t_cap, lo_min)
             end
         elseif d isa Distributions.Truncated
             lo = _bound_lo(d.lower)
             hi = _bound_hi(d.upper)
             if _dist_has_atoms(d.untruncated)
                 sub_atoms = Float64[]
-                _collect_discrete_atoms!(sub_atoms, UnivariateDistribution[d.untruncated], min(t_cap, hi))
+                _collect_discrete_atoms!(sub_atoms, UnivariateDistribution[d.untruncated], min(t_cap, hi), max(lo_min, lo))
                 for ta in sub_atoms
-                    if ta >= lo && ta <= hi && 0.0 <= ta <= t_cap
+                    if ta >= lo && ta <= hi && lo_min <= ta <= t_cap
                         push!(atoms, ta)
                     end
                 end
@@ -820,39 +964,32 @@ function _collect_discrete_atoms!(atoms::Vector{Float64}, dists::AbstractVector{
             μ_ls = Float64(d.μ)
             σ_ls = Float64(d.σ)
             if σ_ls == 0.0
-                if isfinite(μ_ls) && 0.0 <= μ_ls <= t_cap
+                if isfinite(μ_ls) && lo_min <= μ_ls <= t_cap
                     push!(atoms, μ_ls)
                 end
             elseif _dist_has_atoms(d.ρ)
+                sub_atoms = Float64[]
                 if σ_ls > 0.0
+                    sub_lo = isfinite(lo_min) ? (lo_min - μ_ls) / σ_ls : -Inf
                     sub_cap = isfinite(t_cap) ? (t_cap - μ_ls) / σ_ls : Inf
-                    sub_atoms = Float64[]
-                    _collect_discrete_atoms!(sub_atoms, UnivariateDistribution[d.ρ], max(0.0, sub_cap))
-                    for sa in sub_atoms
-                        ta = μ_ls + σ_ls * sa
-                        if isfinite(ta) && 0.0 <= ta <= t_cap
-                            push!(atoms, ta)
-                        end
-                    end
+                    _collect_discrete_atoms!(sub_atoms, UnivariateDistribution[d.ρ], sub_cap, sub_lo)
                 else
-                    # Negative scale σ < 0: 0 <= μ + σ*sa <= t_cap => (t_cap - μ)/σ <= sa <= -μ/σ
-                    sub_cap = -μ_ls / σ_ls
-                    sub_atoms = Float64[]
-                    if sub_cap >= 0.0
-                        _collect_discrete_atoms!(sub_atoms, UnivariateDistribution[d.ρ], sub_cap)
-                        for sa in sub_atoms
-                            ta = μ_ls + σ_ls * sa
-                            if isfinite(ta) && 0.0 <= ta <= t_cap
-                                push!(atoms, ta)
-                            end
-                        end
+                    # Negative scale σ < 0: lo_min <= μ + σ*sa <= t_cap => (t_cap - μ)/σ <= sa <= (lo_min - μ)/σ
+                    sub_lo = isfinite(t_cap) ? (t_cap - μ_ls) / σ_ls : -Inf
+                    sub_cap = isfinite(lo_min) ? (lo_min - μ_ls) / σ_ls : Inf
+                    _collect_discrete_atoms!(sub_atoms, UnivariateDistribution[d.ρ], sub_cap, sub_lo)
+                end
+                for sa in sub_atoms
+                    ta = μ_ls + σ_ls * sa
+                    if isfinite(ta) && lo_min <= ta <= t_cap
+                        push!(atoms, ta)
                     end
                 end
             end
         elseif d isa Distributions.DiscreteNonParametric
             for x in Distributions.support(d)
                 xf = Float64(x)
-                if isfinite(xf) && 0.0 <= xf <= t_cap
+                if isfinite(xf) && lo_min <= xf <= t_cap
                     push!(atoms, xf)
                 end
             end
@@ -861,19 +998,24 @@ function _collect_discrete_atoms!(atoms::Vector{Float64}, dists::AbstractVector{
         end
     end
     if has_int_disc
-        # Enumerate non-negative integer atoms while joint survival > 1e-15 (bounded for safety)
-        k_cap = isfinite(t_cap) ? _safe_floor_int(t_cap) : (typemax(Int) - 1024)
+        # Enumerate integer atoms in [lo_min, t_cap] while joint survival > 1e-15 (bounded for safety)
+        k_cap = isfinite(t_cap) ? (t_cap >= Float64(typemax(Int) - 1024) ? (typemax(Int) - 1024) :
+                                   (t_cap <= Float64(typemin(Int) + 1024) ? (typemin(Int) + 1024) : floor(Int, t_cap))) :
+                (typemax(Int) - 1024)
+        k_lo_bound = isfinite(lo_min) ? (lo_min <= Float64(typemin(Int) + 1024) ? (typemin(Int) + 1024) :
+                                         (lo_min >= Float64(typemax(Int) - 1024) ? (typemax(Int) - 1024) : ceil(Int, lo_min))) :
+                     (typemin(Int) + 1024)
         # Fast-path degenerate Binomial(n, 0|1) and skip zero-mass lower tails via quantile/minimum
         k_start = typemax(Int)
         for d in dists
             if d isa Distributions.Binomial
                 p_b = Float64(Distributions.succprob(d))
                 if p_b == 0.0
-                    0.0 <= t_cap && push!(atoms, 0.0)
+                    lo_min <= 0.0 <= t_cap && push!(atoms, 0.0)
                     continue
                 elseif p_b == 1.0
                     nf = Float64(Distributions.ntrials(d))
-                    nf <= t_cap && push!(atoms, nf)
+                    lo_min <= nf <= t_cap && push!(atoms, nf)
                     continue
                 end
             end
@@ -882,34 +1024,53 @@ function _collect_discrete_atoms!(atoms::Vector{Float64}, dists::AbstractVector{
                !(d isa Distributions.MixtureModel) && !(d isa Distributions.Truncated)
                 d_lo = try
                     ql = Float64(Distributions.quantile(d, 1e-15))
-                    isfinite(ql) ? max(0, _safe_floor_int(ql) - 1) : 0
+                    isfinite(ql) ? max(k_lo_bound, floor(Int, ql) - 1) : k_lo_bound
                 catch
-                    ml = try Float64(Distributions.minimum(d)) catch; 0.0 end
-                    isfinite(ml) ? max(0, _safe_floor_int(ml)) : 0
+                    ml = try Float64(Distributions.minimum(d)) catch; lo_min end
+                    isfinite(ml) ? max(k_lo_bound, ceil(Int, ml)) : k_lo_bound
                 end
                 k_start = min(k_start, d_lo)
             end
         end
         if k_start <= k_cap && k_start < typemax(Int)
+            # Compute baseline log-survival at k_start so far-tail truncated windows don't break on absolute 1e-15
+            log_surv_start = 0.0
+            for d in dists
+                ls0 = _safe_logsurv_inclusive(d, Float64(k_start))
+                if !isfinite(ls0)
+                    log_surv_start = -Inf
+                    break
+                end
+                log_surv_start += ls0
+            end
             k = k_start
             steps = 0
             max_steps = 100_000
-            surv_last = 1.0
+            rel_surv_last = 1.0
             while k <= k_cap && steps <= max_steps
                 tf = Float64(k)
                 push!(atoms, tf)
-                surv = 1.0
+                log_surv = 0.0
                 for d in dists
-                    surv *= _surv_strict_comp(d, tf)
-                    surv == 0.0 && break
+                    ls = _safe_logccdf(d, tf)
+                    if !isfinite(ls)
+                        log_surv = -Inf
+                        break
+                    end
+                    log_surv += ls
                 end
-                surv_last = surv
-                surv < 1e-15 && break
+                if !isfinite(log_surv)
+                    rel_surv_last = 0.0
+                    break
+                end
+                rel_log = isfinite(log_surv_start) ? (log_surv - log_surv_start) : log_surv
+                rel_surv_last = rel_log < -700.0 ? 0.0 : exp(rel_log)
+                rel_log < -34.538776394910684 && break  # relative survival < 1e-15
                 k += 1
                 steps += 1
             end
-            if k <= k_cap && steps > max_steps && surv_last > 1e-12
-                throw(DomainError(k, "Competing discrete clock support enumeration exceeded $max_steps integer atoms with remaining joint survival $surv_last; use continuous or `DiscreteNonParametric` distributions for extreme-support clocks."))
+            if k <= k_cap && steps > max_steps && rel_surv_last > 1e-12
+                throw(DomainError(k, "Competing discrete clock support enumeration exceeded $max_steps integer atoms with remaining joint survival $rel_surv_last; use continuous or `DiscreteNonParametric` distributions for extreme-support clocks."))
             end
         end
     end
@@ -1466,8 +1627,8 @@ function carry_conditional_residual(d_old::UnivariateDistribution, d_new::Univar
         dv = _validate_nonneg_dwell(Float64(d_new.value), d_new)
         return max(a, dv)
     end
-    if d_old isa Dirac
-        dv_old = Float64(d_old.value)
+    if d_old isa Dirac || _prob_at_inf(d_old) >= 1.0
+        dv_old = d_old isa Dirac ? Float64(d_old.value) : Inf
         if dv_old <= a || dv_old <= 0.0
             return a
         end
@@ -1490,16 +1651,50 @@ function carry_conditional_residual(d_old::UnivariateDistribution, d_new::Univar
         τ_new = _inv_logccdf_safe(d_new, lc_new_a - e_rem)
         return max(a, τ_new)
     end
-    p_atom_old = _dist_has_atoms(d_old) ? _atom_prob_comp(d_old, τ_old) : 0.0
+    # Snap 1-ULP floating-point drift on τ_old (e.g. from t_birth + τ - t_birth) to nearby atoms of d_old
+    τ_eff_old = τ_old
+    p_atom_old = _dist_has_atoms(d_old) ? _atom_prob_comp(d_old, τ_eff_old) : 0.0
+    if _dist_has_atoms(d_old) && p_atom_old == 0.0 && isfinite(τ_eff_old)
+        tol_at = 16.0 * eps(max(1.0, abs(τ_eff_old)))
+        if d_old isa Distributions.DiscreteNonParametric
+            for xv in Distributions.support(d_old)
+                xvf = Float64(xv)
+                if isfinite(xvf) && abs(xvf - τ_eff_old) <= tol_at
+                    τ_eff_old = xvf
+                    p_atom_old = _atom_prob_comp(d_old, τ_eff_old)
+                    break
+                end
+            end
+        elseif d_old isa Distributions.Censored
+            lo_c = _bound_lo(d_old.lower)
+            hi_c = _bound_hi(d_old.upper)
+            if isfinite(lo_c) && abs(lo_c - τ_eff_old) <= tol_at
+                τ_eff_old = lo_c
+                p_atom_old = _atom_prob_comp(d_old, τ_eff_old)
+            elseif isfinite(hi_c) && abs(hi_c - τ_eff_old) <= tol_at
+                τ_eff_old = hi_c
+                p_atom_old = _atom_prob_comp(d_old, τ_eff_old)
+            end
+        elseif d_old isa DiscreteUnivariateDistribution
+            kr = round(τ_eff_old)
+            if abs(kr - τ_eff_old) <= tol_at
+                pr = _atom_prob_comp(d_old, kr)
+                if pr > 0.0
+                    τ_eff_old = kr
+                    p_atom_old = pr
+                end
+            end
+        end
+    end
     if d_old isa DiscreteUnivariateDistribution || p_atom_old > 0.0
         # Compute conditional survival in log-space to avoid underflow in far tails (e.g., Poisson(1) at age 180)
         lc_old_a = _safe_logccdf(d_old, a)
         if !isfinite(lc_old_a)
-            return max(a, τ_old)
+            return max(a, τ_eff_old)
         end
-        lc_after = _safe_logccdf(d_old, τ_old)
+        lc_after = _safe_logccdf(d_old, τ_eff_old)
         lp_atom = p_atom_old > 0.0 ? log(p_atom_old) :
-                  (d_old isa DiscreteUnivariateDistribution ? Float64(Distributions.logpdf(d_old, τ_old)) : -Inf)
+                  (d_old isa DiscreteUnivariateDistribution ? Float64(Distributions.logpdf(d_old, τ_eff_old)) : -Inf)
         u_w = u_carry === nothing ? 0.5 : clamp(Float64(u_carry), 1e-12, 1.0 - 1e-12)
         lc_atom_w = isfinite(lp_atom) ? (log(u_w) + lp_atom) : -Inf
         lc_mid = if isfinite(lc_after) && isfinite(lc_atom_w)
@@ -1510,7 +1705,7 @@ function carry_conditional_residual(d_old::UnivariateDistribution, d_new::Univar
         elseif isfinite(lc_atom_w)
             min(lc_old_a, lc_atom_w)
         else
-            return max(a, τ_old)
+            return max(a, τ_eff_old)
         end
         e_rem = max(0.0, lc_old_a - lc_mid)
         if d_new isa Exponential
@@ -1518,7 +1713,7 @@ function carry_conditional_residual(d_old::UnivariateDistribution, d_new::Univar
         end
         lc_new_a = _safe_logccdf(d_new, a)
         if !isfinite(lc_new_a)
-            return a >= Float64(Distributions.maximum(d_new)) ? a : max(a, τ_old)
+            return a >= Float64(Distributions.maximum(d_new)) ? a : max(a, τ_eff_old)
         end
         τ_new = _inv_logccdf_safe(d_new, lc_new_a - e_rem)
         return max(a, τ_new)
@@ -1548,17 +1743,21 @@ function _bracket_logccdf_root(d::UnivariateDistribution, target_lc::Float64)::F
     cap = _dist_upper_cap(d)
     hi = isfinite(cap) ? min(cap, max(lo + 1.0, _dist_scale_hint(d))) : max(lo + 1.0, _dist_scale_hint(d))
     bracketed = false
-    for _ in 1:80
+    for _ in 1:1100
         lc_hi = _safe_logccdf(d, hi)
         if lc_hi <= target_lc || hi >= cap
             bracketed = (lc_hi <= target_lc) || isfinite(cap)
             break
         end
         lo = hi
+        if !isfinite(cap) && hi >= floatmax(Float64) * 0.5
+            # Quantile genuinely exceeds floatmax(Float64)
+            return _safe_logccdf(d, floatmax(Float64)) > target_lc ? Inf : floatmax(Float64)
+        end
         hi = min(cap, hi * 2.0)
     end
     if !bracketed
-        return isfinite(cap) ? cap : NaN
+        return isfinite(cap) ? cap : (_safe_logccdf(d, floatmax(Float64)) > target_lc ? Inf : NaN)
     end
     for _ in 1:80
         mid = 0.5 * (lo + hi)
@@ -1576,28 +1775,45 @@ function _bracket_logccdf_root(d::UnivariateDistribution, target_lc::Float64)::F
 end
 
 function _inv_logccdf_safe(d::UnivariateDistribution, target_lc::Float64)::Float64
-    if d isa Exponential
+    if d isa Dirac
+        return Float64(d.value)
+    elseif d isa Exponential
         return -Float64(Distributions.scale(d)) * target_lc
     elseif d isa Weibull
         return Float64(Distributions.scale(d)) * (-target_lc)^(1.0 / Float64(Distributions.shape(d)))
-    elseif d isa Distributions.Truncated{<:ContinuousUnivariateDistribution}
+    elseif d isa Distributions.Censored
         lo = _bound_lo(d.lower)
         hi = _bound_hi(d.upper)
-        lc_lo = isfinite(lo) ? _safe_logccdf(d.untruncated, lo) : 0.0
+        val = _inv_logccdf_safe(d.uncensored, target_lc)
+        return isfinite(val) ? clamp(val, lo, hi) : (isfinite(hi) ? hi : val)
+    elseif d isa Distributions.Truncated
+        lo = _bound_lo(d.lower)
+        hi = _bound_hi(d.upper)
+        lc_lo = isfinite(lo) ? _safe_logsurv_inclusive(d.untruncated, lo) : 0.0
         if !isfinite(hi) && isfinite(lc_lo)
             val = _inv_logccdf_safe(d.untruncated, lc_lo + target_lc)
             if isfinite(val)
                 return max(lo, val)
             end
-        elseif isfinite(hi) && isfinite(lc_lo) && Float64(d.tp) <= 1e-200
+        elseif isfinite(hi) && isfinite(lc_lo)
             lc_hi = _safe_logccdf(d.untruncated, hi)
-            if isfinite(lc_hi) && lc_hi < lc_lo
-                l_tp = lc_lo + log(-expm1(lc_hi - lc_lo))
-                # S_untrunc(x) = S_untrunc(hi) + tp * exp(target_lc)
-                a_t = l_tp + target_lc
-                b_t = lc_hi
-                m_t = max(a_t, b_t)
-                target_untrunc = m_t + log1p(exp(min(a_t, b_t) - m_t))
+            tp = Float64(d.tp)
+            l_tp = if tp > 1e-200
+                log(tp)
+            elseif isfinite(lc_hi) && lc_hi < lc_lo
+                lc_lo + log(-expm1(lc_hi - lc_lo))
+            else
+                lc_lo
+            end
+            if isfinite(l_tp)
+                target_untrunc = if isfinite(lc_hi)
+                    a_t = l_tp + target_lc
+                    b_t = lc_hi
+                    m_t = max(a_t, b_t)
+                    m_t + log1p(exp(min(a_t, b_t) - m_t))
+                else
+                    l_tp + target_lc
+                end
                 val = _inv_logccdf_safe(d.untruncated, target_untrunc)
                 if isfinite(val)
                     return clamp(val, lo, hi)
@@ -1610,6 +1826,54 @@ function _inv_logccdf_safe(d::UnivariateDistribution, target_lc::Float64)::Float
         if σ_ls > 0.0
             val_sub = _inv_logccdf_safe(d.ρ, target_lc)
             isfinite(val_sub) && return μ_ls + σ_ls * val_sub
+        elseif σ_ls == 0.0
+            return μ_ls
+        end
+    elseif d isa Distributions.DiscreteNonParametric
+        xs = Distributions.support(d)
+        ps = Distributions.probs(d)
+        order = sortperm(xs; rev = true)
+        target_s = exp(target_lc)
+        acc = 0.0
+        last_pos = Float64(xs[order[end]])
+        for idx in order
+            pi = Float64(ps[idx])
+            pi > 0.0 || continue
+            xi = Float64(xs[idx])
+            last_pos = xi
+            acc += pi
+            if acc >= target_s
+                return xi
+            end
+        end
+        return last_pos
+    elseif d isa DiscreteUnivariateDistribution && !(d isa Distributions.MixtureModel)
+        # Generalized discrete inverse returning exact integer support satisfying S(k) <= exp(target_lc) < S(k - 1)
+        min_k = try Float64(Distributions.minimum(d)) catch; -Inf end
+        max_k = try Float64(Distributions.maximum(d)) catch; Inf end
+        val = try
+            Float64(Distributions.invlogccdf(d, target_lc))
+        catch
+            NaN
+        end
+        if !isfinite(val)
+            val = _bracket_logccdf_root(d, target_lc)
+        end
+        if !isfinite(val)
+            s_t = exp(target_lc)
+            val = Float64(Distributions.quantile(d, clamp(1.0 - s_t, 0.0, prevfloat(1.0))))
+        end
+        if isfinite(val)
+            val = round(val)
+            isfinite(min_k) && (val = max(min_k, val))
+            isfinite(max_k) && (val = min(max_k, val))
+            while (!isfinite(min_k) || val > min_k) && (val - 1.0 < val) && _safe_logccdf(d, val - 1.0) <= target_lc
+                val -= 1.0
+            end
+            while (!isfinite(max_k) || val < max_k) && (val + 1.0 > val) && _safe_logccdf(d, val) > target_lc
+                val += 1.0
+            end
+            return val
         end
     end
     cap = _dist_upper_cap(d)
@@ -1644,8 +1908,9 @@ Throws `DomainError` if `P(D > age) == 0`.
 """
 function sample_conditional_residual(noise::AbstractSellkeNoise, d::UnivariateDistribution, age::Float64,
                                      lane::UInt64, entity_id::UInt64, sub_id::Integer, step::Integer;
-                                     inclusive::Bool = false)::Float64
-    age < 0.0 && throw(DomainError(age, "Initial age must be non-negative."))
+                                     inclusive::Bool = false,
+                                     _allow_neg_age::Bool = false)::Float64
+    (!_allow_neg_age && age < 0.0) && throw(DomainError(age, "Initial age must be non-negative."))
     if d isa Dirac
         tau = Float64(d.value)
         if inclusive
@@ -1656,9 +1921,60 @@ function sample_conditional_residual(noise::AbstractSellkeNoise, d::UnivariateDi
         return tau - age
     end
     if d isa Exponential
+        if age < 0.0
+            return draw_from_dist(noise, lane, d, entity_id, sub_id, step) - age
+        end
         return draw_from_dist(noise, lane, d, entity_id, sub_id, step)
     end
-    if age == 0.0 && (inclusive || (d isa ContinuousUnivariateDistribution && _atom_prob_comp(d, 0.0) == 0.0))
+    if d isa Distributions.Censored
+        lo_c = _bound_lo(d.lower)
+        hi_c = _bound_hi(d.upper)
+        if age > hi_c || (!inclusive && age >= hi_c)
+            cmp_str = inclusive ? ">=" : ">"
+            throw(DomainError(age, "Impossible initial age $age for distribution $d: P(D $cmp_str a) = 0."))
+        end
+        if isfinite(hi_c) && age == hi_c && inclusive
+            if _surv_inclusive_comp(d.uncensored, hi_c) > 0.0
+                return 0.0
+            end
+            throw(DomainError(age, "Impossible initial age $age for distribution $d: P(D >= a) = 0."))
+        end
+        if age < lo_c || (inclusive && age == lo_c)
+            x_c = draw_from_dist(noise, lane, d, entity_id, sub_id, step)
+            return max(0.0, x_c - age)
+        end
+        # Exact identity for Censored(u, lo, hi) with lo <= age < hi (strict at lo, or any inclusive at age > lo):
+        # {clamp(X, lo, hi) > age} <=> {X > age}, and clamp(X, lo, hi) - age == min(X - age, hi - age).
+        res_u = sample_conditional_residual(noise, d.uncensored, age, lane, entity_id, sub_id, step;
+                                            inclusive = inclusive, _allow_neg_age = _allow_neg_age)
+        return isfinite(hi_c) ? min(res_u, max(0.0, hi_c - age)) : res_u
+    end
+    if d isa Distributions.Truncated
+        lo_t = _bound_lo(d.lower)
+        hi_t = _bound_hi(d.upper)
+        if age > hi_t || (!inclusive && age >= hi_t)
+            cmp_str = inclusive ? ">=" : ">"
+            throw(DomainError(age, "Impossible initial age $age for distribution $d: P(D $cmp_str a) = 0."))
+        end
+        if isinf(hi_t)
+            # Lower-truncated only: exact reduction to d.untruncated!
+            if age < lo_t || (inclusive && age == lo_t)
+                if isfinite(lo_t)
+                    res_lo = sample_conditional_residual(noise, d.untruncated, lo_t, lane, entity_id, sub_id, step;
+                                                         inclusive = true, _allow_neg_age = true)
+                    return max(0.0, (lo_t - age) + res_lo)
+                else
+                    x_u = draw_from_dist(noise, lane, d.untruncated, entity_id, sub_id, step)
+                    return max(0.0, x_u - age)
+                end
+            else
+                return sample_conditional_residual(noise, d.untruncated, age, lane, entity_id, sub_id, step;
+                                                   inclusive = inclusive, _allow_neg_age = _allow_neg_age)
+            end
+        end
+    end
+    d_min = try Float64(Distributions.minimum(d)) catch; -Inf end
+    if age == 0.0 && d_min >= 0.0 && (inclusive || (d isa ContinuousUnivariateDistribution && _atom_prob_comp(d, 0.0) == 0.0))
         return draw_from_dist(noise, lane, d, entity_id, sub_id, step)
     end
     if d isa Distributions.MixtureModel
@@ -1675,8 +1991,7 @@ function sample_conditional_residual(noise::AbstractSellkeNoise, d::UnivariateDi
             end
             ci = cs[i]
             lc_i = if inclusive && _dist_has_atoms(ci)
-                s_inc = _surv_inclusive_comp(ci, age)
-                s_inc > 0.0 ? log(s_inc) : _safe_logccdf(ci, age)
+                _safe_logsurv_inclusive(ci, age)
             else
                 _safe_logccdf(ci, age)
             end
@@ -1701,15 +2016,17 @@ function sample_conditional_residual(noise::AbstractSellkeNoise, d::UnivariateDi
                 break
             end
         end
-        return sample_conditional_residual(noise, cs[k_pick], age, lane, entity_id, sub_id + 10_000 * k_pick, step; inclusive = inclusive)
+        return sample_conditional_residual(noise, cs[k_pick], age, lane, entity_id, sub_id + 10_000 * k_pick, step;
+                                           inclusive = inclusive, _allow_neg_age = _allow_neg_age)
     end
     if d isa Distributions.Truncated{<:DiscreteUnivariateDistribution} &&
        (d.untruncated isa Distributions.DiscreteNonParametric || d.untruncated isa Dirac ||
         d.untruncated isa Distributions.MixtureModel || d.untruncated isa Distributions.LocationScale)
         lo_t = _bound_lo(d.lower)
         hi_t = _bound_hi(d.upper)
+        # Note: isinf(hi_t) was already handled above, so hi_t is finite here.
         sub_atoms = Float64[]
-        _collect_discrete_atoms!(sub_atoms, UnivariateDistribution[d], isfinite(hi_t) ? hi_t : Inf)
+        _collect_discrete_atoms!(sub_atoms, UnivariateDistribution[d], hi_t, max(lo_t, age))
         sort!(sub_atoms)
         unique!(sub_atoms)
         u_draw = draw_uniform(noise, lane, entity_id, sub_id, step)
@@ -1740,19 +2057,40 @@ function sample_conditional_residual(noise::AbstractSellkeNoise, d::UnivariateDi
         end
         return max(0.0, last_x - age)
     end
-    if d isa Distributions.LocationScale && Float64(d.σ) < 0.0
+    if d isa Distributions.LocationScale
         μ_ls = Float64(d.μ)
         σ_ls = Float64(d.σ)
-        u_hi = (age - μ_ls) / σ_ls
-        p_surv = inclusive ? _surv_inclusive_comp(d, age) : _safe_ccdf(d, age)
-        if !(p_surv > 0.0)
-            cmp_str = inclusive ? ">=" : ">"
-            throw(DomainError(age, "Impossible initial age $age for distribution $d: P(D $cmp_str a) = 0."))
+        if σ_ls == 0.0
+            if (inclusive ? age > μ_ls : age >= μ_ls)
+                cmp_str = inclusive ? ">=" : ">"
+                throw(DomainError(age, "Impossible initial age $age for distribution $d: P(D $cmp_str a) = 0."))
+            end
+            return max(0.0, μ_ls - age)
+        elseif σ_ls < 0.0
+            lc_surv = inclusive ? _safe_logsurv_inclusive(d, age) : _safe_logccdf(d, age)
+            if !isfinite(lc_surv)
+                cmp_str = inclusive ? ">=" : ">"
+                throw(DomainError(age, "Impossible initial age $age for distribution $d: P(D $cmp_str a) = 0."))
+            end
+            u_draw = draw_uniform(noise, lane, entity_id, sub_id, step)
+            target_lcdf = lc_surv + log(clamp(u_draw, nextfloat(0.0), prevfloat(1.0)))
+            val_sub = try
+                Float64(Distributions.invlogcdf(d.ρ, target_lcdf))
+            catch
+                p_sub = clamp(exp(target_lcdf), nextfloat(0.0), prevfloat(1.0))
+                Float64(Distributions.quantile(d.ρ, p_sub))
+            end
+            return max(0.0, μ_ls + σ_ls * val_sub - age)
+        else
+            age_sub = (age - μ_ls) / σ_ls
+            lo_sub = try Float64(Distributions.minimum(d.ρ)) catch; -Inf end
+            if age_sub < lo_sub || (inclusive && age_sub <= lo_sub)
+                val_sub = draw_from_dist(noise, lane, d.ρ, entity_id, sub_id, step)
+                return max(0.0, μ_ls + σ_ls * val_sub - age)
+            end
+            return σ_ls * sample_conditional_residual(noise, d.ρ, age_sub, lane, entity_id, sub_id, step;
+                                                      inclusive = inclusive, _allow_neg_age = true)
         end
-        u_draw = draw_uniform(noise, lane, entity_id, sub_id, step)
-        q_prob = clamp(u_draw * p_surv, nextfloat(0.0), prevfloat(1.0))
-        val_sub = Float64(Distributions.quantile(d.ρ, q_prob))
-        return max(0.0, μ_ls + σ_ls * val_sub - age)
     end
     if d isa Distributions.DiscreteNonParametric
         xs = Distributions.support(d)
@@ -1785,32 +2123,27 @@ function sample_conditional_residual(noise::AbstractSellkeNoise, d::UnivariateDi
         end
         return max(0.0, last_x - age)
     end
-    if d isa Distributions.LocationScale && d.ρ isa DiscreteUnivariateDistribution
-        μ_ls = Float64(d.μ)
-        σ_ls = Float64(d.σ)
-        if σ_ls > 0.0
-            age_sub = (age - μ_ls) / σ_ls
-            lo_sub = try Float64(Distributions.minimum(d.ρ)) catch; -Inf end
-            if age_sub < lo_sub || (inclusive && age_sub <= lo_sub)
-                val_sub = draw_from_dist(noise, lane, d.ρ, entity_id, sub_id, step)
-                return max(0.0, μ_ls + σ_ls * val_sub - age)
+    if inclusive && _dist_has_atoms(d) && !(d isa DiscreteUnivariateDistribution)
+        p_eq = _atom_prob_comp(d, age)
+        lc_gt = _safe_logccdf(d, age)
+        if p_eq > 0.0
+            if !isfinite(lc_gt)
+                return 0.0
             end
-            return σ_ls * sample_conditional_residual(noise, d.ρ, age_sub, lane, entity_id, sub_id, step; inclusive = inclusive)
+            lp_eq = log(p_eq)
+            m = max(lc_gt, lp_eq)
+            lc_ge = m + log1p(exp(min(lc_gt, lp_eq) - m))
+            p_zero = clamp(exp(lp_eq - lc_ge), 0.0, 1.0)
+            u_tie = draw_uniform(noise, lane, entity_id, sub_id + 50_000, step)
+            if u_tie < p_zero
+                return 0.0
+            end
+        elseif !isfinite(lc_gt)
+            throw(DomainError(age, "Impossible initial age $age for distribution $d: P(D >= a) = 0."))
         end
     end
     lc_a = if inclusive && d isa DiscreteUnivariateDistribution
-        lc_gt = _safe_logccdf(d, age)
-        lp_eq = let p_eq = _atom_prob_comp(d, age)
-            p_eq > 0.0 ? log(p_eq) : -Inf
-        end
-        if isfinite(lc_gt) && isfinite(lp_eq)
-            m = max(lc_gt, lp_eq)
-            m + log1p(exp(min(lc_gt, lp_eq) - m))
-        elseif isfinite(lc_gt)
-            lc_gt
-        else
-            lp_eq
-        end
+        _safe_logsurv_inclusive(d, age)
     else
         _safe_logccdf(d, age)
     end
@@ -2847,11 +3180,22 @@ function _compile_autonomous_exits_impl(report::CompilationReport)::Dict{Int, Co
                     return true
                 end
                 sub_h = Symbolics.substitute(sc.per_capita_hazards[r_idx], subs_map)
-                # Intervention-protected zero-rate reactions remain in active_reactions; check original hazard
-                h_eff = _is_symbolically_zero(sub_h) ? sc.per_capita_hazards[r_idx] : sub_h
+                # Intervention-protected reactions (whether zero or partially zeroed like `δ + θ*Q/N`)
+                # remain in `report.kept_param_rxs`; check original symbolic hazard for species dependence.
+                h_eff = (r_idx in report.kept_param_rxs || _is_symbolically_zero(sub_h)) ? sc.per_capita_hazards[r_idx] : sub_h
                 return !sc.linear_in_source[r_idx] || _depends_on_any_species(h_eff, adapted.species)
             end
             is_dr_now || push!(auto_comp_list, u_i)
+        end
+    end
+
+    bound_rx_tags = Set{Symbol}()
+    for k_t in keys(passage_by_tag)
+        k_t in all_rx_tags && push!(bound_rx_tags, k_t)
+    end
+    for b_v in values(branch_by_source)
+        for b_t in b_v.rx_tags
+            b_t in all_rx_tags && push!(bound_rx_tags, b_t)
         end
     end
 
@@ -2919,10 +3263,13 @@ function _compile_autonomous_exits_impl(report::CompilationReport)::Dict{Int, Co
                 end
                 if r_match === nothing && !(btag in all_rx_tags)
                     # Fallback match by destination symbol ONLY for unresolved untagged `with_sellke` specs
+                    # (allowing reactions carrying non-spec tags such as `[sellke_role = ...]`, while never
+                    # stealing reactions bound to another tag-bound spec).
                     bdest = bspec.dests[bi]
                     for r_idx in all_out_rxs
                         r_idx in matched_rxs && continue
-                        _extract_rx_sellke_tag(adapted.reactions[r_idx].misc) === nothing || continue
+                        rtag_c = _extract_rx_sellke_tag(adapted.reactions[r_idx].misc)
+                        (rtag_c !== nothing && rtag_c in bound_rx_tags) && continue
                         d_idx = sc.reaction_dests[r_idx]
                         d_sym = d_idx === nothing ? nothing : sps_names[d_idx]
                         if d_sym === bdest
@@ -2931,7 +3278,10 @@ function _compile_autonomous_exits_impl(report::CompilationReport)::Dict{Int, Co
                         end
                     end
                 end
-                r_match === nothing && continue
+                if r_match === nothing
+                    bdest_str = bspec.dests[bi] === nothing ? "∅" : string(bspec.dests[bi])
+                    throw(ArgumentError("`@branch` arm `$u_sym --> $bdest_str` (tag `:$btag`) matched no remaining outgoing reaction from `$u_sym` (ensure every branch arm corresponds 1-to-1 with a distinct reaction and does not target a counter species)."))
+                end
                 # Reject conflicting PassageSpec attached directly to a @branch reaction (ADR-001)
                 rtag_m = _extract_rx_sellke_tag(adapted.reactions[r_match].misc)
                 d_idx_m = sc.reaction_dests[r_match]
@@ -3107,6 +3457,25 @@ function _compile_autonomous_exits_impl(report::CompilationReport)::Dict{Int, Co
             dist_fns = Any[]
             dist_td = Bool[]
             suppressed_rxs = Int[]
+
+            # Verify every untagged `(:src => :dst)` PassageSpec for `u_sym` binds 1-to-1 to a single
+            # structural outgoing reaction (catching counter_species mismatches and duplicate `I --> R` reactions).
+            all_out_rxs_u = Int[r_idx for r_idx in eachindex(adapted.reactions) if sc.reaction_sources[r_idx] == u_idx]
+            for ((ps_src, ps_dst), _) in passage_by_rx_pair
+                ps_src === u_sym || continue
+                n_pair_match = 0
+                for r_chk in all_out_rxs_u
+                    rtag_chk = _extract_rx_sellke_tag(adapted.reactions[r_chk].misc)
+                    (rtag_chk !== nothing && haskey(passage_by_tag, rtag_chk)) && continue
+                    d_chk = sc.reaction_dests[r_chk]
+                    d_sym_chk = d_chk === nothing ? nothing : sps_names[d_chk]
+                    d_sym_chk === ps_dst && (n_pair_match += 1)
+                end
+                if n_pair_match != 1
+                    dst_str = ps_dst === nothing ? "∅" : string(ps_dst)
+                    throw(ArgumentError("Untagged `PassageSpec` `:$ps_src => $dst_str` matched $n_pair_match outgoing reaction(s) from `$u_sym` (expected exactly 1; check `counter_species` or use tagged `@sellke_network` reactions for parallel edges)."))
+                end
+            end
 
             for r_idx in out_rxs
                 d_idx = sc.reaction_dests[r_idx]

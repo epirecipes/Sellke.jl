@@ -196,12 +196,25 @@ function _rtc_inner_loop!(cp::CompiledPropensities{F},
     rxs = adapted.reactions
 
     while t <= t_end
-        cp.eval!(rates, u, t)
+        u_f = Float64.(u)
+        cp.eval!(rates, u_f, t)
 
         # Validate finite non-negative rates & find earliest firing channel
         dt_min = Inf
         j_star = 0
         @inbounds for j in 1:n_rx
+            rx_j = rxs[j]
+            enabled_j = true
+            for (si, st) in rx_j.substrates
+                if u[si] < st
+                    enabled_j = false
+                    break
+                end
+            end
+            if !enabled_j
+                rates[j] = 0.0
+                continue
+            end
             rj = rates[j]
             if !isfinite(rj) || rj < -const_tol
                 error("Invalid propensity $rj for reaction #$(j) (`$(rxs[j].id)`) at t=$t, u=$u.")

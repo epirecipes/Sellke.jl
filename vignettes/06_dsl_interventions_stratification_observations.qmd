@@ -10,7 +10,7 @@ This vignette showcases `Sellke.jl`'s high-level modeling layer—combining the 
 1. **Compact `@sellke_network` DSL v2:** compile-time `@for` indexed loops, `@description` metadata, parameter `[bounds = (lo, hi)]` validation, Catalyst `@observables` indexing (`sol[:I_tot]`), and unified `(rate, ~ Dist)` physiological-delay syntax.
 2. **Declarative `@flow` blocks:** write coupled `(xc, xd)` hybrid PDMPs (behavioral feedback, resource/food dynamics) directly inside `@sellke_network` without manual `ContinuousFlow` wiring or DDEs.
 3. **Composable categorical-style `@interventions`:** `scale_param`, `set_param`, `add_param`, `cap_param`, `floor_param`, plus instantaneous population pulses `transfer_pop` (mass vaccination / quarantine) and `pulse_pop` (importation)—with algebraic overlap conflict checking, automatic baseline restoration at span end, and `carry_autonomous = true` mid-flight dwell rescaling.
-4. **Programmatic `stratify` & `lift_interventions`:** lift any base `@sellke_network` (including non-exponential dwells and `@branch` routing) across age, risk, or spatial strata with numeric or symbolic mixing matrices, and transport base intervention programs automatically via `stratify_map`.
+4. **Programmatic `stratify` & `lift_interventions`:** lift standard `@sellke_network` models (including non-exponential dwells and `@branch` routing, with constant population denominators rather than `@flow`, `@susceptibility`, or `S + I + R` denominators) across age, risk, or spatial strata with numeric or symbolic mixing matrices, and transport base intervention programs automatically via `stratify_map`.
 5. **Declarative observation models:** separate latent epidemic trajectories from noisy surveillance (`BinomialReporting`, `PoissonReporting`, `NegativeBinomialReporting`, `PrevalenceSurvey`, `DelayedReporting`) with `observe` and AD-safe `observation_loglikelihood`.
 
 ---
@@ -89,7 +89,7 @@ println("Final S = ", sol_beh[:S][end], ", peak caution c(t) = ", round(maximum(
 
 ### 2.2 Unified `(rate, ~ Dist)` Physiological Threshold Syntax
 
-Pairing `@flow` with the unified `(rate, ~ Dist)` threshold syntax lets any compartment mature or transition once an integrated continuous rate crosses a fixed (`~ Dirac(m)`) or random (`~ Gamma(...)`) threshold—eliminating delay differential equations completely. For a complete ecological benchmark comparing `CalendarTimeInversion` and `CHVInversion` on Nisbet & Gurney's Type-2, Type-3, and Type-5 Damselfly models, see **Vignette 7**:
+Pairing `@flow` with the unified `(rate, ~ Dist)` threshold syntax lets any compartment mature or transition once an integrated continuous rate crosses a fixed (`~ Dirac(m)`) or random (`~ Gamma(...)`) threshold—eliminating delay differential equations completely. For Nisbet & Gurney's Type-2, Type-3, and Type-5 Damselfly ecological models (including a `CalendarTimeInversion` vs. `CHVInversion` comparison on the damselfly model), see **Vignette 7**:
 
 ```{julia}
 phys_delay = @sellke_network begin

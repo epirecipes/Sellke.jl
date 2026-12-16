@@ -6,7 +6,7 @@ engine: julia
 
 ## Cause-Conditioned `TransmissionTree` Attribution
 
-Passing `save_transmission_tree = true` to `SellkeIndividual` (or `SellkeNetwork`) records the full individual transmission genealogy using a dynamic $O(\log I)$ Fenwick tree keyed on a dedicated Philox4x64 lane (`LANE_DONOR`). Because `LANE_DONOR` is completely isolated from threshold and dwell lanes, turning tree recording on or off leaves the epidemic trajectory **bit-for-bit invariant**.
+Passing `save_transmission_tree = true` to `SellkeIndividual` (or `SellkeNetwork` on `NetworkContact`, `MultiLayer`, or `SpatialKernel` graphs; `Households` does not record trees) records the full individual transmission genealogy using a dynamic $O(\log I)$ Fenwick tree keyed on a dedicated Philox4x64 lane (`LANE_DONOR`). Because `LANE_DONOR` is completely isolated from threshold and dwell lanes, turning tree recording on or off leaves the epidemic trajectory **bit-for-bit invariant**.
 
 In heterogeneous infectivity models, donor sampling automatically performs **size-biased attribution** proportional to each active infective's weight $\iota_j$:
 
@@ -44,7 +44,7 @@ println("Mean offspring         : ", round(mean(offspring); digits = 2))
 
 ## Dated Newick Export & `Phylodynamics.jl` Bridge
 
-`to_newick(tree)` serializes the transmission tree into a dated Newick phylogeny (binary internal splits at exact transmission times, tips at recovery or censoring times; when a simulation starts with multiple founders, their lineages are joined under a single artificial root, which is multifurcating when there are three or more founders). When `Phylodynamics.jl` is loaded, `to_phylotree(tree)` converts directly to a `Phylodynamics.PhyloTree`:
+`to_newick(tree)` serializes the transmission tree into a dated Newick phylogeny (binary internal splits at exact transmission times, tips at recovery times or at the last recorded event time by default—pass `t_end` to extend active tips to the censoring horizon; when a simulation starts with multiple founders, their lineages are joined under a single artificial root, which is multifurcating when there are three or more founders). When `Phylodynamics.jl` is loaded, `to_phylotree(tree)` converts directly to a `Phylodynamics.PhyloTree`:
 
 ```{julia}
 nwk = to_newick(tree; prefix = "host_")
@@ -59,7 +59,7 @@ ptree = to_phylotree(tree; prefix = "host_")
 
 ## Right-Censored `sellke_residuals` Goodness-of-Fit
 
-For any uncoarsened (`saveat = nothing`) continuous-time, well-mixed, autonomous, homogeneous trajectory without `@flow`, interventions, or custom `[threshold]` distributions, the latent Sellke infection thresholds $Q_i$ are i.i.d. $\mathrm{Exp}(1)$, and the implied observed thresholds $Q_i = \Lambda(T_i)$ of infected individuals together with right-censored thresholds $\Lambda(t_{\mathrm{end}})$ of remaining susceptibles are jointly right-censored at the realized total pressure $\Lambda(t_{\mathrm{end}})$ under the true model.
+For any uncoarsened (`saveat = nothing`) continuous-time, well-mixed, autonomous, homogeneous trajectory without `@flow`, `@infectivity`, interventions, births/re-entry into the driven class, or custom `[threshold]` distributions, the latent Sellke infection thresholds $Q_i$ are i.i.d. $\mathrm{Exp}(1)$, and the implied observed thresholds $Q_i = \Lambda(T_i)$ of infected individuals together with right-censored thresholds $\Lambda(t_{\mathrm{end}})$ of remaining susceptibles are jointly right-censored at the realized total pressure $\Lambda(t_{\mathrm{end}})$ under the true model.
 
 `sellke_residuals(sol)` computes:
 - Exact right-censored counting-process **martingale score** $M = N_{\mathrm{events}} - \sum_i Q_i$ (exact theoretical mean $0$!), and

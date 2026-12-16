@@ -57,7 +57,7 @@ Consider an environmentally transmitted pathogen: infected hosts shed pathogen p
 
 $$I \xrightarrow{\rho} I + W, \qquad W \xrightarrow{\delta} \varnothing, \qquad S + W \xrightarrow{\beta_W / N} I + W, \qquad I \xrightarrow{\gamma} R.$$
 
-By default, `classify` conservatively assigns `:trajectory` because $W$ is created catalytically. Passing `allow_shed_species = true` invokes `Sellke.jl`'s **exact symbolic shed-species reduction**: each case with infectious duration $\tau_j$ and infectivity $\iota_j$ sheds $K_j \sim \mathrm{Poisson}(\rho \iota_j \tau_j)$ environmental particles whose total lifetime is $L_j \sim \mathrm{Gamma}(K_j, 1/\delta)$, recovering **exact finite-$N$ Level-1 `final_size`**!
+By default, `classify` conservatively assigns `:trajectory` because $W$ is created catalytically. Passing `allow_shed_species = true` (for homogeneous shedders without `[infectivity]` heterogeneity) invokes `Sellke.jl`'s **exact symbolic shed-species reduction**: each case with infectious duration $\tau_j$ sheds $K_j \sim \mathrm{Poisson}(\rho \tau_j)$ environmental particles whose total lifetime is $L_j \sim \mathrm{Gamma}(K_j, 1/\delta)$, recovering **exact finite-$N$ Level-1 `final_size`**!
 
 ```{julia}
 rn_shed = @reaction_network begin

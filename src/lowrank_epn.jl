@@ -198,6 +198,38 @@ function simulate_lowrank(lr::LowRankContact,
         Q_single = [draw_exp(noise, LANE_Q_IND, 1, 0, i) for i in 1:N]
     end
 
+    # Drain zero-duration founder recoveries (e.g., Dirac(0.0)) before initial t0 save
+    V_peak = copy(V)
+    @inline function _recompute_V!()
+        fill!(V, 0.0)
+        if n_I > 0
+            @inbounds for k_act in 1:N
+                state[k_act] == Int8(1) || continue
+                for r_act in 1:R
+                    V[r_act] += lr.W_inf[k_act, r_act]
+                end
+            end
+        end
+        copyto!(V_peak, V)
+        return nothing
+    end
+    while !isempty(rec_heap) && first(rec_heap)[1] <= t0
+        _, j = pop!(rec_heap)
+        if state[j] == Int8(1)
+            state[j] = Int8(2)
+            rec_t[j] = t0
+            n_I -= 1; n_R += 1
+            @inbounds for r in 1:R
+                V[r] = max(0.0, V[r] - lr.W_inf[j, r])
+            end
+        end
+    end
+    if n_I == 0
+        fill!(V, 0.0); fill!(V_peak, 0.0)
+    elseif any(r -> V_peak[r] > 0.0 && V[r] <= 1e-12 * V_peak[r], 1:R)
+        _recompute_V!()
+    end
+
     save_grid = _build_save_grid(saveat, t0, t1)
     ts_out = Float64[]
     S_out = Int[]; I_out = Int[]; R_out = Int[]
@@ -295,6 +327,9 @@ function simulate_lowrank(lr::LowRankContact,
             push!(rec_heap, (t + τ, next_node))
             @inbounds for r in 1:R
                 V[r] += lr.W_inf[next_node, r]
+                if V[r] > V_peak[r]
+                    V_peak[r] = V[r]
+                end
             end
             if save_grid === nothing
                 push!(ts_out, t); push!(S_out, n_S); push!(I_out, n_I); push!(R_out, n_R)
@@ -311,6 +346,13 @@ function simulate_lowrank(lr::LowRankContact,
                     @inbounds for r in 1:R
                         V[r] = max(0.0, V[r] - lr.W_inf[j, r])
                     end
+                end
+            end
+            if rec_fired_tie
+                if n_I == 0
+                    fill!(V, 0.0); fill!(V_peak, 0.0)
+                elseif any(r -> V_peak[r] > 0.0 && V[r] <= 1e-12 * V_peak[r], 1:R)
+                    _recompute_V!()
                 end
             end
             if save_grid === nothing
@@ -336,6 +378,11 @@ function simulate_lowrank(lr::LowRankContact,
                         V[r] = max(0.0, V[r] - lr.W_inf[j, r])
                     end
                 end
+            end
+            if n_I == 0
+                fill!(V, 0.0); fill!(V_peak, 0.0)
+            elseif any(r -> V_peak[r] > 0.0 && V[r] <= 1e-12 * V_peak[r], 1:R)
+                _recompute_V!()
             end
             if save_grid === nothing
                 push!(ts_out, t); push!(S_out, n_S); push!(I_out, n_I); push!(R_out, n_R)
@@ -466,7 +513,7 @@ function draw_correlated_traits(traits::AbstractCorrelatedTraits, N::Integer;
             u2 = draw_uniform(noise, LANE_HET_INF, i, 0, 1)
             z1 = _norm_invcdf(u1)
             z2 = ρ * z1 + s_orth * _norm_invcdf(u2)
-            v2 = _std_norm_cdf(z2)
+            v2 = clamp(_std_norm_cdf(z2), nextfloat(0.0), prevfloat(1.0))
             A[i] = max(0.0, Float64(Distributions.quantile(traits.sus_dist, u1)))
             B[i] = max(0.0, Float64(Distributions.quantile(traits.inf_dist, v2)))
         end
@@ -521,9 +568,17 @@ function final_size_correlated_traits(traits::AbstractCorrelatedTraits,
                                       N::Real = S0 + I0,
                                       noise::AbstractSellkeNoise = SellkeNoise(1, 1))
     s0, i0 = Int(S0), Int(I0)
+    (s0 >= 0 && i0 >= 0) || throw(ArgumentError("S0 and I0 must be >= 0; got S0=$s0, I0=$i0."))
     N_tot = s0 + i0
     Nf = Float64(N)
     βf = Float64(β)
+    (isfinite(Nf) && Nf > 0.0) || throw(ArgumentError("N must be finite and > 0; got $N."))
+    (isfinite(βf) && βf >= 0.0) || throw(ArgumentError("β must be finite and >= 0; got $β."))
+    if N_tot == 0
+        return (final_size = 0, attack_rate = 0.0, total_hazard = 0.0,
+                A = Float64[], B = Float64[], emp_corr = 0.0, emp_eab = 0.0,
+                infected_mask = BitVector())
+    end
     tr = draw_correlated_traits(traits, N_tot; noise = noise)
     A, B = tr.A, tr.B
 
@@ -587,9 +642,13 @@ function simulate_correlated_traits(traits::AbstractCorrelatedTraits,
                                     saveat = nothing,
                                     noise::AbstractSellkeNoise = SellkeNoise(1, 1))::LowRankSolution
     s0, i0 = Int(S0), Int(I0)
+    (s0 >= 0 && i0 >= 0) || throw(ArgumentError("S0 and I0 must be >= 0; got S0=$s0, I0=$i0."))
     N_tot = s0 + i0
     Nf = Float64(N)
     βf = Float64(β)
+    (isfinite(Nf) && Nf > 0.0) || throw(ArgumentError("N must be finite and > 0; got $N."))
+    (isfinite(βf) && βf >= 0.0) || throw(ArgumentError("β must be finite and >= 0; got $β."))
+    N_tot >= 1 || throw(ArgumentError("simulate_correlated_traits requires S0 + I0 >= 1; got S0=$s0, I0=$i0."))
     tr = draw_correlated_traits(traits, N_tot; noise = noise)
     W_sus = reshape(tr.A, N_tot, 1)
     W_inf = reshape((βf / Nf) .* tr.B, N_tot, 1)

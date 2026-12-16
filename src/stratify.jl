@@ -261,6 +261,26 @@ function stratify(rn::ReactionSystem, strata::Pair{Symbol, <:AbstractVector};
         return old_misc
     end
 
+    orig_cat_rxs = Catalyst.reactions(isempty(ModelingToolkitBase.get_systems(rn)) ? rn : Catalyst.flatten(rn))
+    function _clone_rx_meta(r_idx::Int, old_misc, s::Int, sd::Dict{Any, Any})
+        out = Pair{Symbol, Any}[]
+        om = orig_cat_rxs[r_idx].metadata
+        if !isempty(om)
+            for pr in om
+                k = first(pr)
+                k === :misc && continue
+                v = last(pr)
+                if k === :noise_scaling && !(v isa Number && !(v isa Symbolics.Num))
+                    v = Symbolics.substitute(v, sd)
+                end
+                push!(out, k => v)
+            end
+        end
+        rmeta = _clone_misc(old_misc, s)
+        rmeta !== nothing && push!(out, :misc => rmeta)
+        return out
+    end
+
     # Pre-index ThresholdSpec tags & (source, dest) pairs to detect unsafe cross-stratum expansion
     thresh_tags = Set{Symbol}()
     thresh_pairs = Set{Tuple{Symbol, Union{Symbol, Nothing}}}()
@@ -294,7 +314,8 @@ function stratify(rn::ReactionSystem, strata::Pair{Symbol, <:AbstractVector};
         rate_dep_other = Int[]
         rate_dep_src = false
         if !is_bimol_cat && length(consumed_entries) == 1 && consumed_entries[1].second == -1 &&
-           length(rx.substrates) == 1 && rx.substrates[1].first == consumed_entries[1].first
+           length(rx.substrates) == 1 && rx.substrates[1].first == consumed_entries[1].first &&
+           rx.substrates[1].second == 1
             src_i = consumed_entries[1].first
             for (si, sp) in enumerate(adapted.species)
                 if any(v -> isequal(v, sp), rvars)
@@ -320,8 +341,9 @@ function stratify(rn::ReactionSystem, strata::Pair{Symbol, <:AbstractVector};
             end
         end
 
-        # Reject ambiguous higher-order multi-species reactions (e.g. `S + 2I --> 3I`) under K > 1
-        if K > 1 && !is_bimol_cat && !is_rate_donor && length(rx.substrates) >= 2
+        # Reject ambiguous higher-order multi-species or higher-stoichiometry reactions (e.g. `S + 2I --> 3I`, `2I --> I + R`) under K > 1
+        if K > 1 && !is_bimol_cat && !is_rate_donor &&
+           (length(rx.substrates) >= 2 || any(p -> p.second > 1, rx.substrates))
             throw(ArgumentError("Cannot unambiguously stratify higher-order / multi-body reaction `$(rx.id)` under `mixing`; construct the stratified model explicitly with `@for`."))
         end
 
@@ -376,8 +398,8 @@ function stratify(rn::ReactionSystem, strata::Pair{Symbol, <:AbstractVector};
                 r_prods = prod_ord
                 r_prod_s = Int[prod_acc[sp_v] for sp_v in prod_ord]
 
-                rmeta = _clone_misc(rx.misc, s)
-                kw = rmeta === nothing ? NamedTuple() : (metadata = [(:misc => rmeta)],)
+                meta_vec = _clone_rx_meta(r_idx, rx.misc, s, sd)
+                kw = isempty(meta_vec) ? NamedTuple() : (metadata = meta_vec,)
                 push!(new_rxs, Catalyst.Reaction(r_rate, r_subs, r_prods, r_sub_s, r_prod_s; kw...))
             end
         elseif is_rate_donor
@@ -396,9 +418,9 @@ function stratify(rn::ReactionSystem, strata::Pair{Symbol, <:AbstractVector};
                 r_prods = isempty(pos_net) ? nothing : Any[sp_mat[pi, s] for (pi, _) in pos_net]
                 r_prod_s = isempty(pos_net) ? nothing : Int[dn for (_, dn) in pos_net]
 
-                rmeta = _clone_misc(rx.misc, s)
-                kw = rmeta === nothing ? (only_use_rate = rx.only_use_rate,) :
-                     (only_use_rate = rx.only_use_rate, metadata = [(:misc => rmeta)])
+                meta_vec = _clone_rx_meta(r_idx, rx.misc, s, sd)
+                kw = isempty(meta_vec) ? (only_use_rate = rx.only_use_rate,) :
+                     (only_use_rate = rx.only_use_rate, metadata = meta_vec)
                 push!(new_rxs, Catalyst.Reaction(r_rate, r_subs, r_prods, r_sub_s, r_prod_s; kw...))
             end
         else
@@ -410,9 +432,9 @@ function stratify(rn::ReactionSystem, strata::Pair{Symbol, <:AbstractVector};
                 r_sub_s = isempty(rx.substrates) ? nothing : Int[st for (_, st) in rx.substrates]
                 r_prods = isempty(rx.products) ? nothing : Any[sp_mat[si, s] for (si, _) in rx.products]
                 r_prod_s = isempty(rx.products) ? nothing : Int[st for (_, st) in rx.products]
-                rmeta = _clone_misc(rx.misc, s)
-                kw = rmeta === nothing ? (only_use_rate = rx.only_use_rate,) :
-                     (only_use_rate = rx.only_use_rate, metadata = [(:misc => rmeta)])
+                meta_vec = _clone_rx_meta(r_idx, rx.misc, s, sd)
+                kw = isempty(meta_vec) ? (only_use_rate = rx.only_use_rate,) :
+                     (only_use_rate = rx.only_use_rate, metadata = meta_vec)
                 push!(new_rxs, Catalyst.Reaction(r_rate, r_subs, r_prods, r_sub_s, r_prod_s; kw...))
             end
         end

@@ -858,6 +858,8 @@ function SciMLBase.solve(prob::SellkeProblem, alg = SellkeAuto();
                               0, Inf, Dict{Symbol, Float64}(), Dict{Symbol, Float64}(),
                               tape, prob.report, nothing, nothing, obs_mode)
     elseif resolved_alg isa SellkeChainBinomial
+        save_events_eff &&
+            throw(ArgumentError("`save_events = true` is not supported on aggregate `SellkeChainBinomial()`; use `SellkeDiscrete()` or `SellkeIndividual()`."))
         save_tree_eff &&
             throw(ArgumentError("`save_transmission_tree = true` is not supported on aggregate `SellkeChainBinomial()`; use `SellkeDiscrete()` or `SellkeIndividual()`."))
         dprob = SciMLBase.DiscreteProblem(prob;

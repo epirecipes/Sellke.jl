@@ -9,7 +9,7 @@ The continuous-time Sellke construction has an **exact discrete-time analogue** 
 
 Unlike Euler–Maruyama or tau-leaping approximations, **populations can never go negative** under either parameterization:
 
-- `hazard_mode = :exp_survival` *(default)*: maps nonnegative Catalyst hazard rates $h(u, t)$ through the exact survival probability $p_{\text{step}} = 1 - \exp(-h(u, t)\,\Delta t) \in [0, 1)$ and converges pathwise to continuous-time `SellkeIndividual()` as $\Delta t \to 0$.
+- `hazard_mode = :exp_survival` *(default)*: maps nonnegative Catalyst hazard rates $h(u, t)$ through the exact survival probability $p_{\text{step}} = 1 - \exp(-h(u, t)\,\Delta t) \in [0, 1)$ and converges to continuous-time `SellkeIndividual()` as $\Delta t \to 0$ (pathwise for closed models without births, and in distribution when open-population Poisson births are present).
 - `hazard_mode = :probability`: interprets reaction parameters directly as per-contact or per-step probabilities $p \in [0, 1]$ (Reed–Frost escape probability $q_k = (1 - p)^{I_k}$), validating $p \in [0, 1]$ and handling deterministic $p = 1$ cleanly.
 
 ## 1. Exact Reed–Frost Chain-Binomial & Pathwise `final_size` Identity
@@ -116,7 +116,7 @@ println("Open SIR final state at t=150: S=", sol_open[:S][end],
 
 ## 5. Discrete-Time Contact Networks, Households & Transmission Trees
 
-Pass any `AbstractContactStructure` (`NetworkContact`, `Households`, `MultiLayer`, `SpatialKernel`) directly via `SellkeDiscrete(; dt = ..., contact = ...)`. With `save_transmission_tree = true`, every child is guaranteed to have a strictly positive discrete generation time ($t_{\text{inf}}(\text{child}) > t_{\text{inf}}(\text{parent})$):
+Pass any `AbstractContactStructure` (`NetworkContact`, `Households`, `MultiLayer`, `SpatialKernel`) directly via `SellkeDiscrete(; dt = ..., contact = ...)`. With `save_transmission_tree = true` (supported for `NetworkContact`, `MultiLayer`, and `SpatialKernel`; `Households` uses two-level aggregate hazards), every child is guaranteed to have a strictly positive discrete generation time ($t_{\text{inf}}(\text{child}) > t_{\text{inf}}(\text{parent})$):
 
 ```{julia}
 # 2-nearest-neighbour ring contact network (N = 100)

@@ -226,12 +226,81 @@ end
     return _validate_nonneg_dwell(Float64(Distributions.quantile(d, u)), d)
 end
 
-# Zero-try/catch fast path for discrete distributions (Poisson, Geometric, DiscreteNonParametric, etc.)
-@inline function _inv_dwell(d::DiscreteUnivariateDistribution, ::Float64, u::Float64)::Float64
+# Zero-try/catch fast path for discrete distributions, with safe unwrapping for MixtureModel/Truncated/Censored/LocationScale
+function _inv_dwell(d::DiscreteUnivariateDistribution, e::Float64, u::Float64)::Float64
+    if d isa Distributions.MixtureModel
+        ps = Distributions.probs(d)
+        cs = Distributions.components(d)
+        acc = 0.0
+        k_pick = length(cs)
+        p_pick = 1.0
+        @inbounds for i in eachindex(cs)
+            pi = Float64(ps[i])
+            pi > 0.0 || continue
+            if u <= acc + pi
+                k_pick = i
+                p_pick = pi
+                break
+            end
+            acc += pi
+            k_pick = i
+            p_pick = pi
+        end
+        u_sub = clamp((u - acc) / max(p_pick, 1e-300), nextfloat(0.0), prevfloat(1.0))
+        e_sub = -log1p(-u_sub)
+        return _inv_dwell(cs[k_pick], e_sub, u_sub)
+    elseif d isa Distributions.Censored
+        lo = _bound_lo(d.lower)
+        hi = _bound_hi(d.upper)
+        return _validate_nonneg_dwell(clamp(_inv_dwell(d.uncensored, e, u), lo, hi), d)
+    elseif d isa Distributions.LocationScale
+        μ_ls = Float64(d.μ)
+        σ_ls = Float64(d.σ)
+        if σ_ls == 0.0
+            return _validate_nonneg_dwell(μ_ls, d)
+        elseif σ_ls > 0.0
+            x_sub = _inv_dwell_unvalidated(d.ρ, e, u)
+            return _validate_nonneg_dwell(μ_ls + σ_ls * x_sub, d)
+        else
+            u_flip = clamp(1.0 - u, nextfloat(0.0), prevfloat(1.0))
+            x_sub = _inv_dwell_unvalidated(d.ρ, -log1p(-u_flip), u_flip)
+            return _validate_nonneg_dwell(μ_ls + σ_ls * x_sub, d)
+        end
+    elseif d isa Distributions.Truncated
+        val = try
+            Float64(Distributions.quantile(d, u))
+        catch
+            NaN
+        end
+        if isfinite(val) && val >= 0.0
+            return val
+        end
+        val_lc = _inv_logccdf_safe(d, -e)
+        return _validate_nonneg_dwell(val_lc, d)
+    end
     return _validate_nonneg_dwell(Float64(Distributions.quantile(d, u)), d)
 end
 
+@inline function _inv_dwell_unvalidated(d::UnivariateDistribution, e::Float64, u::Float64)::Float64
+    if d isa Distributions.MixtureModel || d isa Distributions.Censored || d isa Distributions.LocationScale || d isa Distributions.Truncated
+        if d isa Distributions.DiscreteNonParametric
+            return Float64(Distributions.quantile(d, u))
+        end
+        return try Float64(Distributions.quantile(d, u)) catch; _inv_logccdf_safe(d, -e) end
+    end
+    return Float64(Distributions.quantile(d, u))
+end
+
 function _inv_dwell(d::UnivariateDistribution, e::Float64, u::Float64)::Float64
+    if d isa Distributions.LocationScale && Float64(d.σ) == 0.0
+        return _validate_nonneg_dwell(Float64(d.μ), d)
+    end
+    if d isa Distributions.Truncated && (Float64(d.tp) <= 1e-12 || Float64(d.lcdf) >= 1.0 - 1e-12)
+        val_lc = _inv_logccdf_safe(d, -e)
+        if isfinite(val_lc) && val_lc >= 0.0
+            return val_lc
+        end
+    end
     # Tail-safe quantile via invlogccdf(d, -E) when implemented and finite
     try
         val = Float64(Distributions.invlogccdf(d, -e))
@@ -241,7 +310,15 @@ function _inv_dwell(d::UnivariateDistribution, e::Float64, u::Float64)::Float64
     catch
         # Fall back to quantile(d, u) for distributions without invlogccdf
     end
-    return _validate_nonneg_dwell(Float64(Distributions.quantile(d, u)), d)
+    qval = try
+        Float64(Distributions.quantile(d, u))
+    catch
+        NaN
+    end
+    if !isfinite(qval)
+        qval = _inv_logccdf_safe(d, -e)
+    end
+    return _validate_nonneg_dwell(qval, d)
 end
 
 # Zero-allocation concrete fast-path dispatcher for abstract UnivariateDistribution elements
@@ -280,9 +357,21 @@ function draw_categorical(noise::AbstractSellkeNoise, probs::AbstractVector{<:Re
                           entity_id::Integer, sub_id::Integer, step::Integer)::Int
     n = length(probs)
     n == 1 && return 1
+    max_w = 0.0
+    @inbounds for k in 1:n
+        pk = Float64(probs[k])
+        if pk > max_w
+            max_w = pk
+        end
+    end
+    max_w > 0.0 || error("draw_categorical requires strictly positive weight sum.")
+    scale = (max_w > 1e150 || max_w < 1e-150) ? inv(max_w) : 1.0
     tot = 0.0
     @inbounds for k in 1:n
-        tot += Float64(probs[k])
+        pk = Float64(probs[k])
+        if pk > 0.0
+            tot += pk * scale
+        end
     end
     tot > 0.0 || error("draw_categorical requires strictly positive weight sum.")
     u = draw_uniform(noise, LANE_BRANCH, entity_id, sub_id, step) * tot
@@ -292,7 +381,7 @@ function draw_categorical(noise::AbstractSellkeNoise, probs::AbstractVector{<:Re
         pk = Float64(probs[k])
         if pk > 0.0
             last_pos = k
-            acc += pk
+            acc += pk * scale
             if u <= acc
                 return k
             end

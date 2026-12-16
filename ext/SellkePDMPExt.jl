@@ -63,7 +63,9 @@ function _to_pdmp_problem_impl(prob::Sellke.SellkeProblem;
     n_orig = low.n_orig
 
     nu = zeros(Int, n_ch, n_sp)
+    rx_subs = Vector{Vector{Pair{Int, Int}}}(undef, n_rx)
     for (r_idx, rx) in enumerate(adapted.reactions)
+        rx_subs[r_idx] = rx.substrates
         for (si, dn) in rx.net
             nu[r_idx, si] = dn
         end
@@ -115,10 +117,21 @@ function _to_pdmp_problem_impl(prob::Sellke.SellkeProblem;
         end
         tot = 0.0
         @inbounds for r in 1:n_rx
+            enabled_r = true
+            for (si, st) in rx_subs[r]
+                if xd[si] < st
+                    enabled_r = false
+                    break
+                end
+            end
+            if !enabled_r
+                rate[r] = 0.0
+                continue
+            end
             rv = max(0.0, rate[r])
             if hm !== nothing && rx_gid[r] > 0
                 mv = Float64(hm(xc, xd_cf, rx_gid[r], t))
-                if !isfinite(mv) || mv < -1e-12
+                if !isfinite(mv) || (!(hm isa Sellke._FlowHazardMult) && mv < -1e-12)
                     throw(DomainError(mv, "ContinuousFlow hazard_multiplier returned invalid value $mv at t=$t for group $(rx_gid[r])."))
                 end
                 rv = mv > 0.0 ? rv * mv : 0.0

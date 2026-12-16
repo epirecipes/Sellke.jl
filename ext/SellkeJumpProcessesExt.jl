@@ -113,11 +113,15 @@ function _build_jump_problem(prob::Sellke.SellkeProblem,
     for r_idx in 1:n_rx
         rx_r = ad_low.reactions[r_idx]
         net_r = rx_r.net
+        subs_r = rx_r.substrates
         gid_r = rx_gid[r_idx]
         # Per-reaction scalar propensity: O(1) per jump!
         prop_r = _compile_scalar_propensity(ad_low, rx_r, p_vec)
         rate_fn = (u, p, t) -> begin
             xd = @view u[1:n_sp]
+            @inbounds for (si, st) in subs_r
+                xd[si] < st && return zero(eltype(u))
+            end
             rv_raw = prop_r(xd, t)
             rv = rv_raw > zero(rv_raw) ? rv_raw : zero(rv_raw)
             if hm !== nothing && gid_r > 0
@@ -129,7 +133,7 @@ function _build_jump_problem(prob::Sellke.SellkeProblem,
                 else
                     hm(xc, xd, gid_r, t)
                 end
-                if !isfinite(mv) || mv < -1e-12
+                if !isfinite(mv) || (!(hm isa Sellke._FlowHazardMult) && mv < -1e-12)
                     throw(DomainError(mv, "ContinuousFlow hazard_multiplier returned invalid value $mv at t=$t for group $gid_r."))
                 end
                 rv = mv > zero(mv) ? rv * mv : zero(rv * mv)
@@ -224,19 +228,19 @@ function SciMLBase.solve(prob::Sellke.SellkeProblem,
                        :seed, :replicate, :equivalence, :exit_grouping,
                        :initial_condition, :counter_species, :allow_shed_species,
                        :continuous_flow, :interventions)
-    merged_kw = if !isempty(prob.kwargs)
-        kw_dict = Dict{Symbol, Any}()
-        for (k, v) in pairs(prob.kwargs)
-            k in sellke_only_kws && continue
-            kw_dict[k] = v
-        end
-        for (k, v) in kwargs
-            kw_dict[k] = v
-        end
-        (; kw_dict...)
-    else
-        kwargs
+    if get(kwargs, :save_events, false) === true || get(kwargs, :save_transmission_tree, false) === true
+        throw(ArgumentError("`save_events = true` and `save_transmission_tree = true` are not supported by `JumpProcesses` aggregators; use `SellkeIndividual()` or `SellkeHybrid()`."))
     end
+    kw_dict = Dict{Symbol, Any}()
+    for (k, v) in pairs(prob.kwargs)
+        k in sellke_only_kws && continue
+        kw_dict[k] = v
+    end
+    for (k, v) in kwargs
+        k in sellke_only_kws && continue
+        kw_dict[k] = v
+    end
+    merged_kw = (; kw_dict...)
     has_saveat = haskey(merged_kw, :saveat) && merged_kw[:saveat] !== nothing
     sp_use = save_positions !== nothing ? save_positions : (has_saveat ? (false, false) : (true, true))
     jprob = JumpProcesses.JumpProblem(prob, alg;

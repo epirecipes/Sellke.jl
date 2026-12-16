@@ -407,6 +407,28 @@ function simulate_waning(S0::Integer, I0::Integer, β::Real,
         end
     end
 
+    # Drain zero-duration founder recoveries (e.g., Dirac(0.0)) before initial t0 save
+    retcode = SciMLBase.ReturnCode.Success
+    while !isempty(rec_heap) && first(rec_heap)[1] <= t0
+        if n_events >= maxevents
+            retcode = SciMLBase.ReturnCode.MaxIters
+            break
+        end
+        _, j = pop!(rec_heap)
+        state[j] == Int8(1) || continue
+        state[j] = Int8(2)
+        rec_t[j] = t0
+        n_I -= 1
+        n_R += 1
+        n_events += 1
+        pos = findfirst(==(j), active_inf)
+        if pos !== nothing
+            active_inf[pos] = active_inf[end]
+            pop!(active_inf)
+        end
+        q_rem[j] = draw_exp(noise, LANE_REENTRY, j, inf_count[j], 1)
+    end
+
     # Setup validated save grid filtered to [t0, t1]
     save_grid = _build_save_grid(saveat, t0, t1)
 
@@ -429,9 +451,8 @@ function simulate_waning(S0::Integer, I0::Integer, β::Real,
     end
 
     t = t0
-    retcode = SciMLBase.ReturnCode.Success
 
-    while t < t1
+    while retcode === SciMLBase.ReturnCode.Success && t < t1
         if n_I == 0
             # Absorbed: flush remaining save points or t1
             if save_grid !== nothing
@@ -607,6 +628,9 @@ function SciMLBase.solve(prob::SellkeProblem, alg::SellkeWaning;
         bad = join(string.(keys(kwargs)), ", ")
         throw(ArgumentError("Unknown keyword argument(s) for `SellkeWaning`: $bad."))
     end
+    if get(prob.kwargs, :save_events, false) === true || get(prob.kwargs, :save_transmission_tree, false) === true
+        throw(ArgumentError("`SellkeWaning` does not support `save_events = true` or `save_transmission_tree = true` (set via problem kwargs)."))
+    end
     saveat_eff = saveat !== nothing ? saveat : get(prob.kwargs, :saveat, nothing)
     maxevents_eff = maxevents !== nothing ? Int(maxevents) : Int(get(prob.kwargs, :maxevents, alg.maxevents))
     p = _extract_single_sir_params(prob; allow_susceptibility_kernel = true,
@@ -765,9 +789,10 @@ function waning_endemic_equilibrium(β::Real, dwell_dist::UnivariateDistribution
     # At λ = β, f(β) = β * μ_τ / (μ_τ + T_R(β)) - β < 0
     f(λ) = βf * μ_τ / (μ_τ + mean_wait_R(λ)) - λ
     lo = 1e-9 * βf
-    while lo > 1e-15 * βf && f(lo) <= 0.0
+    while lo > 1e-300 && f(lo) <= 0.0
         lo *= 0.1
     end
+    f(lo) > 0.0 || throw(ErrorException("waning_endemic_equilibrium: failed to bracket positive endemic root (R0_reinf=$R0_reinf)."))
     λ_star = Roots.find_zero(f, (lo, βf), Roots.Brent())
     T_R = mean_wait_R(λ_star)
     I_star = λ_star / βf
@@ -832,8 +857,8 @@ function waning_flln(β::Real, dwell_dist::UnivariateDistribution,
         af
     end
     n_age = max(2, min(n_steps + 2, ceil(Int, min(amax_f, (n_steps + 2) * h) / h)))
-    # Age grid midpoints a_k = (k - 0.5) * h for k = 1..n_age; bin n_age acts as absorbing tail bin a >= a_max
-    σ_age = [waning_curve((k - 0.5) * h) for k in 1:n_age]
+    # Exact per-bin waning integrals ∫_{(k-1)h}^{k h} σ(a) da for k = 1..n_age (exact even for StepWaning!)
+    σ_int = [_waning_interval_integral(waning_curve, (k - 1) * h, k * h) for k in 1:n_age]
     σ_tail = _waning_asymptotic_sus(waning_curve; scale_ref = max(amax_f, t1 - t0))
 
     # Precompute dwell survival kernel:
@@ -894,7 +919,7 @@ function waning_flln(β::Real, dwell_dist::UnivariateDistribution,
         @inbounds for k in 1:(n_age - 1)
             rk = r_bins[k]
             rk == 0.0 && continue
-            rate_k = σ_age[k] * λ_n * h
+            rate_k = σ_int[k] * λ_n
             inf_k = rk * (-expm1(-rate_k))
             inf_R += inf_k
             r_next[k + 1] += rk - inf_k
@@ -930,8 +955,9 @@ function waning_flln(β::Real, dwell_dist::UnivariateDistribution,
         R_cur = r_init_cur + sum(r_bins)
 
         seff = S_cur + r_init_cur * waning_curve(n * h)
+        inv_h = 1.0 / h
         @inbounds for k in 1:(n_age - 1)
-            seff += r_bins[k] * σ_age[k]
+            seff += r_bins[k] * (σ_int[k] * inv_h)
         end
         seff += r_bins[n_age] * σ_tail
 

@@ -573,7 +573,7 @@ function ctmc_absorption(oracle::ExactCTMCOracle; param::Union{Nothing, Symbol} 
         haskey(oracle.dQ, param) || throw(ArgumentError("No generator derivative stored for :$param."))
         dQ = oracle.dQ[param]
         for (a_pos, a_idx) in enumerate(A)
-            if probs[a_pos] > 0.0 && any(!iszero, @view dQ[a_idx, :])
+            if (probs[a_pos] > 0.0 || any(!iszero, @view dQ[T, a_idx])) && any(!iszero, @view dQ[a_idx, :])
                 throw(DomainError(param, "Reachable absorbing state $(oracle.states[a_idx]) has nonzero exit derivative in ∂Q/∂$param; absorption probabilities are non-differentiable at this parameter boundary."))
             end
         end
@@ -636,17 +636,6 @@ function ctmc_sensitivity(oracle::ExactCTMCOracle, t::Real, param::Symbol; f = n
             gradient = LinearAlgebra.dot(dpmf, fv))
 end
 
-"""
-    ball_final_size_exact(n::Int, m::Int, β::Real, N::Real,
-                          dwell::UnivariateDistribution; bits::Int = 512) -> Vector{Float64}
-
-High-precision `BigFloat` Ball (1986) triangular linear system solver returning the
-exact final-size PMF `[P(Z = 0), P(Z = 1), ..., P(Z = n)]` for a closed well-mixed
-epidemic with `n` initial susceptibles, `m` initial infectives, transmission rate
-`β / N`, and arbitrary infectious period distribution `dwell` (exact Laplace
-transform for `Exponential`, `Gamma`, `Erlang`, `Dirac`; high-precision numerical
-quadrature otherwise).
-"""
 function _ball_laplace_bigfloat(dwell::UnivariateDistribution)
     # Unwrap redundant Truncated / Censored wrappers before dispatch
     if dwell isa Distributions.Truncated
@@ -679,7 +668,8 @@ function _ball_laplace_bigfloat(dwell::UnivariateDistribution)
     elseif dwell isa InverseGaussian
         μb = BigFloat(Distributions.mean(dwell))
         λb = BigFloat(Distributions.shape(dwell))
-        return (θ -> exp((λb / μb) * (one(BigFloat) - sqrt(one(BigFloat) + BigFloat(2) * μb * μb * θ / λb))), true)
+        return (θ -> (θ == zero(BigFloat) ? one(BigFloat) :
+                      exp(-BigFloat(2) * μb * θ / (one(BigFloat) + sqrt(one(BigFloat) + BigFloat(2) * μb * μb * θ / λb)))), true)
     elseif dwell isa DiscreteNonParametric
         xsb = BigFloat.(Distributions.support(dwell))
         psb = BigFloat.(Distributions.probs(dwell))
@@ -715,6 +705,19 @@ function _ball_laplace_bigfloat(dwell::UnivariateDistribution)
     end
 end
 
+"""
+    ball_final_size_exact(n::Int, m::Int, β::Real, N::Real,
+                          dwell::UnivariateDistribution; bits::Int = 512) -> Vector{Float64}
+
+High-precision `BigFloat` Ball (1986) triangular linear system solver returning the
+exact final-size PMF `[P(Z = 0), P(Z = 1), ..., P(Z = n)]` for a closed well-mixed
+epidemic with `n` initial susceptibles, `m` initial infectives, transmission rate
+`β / N`, and arbitrary infectious period distribution `dwell` (exact `BigFloat` Laplace
+transform for `Exponential`, `Gamma`, `Erlang`, `Dirac`, `InverseGaussian`,
+`DiscreteNonParametric`, `Poisson`, `Binomial`, `Geometric`, `NegativeBinomial`, and
+mixtures/affine transforms thereof; `Float64` numerical quadrature fallback supported up
+to `n <= 25`).
+"""
 function ball_final_size_exact(n::Int, m::Int, β::Real, N::Real,
                                dwell::UnivariateDistribution;
                                bits::Int = 512)::Vector{Float64}

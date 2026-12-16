@@ -24,7 +24,8 @@ Each true case (in an interval) is independently reported with probability `ρ �
 struct BinomialReporting{T <: Real} <: AbstractObservationModel
     ρ::T
     function BinomialReporting(ρ::T) where {T <: Real}
-        (0 <= ρ <= 1) || throw(DomainError(ρ, "BinomialReporting requires ρ ∈ [0, 1]; got $ρ."))
+        (isfinite(_primal_f64(ρ)) && 0.0 <= _primal_f64(ρ) <= 1.0) ||
+            throw(DomainError(ρ, "BinomialReporting requires ρ ∈ [0, 1]; got $ρ."))
         return new{T}(ρ)
     end
 end
@@ -85,9 +86,9 @@ struct PrevalenceSurvey{N <: Union{Int, Vector{Int}}, T1 <: Real, T2 <: Real} <:
                               specificity::T2 = 1.0) where {T1 <: Real, T2 <: Real}
         nt = Int(n_tested)
         nt >= 0 || throw(DomainError(nt, "PrevalenceSurvey requires n_tested >= 0; got $n_tested."))
-        (0 <= sensitivity <= 1) ||
+        (isfinite(_primal_f64(sensitivity)) && 0.0 <= _primal_f64(sensitivity) <= 1.0) ||
             throw(DomainError(sensitivity, "PrevalenceSurvey requires sensitivity ∈ [0, 1]; got $sensitivity."))
-        (0 <= specificity <= 1) ||
+        (isfinite(_primal_f64(specificity)) && 0.0 <= _primal_f64(specificity) <= 1.0) ||
             throw(DomainError(specificity, "PrevalenceSurvey requires specificity ∈ [0, 1]; got $specificity."))
         ts_vec = total_species === nothing ? nothing : collect(Symbol, total_species)
         return new{Int, T1, T2}(nt, species, ts_vec, sensitivity, specificity)
@@ -99,9 +100,9 @@ struct PrevalenceSurvey{N <: Union{Int, Vector{Int}}, T1 <: Real, T2 <: Real} <:
                               specificity::T2 = 1.0) where {T1 <: Real, T2 <: Real}
         nt_vec = Int[Int(x) for x in n_tested]
         all(>=(0), nt_vec) || throw(DomainError(nt_vec, "PrevalenceSurvey requires all n_tested >= 0."))
-        (0 <= sensitivity <= 1) ||
+        (isfinite(_primal_f64(sensitivity)) && 0.0 <= _primal_f64(sensitivity) <= 1.0) ||
             throw(DomainError(sensitivity, "PrevalenceSurvey requires sensitivity ∈ [0, 1]; got $sensitivity."))
-        (0 <= specificity <= 1) ||
+        (isfinite(_primal_f64(specificity)) && 0.0 <= _primal_f64(specificity) <= 1.0) ||
             throw(DomainError(specificity, "PrevalenceSurvey requires specificity ∈ [0, 1]; got $specificity."))
         ts_vec = total_species === nothing ? nothing : collect(Symbol, total_species)
         return new{Vector{Int}, T1, T2}(nt_vec, species, ts_vec, sensitivity, specificity)
@@ -315,15 +316,30 @@ function _extract_signal_from_solution(sol::SellkeSolution,
     sp_sym = if species !== nothing
         species isa Symbol ? species : _species_symbol(species)
     elseif mode === :prevalence
-        # Default prevalence species: first non-absorbing autonomous species, or first autonomous species
-        auto_sps = ad.species_names[sc.autonomous]
-        isempty(auto_sps) ? ad.species_names[1] : auto_sps[1]
+        # Default prevalence species: first non-absorbing autonomous species, else first autonomous species
+        non_abs = Int[s for s in sc.autonomous if any(r -> sc.reaction_sources[r] == s, sol.report.active_reactions)]
+        if !isempty(non_abs)
+            ad.species_names[non_abs[1]]
+        elseif !isempty(sc.autonomous)
+            ad.species_names[sc.autonomous[1]]
+        else
+            ad.species_names[1]
+        end
     else
         # Default incidence species: first counter species if any, else sole driven compartment (depletion)
         if !isempty(sc.counter_indices)
             ad.species_names[sc.counter_indices[1]]
         elseif length(sc.driven) == 1
-            ad.species_names[sc.driven[1]]
+            s_idx = sc.driven[1]
+            s_nm = ad.species_names[s_idx]
+            has_inflow = any(rx -> any(p -> p[1] == s_idx && p[2] > 0, rx.net), ad.reactions)
+            has_noninf_depletion = any(r -> any(p -> p[1] == s_idx && p[2] < 0, ad.reactions[r].net) &&
+                                            !_is_driven_rx_infection(sc, ad, r), eachindex(ad.reactions))
+            has_pulse_s = _interventions_touch_species(sol.prob.interventions, s_nm)
+            if has_inflow || has_noninf_depletion || has_pulse_s
+                throw(ArgumentError("Ambiguous default `:incidence` depletion on `:$s_nm` because `:$s_nm` has inflows, state pulses, or competing non-infection exits; add a monotonic `@counter` species or pass `species = :...` / `reaction = :...` explicitly."))
+            end
+            s_nm
         else
             throw(ArgumentError("Ambiguous incidence species; pass `species = :...` explicitly."))
         end
@@ -402,9 +418,28 @@ end
 # AD-Safe Generic-Real Log-PMFs (SpecialFunctions.loggamma)
 # ---------------------------------------------------------------------------
 
+function _interventions_touch_species(ivs, s_nm::Symbol)::Bool
+    ivs === nothing && return false
+    if ivs isa InterventionProgram
+        return any(a -> _interventions_touch_species(a, s_nm), ivs.atoms)
+    elseif ivs isa InterventionAtom
+        ivs.kind === :state || return false
+        ivs.target === s_nm && return true
+        if ivs.effect isa TransferEffect && ivs.effect.dest === s_nm
+            return true
+        end
+        return false
+    elseif ivs isa ScheduledIntervention
+        return any(p -> p.source === s_nm || p.dest === s_nm, ivs.state_pulses)
+    elseif ivs isa AbstractVector
+        return any(x -> _interventions_touch_species(x, s_nm), ivs)
+    end
+    return false
+end
+
 @inline function _logpmf_binomial(y::Real, n::Real, p::Real)
     T = promote_type(typeof(y), typeof(n), typeof(p), Float64)
-    if !isfinite(y) || !isinteger(y) || !isfinite(n) || !isinteger(n) || n < 0
+    if !isfinite(y) || !isinteger(y) || !isfinite(n) || !isinteger(n) || y < 0 || n < 0 || y > n
         return convert(T, -Inf)
     end
     yf, nf, pf = convert(T, y), convert(T, n), convert(T, p)
@@ -490,7 +525,7 @@ end
     else
         yf * (log(λf) - log(yf)) - δ
     end
-    return dev - T(0.5) * log(T(2π) * yf) - _stirling_B(yf)
+    return dev - T(0.5) * (log(T(2π)) + log(yf)) - _stirling_B(yf)
 end
 
 @inline function _log1p_ratio(μf::T, ϕf::T) where {T <: Real}
@@ -532,29 +567,37 @@ end
         return acc
     elseif yp > 1024.0
         # Centered Stirling deviance avoids catastrophic loggamma cancellation for all large y
-        if ϕp > 1e12 * max(1.0, yp * yp, μp * μp)
+        if log(ϕp) > log(1e12) + 2.0 * log(max(1.0, yp, μp))
             return _logpmf_poisson_stirling(yf, μf)
         elseif ϕp >= 16.0
-            δ = μf - yf
-            yϕ = yf + ϕf
-            dev = if abs(_primal_f64(δ)) < 1e-3 * yp
-                yf * _l1mx(δ / yf) - yϕ * _l1mx(δ / yϕ)
+            s_scale = max(yp, μp, ϕp)
+            inv_s = inv(s_scale)
+            ys = yf * inv_s
+            μs = μf * inv_s
+            ϕs = ϕf * inv_s
+            δs = μs - ys
+            yϕs = ys + ϕs
+            μϕs = μs + ϕs
+            dev = if abs(_primal_f64(δs)) < 1e-3 * _primal_f64(ys)
+                l_yϕ = _l1mx(δs / yϕs)
+                yf * _l1mx(δs / ys) - yf * l_yϕ - ϕf * l_yϕ
             else
-                # Exact cancellation-free identity:
+                # Exact cancellation-free identity (scaled to avoid y+ϕ or μ+ϕ overflow at 1e308):
                 # y*log(μ/y) - (y+ϕ)*log((μ+ϕ)/(y+ϕ)) = y*log1p(ϕ*(μ-y)/(y*(μ+ϕ))) - ϕ*log((μ+ϕ)/(y+ϕ))
-                r_nb = (δ / yf) * (ϕf / (μf + ϕf))
+                r_nb = (δs / ys) * (ϕs / μϕs)
                 t1 = _primal_f64(r_nb) > -0.5 ?
                      (yf * log1p(r_nb)) :
-                     (yf * (log(μf) - log(yf) - (log(μf + ϕf) - log(yϕ))))
-                t2 = abs(_primal_f64(δ)) < 0.5 * (yp + ϕp) ?
-                     ϕf * log1p(δ / yϕ) :
-                     ϕf * (log(μf + ϕf) - log(yϕ))
+                     (yf * (log(μs) - log(ys) - (log(μϕs) - log(yϕs))))
+                t2 = abs(_primal_f64(δs)) < 0.5 * _primal_f64(yϕs) ?
+                     ϕf * log1p(δs / yϕs) :
+                     ϕf * (log(μϕs) - log(yϕs))
                 t1 - t2
             end
             # Variance at y is y * (y + ϕ) / ϕ => -0.5 * log(2π * y * (y + ϕ) / ϕ)
             half_log = T(0.5) * (log(T(2π)) + (ϕp >= yp ? (log(yf) + log1p(yf / ϕf)) :
                                                           (T(2) * log(yf) - log(ϕf) + log1p(ϕf / yf))))
-            return dev - half_log + _stirling_B(yϕ) - _stirling_B(ϕf) - _stirling_B(yf)
+            st_yϕ = isfinite(yp + ϕp) ? _stirling_B(yf + ϕf) : zero(T)
+            return dev - half_log + st_yϕ - _stirling_B(ϕf) - _stirling_B(yf)
         else
             # Large y, small ϕ (< 16): Stirling for loggamma(y + ϕ) - loggamma(y + 1), exact loggamma(ϕ)
             yϕ = yf + ϕf
@@ -562,7 +605,7 @@ end
                       _stirling_B(yϕ) - _stirling_B(yf)
             return lg_diff - SpecialFunctions.loggamma(ϕf) - ϕf * _log1p_ratio(μf, ϕf) - yf * _log1p_ratio(ϕf, μf)
         end
-    elseif ϕp > 1e12 * max(1.0, yp * yp, μp * μp)
+    elseif log(ϕp) > log(1e12) + 2.0 * log(max(1.0, yp, μp))
         return yf * log(μf) - μf - SpecialFunctions.loggamma(yf + one(T))
     end
     return SpecialFunctions.loggamma(yf + ϕf) -
@@ -742,8 +785,11 @@ end
                               y_obs::AbstractVector{<:Real})
 
 Evaluate the exact log-likelihood `log P(y_obs | sol, obs)` (or directly from a
-pre-extracted `signal` vector from `observed_signal(sol, times; ...)`) in generic
-`Real` arithmetic (compatible with `ForwardDiff.jl` dual numbers).
+pre-extracted `signal` vector) in generic `Real` arithmetic (compatible with
+`ForwardDiff.jl` dual numbers). For count-based models (`BinomialReporting`,
+`PoissonReporting`, `NegativeBinomialReporting`, `DelayedReporting`), `signal` is
+the vector from `observed_signal(sol, times; ...)`; for `PrevalenceSurvey`, `signal`
+must be a vector of prevalence proportions in `[0, 1]` (not raw counts).
 """
 function observation_loglikelihood(obs::AbstractObservationModel,
                                    signal::AbstractVector{<:Real},

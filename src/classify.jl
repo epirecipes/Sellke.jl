@@ -107,6 +107,7 @@ struct CompilationReport
     warnings::Vector{String}
     cache::_ReportCache
     allow_shed_species::Bool
+    kept_param_rxs::Set{Int}
 end
 
 function CompilationReport(structural::StructuralClassification,
@@ -120,10 +121,12 @@ function CompilationReport(structural::StructuralClassification,
                            level1::Union{Nothing, Level1Data},
                            reasons::Vector{String},
                            warnings::Vector{String};
-                           allow_shed_species::Bool = false)
+                           allow_shed_species::Bool = false,
+                           kept_param_rxs::Set{Int} = Set{Int}())
     return CompilationReport(structural, level, classic, equivalence, proof_status,
                              pruned_reactions, active_reactions, param_values,
-                             level1, reasons, warnings, _ReportCache(), allow_shed_species)
+                             level1, reasons, warnings, _ReportCache(), allow_shed_species,
+                             kept_param_rxs)
 end
 
 function _get_cached_propensities(report::CompilationReport)
@@ -246,6 +249,22 @@ function _depends_on_any_species(expr, sps::Vector{Any})
     return any(v -> any(sp -> isequal(v, sp), sps), vars)
 end
 
+function _has_nonsmooth_on_var(ex, x)::Bool
+    u = Symbolics.unwrap(ex)
+    Symbolics.iscall(u) || return false
+    op = Symbolics.operation(u)
+    args = Symbolics.arguments(u)
+    if op === ifelse && length(args) == 3
+        _depends_on_var(args[1], x) && return true
+        return _has_nonsmooth_on_var(args[2], x) || _has_nonsmooth_on_var(args[3], x)
+    elseif op === min || op === max || op === abs || op === sign || op === clamp ||
+           op === floor || op === ceil || op === round || op === trunc ||
+           op === div || op === rem || op === mod || op === fld || op === cld
+        return any(a -> _depends_on_var(a, x), args)
+    end
+    return any(a -> _has_nonsmooth_on_var(a, x), args)
+end
+
 """
 Check symbolically whether `expr` is linear in variable `x` with zero constant term:
 `∂²expr/∂x² ≡ 0` and `expr|_{x=0} ≡ 0`.
@@ -257,9 +276,10 @@ function _linear_factor_in(expr, x)
     end
     d1 = Symbolics.derivative(expr, x)
     d2 = Symbolics.derivative(d1, x)
-    if _is_symbolically_zero(d2)
-        at0 = Symbolics.substitute(expr, Dict(x => 0))
-        if _is_symbolically_zero(at0)
+    if _is_symbolically_zero(d2) && !_depends_on_var(d1, x)
+        at0 = Symbolics.substitute(expr, Dict(x => 0); fold = Val(true))
+        if _is_symbolically_zero(at0) &&
+           (!_has_nonsmooth_on_var(expr, x) || _is_symbolically_zero(expr - x * d1))
             return (true, d1)
         end
     end
@@ -391,6 +411,11 @@ function _classify_structure_impl(adapted::AdaptedSystem;
             rx_kinds[r]   = :entry
             rx_sources[r] = nothing
             rx_dests[r]   = pos[1].first
+        elseif isempty(neg) && isempty(pos) && !isempty(rx.net)
+            # Pure counter-increment reaction (e.g. `θ, I --> I + Tests` with `Tests` tagged as counter)
+            rx_kinds[r]   = :entry
+            rx_sources[r] = nothing
+            rx_dests[r]   = nothing
         else
             rx_kinds[r]   = :general_rtc
             rx_sources[r] = nothing
@@ -419,10 +444,21 @@ function _classify_structure_impl(adapted::AdaptedSystem;
     # or references a declarative `@flow` continuous state variable.
     thresh_tags = Set{Symbol}()
     flow_tags = Set{Symbol}()
+    dwell_tags = Set{Symbol}()
+    dwell_pairs = Set{Tuple{Symbol, Union{Symbol, Nothing}}}()
+    branch_srcs = Set{Symbol}()
     if adapted.system_metadata !== nothing
         for (k, v) in adapted.system_metadata.reaction_specs
             if v isa ThresholdSpec
                 push!(thresh_tags, v.rx_tag)
+            elseif v isa PassageSpec
+                push!(dwell_tags, v.rx_tag)
+                v.source !== :_ && push!(dwell_pairs, (v.source, v.dest))
+            elseif v isa BranchSpec
+                push!(branch_srcs, v.source)
+                for bt in v.rx_tags
+                    push!(dwell_tags, bt)
+                end
             end
         end
         if adapted.system_metadata.flow_spec !== nothing
@@ -435,6 +471,7 @@ function _classify_structure_impl(adapted::AdaptedSystem;
     autonomous = Int[]
     for si in 1:n_sp
         si in counter_set && continue
+        si_sym = adapted.species_names[si]
         is_driven = false
         for r in 1:n_rx
             rx_sources[r] == si || continue
@@ -452,6 +489,21 @@ function _classify_structure_impl(adapted::AdaptedSystem;
             if _depends_on_any_species(h_exprs[r], adapted.species)
                 is_driven = true
                 break
+            end
+            # Time-dependent Markov rate (e.g. `γ*(1 + 0.3*cos(0.1*t)), I --> R`) without an explicit
+            # `~ Dist(t)` PassageSpec/BranchSpec cannot compile as a constant-rate autonomous exit;
+            # classify as driven so time-varying SellkeHybrid / converters integrate it directly.
+            if adapted.reactions[r].time_dependent
+                rtag_td = (rx_misc isa NamedTuple && haskey(rx_misc, :sellke_rx)) ? Symbol(rx_misc.sellke_rx) : nothing
+                d_td = rx_dests[r]
+                dsym_td = d_td === nothing ? nothing : adapted.species_names[d_td]
+                has_exp_dwell_td = (rtag_td !== nothing && rtag_td in dwell_tags) ||
+                                   ((si_sym, dsym_td) in dwell_pairs) ||
+                                   (si_sym in branch_srcs)
+                if !has_exp_dwell_td
+                    is_driven = true
+                    break
+                end
             end
         end
         if is_driven
@@ -753,8 +805,12 @@ function _classify_params_impl(sc::StructuralClassification, pmap;
     pruned = Symbol[]
     active = Int[]
     kept_zero_rxs = Set{Int}()
+    kept_param_rxs = Set{Int}()
+    pdict_nonkept = isempty(keep_param_syms) ? pdict :
+                    Dict{Any, Float64}(k => v for (k, v) in pdict if !any(kp -> isequal(k, kp), keep_param_syms))
     sub_props = Vector{Any}(undef, n_rx)
     sub_hs    = Vector{Any}(undef, n_rx)
+    sub_hs_kept = Vector{Any}(undef, n_rx)
     for r in 1:n_rx
         is_zero_br = !isempty(zero_branch_rxs) && (r in zero_branch_rxs)
         is_dwell_prot = !isempty(protected_dwell_rxs) && (r in protected_dwell_rxs)
@@ -767,10 +823,13 @@ function _classify_params_impl(sc::StructuralClassification, pmap;
         if !is_kept && is_zero_r
             push!(pruned, adapted.reactions[r].id)
             sub_hs[r] = 0
+            sub_hs_kept[r] = 0
         else
             push!(active, r)
+            is_kept && push!(kept_param_rxs, r)
             is_kept && is_zero_r && push!(kept_zero_rxs, r)
             sub_hs[r] = is_zero_br ? 0 : Symbolics.substitute(sc.per_capita_hazards[r], pdict)
+            sub_hs_kept[r] = is_zero_br ? 0 : (is_kept ? Symbolics.substitute(sc.per_capita_hazards[r], pdict_nonkept) : sub_hs[r])
         end
     end
 
@@ -780,10 +839,10 @@ function _classify_params_impl(sc::StructuralClassification, pmap;
         bad_ids = [adapted.reactions[r].id for r in active if sc.reaction_kinds[r] == :general_rtc]
         push!(reasons, "L2.1: higher-order or multi-individual reaction(s) $(bad_ids) admit no single-individual lift (RTC only).")
         if equivalence == :counts
-            return CompilationReport(sc, :rtc, false, equivalence, :proved, pruned, active, pdict, nothing, reasons, warnings; allow_shed_species = allow_shed_species)
+            return CompilationReport(sc, :rtc, false, equivalence, :proved, pruned, active, pdict, nothing, reasons, warnings; allow_shed_species = allow_shed_species, kept_param_rxs = kept_param_rxs)
         else
             push!(reasons, "Contract `:$equivalence` forbids falling back to reaction-level RTC.")
-            return CompilationReport(sc, :unsupported, false, equivalence, :proved, pruned, active, pdict, nothing, reasons, warnings; allow_shed_species = allow_shed_species)
+            return CompilationReport(sc, :unsupported, false, equivalence, :proved, pruned, active, pdict, nothing, reasons, warnings; allow_shed_species = allow_shed_species, kept_param_rxs = kept_param_rxs)
         end
     end
 
@@ -791,10 +850,21 @@ function _classify_params_impl(sc::StructuralClassification, pmap;
     counter_set = Set(sc.counter_indices)
     thresh_tags = Set{Symbol}()
     flow_tags = Set{Symbol}()
+    dwell_tags2 = Set{Symbol}()
+    dwell_pairs2 = Set{Tuple{Symbol, Union{Symbol, Nothing}}}()
+    branch_srcs2 = Set{Symbol}()
     if adapted.system_metadata !== nothing
         for (_, v) in adapted.system_metadata.reaction_specs
             if v isa ThresholdSpec
                 push!(thresh_tags, v.rx_tag)
+            elseif v isa PassageSpec
+                push!(dwell_tags2, v.rx_tag)
+                v.source !== :_ && push!(dwell_pairs2, (v.source, v.dest))
+            elseif v isa BranchSpec
+                push!(branch_srcs2, v.source)
+                for bt in v.rx_tags
+                    push!(dwell_tags2, bt)
+                end
             end
         end
         if adapted.system_metadata.flow_spec !== nothing
@@ -807,6 +877,7 @@ function _classify_params_impl(sc::StructuralClassification, pmap;
     active_auto   = Int[]
     for si in eachindex(sps)
         si in counter_set && continue
+        si_sym = adapted.species_names[si]
         is_dr = false
         for r in active
             sc.reaction_sources[r] == si || continue
@@ -816,9 +887,21 @@ function _classify_params_impl(sc::StructuralClassification, pmap;
                 is_dr = true
                 break
             end
-            if !sc.linear_in_source[r] || _depends_on_any_species(r in kept_zero_rxs ? sc.per_capita_hazards[r] : sub_hs[r], sps)
+            if !sc.linear_in_source[r] || _depends_on_any_species(sub_hs_kept[r], sps)
                 is_dr = true
                 break
+            end
+            if adapted.reactions[r].time_dependent
+                rtag_td = (rx_misc isa NamedTuple && haskey(rx_misc, :sellke_rx)) ? Symbol(rx_misc.sellke_rx) : nothing
+                d_td = sc.reaction_dests[r]
+                dsym_td = d_td === nothing ? nothing : adapted.species_names[d_td]
+                has_exp_dwell_td = (rtag_td !== nothing && rtag_td in dwell_tags2) ||
+                                   ((si_sym, dsym_td) in dwell_pairs2) ||
+                                   (si_sym in branch_srcs2)
+                if !has_exp_dwell_td
+                    is_dr = true
+                    break
+                end
             end
         end
         if is_dr
@@ -938,10 +1021,23 @@ function _classify_params_impl(sc::StructuralClassification, pmap;
                 push!(reasons, "L1.1: active entry reaction `$(rx.id)` (`$(rx.rate_expr)` -> `$(sp_names[sc.reaction_dests[r]])`) violates closed population.")
             end
         elseif sc.reaction_sources[r] !== nothing && sc.reaction_sources[r] in driven_set
+            src_r = sc.reaction_sources[r]
             # Check if exit is spontaneous (no species in h_r and linear in source)
-            if sc.linear_in_source[r] && !_depends_on_any_species(sub_hs[r], sps)
+            if sc.linear_in_source[r] && !_depends_on_any_species(sub_hs_kept[r], sps)
                 l1_ok = false
-                push!(reasons, "L1.1/L1.4: spontaneous (non-infectious) exit `$(rx.id)` from driven compartment `$(sp_names[sc.reaction_sources[r]])`.")
+                push!(reasons, "L1.1/L1.4: spontaneous (non-infectious) exit `$(rx.id)` from driven compartment `$(sp_names[src_r])`.")
+            end
+            # Level-1 final_size has a single threshold per susceptible class and cannot combine
+            # `[susceptibility]` heterogeneity with a non-infection role-tagged driven exit.
+            if adapted.system_metadata !== nothing && haskey(adapted.system_metadata.species_specs, sp_names[src_r])
+                sv_r = adapted.system_metadata.species_specs[sp_names[src_r]]
+                rx_m = rx.misc
+                if sv_r isa SpeciesSellkeSpec && sv_r.susceptibility !== nothing &&
+                   rx_m isa NamedTuple && haskey(rx_m, :sellke_role) &&
+                   Symbol(rx_m.sellke_role) in (:vaccination, :non_infection, :death, :removal, :quarantine, :recovery, :waning, :demography, :other)
+                    l1_ok = false
+                    push!(reasons, "L1.4: `[susceptibility]` heterogeneity on `$(sp_names[src_r])` cannot combine with non-infection role-tagged exit `$(rx.id)` in Level-1 `final_size`.")
+                end
             end
         end
     end
@@ -1210,25 +1306,7 @@ function _classify_params_impl(sc::StructuralClassification, pmap;
                 return try Float64(Distributions.maximum(d)) catch; Inf end
             end
         end
-        @inline function _dist_atom_prob_at(d::UnivariateDistribution, x::Float64)::Float64
-            if d isa Dirac
-                return Float64(d.value) == x ? 1.0 : 0.0
-            elseif d isa DiscreteNonParametric
-                xs = Distributions.support(d)
-                ps = Distributions.probs(d)
-                acc = 0.0
-                @inbounds for i in eachindex(xs)
-                    if Float64(xs[i]) == x
-                        acc += Float64(ps[i])
-                    end
-                end
-                return acc
-            elseif d isa DiscreteUnivariateDistribution
-                return try Float64(Distributions.pdf(d, x)) catch; 0.0 end
-            else
-                return 0.0
-            end
-        end
+        @inline _dist_atom_prob_at(d::UnivariateDistribution, x::Float64)::Float64 = _atom_prob_comp(d, x)
         @inline function _competing_clock_can_win(dists::Vector{UnivariateDistribution}, idx::Int)::Bool
             d_i = dists[idx]
             _dist_has_finite_mass_strict(d_i) || return false
@@ -1464,11 +1542,11 @@ function _classify_params_impl(sc::StructuralClassification, pmap;
         inf_species = [active_auto[ku] for ku in inf_local]
         B_compact = B_full[:, inf_local]
         l1_data = Level1Data(active_driven, inf_species, active_auto, B_compact, P_mat, auto_rates, shed_spec)
-        return CompilationReport(sc, :final_size, classic_active, equivalence, :proved, pruned, active, pdict, l1_data, reasons, warnings; allow_shed_species = allow_shed_species)
+        return CompilationReport(sc, :final_size, classic_active, equivalence, :proved, pruned, active, pdict, l1_data, reasons, warnings; allow_shed_species = allow_shed_species, kept_param_rxs = kept_param_rxs)
     else
         # Level-2 trajectory eligible (all reactions are :move / :exit / :entry)
         pstatus = :proved
-        return CompilationReport(sc, :trajectory, classic_active, equivalence, pstatus, pruned, active, pdict, nothing, reasons, warnings; allow_shed_species = allow_shed_species)
+        return CompilationReport(sc, :trajectory, classic_active, equivalence, pstatus, pruned, active, pdict, nothing, reasons, warnings; allow_shed_species = allow_shed_species, kept_param_rxs = kept_param_rxs)
     end
 end
 

@@ -592,7 +592,10 @@ function _build_driven_plan(report::CompilationReport, exit_grouping::Symbol)::_
                         end
                     end
                 end
-                if length(het_subs) == 1
+                has_weighted_in_rate = let rv = Symbolics.get_variables(rx.rate_expr)
+                    any(si -> weighted_donor[si] && any(v -> isequal(v, adapted.species[si]), rv), 1:n_sp)
+                end
+                if length(het_subs) == 1 && !has_weighted_in_rate
                     c_sp = het_subs[1]
                     het_rx_mode[k] = c_sp
                     # Mass-action per-capita hazard is rate_expr * prod(other substrates) * c_sp
@@ -1004,10 +1007,25 @@ function _analyze_donor_linearity(report::CompilationReport, groups::Vector{_Dri
     shed_species = Set{Int}()
     for r_idx in report.active_reactions
         rx_s = adapted.reactions[r_idx]
-        if !isempty(rx_s.catalysts) && all(p -> p.second >= 0, rx_s.net)
-            for (si, dn) in rx_s.net
-                dn > 0 && push!(shed_species, si)
+        if all(p -> p.second >= 0, rx_s.net) && !isempty(rx_s.net)
+            has_sp_dep_entry = !isempty(rx_s.catalysts) ||
+                (isempty(rx_s.substrates) && _depends_on_any_species(rx_s.propensity_expr, sps))
+            if has_sp_dep_entry
+                for (si, dn) in rx_s.net
+                    dn > 0 && push!(shed_species, si)
+                end
             end
+        end
+    end
+
+    # Collect species that are destinations of driven infection reactions so we can reject
+    # ambiguous driven-source progression (e.g. `σ, E --> I` where `E` is driven due to `E + I --> 2I`).
+    inf_dest_species = Set{Int}()
+    for grp in groups
+        for r_idx in grp.rx_idxs
+            (grp.is_infection_group || _is_driven_rx_infection(sc, adapted, r_idx)) || continue
+            d_r = sc.reaction_dests[r_idx]
+            d_r !== nothing && push!(inf_dest_species, d_r)
         end
     end
 
@@ -1025,6 +1043,9 @@ function _analyze_donor_linearity(report::CompilationReport, groups::Vector{_Dri
                     d_nms = [adapted.species_names[si] for si in driven_donor_deps]
                     return (false, rx_donor_sp, "TransmissionTree does not support driven infectious donor species $d_nms in reaction `$(adapted.reactions[r_idx].id)`.")
                 elseif isempty(auto_deps)
+                    if grp.src_sp in inf_dest_species
+                        return (false, rx_donor_sp, "TransmissionTree does not support driven progression reaction `$(adapted.reactions[r_idx].id)` leaving already-infected driven compartment `$(adapted.species_names[grp.src_sp])`.")
+                    end
                     rx_donor_sp[r_idx] = 0
                 elseif length(auto_deps) == 1
                     c_sp = auto_deps[1]

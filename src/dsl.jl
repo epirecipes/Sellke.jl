@@ -186,7 +186,7 @@ function _symbolic_mean_expr(dist_ex)
 end
 
 function _parse_single_species_atom(ex)::Union{Symbol, Nothing}
-    if ex === :∅ || ex === 0 || ex === :nothing
+    if ex === :∅ || ex === :Ø || ex === 0 || ex === :nothing
         return nothing
     elseif ex isa Symbol
         return ex
@@ -207,7 +207,7 @@ function _parse_reaction_arrow(rx_ex)
 end
 
 function _parse_stoich_side!(d::Dict{Symbol, Int}, ex)
-    if ex === :∅ || ex === 0 || ex === :nothing
+    if ex === :∅ || ex === :Ø || ex === 0 || ex === :nothing
         return d
     elseif ex isa Symbol
         d[ex] = get(d, ex, 0) + 1

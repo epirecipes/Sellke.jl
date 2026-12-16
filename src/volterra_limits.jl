@@ -109,24 +109,20 @@ end
 @inline function _is_purely_discrete_dist(d::UnivariateDistribution)::Bool
     d isa DiscreteUnivariateDistribution && return true
     if d isa Distributions.LocationScale
+        Float64(d.σ) == 0.0 && return true
         return _is_purely_discrete_dist(d.ρ)
     elseif d isa Distributions.Truncated
         return _is_purely_discrete_dist(d.untruncated)
     elseif d isa Distributions.Censored
         return _is_purely_discrete_dist(d.uncensored)
+    elseif d isa Distributions.MixtureModel
+        return all(_is_purely_discrete_dist, Distributions.components(d))
     end
     return false
 end
 
 @inline function _has_discrete_atoms_dist(d::UnivariateDistribution)::Bool
-    _is_purely_discrete_dist(d) && return true
-    d isa Distributions.Censored && return true
-    if d isa Distributions.MixtureModel
-        return any(_has_discrete_atoms_dist, Distributions.components(d))
-    elseif d isa Distributions.LocationScale
-        return _has_discrete_atoms_dist(d.ρ)
-    end
-    return false
+    return _dist_has_atoms(d)
 end
 
 function _competing_interval_weights!(w::Vector{Float64},
@@ -380,6 +376,10 @@ function _volterra_ineligible_reason(prob::SellkeProblem)::Union{Nothing, String
         return "Volterra FLLN/FCLT converters do not support individual susceptibility/infectivity heterogeneity; use `laplace_renewal_trajectory`."
     !isempty(_compile_driven_thresholds(report)) &&
         return "Volterra FLLN/FCLT converters require standard Exp(1) driven Sellke thresholds (not custom `[threshold]` distributions)."
+    inf_kernels = _get_cached_infectivity_kernels(report)
+    if inf_kernels !== nothing && any(s -> haskey(inf_kernels, s), sc.driven)
+        return "Volterra FLLN/FCLT converters do not support `@infectivity` kernels on driven compartments; use `SellkeHybrid`."
+    end
     auto_specs = compile_autonomous_exits(report)
     for (_, spec) in auto_specs
         if spec.has_time_dep
@@ -589,6 +589,7 @@ function _solve_volterra_flln(prob::SellkeProblem, st)
         u_next = copy(u_cur)
         u_eff_next = copy(u_cur)
         d_rx = zeros(Float64, n_drx)
+        src_inflow = zeros(Float64, n_sp)
 
         for pc in 1:2
             if n_drx > 0
@@ -614,8 +615,12 @@ function _solve_volterra_flln(prob::SellkeProblem, st)
             for g in eachindex(plan.groups)
                 src_sp = plan.groups[g].src_sp
                 r_tot = get(src_tot_rate, src_sp, 0.0)
-                (r_tot > 0.0 && u_cur[src_sp] > 0.0) || continue
-                tot_out = u_cur[src_sp] * (-expm1(-r_tot * h))
+                in_sp = src_inflow[src_sp]
+                (r_tot > 0.0 && (u_cur[src_sp] > 0.0 || in_sp > 0.0)) || continue
+                rh = r_tot * h
+                ex1 = -expm1(-rh)
+                in_frac = rh < 1e-6 ? (0.5 * rh - (rh * rh) / 6.0) : (1.0 - ex1 / rh)
+                tot_out = u_cur[src_sp] * ex1 + in_sp * in_frac
                 for pos in plan.grp_rx_pos[g]
                     hr = max(0.0, h_buf[pos])
                     d_rx[pos] = tot_out * (hr / r_tot)
@@ -690,6 +695,7 @@ function _solve_volterra_flln(prob::SellkeProblem, st)
 
             # Accumulate exits from converged step-n autonomous influx into non-autonomous species & counters
             copyto!(u_next, nonauto_base)
+            fill!(src_inflow, 0.0)
             for a in auto_list
                 k = kernels[a]
                 u0a = u0_f[a]
@@ -703,6 +709,7 @@ function _solve_volterra_flln(prob::SellkeProblem, st)
                     end
                     if add_dest
                         u_next[dest] += out_ad
+                        src_inflow[dest] += out_ad
                     end
                     for (c_sp, dn) in cnts
                         u_next[c_sp] += Float64(dn) * out_ad

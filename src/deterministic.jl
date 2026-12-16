@@ -227,7 +227,6 @@ function continuum_sellke(prob::SellkeProblem;
     I0 = Float64(prob.u0[i_idx])
     N = Float64(sum(prob.u0[j] for j in eachindex(prob.u0) if !(j in counter_set); init = 0))
     N > 0.0 || throw(ArgumentError("Total population N must be > 0."))
-    R0_init = max(0.0, N - S0 - I0)
 
     # Extract per-susceptible infection hazard per infectious individual β_eff = λ(u) / (S * I)
     # and verify exact SIR stoichiometry, linearity in I, and S-invariance at constant N
@@ -279,6 +278,7 @@ function continuum_sellke(prob::SellkeProblem;
         end
     end
     N_dyn = max(0.0, N - N_inert)
+    R0_init = abs_sp !== nothing ? Float64(prob.u0[abs_sp]) : max(0.0, N_dyn - S0 - I0)
     u_probe = copy(u_inert_base)
     if abs_sp !== nothing
         u_probe[s_idx] = 1.0

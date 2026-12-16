@@ -120,9 +120,16 @@ end
 
 function _species_symbol(s)
     str = string(s)
+    # Handle array-indexed symbolic species such as `(S(t))[1]` or `S[1](t)` without collapsing indices
+    m_arr = match(r"^\((.+)\)(\[.*\])$", str)
+    if m_arr !== nothing
+        inner = m_arr.captures[1]
+        idx_part = m_arr.captures[2]
+        inner_clean = replace(inner, r"\([^()]*\)$" => "")
+        return Symbol(inner_clean * idx_part)
+    end
     # Strip trailing `(t)` or `(...)` independent variable suffix while keeping namespaces (e.g., `sub₊S`)
-    idx = findlast('(', str)
-    base = idx === nothing ? str : str[1:prevind(str, idx)]
+    base = replace(str, r"\([^()]*\)$" => "")
     return Symbol(base)
 end
 
@@ -174,7 +181,7 @@ function _check_boundary_vanishing!(reasons::Vector{String}, rx_label::String,
     for (sp_idx, stoich) in substrates
         sp = sps[sp_idx]
         for k in 0:(stoich - 1)
-            sub_val = Symbolics.substitute(prop_expr, Dict(sp => k))
+            sub_val = Symbolics.substitute(prop_expr, Dict(sp => k); fold = Val(true))
             if !_is_symbolically_zero(sub_val)
                 kind = only_use_rate ? "only_use_rate (`=>`)" : "reaction"
                 push!(reasons,
@@ -211,9 +218,23 @@ end
 function _adapt_reaction_system_impl(rn::ReactionSystem)
     reasons = String[]
 
-    # Preserve system-level metadata before flatten if present
+    # Preserve system-level metadata before flatten if present; reject child-subsystem
+    # SellkeSystemMetadata that Catalyst.flatten would silently drop.
     sys_meta = get_sellke_metadata(rn)
-    flat = isempty(ModelingToolkitBase.get_systems(rn)) ? rn : Catalyst.flatten(rn)
+    sub_systems = ModelingToolkitBase.get_systems(rn)
+    if !isempty(sub_systems)
+        function _check_sub_meta(sys_list)
+            for sub in sys_list
+                if get_sellke_metadata(sub) !== nothing
+                    push!(reasons, "L1.0: child subsystem `$(ModelingToolkitBase.nameof(sub))` carries SellkeSystemMetadata that `Catalyst.flatten` does not lift; use `sellke_extend` or attach Sellke metadata after flattening.")
+                end
+                nested = ModelingToolkitBase.get_systems(sub)
+                isempty(nested) || _check_sub_meta(nested)
+            end
+        end
+        _check_sub_meta(sub_systems)
+    end
+    flat = isempty(sub_systems) ? rn : Catalyst.flatten(rn)
     if sys_meta === nothing
         sys_meta = get_sellke_metadata(flat)
     end

@@ -72,6 +72,7 @@ function _order_stat_inner_loop!(
     is_auto = plan.is_auto
     auto_list = plan.active_auto
     nG = length(groups)
+    class_fire_idx = ones(Int, length(plan.active_driven))
     has_driven_rxs = !isempty(driven_rx_list)
     has_entries = !isempty(entry_rxs)
     reactions = adapted.reactions
@@ -265,9 +266,10 @@ function _order_stat_inner_loop!(
 
         if g_star != 0 && dt_drv <= dt_auto && dt_drv <= dt_ent
             grp = groups[g_star]
-            rank_g = group_fire_idx[g_star]
             group_fire_idx[g_star] += 1
-            eid = pack_entity_id(group_noise_cls[g_star], rank_g)
+            cls_rank = class_fire_idx[grp.class_idx]
+            class_fire_idx[grp.class_idx] += 1
+            eid = pack_entity_id(group_noise_cls[g_star], cls_rank)
 
             n_out = length(grp.outcome_nets)
             out_idx = 1
