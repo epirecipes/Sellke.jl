@@ -23,7 +23,7 @@ across the supported Sellke lanes:
 - Threshold draws (`LANE_Q_ORD`, `LANE_Q_IND`) read coordinates `1:n_thresh`.
 - Autonomous dwell draws (`LANE_DWELL`) read coordinates `(n_thresh + 1):(n_thresh + n_dwell)`.
 - Branching / driven-outcome draws (`LANE_BRANCH`) read coordinates
-  `(n_thresh + n_dwell + 1):(n_thresh + n_dwell + n_branch)` (with `sub_id ∈ {0, 1}` kept disjoint).
+  `(n_thresh + n_dwell + 1):(n_thresh + n_dwell + n_branch)` (with `sub_id ∈ {0, 1, 2}` kept disjoint).
 - Unmapped lanes (e.g. `LANE_HET_SUS`, `LANE_HET_INF`, `LANE_REENTRY`, `LANE_CHANNEL`,
   `LANE_INIT`, `LANE_THRESH`, `LANE_DONOR`) are rejected by the lane census in
   [`ncp_elliptical_slice`](@ref), [`ncp_smc`](@ref), [`centered_da_mcmc`](@ref),
@@ -146,8 +146,9 @@ function gaussian_noise_dim(prob::SellkeProblem; extra::Integer = 0)
                           ((auto_specs[a].policy === :markov && length(auto_specs[a].rx_idxs) > 1) ||
                            auto_specs[a].policy in (:branching, :composite)), sc.autonomous) ||
                  any(g -> length(g.outcome_nets) > 1, plan.groups) || has_struct_multi_out
-    # Reserve 2 disjoint sub_id slots per (agent, stage): sub_id = 0 (autonomous) and sub_id = 1 (driven outcome)
-    nb = has_branch ? (2 * n_agents * n_stages) : 0
+    # Reserve 3 disjoint sub_id slots per (agent, stage):
+    # sub_id = 0 (autonomous), sub_id = 1 (driven outcome), sub_id = 2 (grouped reaction label)
+    nb = has_branch ? (3 * n_agents * n_stages) : 0
     ex = max(0, Int(extra))
     return (n_thresh = nt, n_dwell = nd, n_branch = nb,
             n_founders = n_founders, n_classes = n_classes,
@@ -262,7 +263,7 @@ end
         return 0
     elseif lane == LANE_BRANCH && noise.n_branch > 0
         s >= 1 || return 0
-        sub_b = (sub == 0) ? 0 : (sub == 1 ? 1 : -1)
+        sub_b = (sub == 0) ? 0 : (sub == 1 ? 1 : (sub == 2 ? 2 : -1))
         sub_b >= 0 || return 0
         agent_slot = _gaussian_agent_slot(noise, cls, lo)
         (agent_slot > 0 && s <= noise.n_stages) || return 0

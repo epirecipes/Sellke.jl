@@ -86,6 +86,11 @@ _ReportCache() = _ReportCache(ReentrantLock(), nothing, nothing, nothing, nothin
                               Dict{Any, Any}(), Dict{Symbol, Any}(),
                               Dict{Symbol, Any}(), Dict{Symbol, Any}())
 
+const _NON_INFECTION_ROLES = (
+    :death, :mortality, :vaccination, :waning, :recovery, :migration,
+    :non_infection, :maturation, :birth, :demography, :removal, :quarantine, :other
+)
+
 """
     CompilationReport
 
@@ -211,6 +216,12 @@ function _eval_sym_const_tree(v)
     elseif Symbolics.iscall(v)
         op = Symbolics.operation(v)
         raw_args = Symbolics.arguments(v)
+        if op === ifelse && length(raw_args) == 3
+            c = _eval_sym_const_tree(Symbolics.unwrap(raw_args[1]))
+            c === nothing && return nothing
+            return c != 0.0 ? _eval_sym_const_tree(Symbolics.unwrap(raw_args[2])) :
+                              _eval_sym_const_tree(Symbolics.unwrap(raw_args[3]))
+        end
         vals = Vector{Any}(undef, length(raw_args))
         for i in eachindex(raw_args)
             ai = _eval_sym_const_tree(Symbolics.unwrap(raw_args[i]))
@@ -918,7 +929,7 @@ function _classify_params_impl(sc::StructuralClassification, pmap;
     for r in active
         src = sc.reaction_sources[r]
         (src !== nothing && src in driven_set) || continue
-        vars = Symbolics.get_variables(r in kept_zero_rxs ? sc.per_capita_hazards[r] : sub_hs[r])
+        vars = Symbolics.get_variables(sub_hs_kept[r])
         for (si, sp) in enumerate(sps)
             if any(v -> isequal(v, sp), vars)
                 is_self_cat = any(c -> c.first == src, adapted.reactions[r].catalysts)
@@ -1018,7 +1029,8 @@ function _classify_params_impl(sc::StructuralClassification, pmap;
             end
             if !proved_shed
                 l1_ok = false
-                push!(reasons, "L1.1: active entry reaction `$(rx.id)` (`$(rx.rate_expr)` -> `$(sp_names[sc.reaction_dests[r]])`) violates closed population.")
+                dst_lbl = dst === nothing ? :counter : sp_names[dst]
+                push!(reasons, "L1.1: active entry reaction `$(rx.id)` (`$(rx.rate_expr)` -> `$(dst_lbl)`) violates closed population.")
             end
         elseif sc.reaction_sources[r] !== nothing && sc.reaction_sources[r] in driven_set
             src_r = sc.reaction_sources[r]
@@ -1034,7 +1046,7 @@ function _classify_params_impl(sc::StructuralClassification, pmap;
                 rx_m = rx.misc
                 if sv_r isa SpeciesSellkeSpec && sv_r.susceptibility !== nothing &&
                    rx_m isa NamedTuple && haskey(rx_m, :sellke_role) &&
-                   Symbol(rx_m.sellke_role) in (:vaccination, :non_infection, :death, :removal, :quarantine, :recovery, :waning, :demography, :other)
+                   Symbol(rx_m.sellke_role) in _NON_INFECTION_ROLES
                     l1_ok = false
                     push!(reasons, "L1.4: `[susceptibility]` heterogeneity on `$(sp_names[src_r])` cannot combine with non-infection role-tagged exit `$(rx.id)` in Level-1 `final_size`.")
                 end

@@ -194,9 +194,12 @@ function _rtc_inner_loop!(cp::CompiledPropensities{F},
     retcode = :Success
     const_tol = 1e-12
     rxs = adapted.reactions
+    u_f = Vector{Float64}(undef, length(u))
 
     while t <= t_end
-        u_f = Float64.(u)
+        @inbounds for i in eachindex(u)
+            u_f[i] = Float64(u[i])
+        end
         cp.eval!(rates, u_f, t)
 
         # Validate finite non-negative rates & find earliest firing channel

@@ -439,10 +439,10 @@ function _simulate_network_graph(report::CompilationReport,
         ι = d_inf === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_INF, d_inf, eid, c, 1)
         node_ι[j] = ι
         κ_c = κ_vec[c]
-        if κ_c > 0.0
+        if κ_c > 0.0 && ι > 0.0
             _set_glob_inf!(j, κ_c * ι)
             for (i, w) in net.out_neighbors[j]
-                if node_comp[i] == s_sp
+                if node_comp[i] == s_sp && w > 0.0
                     λ_in[i] += κ_c * w * ι
                     inf_nb_count[i] += 1
                 end
@@ -520,8 +520,9 @@ function _simulate_network_graph(report::CompilationReport,
                 inf_nb_count[i] = 0
                 λ_in[i] = 0.0
             else
-                λ_new = λ_in[i] + Δrate * w
-                λ_in[i] = λ_new > 0.0 ? λ_new : _recompute_λ_in(i)
+                Δw = Δrate * w
+                λ_new = λ_in[i] + Δw
+                λ_in[i] = (λ_new > 0.0 && !(Δw < 0.0 && λ_new <= 1e-12 * max(1.0, -Δw))) ? λ_new : _recompute_λ_in(i)
             end
             if !has_global
                 t_proj = (λ_in[i] > 0.0 && isfinite(Q[i])) ? (t_now + max(0.0, Q[i] - A[i]) / λ_in[i]) : Inf
@@ -721,7 +722,7 @@ function _simulate_network_graph(report::CompilationReport,
                 ι_new = d_inf === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_INF, d_inf, eid, dest, 1)
                 node_ι[i_star] = ι_new
                 κ_new = κ_vec[dest]
-                if κ_new > 0.0
+                if κ_new > 0.0 && ι_new > 0.0
                     _set_glob_inf!(i_star, κ_new * ι_new)
                     update_neighbors!(i_star, κ_new * ι_new, 1, t)
                 end
@@ -758,7 +759,7 @@ function _simulate_network_graph(report::CompilationReport,
 
             κ_old = κ_vec[ev.src_u]
             old_out = κ_old * ev.infectivity
-            was_inf = κ_old > 0.0
+            was_inf = old_out > 0.0
             dest = ev.dest_v
 
             if dest == 0
@@ -795,7 +796,7 @@ function _simulate_network_graph(report::CompilationReport,
                 @inbounds for (nb, w) in net.in_neighbors[j]
                     c_nb = node_comp[nb]
                     κ_nb = c_nb > 0 ? κ_vec[c_nb] : 0.0
-                    if κ_nb > 0.0
+                    if κ_nb > 0.0 && w * node_ι[nb] > 0.0
                         λ_j += κ_nb * w * node_ι[nb]
                         cnt_j += 1
                     end
@@ -821,7 +822,7 @@ function _simulate_network_graph(report::CompilationReport,
                 node_ι[j] = ι_new
                 κ_new = κ_vec[dest]
                 new_out = κ_new * ι_new
-                now_inf = κ_new > 0.0
+                now_inf = new_out > 0.0
                 Δout = new_out - old_out
                 Δcnt = (now_inf ? 1 : 0) - (was_inf ? 1 : 0)
                 if was_inf || now_inf
@@ -1258,9 +1259,31 @@ function _simulate_households(report::CompilationReport,
                 ci_old = comp_to_inf_idx[ev.src_u]
                 w_sub = rk_old * ev.infectivity
                 I_eff_hh_by_c[ci_old, h] = max(0.0, I_eff_hh_by_c[ci_old, h] - w_sub)
+                if I_eff_hh_by_c[ci_old, h] > 0.0 && I_eff_hh_by_c[ci_old, h] <= 1e-12 * max(1.0, w_sub)
+                    acc_hc = 0.0
+                    for j_m in hh.members[h]
+                        (j_m != j && node_comp[j_m] == ev.src_u) && (acc_hc += rk_old * node_ι[j_m])
+                    end
+                    I_eff_hh_by_c[ci_old, h] = acc_hc
+                end
                 I_eff_tot_by_c[ci_old] = max(0.0, I_eff_tot_by_c[ci_old] - w_sub)
+                if I_eff_tot_by_c[ci_old] > 0.0 && I_eff_tot_by_c[ci_old] <= 1e-12 * max(1.0, w_sub)
+                    I_eff_tot_by_c[ci_old] = sum(I_eff_hh_by_c[ci_old, ha] for ha in active_hhs_vec; init = 0.0)
+                end
                 I_eff_hh[h] = max(0.0, I_eff_hh[h] - w_sub)
+                if I_eff_hh[h] > 0.0 && I_eff_hh[h] <= 1e-12 * max(1.0, w_sub)
+                    acc_h = 0.0
+                    for j_m in hh.members[h]
+                        j_m == j && continue
+                        cm = node_comp[j_m]
+                        (cm > 0 && rel_κ_vec[cm] > 0.0) && (acc_h += rel_κ_vec[cm] * node_ι[j_m])
+                    end
+                    I_eff_hh[h] = acc_h
+                end
                 I_eff_tot = max(0.0, I_eff_tot - w_sub)
+                if I_eff_tot > 0.0 && I_eff_tot <= 1e-12 * max(1.0, w_sub)
+                    I_eff_tot = sum(I_eff_hh[ha] for ha in active_hhs_vec; init = 0.0)
+                end
                 inf_cnt_hh[h] -= 1
             end
             dest = ev.dest_v

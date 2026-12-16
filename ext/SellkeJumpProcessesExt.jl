@@ -133,7 +133,7 @@ function _build_jump_problem(prob::Sellke.SellkeProblem,
                 else
                     hm(xc, xd, gid_r, t)
                 end
-                if !isfinite(mv) || (!(hm isa Sellke._FlowHazardMult) && mv < -1e-12)
+                if !isfinite(mv) || mv < -1e-12
                     throw(DomainError(mv, "ContinuousFlow hazard_multiplier returned invalid value $mv at t=$t for group $gid_r."))
                 end
                 rv = mv > zero(mv) ? rv * mv : zero(rv * mv)
@@ -217,19 +217,30 @@ function SciMLBase.solve(prob::Sellke.SellkeProblem,
     if stepper isa JumpProcesses.SSAStepper && (tr.time_dependent || tr.has_continuous_flow)
         throw(ArgumentError("`SSAStepper()` cannot integrate time-varying `VariableRateJump`s or `ContinuousFlow`. Pass an ODE solver via `stepper = Tsit5()`, convert with `JumpProblem(prob, alg)`, or solve with `SellkeHybrid(...)`."))
     end
-    use_rng = if rng !== nothing
-        rng
-    elseif seed !== nothing
-        Random.Xoshiro(seed % UInt64)
-    else
-        Random.Xoshiro(Sellke._noise_seed(prob.noise) ⊻ (Sellke._noise_replicate(prob.noise) * 0x9e3779b97f4a7c15))
-    end
     sellke_only_kws = (:save_events, :save_transmission_tree, :maxevents, :noise,
                        :seed, :replicate, :equivalence, :exit_grouping,
                        :initial_condition, :counter_species, :allow_shed_species,
                        :continuous_flow, :interventions)
-    if get(kwargs, :save_events, false) === true || get(kwargs, :save_transmission_tree, false) === true
+    if haskey(kwargs, :interventions) && kwargs[:interventions] !== nothing && !isempty(kwargs[:interventions])
+        throw(ArgumentError("Scheduled `interventions` are not supported by `JumpProcesses` aggregators; use `SellkeHybrid()` or `SellkeDiscrete()`."))
+    end
+    if haskey(kwargs, :noise) && kwargs[:noise] !== nothing
+        throw(ArgumentError("Custom Sellke `noise` tapes (e.g., `QMCSellkeNoise` / `GaussianSellkeNoise`) are not consumed by `JumpProcesses` aggregators; use a Sellke solver or pass `rng` / `seed`."))
+    end
+    save_ev_eff = haskey(kwargs, :save_events) ? kwargs[:save_events] : get(prob.kwargs, :save_events, false)
+    save_tt_eff = haskey(kwargs, :save_transmission_tree) ? kwargs[:save_transmission_tree] : get(prob.kwargs, :save_transmission_tree, false)
+    if save_ev_eff === true || save_tt_eff === true
         throw(ArgumentError("`save_events = true` and `save_transmission_tree = true` are not supported by `JumpProcesses` aggregators; use `SellkeIndividual()` or `SellkeHybrid()`."))
+    end
+    rep_eff = haskey(kwargs, :replicate) && kwargs[:replicate] !== nothing ? kwargs[:replicate] : nothing
+    use_rng = if rng !== nothing
+        rng
+    elseif seed !== nothing || rep_eff !== nothing
+        s_u = seed !== nothing ? (seed % UInt64) : Sellke._noise_seed(prob.noise)
+        r_u = rep_eff !== nothing ? (rep_eff % UInt64) : Sellke._noise_replicate(prob.noise)
+        Random.Xoshiro(s_u ⊻ (r_u * 0x9e3779b97f4a7c15))
+    else
+        Random.Xoshiro(Sellke._noise_seed(prob.noise) ⊻ (Sellke._noise_replicate(prob.noise) * 0x9e3779b97f4a7c15))
     end
     kw_dict = Dict{Symbol, Any}()
     for (k, v) in pairs(prob.kwargs)

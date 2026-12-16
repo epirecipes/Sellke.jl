@@ -861,7 +861,7 @@ function _apply_hybrid_state_pulses!(pulses::Vector{StatePulse}, t::Float64,
                 has_k_src = _has_kernel(kernel_vec, src)
                 for (rem_eid, rem_ι, _, _, _) in removed_occ
                     if has_het_inf && inf_dists[src] !== nothing && !has_k_src
-                        u_eff[src] = u[src] == 0 ? 0.0 : max(0.0, u_eff[src] - rem_ι)
+                        _sub_u_eff_exact!(u_eff, src, u[src], rem_ι, event_heap, absorbing_occ, driven_inf_weights)
                     end
                     if has_k_src && active_inf_pool !== nothing
                         _remove_active_infective!(active_inf_pool, rem_eid)
@@ -880,7 +880,7 @@ function _apply_hybrid_state_pulses!(pulses::Vector{StatePulse}, t::Float64,
                         rem_eid = _pop_random_active!(pools[src_c], noise, st.entry_agent_seq, 1)
                         if has_d_inf_src && !has_k_src
                             w_old = pop!(driven_inf_weights[src], rem_eid, 1.0)
-                            u_eff[src] = (u[src] == 0) ? 0.0 : max(0.0, u_eff[src] - w_old)
+                            _sub_u_eff_exact!(u_eff, src, u[src], w_old, event_heap, absorbing_occ, driven_inf_weights)
                         end
                         if has_k_src && active_inf_pool !== nothing
                             _remove_active_infective!(active_inf_pool, rem_eid)
@@ -2956,7 +2956,7 @@ function _hybrid_inner_loop!(
             fired_eid = eid
             if has_het_inf && inf_dists[grp.src_sp] !== nothing && !_has_kernel(kernel_vec, grp.src_sp)
                 w_old = pop!(driven_inf_weights[grp.src_sp], eid, 1.0)
-                u_eff[grp.src_sp] = (u[grp.src_sp] <= 1) ? 0.0 : max(0.0, u_eff[grp.src_sp] - w_old)
+                _sub_u_eff_exact!(u_eff, grp.src_sp, u[grp.src_sp] - 1, w_old, event_heap, absorbing_occ, driven_inf_weights)
             end
             if has_kernels && _has_kernel(kernel_vec, grp.src_sp)
                 _remove_active_infective!(active_inf_pool, eid)
@@ -3151,7 +3151,7 @@ function _hybrid_inner_loop!(
                 end
                 state_changed = true
                 if has_het_inf && inf_dists[ev.src_u] !== nothing && !_has_kernel(kernel_vec, ev.src_u)
-                    u_eff[ev.src_u] = u[ev.src_u] == 0 ? 0.0 : max(0.0, u_eff[ev.src_u] - ev.infectivity)
+                    _sub_u_eff_exact!(u_eff, ev.src_u, u[ev.src_u], ev.infectivity, event_heap, absorbing_occ, driven_inf_weights)
                 end
                 if has_kernels
                     _remove_active_infective!(active_inf_pool, ev.entity_id)
@@ -3817,24 +3817,33 @@ function _carry_event_heap(event_heap::BinaryMinHeap{_AutoEvent},
                 old_comp_win = (old_sp !== nothing && (old_sp.policy === :competing || old_sp.policy === :markov)) ?
                                something(findfirst(==(ev.rx_idx), old_sp.rx_idxs), 0) : 0
                 for (kn, rx_k) in enumerate(new_sp.ext_rx_idxs)
+                    t_en_k = _find_rx_enable_time(epoch_specs, epoch_times, ev_ep, ev.src_u, rx_k, t_birth)
                     d_new_k = (new_sp.has_time_dep && kn <= length(new_sp.ext_time_dep) && new_sp.ext_time_dep[kn]) ?
-                              _eval_dist_at(new_sp.ext_dist_fns[kn], new_sp.p_sym, t_birth, true) :
+                              _eval_dist_at(new_sp.ext_dist_fns[kn], new_sp.p_sym, t_en_k, true) :
                               new_sp.ext_dists[kn]
-                    d_old_k = _find_rx_dist_at(old_sp, rx_k, t_birth)
+                    d_old_k = _find_rx_dist_at(old_sp, rx_k, t_en_k)
                     τ_cand = if rx_k == ev.rx_idx && d_old_k !== nothing
-                        _carry_dist_eval(d_old_k, d_new_k, a, τ_old_exact, noise, ev.entity_id, 750 + kn, iv_seq)
+                        if t_en_k > t_birth
+                            a_k = max(0.0, t_iv - t_en_k)
+                            τ_k = max(a_k, ev.raw_time - t_en_k)
+                            (t_en_k - t_birth) + _carry_dist_eval(d_old_k, d_new_k, a_k, τ_k, noise, ev.entity_id, 750 + kn, iv_seq)
+                        else
+                            _carry_dist_eval(d_old_k, d_new_k, a, τ_old_exact, noise, ev.entity_id, 750 + kn, iv_seq)
+                        end
                     elseif d_old_k !== nothing
                         # External clocks have lower priority than internal @branch (`kb_old !== nothing`)
                         # and lower priority than earlier-indexed external clocks (`old_e > old_win_ext`).
                         loser_inclusive = (kb_old !== nothing) ||
                             (old_win_ext > 0 && something(findfirst(==(rx_k), old_sp.ext_rx_idxs), 0) > old_win_ext) ||
                             (old_comp_win > 0 && something(findfirst(==(rx_k), old_sp.rx_idxs), 0) > old_comp_win)
-                        can_surv = loser_inclusive ? _has_surv_ge(d_old_k, τ_old_exact) :
-                                   isfinite(_safe_logccdf(d_old_k, τ_old_exact))
+                        age_win_k = max(0.0, ev.raw_time - t_en_k)
+                        a_k = max(0.0, t_iv - t_en_k)
+                        can_surv = loser_inclusive ? _has_surv_ge(d_old_k, age_win_k) :
+                                   isfinite(_safe_logccdf(d_old_k, age_win_k))
                         if can_surv
-                            rem_l = sample_conditional_residual(noise, d_old_k, τ_old_exact, LANE_CARRY, ev.entity_id, 100 + kn, iv_seq;
+                            rem_l = sample_conditional_residual(noise, d_old_k, age_win_k, LANE_CARRY, ev.entity_id, 100 + kn, iv_seq;
                                                                 inclusive = loser_inclusive)
-                            _carry_dist_eval(d_old_k, d_new_k, a, τ_old_exact + rem_l, noise, ev.entity_id, 780 + kn, iv_seq)
+                            (t_en_k - t_birth) + _carry_dist_eval(d_old_k, d_new_k, a_k, age_win_k + rem_l, noise, ev.entity_id, 780 + kn, iv_seq)
                         else
                             Inf
                         end
@@ -3965,6 +3974,7 @@ function _reactivate_or_carry_absorbing_occ!(
                 best_τ = Inf
                 best_dest = 0
                 best_rx = 0
+                best_was_cured = false
 
                 # 1. Handle cured chronic @branch arm in :branching or :composite
                 if (new_sp.policy === :branching || new_sp.policy === :composite) &&
@@ -3997,6 +4007,7 @@ function _reactivate_or_carry_absorbing_occ!(
                                     best_τ = τ_b
                                     best_dest = _dest_to_int(new_sp.branch_dest_idxs[nb_pos])
                                     best_rx = new_sp.branch_rx_idxs[nb_pos]
+                                    best_was_cured = true
                                 end
                             end
                         end
@@ -4022,7 +4033,6 @@ function _reactivate_or_carry_absorbing_occ!(
                 cand_dists = new_sp.policy === :composite ? new_sp.ext_dists : new_sp.dists
                 cand_td = new_sp.policy === :composite ? new_sp.ext_time_dep : new_sp.dist_time_dep
                 cand_fns = new_sp.policy === :composite ? new_sp.ext_dist_fns : new_sp.dist_fns
-                best_was_cured = false
                 for (kn, rx_k) in enumerate(cand_rxs)
                     d_old_k = _find_rx_dist_at(old_sp, rx_k, t_birth)
                     is_td_k = (new_sp.has_time_dep && kn <= length(cand_td) && cand_td[kn])
@@ -4298,7 +4308,7 @@ function _simulate_hybrid(report::CompilationReport,
             end
         end
         active_report = _get_cached_iv_epoch_report(report, cur_pvals, iv_touched_params)
-    elseif !isempty(iv_touched_params) && !isempty(report.pruned_reactions)
+    elseif !isempty(iv_touched_params)
         active_report = _get_cached_iv_epoch_report(report, report.param_values, iv_touched_params)
     end
     if active_report.level === :rtc || active_report.level === :unsupported
@@ -4436,7 +4446,7 @@ function _simulate_hybrid(report::CompilationReport,
                     u_eff[d_sp] += ι_ag
                 end
                 if has_k_d
-                    a_init_d = _sample_inactive_initial_age(noise, initial_condition, adapted.species_names[d_sp], ag, eid_ag, d_sp, t0)
+                    a_init_d = _sample_inactive_initial_age(noise, initial_condition, adapted.species_names[d_sp], ag, eid_ag)
                     _add_active_infective!(active_inf_pool, eid_ag, d_sp, t0, a_init_d, ι_ag)
                 end
             end

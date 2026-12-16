@@ -640,7 +640,7 @@ end
 
 function _collect_species_from_reaction_expr!(sp_set::Set{Symbol}, ex)
     if ex isa Symbol
-        if !(ex in (:∅, :nothing, :+, :*, :(-->), :(=>), :(<-->), :⟶, :→, :⇒, :⟷, :↔, :(<--), :⟵, :←))
+        if !(ex in (:∅, :Ø, :nothing, :+, :*, :(-->), :(=>), :(<-->), :⟶, :→, :⇒, :⟷, :↔, :(<--), :⟵, :←))
             push!(sp_set, ex)
         end
     elseif ex isa Expr
@@ -1287,16 +1287,25 @@ function _parse_sellke_block(block_ex::Expr)
             # or literal `0` mean (which would produce `1 / 0 = Inf` -> `0 * Inf = NaN` at u = 0).
             has_lit_inf_br = any(m -> (m === :Inf) || (m isa Real && isinf(Float64(m))), b_mean_exprs)
             has_lit_zero_br = all(m -> (m isa Real && Float64(m) == 0.0), b_mean_exprs)
-            terms = [:(($(b_w_exprs[i])) * ($(b_mean_exprs[i]))) for i in eachindex(b_tags)]
-            denom_ex = length(terms) == 1 ? terms[1] : Expr(:call, :+, terms...)
 
             for i in eachindex(b_tags)
                 q_ex = if has_lit_inf_br
                     0.0
                 elseif has_lit_zero_br
                     1.0
+                elseif length(b_tags) == 1
+                    :(ifelse(($(b_w_exprs[i])) > 0.0, 1.0 / ($(b_mean_exprs[i])), 0.0))
                 else
-                    :(($(b_w_exprs[i])) / ($denom_ex))
+                    # Overflow/underflow-free equivalent of w_i / sum_j (w_j * m_j):
+                    # divide numerator & denominator by w_i (exact for 1e-310 and 1e308 weights)
+                    wi = b_w_exprs[i]
+                    d_terms = Any[b_mean_exprs[i]]
+                    for j in eachindex(b_tags)
+                        j == i && continue
+                        push!(d_terms, :(((1.0 * ($(b_w_exprs[j]))) / (1.0 * ($wi))) * ($(b_mean_exprs[j]))))
+                    end
+                    denom_i = Expr(:call, :+, d_terms...)
+                    :(ifelse(($wi) > 0.0, 1.0 / ($denom_i), 0.0))
                 end
                 meta_vec = _merge_misc_bracket(nothing, b_tags[i], nothing)
                 push!(catalyst_stmts, Expr(:tuple, q_ex, b_rx_exprs[i], meta_vec))

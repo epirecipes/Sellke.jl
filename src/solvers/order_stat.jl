@@ -285,7 +285,10 @@ function _order_stat_inner_loop!(
                 out_idx = draw_categorical(noise, @view(outcome_w[1:n_out]), eid, 1, 1)
             end
 
-            fired_rx = grp.rx_idxs[grp.outcome_rx_groups[out_idx][1]]
+            rxs_oi = grp.outcome_rx_groups[out_idx]
+            fired_rx = (save_events && length(rxs_oi) > 1) ?
+                       _pick_fired_rx(noise, grp, rxs_oi, grp_rx_pos[g_star], h_buf, eid, out_idx) :
+                       grp.rx_idxs[rxs_oi[1]]
             net = grp.outcome_nets[out_idx]
             dest = grp.outcome_dests[out_idx]
             @inbounds for (si, dn) in net
@@ -330,7 +333,7 @@ function _order_stat_inner_loop!(
                 u[si] += dn
             end
             if has_het_inf && inf_dists[ev.src_u] !== nothing
-                u_eff[ev.src_u] = u[ev.src_u] == 0 ? 0.0 : max(0.0, u_eff[ev.src_u] - ev.infectivity)
+                _sub_u_eff_exact!(u_eff, ev.src_u, u[ev.src_u], ev.infectivity, event_heap, chronic_u_eff)
             end
             dest = ev.dest_v
             if dest != 0 && is_auto[dest]

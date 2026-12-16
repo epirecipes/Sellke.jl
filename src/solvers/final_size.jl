@@ -334,13 +334,17 @@ function _compute_closed_noninf_scc(n_sp::Int, l1::Level1Data,
                                     can_reach_inf_or_abs::BitVector)::Vector{Vector{Int}}
     closed_scc = [Int[] for _ in 1:n_sp]
     fwd = [Int[] for _ in 1:n_sp]
+    rev = [Int[] for _ in 1:n_sp]
     for u_idx in l1.autonomous
         can_reach_inf_or_abs[u_idx] && continue
         sp_u = auto_exits[u_idx]
         sp_u === nothing && continue
         for dests_v in (sp_u.dest_idxs, sp_u.branch_dest_idxs, sp_u.ext_dest_idxs)
             for d_i in dests_v
-                d_i !== nothing && !can_reach_inf_or_abs[d_i] && push!(fwd[u_idx], d_i)
+                if d_i !== nothing && !can_reach_inf_or_abs[d_i]
+                    push!(fwd[u_idx], d_i)
+                    push!(rev[d_i], u_idx)
+                end
             end
         end
     end
@@ -366,7 +370,23 @@ function _compute_closed_noninf_scc(n_sp::Int, l1::Level1Data,
             end
         end
         if vis[u_idx]
-            closed_scc[u_idx] = q
+            # Verify q is a true closed (bottom) SCC: every reachable node in q must be able to return to u_idx
+            rev_vis = falses(n_sp)
+            rq = Int[u_idx]
+            rev_vis[u_idx] = true
+            rqh = 1
+            while rqh <= length(rq)
+                cur = rq[rqh]; rqh += 1
+                for prev in rev[cur]
+                    if vis[prev] && !rev_vis[prev]
+                        rev_vis[prev] = true
+                        push!(rq, prev)
+                    end
+                end
+            end
+            if all(v -> rev_vis[v], q)
+                closed_scc[u_idx] = q
+            end
         end
     end
     return closed_scc
@@ -878,7 +898,6 @@ function beta_interval(unit_report::CompilationReport, u0map, z_obs::Int, noise:
     n_sp = length(adapted.species)
     auto_pos = l1.shedding === nothing ? nothing : _build_l1_auto_pos(n_sp, l1)
     can_reach_inf_or_abs = _compute_can_reach_inf_or_abs(n_sp, l1, inf_pos, auto_exits, auto_pos)
-    closed_noninf_scc = _compute_closed_noninf_scc(n_sp, l1, auto_exits, can_reach_inf_or_abs)
     struct_driven_set = Set(unit_report.structural.driven)
     noise_cls_vec = Int[something(findfirst(==(d_sp), unit_report.structural.driven), a) for (a, d_sp) in enumerate(l1.classes)]
 
@@ -949,11 +968,20 @@ function beta_interval(unit_report::CompilationReport, u0map, z_obs::Int, noise:
             return BetaInterval(Inf, 0.0, false, z_obs, noise)
         end
 
+        label_perm1 = (unit_report.equivalence === :labelled && !is_het && n > 0) ?
+                      draw_permutation(noise, nc1, n) : nothing
+
         lo = 0.0
         for k in 1:z_obs
             qk = _next_q(k)
             lo = max(lo, qk / S_cur)
-            eid = is_het ? pack_entity_id(nc1, het_pairs[k][2]) : pack_entity_id(nc1, k)
+            eid = if is_het
+                pack_entity_id(nc1, het_pairs[k][2])
+            elseif label_perm1 !== nothing
+                pack_entity_id(nc1, label_perm1[k])
+            else
+                pack_entity_id(nc1, k)
+            end
             u_entry = _choose_entry_compartment(noise, @view(l1.P[1, :]), l1.autonomous, eid)
             _accumulate_autonomous_case!(ΔS, raw_sev, eff_sev, u_entry, eid,
                                          l1, inf_pos, auto_exits, inf_dists, noise;
@@ -1047,12 +1075,27 @@ function beta_interval(unit_report::CompilationReport, u0map, z_obs::Int, noise:
             return @inbounds qs[k]
         end
 
+        label_perms = Vector{Union{Nothing, Vector{Int}}}(nothing, nD)
+        if unit_report.equivalence === :labelled
+            for a in 1:nD
+                if !is_het[a] && n_init[a] > 0
+                    label_perms[a] = draw_permutation(noise, noise_cls_vec[a], n_init[a])
+                end
+            end
+        end
+
         @inline function _get_dlam(a::Int, k::Int)::Vector{Float64}
             nca = @inbounds noise_cls_vec[a]
             ds = @inbounds cached_ΔΛ[a]
             while length(ds) < k
                 j = length(ds) + 1
-                eid = is_het[a] ? pack_entity_id(nca, het_pairs[a][j][2]) : pack_entity_id(nca, j)
+                eid = if is_het[a]
+                    pack_entity_id(nca, het_pairs[a][j][2])
+                elseif label_perms[a] !== nothing
+                    pack_entity_id(nca, (label_perms[a]::Vector{Int})[j])
+                else
+                    pack_entity_id(nca, j)
+                end
                 u_entry = _choose_entry_compartment(noise, @view(l1.P[a, :]), l1.autonomous, eid)
                 _accumulate_autonomous_case!(ΔΛ_tmp, raw_scratch, eff_scratch, u_entry, eid,
                                              l1, inf_pos, auto_exits, inf_dists, noise;
@@ -1258,18 +1301,27 @@ function _prior_interval_mass_and_sample(prior::UnivariateDistribution, lo::Floa
             end
         end
         w_tot > 0.0 || return (0.0, NaN)
-        acc = 0.0
-        k_pick = length(cs)
+        max_ws = maximum(ws)
+        max_ws > 0.0 || return (0.0, NaN)
+        w_tot_s = 0.0
+        @inbounds for i in eachindex(ws)
+            ws[i] > 0.0 && (w_tot_s += ws[i] / max_ws)
+        end
+        target_s = u * w_tot_s
+        acc_s = 0.0
+        k_pick = 0
         for i in eachindex(cs)
             ws[i] > 0.0 || continue
-            if u * w_tot <= acc + ws[i]
+            wsi = ws[i] / max_ws
+            if target_s <= acc_s + wsi
                 k_pick = i
                 break
             end
-            acc += ws[i]
+            acc_s += wsi
             k_pick = i
         end
-        u_sub = clamp((u * w_tot - acc) / max(ws[k_pick], 1e-300), nextfloat(0.0), prevfloat(1.0))
+        w_pick_s = ws[k_pick] / max_ws
+        u_sub = clamp((target_s - acc_s) / w_pick_s, nextfloat(0.0), prevfloat(1.0))
         _, s_pick = _prior_interval_mass_and_sample(cs[k_pick], lo, hi, u_sub)
         return (w_tot, s_pick)
     elseif prior isa Distributions.Censored
@@ -1283,11 +1335,15 @@ function _prior_interval_mass_and_sample(prior::UnivariateDistribution, lo::Floa
         w_int, _ = int_lo < int_hi ? _prior_interval_mass_and_sample(prior.uncensored, int_lo, int_hi, u) : (0.0, NaN)
         w_tot = w_lo_at + w_int + w_hi_at
         w_tot > 0.0 || return (0.0, NaN)
-        t_u = u * w_tot
-        if t_u < w_lo_at
+        max_w = max(w_lo_at, w_int, w_hi_at)
+        w_lo_s = w_lo_at / max_w
+        w_int_s = w_int / max_w
+        w_hi_s = w_hi_at / max_w
+        t_u = u * (w_lo_s + w_int_s + w_hi_s)
+        if t_u < w_lo_s
             return (w_tot, lo_c)
-        elseif t_u < w_lo_at + w_int
-            u_int = clamp((t_u - w_lo_at) / max(w_int, 1e-300), nextfloat(0.0), prevfloat(1.0))
+        elseif w_int_s > 0.0 && t_u < w_lo_s + w_int_s
+            u_int = clamp((t_u - w_lo_s) / w_int_s, nextfloat(0.0), prevfloat(1.0))
             _, s_i = _prior_interval_mass_and_sample(prior.uncensored, int_lo, int_hi, u_int)
             return (w_tot, s_i)
         else
@@ -1301,44 +1357,126 @@ function _prior_interval_mass_and_sample(prior::UnivariateDistribution, lo::Floa
         eff_hi = isfinite(hi_t) ? min(hi, nextfloat(hi_t)) : hi
         eff_lo < eff_hi || return (0.0, NaN)
         w_u, s_u = _prior_interval_mass_and_sample(prior.untruncated, eff_lo, eff_hi, u)
-        if tp > 1e-200
-            return w_u > 0.0 ? (clamp(w_u / tp, 0.0, 1.0), clamp(s_u, lo_t, hi_t)) : (0.0, NaN)
+        if tp > 0.0 && w_u > 0.0
+            return (clamp(w_u / tp, 0.0, 1.0), clamp(s_u, lo_t, hi_t))
         end
-        return w_u > 0.0 ? (1.0, clamp(s_u, lo_t, hi_t)) : (0.0, NaN)
+        # Far-tail log-space conditional mass & sample when tp or w_u underflowed Float64
+        lc_lo_t = isfinite(lo_t) ? _safe_logsurv_inclusive(prior.untruncated, lo_t) : 0.0
+        lc_hi_t = isfinite(hi_t) ? _safe_logccdf(prior.untruncated, hi_t) : -Inf
+        isfinite(lc_lo_t) || return (0.0, NaN)
+        log_tp = isfinite(lc_hi_t) ? (lc_hi_t >= lc_lo_t ? -Inf : lc_lo_t + log(-expm1(lc_hi_t - lc_lo_t))) : lc_lo_t
+        isfinite(log_tp) || return (0.0, NaN)
+        lc_lo_e = isfinite(eff_lo) ? _safe_logsurv_inclusive(prior.untruncated, eff_lo) : 0.0
+        lc_hi_e = isfinite(eff_hi) ? _safe_logsurv_inclusive(prior.untruncated, eff_hi) : -Inf
+        isfinite(lc_lo_e) || return (0.0, NaN)
+        log_wu = isfinite(lc_hi_e) ? (lc_hi_e >= lc_lo_e ? -Inf : lc_lo_e + log(-expm1(lc_hi_e - lc_lo_e))) : lc_lo_e
+        isfinite(log_wu) || return (0.0, NaN)
+        w_cond = clamp(exp(log_wu - log_tp), 0.0, 1.0)
+        w_cond > 0.0 || return (0.0, NaN)
+        ratio = isfinite(lc_hi_e) ? exp(lc_hi_e - lc_lo_e) : 0.0
+        mix = clamp((1.0 - u) + u * ratio, nextfloat(0.0), 1.0)
+        s_far = _inv_logccdf_safe(prior.untruncated, lc_lo_e + log(mix))
+        return (w_cond, clamp(isfinite(s_far) ? s_far : eff_lo, lo_t, hi_t))
     elseif prior isa Distributions.LocationScale && prior.ρ isa DiscreteUnivariateDistribution
         μ_ls = Float64(prior.μ)
         σ_ls = Float64(prior.σ)
-        if σ_ls > 0.0
+        if σ_ls == 0.0
+            return (μ_ls >= lo && μ_ls < hi) ? (1.0, μ_ls) : (0.0, NaN)
+        elseif prior.ρ isa Distributions.DiscreteNonParametric
+            supp = Distributions.support(prior.ρ)
+            ps_np = Distributions.probs(prior.ρ)
+            idx_in = Int[]
+            ws_in = Float64[]
+            w_tot = 0.0
+            for i in eachindex(supp)
+                y = μ_ls + σ_ls * Float64(supp[i])
+                if y >= lo && y < hi
+                    pi = Float64(ps_np[i])
+                    if pi > 0.0
+                        push!(idx_in, i)
+                        push!(ws_in, pi)
+                        w_tot += pi
+                    end
+                end
+            end
+            w_tot > 0.0 || return (0.0, NaN)
+            max_w = maximum(ws_in)
+            tot_s = sum(w / max_w for w in ws_in)
+            t_u = u * tot_s
+            acc_s = 0.0
+            pick_i = idx_in[end]
+            for (k_i, w) in enumerate(ws_in)
+                acc_s += w / max_w
+                if t_u <= acc_s
+                    pick_i = idx_in[k_i]
+                    break
+                end
+            end
+            return (w_tot, μ_ls + σ_ls * Float64(supp[pick_i]))
+        elseif σ_ls > 0.0
             a_raw = (lo - μ_ls) / σ_ls
             b_raw = isinf(hi) ? Inf : (hi - μ_ls) / σ_ls
-            tol_a = isfinite(a_raw) ? 16.0 * eps(max(1.0, abs(a_raw))) : 0.0
-            tol_b = isfinite(b_raw) ? 16.0 * eps(max(1.0, abs(b_raw))) : 0.0
-            lo_s = a_raw - tol_a
-            hi_s = isinf(b_raw) ? Inf : (b_raw + tol_b)
-            if !(prior.ρ isa Distributions.DiscreteNonParametric || prior.ρ isa Distributions.MixtureModel ||
+            if !(prior.ρ isa Distributions.MixtureModel ||
                  prior.ρ isa Distributions.LocationScale || prior.ρ isa Distributions.Censored || prior.ρ isa Distributions.Truncated)
-                k_lo = ceil(lo_s)
+                k_lo = isfinite(a_raw) ? ceil(a_raw) : -Inf
+                while isfinite(k_lo) && (k_lo - 1.0 < k_lo) && (μ_ls + σ_ls * (k_lo - 1.0) >= lo)
+                    k_lo -= 1.0
+                end
                 while isfinite(k_lo) && (μ_ls + σ_ls * k_lo < lo)
-                    k_lo += 1.0
+                    k_next = max(k_lo + 1.0, nextfloat(k_lo))
+                    k_next == k_lo && break
+                    k_lo = k_next
                 end
                 lo_s = k_lo
-                if isfinite(hi_s)
-                    k_hi = floor(hi_s)
-                    while isfinite(k_hi) && (μ_ls + σ_ls * k_hi >= hi)
-                        k_hi -= 1.0
+                if isfinite(b_raw)
+                    k_hi = floor(b_raw)
+                    while isfinite(k_hi) && (k_hi + 1.0 > k_hi) && (μ_ls + σ_ls * (k_hi + 1.0) < hi)
+                        k_hi += 1.0
                     end
-                    hi_s = k_hi + 0.5
+                    while isfinite(k_hi) && (μ_ls + σ_ls * k_hi >= hi)
+                        k_prev = min(k_hi - 1.0, prevfloat(k_hi))
+                        k_prev == k_hi && break
+                        k_hi = k_prev
+                    end
+                    hi_s = (k_hi + 0.5 > k_hi) ? (k_hi + 0.5) : nextfloat(k_hi)
+                else
+                    hi_s = Inf
+                end
+            else
+                lo_s = a_raw
+                while isfinite(lo_s) && (μ_ls + σ_ls * lo_s < lo)
+                    lo_s = nextfloat(lo_s)
+                end
+                while isfinite(lo_s) && (μ_ls + σ_ls * prevfloat(lo_s) >= lo)
+                    lo_s = prevfloat(lo_s)
+                end
+                hi_s = b_raw
+                while isfinite(hi_s) && (μ_ls + σ_ls * hi_s < hi)
+                    hi_s = nextfloat(hi_s)
+                end
+                while isfinite(hi_s) && (μ_ls + σ_ls * prevfloat(hi_s) >= hi)
+                    hi_s = prevfloat(hi_s)
                 end
             end
             w_sub, s_sub = _prior_interval_mass_and_sample(prior.ρ, lo_s, hi_s, u)
             return w_sub > 0.0 ? (w_sub, μ_ls + σ_ls * s_sub) : (0.0, NaN)
-        elseif σ_ls < 0.0
-            lo_sub = isinf(hi) ? -Inf : nextfloat((hi - μ_ls) / σ_ls)
-            hi_sub = nextfloat((lo - μ_ls) / σ_ls)
+        else
+            lo_sub = isinf(hi) ? -Inf : (hi - μ_ls) / σ_ls
+            while isfinite(lo_sub) && (μ_ls + σ_ls * lo_sub >= hi)
+                lo_sub = nextfloat(lo_sub)
+            end
+            while isfinite(lo_sub) && (μ_ls + σ_ls * prevfloat(lo_sub) < hi)
+                lo_sub = prevfloat(lo_sub)
+            end
+            hi_sub = (lo - μ_ls) / σ_ls
+            while isfinite(hi_sub) && (μ_ls + σ_ls * hi_sub >= lo)
+                hi_sub = nextfloat(hi_sub)
+            end
+            while isfinite(hi_sub) && (μ_ls + σ_ls * prevfloat(hi_sub) < lo)
+                hi_sub = prevfloat(hi_sub)
+            end
             w_sub, s_sub = _prior_interval_mass_and_sample(prior.ρ, lo_sub, hi_sub, u)
             return w_sub > 0.0 ? (w_sub, μ_ls + σ_ls * s_sub) : (0.0, NaN)
-        else
-            return (μ_ls >= lo && μ_ls < hi) ? (1.0, μ_ls) : (0.0, NaN)
         end
     elseif prior isa DiscreteUnivariateDistribution
         min_supp = try Float64(Distributions.minimum(prior)) catch; -Inf end

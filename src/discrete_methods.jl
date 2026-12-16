@@ -54,7 +54,14 @@ end
         return (pmf, dp)
     end
     pmf = Distributions.pdf(Distributions.Binomial(n, p), k)
-    dp = pmf * (k / p - (n - k) / (1.0 - p))
+    # Overflow-free exact binomial derivative: ∂_p B(n, k; p) = n * (B(n-1, k-1; p) - B(n-1, k; p))
+    if n == 1
+        dp = k == 1 ? 1.0 : -1.0
+    else
+        b_m1 = k > 0 ? Distributions.pdf(Distributions.Binomial(n - 1, p), k - 1) : 0.0
+        b_0  = k < n ? Distributions.pdf(Distributions.Binomial(n - 1, p), k) : 0.0
+        dp = Float64(n) * (b_m1 - b_0)
+    end
     return (pmf, dp)
 end
 
@@ -81,7 +88,7 @@ function build_discrete_sir_oracle(S0::Int, I0::Int, β::Real, γ::Real;
     states = Tuple{Int, Int, Int}[]
     state_index = Dict{Tuple{Int, Int, Int}, Int}()
     for s in 0:S0
-        for i in 0:(N - s)
+        for i in 0:(S0 + I0 - s)
             r = N - s - i
             r >= R0_init || continue
             st = (s, i, r)
@@ -447,11 +454,13 @@ function draw_truncated_exp(a::Real, b::Real, rng::AbstractRNG)::Float64
     (af >= 0.0 && bf > af) || throw(ArgumentError("Requires 0 <= a < b; got ($a, $b)."))
     u = clamp(rand(rng), 1e-15, 1.0 - 1e-15)
     if isinf(bf)
-        return af - log1p(-u)
+        q_raw = af - log1p(-u)
+        return q_raw > af ? q_raw : nextfloat(af)
     end
     w = bf - af
     # Q = a - log(1 - u * (1 - exp(-w))) = a - log1p(u * expm1(-w))
-    return af - log1p(u * expm1(-w))
+    q_raw = af - log1p(u * expm1(-w))
+    return q_raw > af ? min(q_raw, bf) : min(nextfloat(af), bf)
 end
 
 """
@@ -731,7 +740,7 @@ holds pathwise; `Discrete_Sellke_Research_and_Implementation.md` §7).
 function discrete_dkw_band(n_sus::Int; alpha::Real = 0.05)::Float64
     (n_sus >= 1 && 0.0 < alpha < 1.0) ||
         throw(ArgumentError("Requires n_sus >= 1 and 0 < alpha < 1."))
-    return sqrt(log(2.0 / Float64(alpha)) / (2.0 * Float64(n_sus)))
+    return sqrt((log(2.0) - log(Float64(alpha))) / (2.0 * Float64(n_sus)))
 end
 
 """
@@ -816,7 +825,9 @@ function discrete_fluctuation_covariance(s0::Real, i0::Real, β::Real, γ::Real,
     Σ = zeros(Float64, 3, 3)
     covs[1] = copy(Σ)
 
-    q = -expm1(-γf * dtf)
+    hR = γf * dtf
+    q = -expm1(-hR)
+    surv_q = exp(-hR)
     v1 = [-1.0, 1.0, 0.0]
     v2 = [0.0, -1.0, 1.0]
     V1 = v1 * v1'
@@ -826,17 +837,18 @@ function discrete_fluctuation_covariance(s0::Real, i0::Real, β::Real, γ::Real,
         s = s_vec[k]; i = i_vec[k]; r = r_vec[k]
         hI = βf * i * dtf
         p = -expm1(-hI)
-        dp_di = βf * dtf * exp(-hI)
+        surv_p = exp(-hI)
+        dp_di = βf * dtf * surv_p
 
-        # Jacobian DF(x) of F(s, i, r) = (s - s*p(i), i + s*p(i) - i*q, r + i*q)
-        DF = [1.0 - p    -s * dp_di         0.0;
-              p           1.0 + s * dp_di - q  0.0;
-              0.0         q                 1.0]
-        V = s * p * (1.0 - p) * V1 .+ i * q * (1.0 - q) * V2
+        # Jacobian DF(x) of F(s, i, r) = (s * surv_p, i * surv_q + s * p, r + i * q)
+        DF = [surv_p    -s * dp_di            0.0;
+              p          surv_q + s * dp_di   0.0;
+              0.0        q                    1.0]
+        V = s * p * surv_p * V1 .+ i * q * surv_q * V2
         Σ = DF * Σ * DF' .+ V
 
-        s_vec[k + 1] = s * (1.0 - p)
-        i_vec[k + 1] = i * (1.0 - q) + s * p
+        s_vec[k + 1] = s * surv_p
+        i_vec[k + 1] = i * surv_q + s * p
         r_vec[k + 1] = r + i * q
         H_vec[k + 1] = H_vec[k] + hI
         covs[k + 1]  = copy(Σ)

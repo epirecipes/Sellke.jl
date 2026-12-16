@@ -189,7 +189,7 @@ Sellke._primal_f64(x::_R16Dual) = x.v
 
         # R16-L13: Sellke-only kwargs filtered in JumpProcesses solve + negative seed
         p_jp = SellkeProblem(sir, [:S => 10, :I => 2, :R => 0], (0.0, 5.0),
-                             [:β => 0.05, :γ => 0.2]; save_events = true, maxevents = 1000)
+                             [:β => 0.05, :γ => 0.2]; maxevents = 1000)
         sol_jp = solve(p_jp, SortingDirect(); seed = -7)
         @test sol_jp.retcode == SciMLBase.ReturnCode.Success
     end

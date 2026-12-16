@@ -455,7 +455,7 @@ function _analyze_compartment_expansion(spec::CompiledAutonomousExit, u0_count::
             # Check if all branches share identical (k, rate) -> single chain!
             k0 = br_erlangs[1].k
             r0 = br_erlangs[1].rate
-            shared = all(e -> e.k == k0 && isapprox(e.rate, r0; rtol = 1e-12, atol = 1e-15), br_erlangs)
+            shared = all(e -> e.k == k0 && e.rate == r0, br_erlangs)
             if shared
                 return _CompartmentExpansionPlan(
                     spec.species_idx, :single_chain, k0, r0,
@@ -488,7 +488,7 @@ function _analyze_compartment_expansion(spec::CompiledAutonomousExit, u0_count::
             mes = [_moment_matched_erlang(d; max_stages = max_stages) for d in spec.branch_dists]
             k0 = mes[1].k
             r0 = mes[1].rate
-            shared = all(e -> e.k == k0 && isapprox(e.rate, r0; rtol = 1e-12, atol = 1e-15), mes)
+            shared = all(e -> e.k == k0 && isapprox(e.rate, r0; rtol = 1e-12, atol = 0.0), mes)
             if shared
                 return _CompartmentExpansionPlan(
                     spec.species_idx, :single_chain, k0, r0,
@@ -769,9 +769,10 @@ function convertible_types(prob::SellkeProblem;
         tr.has_interventions      && push!(blockers, "Scheduled interventions / `InterventionProgram` are not lowered to `JumpProblem`; use `SellkeHybrid` or `SellkeDiscrete`.")
         tr.has_heterogeneity      && push!(blockers, "Individual susceptibility/infectivity heterogeneity cannot be represented in count-level `JumpProblem`.")
         !(contact isa WellMixed)  && push!(blockers, "Structured contact `$(nameof(tr.contact_type))` is not lowered; use `SellkeNetwork()` or `SellkeDiscrete()` (already faster than per-edge SSA).")
+        tr.has_time_dep_auto      && push!(blockers, "Enabling-time-dependent autonomous dwell `~ Dist(t)` cannot be lowered to `JumpProblem`; use `SellkeHybrid` or `SellkeDiscrete`.")
         tr.non_fresh_ic_on_nonexp && push!(blockers, "Non-`:fresh` initial condition `$(prob.initial_condition)` on non-exponential compartment(s) cannot be represented with fixed integer `u0`.")
         (tr.has_cf_jump_affect && tr.has_nonexp) && push!(blockers, "`ContinuousFlow` with `jump_affect!` cannot be lowered alongside non-exponential stage expansion (expanded state/reaction indices differ from the original model); use `SellkeHybrid`.")
-        if tr.has_nonexp && !tr.erlang_expandable_stochastic
+        if tr.has_nonexp && !tr.erlang_expandable_stochastic && !tr.has_time_dep_auto
             append!(blockers, tr.erlang_reasons_stochastic)
             push!(blockers, "For an approximate conversion, pass `approximate = :markov_surrogate` or `approximate = :erlang`.")
         end
@@ -815,8 +816,9 @@ function convertible_types(prob::SellkeProblem;
         !(contact isa WellMixed)    && push!(blockers, "Structured contact `$(nameof(tr.contact_type))` requires `SellkeDiscrete(; contact = ...)` or `SellkeNetwork()`.")
         tr.has_continuous_flow      && push!(blockers, "`ContinuousFlow` is not supported in discrete-time `DiscreteProblem`; use `SellkeHybrid` or `JumpProblem` / `PDMPProblem`.")
         tr.multi_consumed_substrate && push!(blockers, "Multi-substrate reactions consuming >1 distinct compartment cannot be factored into per-compartment binomial draws.")
+        tr.has_time_dep_auto        && push!(blockers, "Enabling-time-dependent autonomous dwell `~ Dist(t)` cannot be lowered to `DiscreteProblem`; use `SellkeDiscrete` or `SellkeHybrid`.")
         tr.non_fresh_ic_on_nonexp   && push!(blockers, "Non-`:fresh` initial condition `$(prob.initial_condition)` on non-exponential compartment(s) cannot be represented in aggregate counts.")
-        if tr.has_nonexp && !tr.erlang_expandable_stochastic
+        if tr.has_nonexp && !tr.erlang_expandable_stochastic && !tr.has_time_dep_auto
             append!(blockers, tr.erlang_reasons_stochastic)
             push!(blockers, "For an approximate conversion, pass `approximate = :markov_surrogate` or `approximate = :erlang`.")
         end
@@ -855,9 +857,10 @@ function convertible_types(prob::SellkeProblem;
         tr.has_interventions      && push!(blockers, "Scheduled interventions / `InterventionProgram` are not lowered to `PDMPProblem`; use `SellkeHybrid`.")
         tr.has_heterogeneity      && push!(blockers, "Individual susceptibility/infectivity heterogeneity cannot be represented in `PDMPProblem`.")
         !(contact isa WellMixed)  && push!(blockers, "Structured contact `$(nameof(tr.contact_type))` is not lowered to `PDMPProblem`.")
+        tr.has_time_dep_auto      && push!(blockers, "Enabling-time-dependent autonomous dwell `~ Dist(t)` cannot be lowered to `PDMPProblem`; use `SellkeHybrid`.")
         tr.non_fresh_ic_on_nonexp && push!(blockers, "Non-`:fresh` initial condition `$(prob.initial_condition)` on non-exponential compartment(s) cannot be represented in `PDMPProblem`.")
         (tr.has_cf_jump_affect && tr.has_nonexp) && push!(blockers, "`ContinuousFlow` with `jump_affect!` cannot be lowered alongside non-exponential stage expansion (expanded state/reaction indices differ from the original model); use `SellkeHybrid`.")
-        if tr.has_nonexp && !tr.erlang_expandable_stochastic
+        if tr.has_nonexp && !tr.erlang_expandable_stochastic && !tr.has_time_dep_auto
             append!(blockers, tr.erlang_reasons_stochastic)
             push!(blockers, "For an approximate conversion, pass `approximate = :markov_surrogate` or `approximate = :erlang`.")
         end
@@ -894,6 +897,7 @@ function convertible_types(prob::SellkeProblem;
         tr.has_cf_jump_affect           && push!(blockers, "`ContinuousFlow` with discrete `jump_affect!` callbacks cannot be lowered to a continuous `ODEProblem`; use `SellkeHybrid`, `JumpProblem`, or `PDMPProblem`.")
         !(contact isa WellMixed)        && push!(blockers, "Structured contact `$(nameof(tr.contact_type))` cannot be lowered to a well-mixed ODE.")
         tr.has_heterogeneity            && push!(blockers, "Individual heterogeneity requires `allow_heterogeneity = true` (replaces multipliers by mean values).")
+        tr.has_time_dep_auto            && push!(blockers, "Enabling-time-dependent autonomous dwell `~ Dist(t)` cannot be lowered to `ODEProblem`; use `SellkeHybrid` or `SellkeDiscrete`.")
         tr.non_fresh_or_eq_ic_on_nonexp && push!(blockers, "Initial condition `$(prob.initial_condition)` on non-exponential compartment(s) cannot be lowered to an Erlang ODE (only `:fresh` and `:equilibrium` are supported).")
 
         status, req_opt, notes = if !isempty(blockers)
@@ -934,6 +938,7 @@ function convertible_types(prob::SellkeProblem;
         !(contact isa WellMixed)        && push!(blockers, "Structured contact `$(nameof(tr.contact_type))` cannot be lowered to a well-mixed SDE.")
         tr.has_continuous_flow          && push!(blockers, "`ContinuousFlow` is not supported in `SDEProblem`; use `ODEProblem`, `JumpProblem`, or `PDMPProblem`.")
         tr.has_heterogeneity            && push!(blockers, "Individual heterogeneity requires `allow_heterogeneity = true` (replaces multipliers by mean values).")
+        tr.has_time_dep_auto            && push!(blockers, "Enabling-time-dependent autonomous dwell `~ Dist(t)` cannot be lowered to `SDEProblem`; use `SellkeHybrid` or `SellkeDiscrete`.")
         tr.non_fresh_or_eq_ic_on_nonexp && push!(blockers, "Initial condition `$(prob.initial_condition)` on non-exponential compartment(s) cannot be lowered to an Erlang SDE (only `:fresh` and `:equilibrium` are supported).")
 
         status, req_opt, notes = if !isempty(blockers)
@@ -1067,34 +1072,34 @@ function _het_mean_scale_for_rx(ad::AdaptedSystem, sc::StructuralClassification,
     if is_inf_rx && sus_means[src] != 1.0
         scale *= sus_means[src]
     end
-    # Apply [infectivity] donor multipliers ONLY to infection reactions and never to self-exits (`si != src`)
-    subs_needed = Dict{Any, Any}()
+    # Apply [infectivity] donor multipliers ONLY to infection reactions and never to self-exits (`si != src`).
+    # Keep catalyst-power scaling separate from `propensity_expr` (which already contains catalyst species)
+    # while rewriting numerator-only donor appearances in both `rate_expr` and `propensity_expr`!
+    sus_scale = scale
+    cat_scale = 1.0
+    subs_rate = Dict{Any, Any}()
+    subs_prop = Dict{Any, Any}()
     if is_inf_rx
         cat_mult = Dict{Int, Int}()
         for (si, st) in rx.catalysts
             cat_mult[si] = get(cat_mult, si, 0) + st
         end
+        rvars = Symbolics.get_variables(rx.rate_expr)
         for si in eachindex(ad.species)
             si == src && continue
             has_inf_het[si] || continue
             inf_means[si] == 1.0 && continue
+            subs_prop[ad.species[si]] = inf_means[si] * ad.species[si]
             if haskey(cat_mult, si)
-                scale *= inf_means[si]^cat_mult[si]
-            else
-                # Check if rate_expr depends on species si (rate-expression donor like β * I / (S + I + R))
-                rvars = Symbolics.get_variables(rx.rate_expr)
-                if any(v -> isequal(v, ad.species[si]), rvars)
-                    ok_f, _ = _extract_donor_factor(rx.rate_expr, ad.species[si])
-                    if ok_f
-                        scale *= inf_means[si]
-                    else
-                        subs_needed[ad.species[si]] = inf_means[si] * ad.species[si]
-                    end
-                end
+                cat_scale *= inf_means[si]^cat_mult[si]
+            end
+            if any(v -> isequal(v, ad.species[si]), rvars)
+                subs_rate[ad.species[si]] = inf_means[si] * ad.species[si]
             end
         end
     end
-    return (scale = scale, subs = subs_needed)
+    return (scale_rate = sus_scale * cat_scale, scale_prop = sus_scale,
+            subs_rate = subs_rate, subs_prop = subs_prop)
 end
 
 """
@@ -1443,13 +1448,17 @@ function _lower_to_markov_system_impl(prob::SellkeProblem;
         end
         if any_nonunit_het
             hs = _het_mean_scale_for_rx(ad, sc, r_idx, sus_means, inf_means, has_inf_het)
-            if !isempty(hs.subs)
-                base_rate_expr = _rewrite_het_numerator_only(base_rate_expr, hs.subs)
-                base_prop_expr = _rewrite_het_numerator_only(base_prop_expr, hs.subs)
+            if !isempty(hs.subs_rate)
+                base_rate_expr = _rewrite_het_numerator_only(base_rate_expr, hs.subs_rate)
             end
-            if hs.scale != 1.0
-                base_rate_expr = hs.scale * base_rate_expr
-                base_prop_expr = hs.scale * base_prop_expr
+            if !isempty(hs.subs_prop)
+                base_prop_expr = _rewrite_het_numerator_only(base_prop_expr, hs.subs_prop)
+            end
+            if hs.scale_rate != 1.0
+                base_rate_expr = hs.scale_rate * base_rate_expr
+            end
+            if hs.scale_prop != 1.0
+                base_prop_expr = hs.scale_prop * base_prop_expr
             end
         end
 
@@ -1854,7 +1863,12 @@ function SciMLBase.ODEProblem(prob::SellkeProblem;
             if hm !== nothing && rx_gid[r] > 0
                 gid = rx_gid[r]
                 xd_hm = (hm isa _FlowHazardMult && hm.use_raw_xd[gid]) ? xd_cf : xd_cf_eff
-                rate_r *= hm(xc, xd_hm, gid, t)
+                mv = hm(xc, xd_hm, gid, t)
+                mv_p = _primal_f64(mv)
+                if !isfinite(mv_p) || mv_p < -1e-12
+                    throw(DomainError(mv, "ContinuousFlow hazard_multiplier returned invalid value $mv at t=$t for group $gid."))
+                end
+                rate_r = mv_p > 0.0 ? rate_r * mv : zero(rate_r * mv)
             end
             for (si, dn) in nets[r]
                 dxd[si] += dn * rate_r
@@ -2383,6 +2397,9 @@ function SciMLBase.solve(dprob::SciMLBase.DiscreteProblem, alg::SellkeChainBinom
                          rng = nothing,
                          seed::Union{Nothing, Integer} = nothing,
                          kwargs...)
+    if get(kwargs, :save_events, false) === true || get(kwargs, :save_transmission_tree, false) === true
+        throw(ArgumentError("`SellkeChainBinomial` is an aggregate O(1)-in-N chain-binomial solver and does not support `save_events = true` or `save_transmission_tree = true`; use `SellkeDiscrete()` instead."))
+    end
     p = dprob.p
     dp_kwargs = dprob.kwargs
     saveat_use = saveat !== nothing ? saveat : get(dp_kwargs, :saveat, nothing)
@@ -2432,7 +2449,8 @@ function SciMLBase.solve(dprob::SciMLBase.DiscreteProblem, alg::SellkeChainBinom
     (isfinite(t0) && isfinite(t1) && t1 >= t0) ||
         throw(ArgumentError("SellkeChainBinomial requires finite tspan `(t0, t1)` with `t1 >= t0`."))
     ΔT = t1 - t0
-    tol_rem = min(0.25 * dt_use, max(1e-12 * dt_use, 4.0 * eps(max(abs(t0), abs(t1), abs(dt_use)))))
+    s_eff = ΔT > 0.0 ? min(dt_use, ΔT) : dt_use
+    tol_rem = min(0.25 * s_eff, max(1e-12 * s_eff, 4.0 * eps(max(abs(t0), abs(t1), s_eff))))
     tol_sv  = tol_rem
     if ΔT == 0.0
         n_full = 0

@@ -95,6 +95,7 @@ struct _AutoVolterraKernel
     S_mid::Vector{Float64}                      # length n_steps:     F̄((d - 0.5) * h) for cohort entering in step j
     p_init0::Vector{Float64}                    # length n_dests:     instantaneous t = 0 exit prob to outcome k (1 - S_init[1])
     p_init::Matrix{Float64}                     # (n_steps × n_dests): exit prob to outcome k in step d for initial cohort
+    p_init_end::Matrix{Float64}                 # (n_steps × n_dests): right-endpoint atomic mass at exact age d * h
     p_mid::Matrix{Float64}                      # (n_steps × n_dests): exit prob to outcome k at lag d for cohort entering in step j
     K_init::Vector{Float64}                     # infectivity-weighted survival k(d * h) * S_init[d+1]
     K_mid::Vector{Float64}                      # infectivity-weighted survival k((d - 0.5) * h) * S_mid[d]
@@ -226,7 +227,7 @@ function _build_auto_volterra_kernel(sp_idx::Int, spec::CompiledAutonomousExit,
         K_init = Float64[max(0.0, Float64(inf_fn(d * h))) for d in 0:n_steps]
         K_mid  = Float64[max(0.0, Float64(inf_fn((d - 0.5) * h))) for d in 1:n_steps]
         return _AutoVolterraKernel(sp_idx, Int[], Vector{Pair{Int, Int}}[], S_init, S_mid,
-                                   Float64[], zeros(Float64, n_steps, 0), zeros(Float64, n_steps, 0),
+                                   Float64[], zeros(Float64, n_steps, 0), zeros(Float64, n_steps, 0), zeros(Float64, n_steps, 0),
                                    K_init, K_mid, true)
     end
 
@@ -265,6 +266,7 @@ function _build_auto_volterra_kernel(sp_idx::Int, spec::CompiledAutonomousExit,
     S_mid  = Vector{Float64}(undef, n_steps)
     p_init0 = zeros(Float64, n_dest)
     p_init = zeros(Float64, n_steps, n_dest)
+    p_init_end = zeros(Float64, n_steps, n_dest)
     p_mid  = zeros(Float64, n_steps, n_dest)
 
     if is_branch || n_routes == 1
@@ -275,6 +277,7 @@ function _build_auto_volterra_kernel(sp_idx::Int, spec::CompiledAutonomousExit,
             dr = dists[r]
             pr = Float64(probs[r])
             dk = route_to_dest[r]
+            has_at_r = _dist_has_atoms(dr)
             si_r = [_dist_surv_at(dr, d * h) for d in 0:n_steps]
             sm_r = [_dist_surv_at(dr, (d - 0.5) * h) for d in 1:n_steps]
             p_init0[dk] += pr * max(0.0, 1.0 - si_r[1])
@@ -283,7 +286,12 @@ function _build_auto_volterra_kernel(sp_idx::Int, spec::CompiledAutonomousExit,
             end
             @inbounds for d in 1:n_steps
                 S_mid[d] += pr * sm_r[d]
-                p_init[d, dk] += pr * max(0.0, si_r[d] - si_r[d + 1])
+                dp_i = pr * max(0.0, si_r[d] - si_r[d + 1])
+                p_init[d, dk] += dp_i
+                if has_at_r && dp_i > 0.0
+                    p_end = pr * _atom_prob_comp(dr, d * h)
+                    p_init_end[d, dk] += min(dp_i, p_end)
+                end
                 s_prev = d == 1 ? 1.0 : sm_r[d - 1]
                 p_mid[d, dk] += pr * max(0.0, s_prev - sm_r[d])
             end
@@ -305,6 +313,7 @@ function _build_auto_volterra_kernel(sp_idx::Int, spec::CompiledAutonomousExit,
         end
         w_i = zeros(Float64, n_routes)
         w_m = zeros(Float64, n_routes)
+        any_atom_c = any(_dist_has_atoms, dists)
         for d in 1:n_steps
             S_mid[d] = prod(@view sm_mat[d, :])
             tot_i = max(0.0, S_init[d] - S_init[d + 1])
@@ -321,10 +330,25 @@ function _build_auto_volterra_kernel(sp_idx::Int, spec::CompiledAutonomousExit,
             if tot_m > 1e-12 && sw_m <= 0.0
                 throw(ErrorException("Volterra competing-clock weights vanished despite positive midpoint exit mass ($tot_m) on [$a0_m, $((d - 0.5) * h)]."))
             end
+            a_end = d * h
             for r in 1:n_routes
                 dk = route_to_dest[r]
                 if sw_i > 0.0
-                    p_init[d, dk] += tot_i * (w_i[r] / sw_i)
+                    dp_ir = tot_i * (w_i[r] / sw_i)
+                    p_init[d, dk] += dp_ir
+                    if any_atom_c && dp_ir > 0.0
+                        pa_r = _atom_prob_comp(dists[r], a_end)
+                        if pa_r > 0.0
+                            p_win_end = pa_r
+                            for j in 1:(r - 1)
+                                p_win_end *= _safe_ccdf(dists[j], a_end)
+                            end
+                            for j in (r + 1):n_routes
+                                p_win_end *= _surv_inclusive_comp(dists[j], a_end)
+                            end
+                            p_init_end[d, dk] += min(dp_ir, p_win_end)
+                        end
+                    end
                 end
                 if sw_m > 0.0
                     p_mid[d, dk] += tot_m * (w_m[r] / sw_m)
@@ -348,7 +372,7 @@ function _build_auto_volterra_kernel(sp_idx::Int, spec::CompiledAutonomousExit,
         copyto!(K_mid, S_mid)
     end
 
-    return _AutoVolterraKernel(sp_idx, uniq_dests, uniq_counters, S_init, S_mid, p_init0, p_init, p_mid,
+    return _AutoVolterraKernel(sp_idx, uniq_dests, uniq_counters, S_init, S_mid, p_init0, p_init, p_init_end, p_mid,
                                K_init, K_mid, has_ik)
 end
 
@@ -703,13 +727,17 @@ function _solve_volterra_flln(prob::SellkeProblem, st)
                     cnts = k.dest_counters[di]
                     add_dest = (dest > 0 && !is_active_auto[dest])
                     (add_dest || !isempty(cnts)) || continue
-                    out_ad = u0a * k.p_init[n, di]
+                    out_ad_init = u0a * k.p_init[n, di]
+                    out_ad_end  = u0a * k.p_init_end[n, di]
+                    out_ad_mid  = 0.0
                     @inbounds for j in 1:n
-                        out_ad += auto_influx[j, a] * k.p_mid[n - j + 1, di]
+                        out_ad_mid += auto_influx[j, a] * k.p_mid[n - j + 1, di]
                     end
+                    out_ad = out_ad_init + out_ad_mid
                     if add_dest
                         u_next[dest] += out_ad
-                        src_inflow[dest] += out_ad
+                        # Right-endpoint atoms arrive at exact t_n with zero remaining within-step exposure
+                        src_inflow[dest] += max(0.0, out_ad_init - out_ad_end) + out_ad_mid
                     end
                     for (c_sp, dn) in cnts
                         u_next[c_sp] += Float64(dn) * out_ad
@@ -974,7 +1002,6 @@ function to_volterra_fclt(prob::SellkeProblem;
     for m_idx in 1:M
         δu = zeros(Float64, n_sp)
         δu_eff = zeros(Float64, n_sp)
-        δ_in = zeros(Float64, n_steps, n_sp)
         # Per-cohort residual survival perturbation δS_cohort[j] for initial (j=0) and steps 1..n_steps
         δS_init = Dict{Int, Float64}(a => 0.0 for a in auto_list)
         δS_coh  = Dict{Int, Vector{Float64}}(a => zeros(Float64, n_steps) for a in auto_list)
@@ -1078,7 +1105,6 @@ function to_volterra_fclt(prob::SellkeProblem;
                 for (sp, c) in rx.net
                     if is_active_auto[sp]
                         if c > 0
-                            δ_in[n, sp] += c * df
                             δS_coh[sp][n] += c * df
                         end
                     else
@@ -1138,7 +1164,6 @@ function to_volterra_fclt(prob::SellkeProblem;
                 for (di, dest) in enumerate(k.dests)
                     if dest > 0
                         if is_active_auto[dest]
-                            δ_in[n, dest] += tot_δ_out_dest[di]
                             δS_coh[dest][n] += tot_δ_out_dest[di]
                         else
                             δu_next[dest] += tot_δ_out_dest[di]

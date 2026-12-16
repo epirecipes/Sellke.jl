@@ -82,10 +82,11 @@ struct _ParamBoundPropEval{F}
 end
 
 @inline function (e::_ParamBoundPropEval)(out::AbstractVector{<:Real}, u::AbstractVector{<:Real}, t::Real)
+    u_eval = eltype(u) <: Integer ? Float64.(u) : u
     if e.has_params
-        e.rgf!(out, u, e.p_vec, t)
+        e.rgf!(out, u_eval, e.p_vec, t)
     else
-        e.rgf!(out, u, t)
+        e.rgf!(out, u_eval, t)
     end
     return out
 end

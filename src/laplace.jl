@@ -74,7 +74,7 @@ struct TweedieFrailty{T<:Real} <: AbstractSusceptibilityMap
     mean_active::T
     function TweedieFrailty(p_immune::Real, k::Real; mean_active::Real = 1.0)
         p0, kf, ma = promote(float(p_immune), float(k), float(mean_active))
-        (0 <= p0 < 1 && kf > 0 && ma > 0) ||
+        (0 <= _primal_f64(p0) < 1 && _primal_f64(kf) > 0 && _primal_f64(ma) > 0) ||
             throw(ArgumentError("TweedieFrailty requires 0 <= p_immune < 1, k > 0, mean_active > 0."))
         return new{typeof(p0)}(p0, kf, ma)
     end
@@ -92,7 +92,7 @@ struct AllOrNothingVaccine{T<:Real} <: AbstractSusceptibilityMap
     efficacy::T
     function AllOrNothingVaccine(coverage::Real, efficacy::Real)
         v, e = promote(float(coverage), float(efficacy))
-        (0 <= v <= 1 && 0 <= e <= 1) ||
+        (0 <= _primal_f64(v) <= 1 && 0 <= _primal_f64(e) <= 1) ||
             throw(ArgumentError("AllOrNothingVaccine requires coverage, efficacy ∈ [0, 1]."))
         return new{typeof(v)}(v, e)
     end
@@ -110,7 +110,7 @@ struct LeakyVaccine{T<:Real} <: AbstractSusceptibilityMap
     efficacy::T
     function LeakyVaccine(coverage::Real, efficacy::Real)
         v, e = promote(float(coverage), float(efficacy))
-        (0 <= v <= 1 && 0 <= e <= 1) ||
+        (0 <= _primal_f64(v) <= 1 && 0 <= _primal_f64(e) <= 1) ||
             throw(ArgumentError("LeakyVaccine requires coverage, efficacy ∈ [0, 1]."))
         return new{typeof(v)}(v, e)
     end
@@ -382,7 +382,7 @@ function survival_laplace(m::BivariateTraitLaplace, H::Real)
         end
         return acc
     end
-    return (one(Hf) + Hf / m.sus_shape)^(-m.sus_shape)
+    return exp(-m.sus_shape * log1p(Hf / m.sus_shape))
 end
 
 """
@@ -465,7 +465,7 @@ function survival_laplace_deriv(m::BivariateTraitLaplace, H::Real)
         end
         return acc
     end
-    return -(one(Hf) + Hf / m.sus_shape)^(-(m.sus_shape + 1.0))
+    return -exp(-(m.sus_shape + 1.0) * log1p(Hf / m.sus_shape))
 end
 
 # Second derivative L''(H) (for exact Var(A | T > t))
@@ -473,7 +473,7 @@ function _survival_laplace_d2(m::HomogeneousSusceptibility, H::Real)
     return exp(-H)
 end
 function _survival_laplace_d2(m::GammaFrailty, H::Real)
-    return (m.mean_a^2 * (m.k + one(m.k)) / m.k) * (one(H) + m.mean_a * H / m.k)^(-(m.k + 2))
+    return (m.mean_a^2 * (m.k + one(m.k)) / m.k) * exp(-(m.k + 2) * log1p(m.mean_a * H / m.k))
 end
 function _survival_laplace_d2(m::InverseGaussianFrailty, H::Real)
     Hf = float(H)
@@ -491,7 +491,7 @@ function _survival_laplace_d2(m::InverseGaussianFrailty, H::Real)
 end
 function _survival_laplace_d2(m::TweedieFrailty, H::Real)
     return (one(m.p_immune) - m.p_immune) * (m.mean_active^2 * (m.k + one(m.k)) / m.k) *
-           (one(H) + m.mean_active * H / m.k)^(-(m.k + 2))
+           exp(-(m.k + 2) * log1p(m.mean_active * H / m.k))
 end
 function _survival_laplace_d2(m::AllOrNothingVaccine, H::Real)
     p0 = m.coverage * m.efficacy
@@ -560,7 +560,7 @@ function _survival_laplace_d2(m::BivariateTraitLaplace, H::Real)
         return acc
     end
     k = m.sus_shape
-    return ((k + 1.0) / k) * (one(Hf) + Hf / k)^(-(k + 2.0))
+    return ((k + 1.0) / k) * exp(-(k + 2.0) * log1p(Hf / k))
 end
 
 """
@@ -581,8 +581,8 @@ function infectivity_laplace(m::BivariateTraitLaplace, H::Real)
         return acc
     end
     k = m.sus_shape
-    base = one(Hf) + Hf / k
-    return m.inf_mean * ((1.0 - m.corr) * base^(-k) + m.corr * base^(-(k + 1.0)))
+    lg = log1p(Hf / k)
+    return m.inf_mean * ((1.0 - m.corr) * exp(-k * lg) + m.corr * exp(-(k + 1.0) * lg))
 end
 
 """
@@ -602,9 +602,9 @@ function infectivity_laplace_deriv(m::BivariateTraitLaplace, H::Real)
         return acc
     end
     k = m.sus_shape
-    base = one(Hf) + Hf / k
-    return -m.inf_mean * ((1.0 - m.corr) * base^(-(k + 1.0)) +
-                          m.corr * ((k + 1.0) / k) * base^(-(k + 2.0)))
+    lg = log1p(Hf / k)
+    return -m.inf_mean * ((1.0 - m.corr) * exp(-(k + 1.0) * lg) +
+                          m.corr * ((k + 1.0) / k) * exp(-(k + 2.0) * lg))
 end
 
 """
@@ -841,12 +841,70 @@ Return `-h_eff'(H)`. By the cumulant-generating property of Laplace transforms,
 A **negative** value certifies a violation of Bernstein complete monotonicity
 (increasing hazard / multi-hit cooperative infection).
 """
+function effective_hazard(m::BivariateTraitLaplace, H::Real)
+    Hf = float(H)
+    if m.kind === :discrete
+        if isinf(_primal_f64(Hf)) && _primal_f64(Hf) > 0.0
+            amin = Inf
+            for i in eachindex(m.probs)
+                m.probs[i] > 0.0 && (amin = min(amin, m.sus_vals[i]))
+            end
+            return isfinite(amin) ? convert(typeof(Hf), amin) : zero(Hf)
+        end
+        lws = [m.probs[i] > 0.0 ? (m.sus_vals[i] == 0.0 ? convert(typeof(Hf), log(m.probs[i])) : (log(m.probs[i]) - m.sus_vals[i] * Hf)) : convert(typeof(Hf), -Inf) for i in eachindex(m.probs)]
+        m_max = lws[argmax(_primal_f64.(lws))]
+        isfinite(_primal_f64(m_max)) || return zero(Hf)
+        num = zero(Hf); den = zero(Hf)
+        for i in eachindex(m.probs)
+            isfinite(_primal_f64(lws[i])) || continue
+            wi = exp(lws[i] - m_max)
+            den += wi
+            num += m.sus_vals[i] * wi
+        end
+        return num / den
+    end
+    return inv(one(Hf) + Hf / m.sus_shape)
+end
+
 function remaining_susceptibility_var(m::AbstractSusceptibilityMap, H::Real)
     L = survival_laplace(m, H)
     _primal_f64(L) > 0 || return zero(float(H))
-    L1 = survival_laplace_deriv(m, H)
-    L2 = _survival_laplace_d2(m, H)
-    return (L2 * L - L1 * L1) / (L * L)
+    L1_over_L = survival_laplace_deriv(m, H) / L
+    L2_over_L = _survival_laplace_d2(m, H) / L
+    return L2_over_L - L1_over_L * L1_over_L
+end
+function remaining_susceptibility_var(m::BivariateTraitLaplace, H::Real)
+    Hf = float(H)
+    if m.kind === :discrete
+        if isinf(_primal_f64(Hf)) && _primal_f64(Hf) > 0.0
+            return zero(Hf)
+        end
+        lws = [m.probs[i] > 0.0 ? (m.sus_vals[i] == 0.0 ? convert(typeof(Hf), log(m.probs[i])) : (log(m.probs[i]) - m.sus_vals[i] * Hf)) : convert(typeof(Hf), -Inf) for i in eachindex(m.probs)]
+        m_max = lws[argmax(_primal_f64.(lws))]
+        isfinite(_primal_f64(m_max)) || return zero(Hf)
+        den = zero(Hf); num = zero(Hf)
+        ws = Vector{typeof(Hf)}(undef, length(m.probs))
+        for i in eachindex(m.probs)
+            if isfinite(_primal_f64(lws[i]))
+                wi = exp(lws[i] - m_max)
+                ws[i] = wi
+                den += wi
+                num += m.sus_vals[i] * wi
+            else
+                ws[i] = zero(Hf)
+            end
+        end
+        μ_a = num / den
+        v_num = zero(Hf)
+        for i in eachindex(m.probs)
+            isfinite(_primal_f64(lws[i])) || continue
+            da = m.sus_vals[i] - μ_a
+            v_num += ws[i] * da * da
+        end
+        return v_num / den
+    end
+    base = one(Hf) + Hf / m.sus_shape
+    return (1.0 / m.sus_shape) / (base * base)
 end
 remaining_susceptibility_var(::HomogeneousSusceptibility, H::Real) = zero(float(H))
 remaining_susceptibility_var(m::GammaFrailty, H::Real) =
@@ -1766,6 +1824,9 @@ function dwell_laplace(d::UnivariateDistribution, s::Real)::Float64
         end
         return pref * inner
     elseif d isa Distributions.Censored
+        if _is_integer_lattice_dist(d)
+            return _dwell_laplace_generic(d, sf)
+        end
         u = d.uncensored
         lo = _bound_lo(d.lower)
         hi = _bound_hi(d.upper)
@@ -1818,7 +1879,7 @@ function dwell_laplace(d::UnivariateDistribution, s::Real)::Float64
                 u_b = isfinite(hi) ? (1.0 - p_hi) : min(1.0 - 1e-12, max(p_lo, 0.99))
                 if u_b > u_a
                     f_uc(q::Float64) = begin
-                        qv = Float64(Distributions.quantile(u, q))
+                        qv = _safe_quantile(u, q)
                         val = exp(-sf * qv)
                         isfinite(val) ? val : Inf
                     end
@@ -1837,7 +1898,7 @@ function dwell_laplace(d::UnivariateDistribution, s::Real)::Float64
                         panel = 0.0
                         for q in 1:4
                             t = mid + half * gl_x[q]
-                            qv = t < 35.0 ? Float64(Distributions.quantile(u, 1.0 - exp(-t))) : _inv_logccdf_safe(u, -t)
+                            qv = t < 35.0 ? _safe_quantile(u, -expm1(-t); e = t) : _inv_logccdf_safe(u, -t)
                             if !isfinite(qv) && t < 35.0
                                 qv = _inv_logccdf_safe(u, -t)
                             end
@@ -1916,17 +1977,41 @@ function _is_integer_discrete_dist(d::UnivariateDistribution)::Bool
 end
 
 function _dwell_laplace_generic(d::UnivariateDistribution, sf::Float64)::Float64
-        # Exact finite summation for bounded integer-valued discrete distributions (excluding fractional wrappers)
-        if _is_integer_discrete_dist(d)
+        # Exact summation for integer-lattice discrete distributions (including Truncated, Censored, and MixtureModel)
+        if _is_integer_lattice_dist(d)
             lo_d = try Float64(Distributions.minimum(d)) catch; -Inf end
             hi_d = try Float64(Distributions.maximum(d)) catch; Inf end
-            if isfinite(lo_d) && isfinite(hi_d) && isinteger(lo_d) && isinteger(hi_d) && (hi_d - lo_d) <= 10_000
-                acc_d = 0.0
-                for k in Int(lo_d):Int(hi_d)
-                    pk = Float64(Distributions.pdf(d, k))
-                    pk > 0.0 && (acc_d += pk * exp(-sf * Float64(k)))
+            if isfinite(lo_d) && isinteger(lo_d) && (sf >= 0.0 || (isfinite(hi_d) && isinteger(hi_d) && (hi_d - lo_d) <= 10_000))
+                k0 = Int(lo_d)
+                max_steps = (isfinite(hi_d) && isinteger(hi_d)) ? min(100_000, Int(hi_d) - k0) : 100_000
+                if !isfinite(hi_d) || Int(hi_d) - k0 <= 100_000
+                    acc_d = 0.0
+                    lc_prev = 0.0
+                    for step in 0:max_steps
+                        k = k0 + step
+                        kf = Float64(k)
+                        lc_cur = (isfinite(hi_d) && kf >= hi_d) ? -Inf : _safe_logccdf(d, kf)
+                        pk = if !isfinite(lc_prev)
+                            0.0
+                        elseif !isfinite(lc_cur)
+                            exp(lc_prev)
+                        elseif lc_cur < lc_prev
+                            exp(lc_prev) * (-expm1(lc_cur - lc_prev))
+                        else
+                            0.0
+                        end
+                        if pk > 0.0
+                            term = pk * exp(-sf * kf)
+                            isfinite(term) || return Inf
+                            acc_d += term
+                        end
+                        lc_prev = lc_cur
+                        if !isfinite(lc_prev) || (sf >= 0.0 && step >= 16 && lc_prev < -42.0)
+                            break
+                        end
+                    end
+                    return acc_d
                 end
-                return acc_d
             end
         end
         # Check known MGF divergence for s < 0 (heavy-tailed distributions)
@@ -1937,7 +2022,7 @@ function _dwell_laplace_generic(d::UnivariateDistribution, sf::Float64)::Float64
         # plus log-survival tail [-log(0.01), t_max] extending adaptively for slowly converging negative s
         u_split = 0.99
         f_u(u::Float64) = begin
-            val = exp(-sf * Float64(Distributions.quantile(d, u)))
+            val = exp(-sf * _safe_quantile(d, u))
             isfinite(val) ? val : Inf
         end
         u_bps = Float64[0.0, 1e-4, 0.05, u_split]
@@ -1945,7 +2030,7 @@ function _dwell_laplace_generic(d::UnivariateDistribution, sf::Float64)::Float64
             for mult in (0.1, 1.0, 5.0, 20.0, 50.0)
                 x_s = mult / sf
                 if isfinite(x_s) && x_s > 0.0
-                    u_s = try Float64(Distributions.cdf(d, x_s)) catch; NaN end
+                    u_s = _safe_cdf(d, x_s)
                     if isfinite(u_s) && u_s > 0.0 && u_s < u_split
                         push!(u_bps, u_s)
                     end
@@ -1982,7 +2067,7 @@ function _dwell_laplace_generic(d::UnivariateDistribution, sf::Float64)::Float64
             panel = 0.0
             for q in 1:4
                 t = mid + half * gl_x[q]
-                qv = t < 35.0 ? Float64(Distributions.quantile(d, 1.0 - exp(-t))) : _inv_logccdf_safe(d, -t)
+                qv = t < 35.0 ? _safe_quantile(d, -expm1(-t); e = t) : _inv_logccdf_safe(d, -t)
                 if !isfinite(qv) && t < 35.0
                     qv = _inv_logccdf_safe(d, -t)
                 end

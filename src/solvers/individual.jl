@@ -79,10 +79,61 @@ struct _DrivenExitGroup
     threshold_dist::Union{Nothing, UnivariateDistribution}
 end
 
-const _NON_INFECTION_ROLES = (
-    :death, :mortality, :vaccination, :waning, :recovery, :migration,
-    :non_infection, :maturation, :birth, :demography, :other
-)
+# Shared `_NON_INFECTION_ROLES` is defined in `src/classify.jl`.
+
+@inline function _pick_fired_rx(noise::AbstractSellkeNoise, grp::_DrivenExitGroup,
+                                rxs_oi::Vector{Int}, rpos::Vector{Int},
+                                h_buf::Vector{Float64}, eid::UInt64, out_idx::Int)::Int
+    length(rxs_oi) == 1 && return grp.rx_idxs[rxs_oi[1]]
+    tot = 0.0
+    @inbounds for li in rxs_oi
+        tot += max(0.0, h_buf[rpos[li]])
+    end
+    tot > 0.0 || return grp.rx_idxs[rxs_oi[1]]
+    rx_ws = Float64[max(0.0, h_buf[rpos[li]]) for li in rxs_oi]
+    return grp.rx_idxs[rxs_oi[draw_categorical(noise, rx_ws, eid, 2, out_idx)]]
+end
+
+@inline function _sub_u_eff_exact!(u_eff::Vector{Float64}, sp::Int, u_after::Int, w_sub::Float64,
+                                   event_heap, chronic_or_abs, driven_inf_weights = nothing,
+                                   pending_auto_events = nothing, deferred_partial = nothing)
+    if u_after <= 0
+        u_eff[sp] = 0.0
+        return nothing
+    end
+    ue_new = max(0.0, u_eff[sp] - w_sub)
+    if ue_new > 0.0 && ue_new <= 1e-12 * max(1.0, w_sub)
+        acc = 0.0
+        for ev_live in event_heap.valtree
+            ev_live.src_u == sp && (acc += ev_live.infectivity)
+        end
+        if chronic_or_abs isa Vector{Float64}
+            acc += chronic_or_abs[sp]
+        elseif chronic_or_abs !== nothing
+            for occ_a in chronic_or_abs[sp]
+                acc += occ_a[2]
+            end
+        end
+        if driven_inf_weights !== nothing
+            for w_dr in values(driven_inf_weights[sp])
+                acc += w_dr
+            end
+        end
+        if pending_auto_events !== nothing
+            for ev_p in pending_auto_events
+                ev_p.src_u == sp && (acc += ev_p.infectivity)
+            end
+        end
+        if deferred_partial !== nothing
+            for ev_d in deferred_partial
+                ev_d.src_u == sp && (acc += ev_d.infectivity)
+            end
+        end
+        ue_new = acc
+    end
+    u_eff[sp] = ue_new
+    return nothing
+end
 
 # Compiled per-capita hazard evaluator for a set of reactions
 struct _CompiledHazards{F}
@@ -1033,6 +1084,18 @@ function _analyze_donor_linearity(report::CompilationReport, groups::Vector{_Dri
     Base.@lock _SYMBOLICS_LOCK begin
         for grp in groups
             for r_idx in grp.rx_idxs
+                if grp.src_sp in inf_dest_species
+                    dst_r = sc.reaction_dests[r_idx]
+                    if dst_r !== nothing && (dst_r in inf_dest_species || dst_r in auto_set)
+                        h_sub0 = Symbolics.substitute(sc.per_capita_hazards[r_idx], subs_map)
+                        h_chk0 = _is_symbolically_zero(h_sub0) ? sc.per_capita_hazards[r_idx] : h_sub0
+                        vars0 = Symbolics.get_variables(h_chk0)
+                        auto_deps0 = [si for (si, sp) in enumerate(sps) if (si in auto_set) && any(v -> isequal(v, sp), vars0)]
+                        if isempty(auto_deps0)
+                            return (false, rx_donor_sp, "TransmissionTree does not support driven progression reaction `$(adapted.reactions[r_idx].id)` leaving already-infected driven compartment `$(adapted.species_names[grp.src_sp])`.")
+                        end
+                    end
+                end
                 (grp.is_infection_group || _is_driven_rx_infection(sc, adapted, r_idx)) || continue
                 h_sub = Symbolics.substitute(sc.per_capita_hazards[r_idx], subs_map)
                 h_chk = _is_symbolically_zero(h_sub) ? sc.per_capita_hazards[r_idx] : h_sub
@@ -1505,7 +1568,7 @@ function _individual_inner_loop!(
             fired_eid = eid
             if has_het_inf && inf_dists[grp.src_sp] !== nothing
                 w_old = pop!(driven_inf_weights[grp.src_sp], eid, 1.0)
-                u_eff[grp.src_sp] = (u[grp.src_sp] <= 1) ? 0.0 : max(0.0, u_eff[grp.src_sp] - w_old)
+                _sub_u_eff_exact!(u_eff, grp.src_sp, u[grp.src_sp] - 1, w_old, event_heap, chronic_u_eff, driven_inf_weights)
             end
 
             n_out = length(grp.outcome_nets)
@@ -1528,7 +1591,8 @@ function _individual_inner_loop!(
                 end
             end
 
-            fired_rx = grp.rx_idxs[grp.outcome_rx_groups[out_idx][1]]
+            rxs_oi = grp.outcome_rx_groups[out_idx]
+            fired_rx = grp.rx_idxs[rxs_oi[1]]
             net = grp.outcome_nets[out_idx]
             dest = grp.outcome_dests[out_idx]
 
@@ -1536,8 +1600,10 @@ function _individual_inner_loop!(
             donor_nid = 0
             donor_sp = 0
             is_inf_out = false
+            h_eval_l1_done = false
+            rx_picked_by_tree = false
             if track_tree && dest !== nothing && is_auto[dest] && tree.in_inf_subsystem[dest]
-                rx_cands = grp.outcome_rx_groups[out_idx]
+                rx_cands = rxs_oi
                 if grp.is_infection_group || any(li -> haskey(tree.rx_donor_sp, grp.rx_idxs[li]), rx_cands)
                     if use_l1_B && has_driven_rxs
                         if !has_het_inf
@@ -1547,6 +1613,7 @@ function _individual_inner_loop!(
                                                       driven_het_base_eval, het_rx_mode,
                                                       u_counts, u_eff, t)
                         end
+                        h_eval_l1_done = true
                     end
                     rpos = grp_rx_pos[g_star]
                     chosen_r = if length(rx_cands) == 1
@@ -1568,6 +1635,8 @@ function _individual_inner_loop!(
                         end
                         picked
                     end
+                    fired_rx = chosen_r
+                    rx_picked_by_tree = true
                     if grp.is_infection_group || haskey(tree.rx_donor_sp, chosen_r)
                         is_inf_out = true
                         donor_sp = get(tree.rx_donor_sp, chosen_r, 0)
@@ -1577,6 +1646,18 @@ function _individual_inner_loop!(
                         end
                     end
                 end
+            end
+            if save_events && !rx_picked_by_tree && length(rxs_oi) > 1
+                if use_l1_B && has_driven_rxs && !h_eval_l1_done
+                    if !has_het_inf
+                        driven_h_eval.eval!(h_buf, u_counts, t)
+                    else
+                        _eval_driven_hazards_het!(h_buf, h_alt_buf, driven_h_eval,
+                                                  driven_het_base_eval, het_rx_mode,
+                                                  u_counts, u_eff, t)
+                    end
+                end
+                fired_rx = _pick_fired_rx(noise, grp, rxs_oi, grp_rx_pos[g_star], h_buf, eid, out_idx)
             end
 
             # Apply atomic net stoichiometry
@@ -1650,7 +1731,7 @@ function _individual_inner_loop!(
                 u[si] += dn
             end
             if has_het_inf && inf_dists[ev.src_u] !== nothing
-                u_eff[ev.src_u] = u[ev.src_u] == 0 ? 0.0 : max(0.0, u_eff[ev.src_u] - ev.infectivity)
+                _sub_u_eff_exact!(u_eff, ev.src_u, u[ev.src_u], ev.infectivity, event_heap, chronic_u_eff, driven_inf_weights)
             end
 
             ev_nid = 0

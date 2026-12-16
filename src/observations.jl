@@ -316,14 +316,12 @@ function _extract_signal_from_solution(sol::SellkeSolution,
     sp_sym = if species !== nothing
         species isa Symbol ? species : _species_symbol(species)
     elseif mode === :prevalence
-        # Default prevalence species: first non-absorbing autonomous species, else first autonomous species
+        # Default prevalence species: first non-absorbing autonomous species
         non_abs = Int[s for s in sc.autonomous if any(r -> sc.reaction_sources[r] == s, sol.report.active_reactions)]
         if !isempty(non_abs)
             ad.species_names[non_abs[1]]
-        elseif !isempty(sc.autonomous)
-            ad.species_names[sc.autonomous[1]]
         else
-            ad.species_names[1]
+            throw(ArgumentError("Ambiguous default `:prevalence` species because the model has no non-absorbing autonomous compartment (e.g., all infectious exits are driven or time-dependent); pass `species = :...` explicitly."))
         end
     else
         # Default incidence species: first counter species if any, else sole driven compartment (depletion)
@@ -335,9 +333,9 @@ function _extract_signal_from_solution(sol::SellkeSolution,
             has_inflow = any(rx -> any(p -> p[1] == s_idx && p[2] > 0, rx.net), ad.reactions)
             has_noninf_depletion = any(r -> any(p -> p[1] == s_idx && p[2] < 0, ad.reactions[r].net) &&
                                             !_is_driven_rx_infection(sc, ad, r), eachindex(ad.reactions))
-            has_pulse_s = _interventions_touch_species(sol.prob.interventions, s_nm)
+            has_pulse_s = _interventions_touch_species(_solution_interventions(sol), s_nm)
             if has_inflow || has_noninf_depletion || has_pulse_s
-                throw(ArgumentError("Ambiguous default `:incidence` depletion on `:$s_nm` because `:$s_nm` has inflows, state pulses, or competing non-infection exits; add a monotonic `@counter` species or pass `species = :...` / `reaction = :...` explicitly."))
+                throw(ArgumentError("Ambiguous default `:incidence` depletion on `:$s_nm` because `:$s_nm` has inflows, state pulses, or competing non-infection exits; declare a monotonic counter species (`[sellke_species = :counter]` or `counter_species = [...]`), or pass `species = (:S => :I)` with `save_events = true`."))
             end
             s_nm
         else
@@ -443,24 +441,26 @@ end
         return convert(T, -Inf)
     end
     yf, nf, pf = convert(T, y), convert(T, n), convert(T, p)
-    if yf < 0 || yf > nf || !(pf >= zero(T) && pf <= one(T))
+    yp = _primal_f64(yf)
+    np = _primal_f64(nf)
+    pp = _primal_f64(pf)
+    if yp < 0.0 || yp > np || !(pp >= 0.0 && pp <= 1.0)
         return convert(T, -Inf)
     end
-    if yf == 0
-        if pf >= one(T)
-            return nf == 0 ? zero(T) : convert(T, -Inf)
+    if yp == 0.0
+        if pp >= 1.0
+            return np == 0.0 ? zero(T) : convert(T, -Inf)
         end
         return nf * log1p(-pf)
-    elseif yf == nf
-        if pf <= zero(T)
+    elseif yp == np
+        if pp <= 0.0
             return convert(T, -Inf)
         end
         return nf * log(pf)
     end
-    if pf <= zero(T) || pf >= one(T)
+    if pp <= 0.0 || pp >= 1.0
         return convert(T, -Inf)
     end
-    yp = _primal_f64(yf)
     nyf = nf - yf
     nyp = _primal_f64(nyf)
     if yp > 1024.0 && nyp > 1024.0
@@ -494,11 +494,11 @@ end
         return convert(T, -Inf)
     end
     yf, λf = convert(T, y), convert(T, λ)
-    yf < 0 && return convert(T, -Inf)
-    if yf == 0
-        return λf < zero(T) ? convert(T, -Inf) : -λf
+    _primal_f64(yf) < 0.0 && return convert(T, -Inf)
+    if _primal_f64(yf) == 0.0
+        return _primal_f64(λf) < 0.0 ? convert(T, -Inf) : -λf
     end
-    λf <= zero(T) && return convert(T, -Inf)
+    _primal_f64(λf) <= 0.0 && return convert(T, -Inf)
     if _primal_f64(yf) > 1024.0
         return _logpmf_poisson_stirling(yf, λf)
     end
@@ -545,11 +545,11 @@ end
         return convert(T, -Inf)
     end
     yf, μf, ϕf = convert(T, y), convert(T, μ), convert(T, ϕ)
-    yf < 0 && return convert(T, -Inf)
-    if yf == 0
-        return μf < zero(T) ? convert(T, -Inf) : (-ϕf * _log1p_ratio(μf, ϕf))
+    _primal_f64(yf) < 0.0 && return convert(T, -Inf)
+    if _primal_f64(yf) == 0.0
+        return _primal_f64(μf) < 0.0 ? convert(T, -Inf) : (-ϕf * _log1p_ratio(μf, ϕf))
     end
-    μf <= zero(T) && return convert(T, -Inf)
+    _primal_f64(μf) <= 0.0 && return convert(T, -Inf)
     # NB(r = ϕ, p = ϕ / (ϕ + μ))
     yp = _primal_f64(yf)
     ϕp = _primal_f64(ϕf)
@@ -806,7 +806,8 @@ function observation_loglikelihood(obs::AbstractObservationModel,
         for k in eachindex(y_obs)
             nt_k = obs.n_tested isa Vector{Int} ? obs.n_tested[k] : obs.n_tested
             prev_k = signal[k]
-            if !(prev_k >= zero(prev_k) && prev_k <= one(prev_k))
+            pk_p = _primal_f64(prev_k)
+            if !(pk_p >= 0.0 && pk_p <= 1.0)
                 return convert(T, -Inf)
             end
             p_pos = obs.sensitivity * prev_k + (one(T) - obs.specificity) * (one(T) - prev_k)

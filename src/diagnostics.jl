@@ -372,7 +372,9 @@ function loglikelihood_jump_path(sol::SellkeSolution, pmap = nothing; net_jump::
                         end
                     end
                     if length(rxs_in_grp) > 1
-                        grouped_map[rxs_in_grp[1]] = rxs_in_grp
+                        for r in rxs_in_grp
+                            grouped_map[r] = rxs_in_grp
+                        end
                     end
                 end
             end
@@ -746,6 +748,8 @@ end
     return x
 end
 
+@inline _is_atom_at_ad(::_ExpRateExit, x::Real, tol::Float64 = 0.0)::Bool = false
+
 @inline function _is_atom_at_ad(d::UnivariateDistribution, x::Real, tol::Float64 = 0.0)::Bool
     xp = Float64(_primal_f64(x))
     if d isa DiscreteUnivariateDistribution
@@ -792,13 +796,20 @@ end
     return false
 end
 
+@inline function _log1mexp_ad(lq::T) where {T <: Real}
+    lqp = _primal_f64(lq)
+    lqp >= 0.0 && return convert(T, -Inf)
+    !isfinite(lqp) && return zero(T)
+    return lqp > -0.6931471805599453 ? log(-expm1(lq)) : log1p(-exp(lq))
+end
+
 @inline function _logcdf_inclusive_ad(d::UnivariateDistribution, x::Real, tol::Float64 = 0.0)
     if Distributions.partype(d) <: AbstractFloat && x isa AbstractFloat
         p = _safe_cdf(d, Float64(x))
         return p > 0.0 ? log(p) : -Inf
     end
-    p = Distributions.cdf(d, x)
-    return _primal_f64(p) > 0.0 ? log(p) : oftype(float(p), -Inf)
+    lc = _logccdf_ad(d, x, tol)
+    return _log1mexp_ad(lc)
 end
 
 @inline function _logcdf_strict_ad(d::UnivariateDistribution, x::Real, tol::Float64 = 0.0)
@@ -1118,6 +1129,78 @@ end
         end
         isempty(ws) && return T(-Inf)
         return _logsumexp_weighted(ws, lcs, T)
+    elseif d isa Poisson
+        λ = Distributions.rate(d)
+        T = promote_type(typeof(float(λ)), typeof(float(x)))
+        xs = _snap_discrete_x(d, xp, tol)
+        k = floor(Int, xs)
+        k < 0 && return zero(T)
+        if Distributions.partype(d) <: AbstractFloat && x isa AbstractFloat
+            return _safe_logccdf(d, xs)
+        end
+        λt = T(λ)
+        λp = _primal_f64(λt)
+        λp <= 0.0 && return T(-Inf)
+        if λp >= Float64(k + 1)
+            return _log1mexp_ad(_gamma_logq_ad(T(k + 1), λt))
+        end
+        # Convergent positive-term series for lower incomplete gamma P(k+1, λ) when λ < k+1
+        s = one(T)
+        term = one(T)
+        for m in 1:400
+            term *= λt / T(k + 1 + m)
+            s += term
+            abs(_primal_f64(term)) <= 1e-16 * abs(_primal_f64(s)) && break
+        end
+        return -λt + T(k + 1) * log(λt) - SpecialFunctions.loggamma(T(k + 2)) + log(s)
+    elseif d isa Geometric
+        p = Distributions.succprob(d)
+        T = promote_type(typeof(float(p)), typeof(float(x)))
+        xs = _snap_discrete_x(d, xp, tol)
+        k = floor(Int, xs)
+        k < 0 && return zero(T)
+        return T(k + 1) * log1p(-T(p))
+    elseif d isa Binomial
+        n = Distributions.ntrials(d)
+        p = Distributions.succprob(d)
+        T = promote_type(typeof(float(p)), typeof(float(x)))
+        xs = _snap_discrete_x(d, xp, tol)
+        k = floor(Int, xs)
+        k < 0 && return zero(T)
+        k >= n && return T(-Inf)
+        if Distributions.partype(d) <: AbstractFloat && x isa AbstractFloat
+            return _safe_logccdf(d, xs)
+        end
+        pt = T(p)
+        lps = T[_logpmf_binomial(j, n, pt) for j in (k + 1):n]
+        m_idx = argmax(_primal_f64.(lps))
+        m_val = lps[m_idx]
+        isfinite(_primal_f64(m_val)) || return T(-Inf)
+        acc = zero(T)
+        for lp in lps
+            isfinite(_primal_f64(lp)) && (acc += exp(lp - m_val))
+        end
+        return min(zero(T), m_val + log(acc))
+    elseif d isa NegativeBinomial
+        r, p = Distributions.params(d)
+        T = promote_type(typeof(float(r)), typeof(float(p)), typeof(float(x)))
+        xs = _snap_discrete_x(d, xp, tol)
+        k = floor(Int, xs)
+        k < 0 && return zero(T)
+        if Distributions.partype(d) <: AbstractFloat && x isa AbstractFloat
+            return _safe_logccdf(d, xs)
+        end
+        rt, pt = T(r), T(p)
+        lps = T[SpecialFunctions.loggamma(rt + T(j)) - SpecialFunctions.loggamma(rt) -
+                SpecialFunctions.loggamma(T(j + 1)) + rt * log(pt) + T(j) * log1p(-pt) for j in 0:k]
+        m_idx = argmax(_primal_f64.(lps))
+        m_val = lps[m_idx]
+        isfinite(_primal_f64(m_val)) || return zero(T)
+        acc = zero(T)
+        for lp in lps
+            isfinite(_primal_f64(lp)) && (acc += exp(lp - m_val))
+        end
+        return _log1mexp_ad(min(zero(T), m_val + log(acc)))
     elseif d isa DiscreteUnivariateDistribution
         xs = _snap_discrete_x(d, xp, tol)
         return (Distributions.partype(d) <: AbstractFloat && x isa AbstractFloat) ? _safe_logccdf(d, xs) : Distributions.logccdf(d, x isa AbstractFloat ? xs : x)
@@ -1434,8 +1517,8 @@ function _eval_auto_spec_generic(adapted::AdaptedSystem, sc::StructuralClassific
             ok_d || return invalid_spec()
             push!(ext_d, d_val)
         end
-        w_sum = sum(b_w; init = zero(T))
-        if _primal_f64(w_sum) <= 0.0
+        max_bw = maximum(_primal_f64.(b_w); init = 0.0)
+        if max_bw <= 0.0
             if isempty(ext_rxs)
                 return (policy = :absorbing, rx_idxs = Int[], dists = Any[],
                         branch_rx_idxs = Int[], branch_probs = T[], branch_dists = Any[],
@@ -1446,7 +1529,9 @@ function _eval_auto_spec_generic(adapted::AdaptedSystem, sc::StructuralClassific
                         ext_rx_idxs = Int[], ext_dists = Any[])
             end
         end
-        b_probs = b_w ./ w_sum
+        b_w_s = (max_bw > 1e150 || max_bw < 1e-150) ? (b_w ./ T(max_bw)) : b_w
+        w_sum = sum(b_w_s; init = zero(T))
+        b_probs = b_w_s ./ w_sum
         pol = isempty(ext_rxs) ? :branching : :composite
         return (policy = pol, rx_idxs = Int[], dists = Any[],
                 branch_rx_idxs = branch_rxs, branch_probs = b_probs, branch_dists = b_d,
@@ -1650,9 +1735,11 @@ function _score_autonomous_censored(gspec, τ_c::Float64, init_age::Float64, ::T
             end
         end
         ll = zero(T)
+        tol_c = isfinite(τ_c) ? 8.0 * eps(max(abs(τ_c), 1.0)) : 0.0
         for j in eachindex(gspec.dists)
             dj = gspec.dists[j]
-            ll += isinf(τ_c) ? _logsurv_at_inf_ad(dj, T) : T(_logccdf_ad(dj, τ_c))
+            ll += isinf(τ_c) ? _logsurv_at_inf_ad(dj, T) :
+                  (_is_atom_at_ad(dj, τ_c, tol_c) ? T(_logsurv_ge_ad(dj, τ_c, tol_c)) : T(_logccdf_ad(dj, τ_c)))
         end
         return ll - lc_init
     elseif pol === :branching
@@ -1662,7 +1749,8 @@ function _score_autonomous_censored(gspec, τ_c::Float64, init_age::Float64, ::T
             lc_init = _logsumexp_weighted(gspec.branch_probs, lcs_a, T)
             isfinite(_primal_f64(lc_init)) || return T(-Inf)
         end
-        lcs_c = T[iszero(gspec.branch_probs[j]) ? T(-Inf) : (isinf(τ_c) ? _logsurv_at_inf_ad(gspec.branch_dists[j], T) : T(_logccdf_ad(gspec.branch_dists[j], τ_c))) for j in eachindex(gspec.branch_dists)]
+        tol_c = isfinite(τ_c) ? 8.0 * eps(max(abs(τ_c), 1.0)) : 0.0
+        lcs_c = T[iszero(gspec.branch_probs[j]) ? T(-Inf) : (isinf(τ_c) ? _logsurv_at_inf_ad(gspec.branch_dists[j], T) : (_is_atom_at_ad(gspec.branch_dists[j], τ_c, tol_c) ? T(_logsurv_ge_ad(gspec.branch_dists[j], τ_c, tol_c)) : T(_logccdf_ad(gspec.branch_dists[j], τ_c)))) for j in eachindex(gspec.branch_dists)]
         ll = _logsumexp_weighted(gspec.branch_probs, lcs_c, T)
         return ll - lc_init
     elseif pol === :composite
@@ -1679,11 +1767,13 @@ function _score_autonomous_censored(gspec, τ_c::Float64, init_age::Float64, ::T
             lc_init += lc_b
         end
         ll = zero(T)
+        tol_c = isfinite(τ_c) ? 8.0 * eps(max(abs(τ_c), 1.0)) : 0.0
         for e in eachindex(gspec.ext_dists)
             de = gspec.ext_dists[e]
-            ll += isinf(τ_c) ? _logsurv_at_inf_ad(de, T) : T(_logccdf_ad(de, τ_c))
+            ll += isinf(τ_c) ? _logsurv_at_inf_ad(de, T) :
+                  (_is_atom_at_ad(de, τ_c, tol_c) ? T(_logsurv_ge_ad(de, τ_c, tol_c)) : T(_logccdf_ad(de, τ_c)))
         end
-        lcs_c = T[iszero(gspec.branch_probs[j]) ? T(-Inf) : (isinf(τ_c) ? _logsurv_at_inf_ad(gspec.branch_dists[j], T) : T(_logccdf_ad(gspec.branch_dists[j], τ_c))) for j in eachindex(gspec.branch_dists)]
+        lcs_c = T[iszero(gspec.branch_probs[j]) ? T(-Inf) : (isinf(τ_c) ? _logsurv_at_inf_ad(gspec.branch_dists[j], T) : (_is_atom_at_ad(gspec.branch_dists[j], τ_c, tol_c) ? T(_logsurv_ge_ad(gspec.branch_dists[j], τ_c, tol_c)) : T(_logccdf_ad(gspec.branch_dists[j], τ_c)))) for j in eachindex(gspec.branch_dists)]
         ll += _logsumexp_weighted(gspec.branch_probs, lcs_c, T)
         return ll - lc_init
     else

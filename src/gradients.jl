@@ -432,7 +432,9 @@ function score_function_gradient(prob::SellkeProblem, param::Symbol, f;
                 for r_cands in grp.outcome_rx_groups
                     if length(r_cands) > 1
                         rxs_in_grp = Int[grp.rx_idxs[li] for li in r_cands]
-                        grouped_map[rxs_in_grp[1]] = rxs_in_grp
+                        for r_m in rxs_in_grp
+                            grouped_map[r_m] = rxs_in_grp
+                        end
                     end
                 end
             end

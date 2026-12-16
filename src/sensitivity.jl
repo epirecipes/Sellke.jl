@@ -208,8 +208,8 @@ function sellke_sobol(prob::SellkeProblem,
         nA = SellkeNoise(seed_pA, i)
         nB = SellkeNoise(seed_pB, i)
         for j in 1:n_p
-            θA[i, j] = Float64(Distributions.quantile(p_dists[j], draw_uniform(nA, UInt64(1), j, 0, 1)))
-            θB[i, j] = Float64(Distributions.quantile(p_dists[j], draw_uniform(nB, UInt64(1), j, 0, 1)))
+            θA[i, j] = _safe_quantile(p_dists[j], draw_uniform(nA, UInt64(1), j, 0, 1))
+            θB[i, j] = _safe_quantile(p_dists[j], draw_uniform(nB, UInt64(1), j, 0, 1))
         end
     end
 
@@ -924,8 +924,10 @@ function simulate_split_coupled(prob_base::SellkeProblem, prob_alt::SellkeProble
 
         tot = 0.0
         @inbounds for r in 1:n_rx
-            a_raw = ra[r]
-            b_raw = rb[r]
+            a_en = _is_rx_enabled(ad0.reactions[r], ua)
+            b_en = _is_rx_enabled(ad1.reactions[r], ub)
+            a_raw = a_en ? ra[r] : 0.0
+            b_raw = b_en ? rb[r] : 0.0
             (isfinite(a_raw) && a_raw >= -1e-12) ||
                 throw(DomainError(a_raw, "simulate_split_coupled: invalid propensity for base reaction $r at t=$t."))
             (isfinite(b_raw) && b_raw >= -1e-12) ||

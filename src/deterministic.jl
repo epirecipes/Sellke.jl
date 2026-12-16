@@ -385,7 +385,7 @@ function qmc_ensemble(prob::SellkeProblem, summary_fn, M::Integer;
         end
     end
     resolved_alg = (alg isa SellkeAuto) ? _select_auto_alg(prob) : alg
-    if resolved_alg isa DeterministicSellke || resolved_alg isa SellkeChainBinomial
+    if !(resolved_alg isa AbstractSellkeAlgorithm) || resolved_alg isa DeterministicSellke || resolved_alg isa SellkeChainBinomial
         throw(ArgumentError("`qmc_ensemble` requires a stochastic Sellke solver that consumes `QMCSellkeNoise`; got `$(typeof(resolved_alg))`, which ignores the randomized QMC tape."))
     end
     n_founders, dwell_sub, n_classes = _infer_qmc_layout(prob)

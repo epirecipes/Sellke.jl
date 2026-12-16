@@ -480,10 +480,10 @@ struct DiscreteTraitMixture <: AbstractCorrelatedTraits
                                   inf_vals::AbstractVector{<:Real})
         length(probs) == length(sus_vals) == length(inf_vals) && !isempty(probs) ||
             throw(ArgumentError("DiscreteTraitMixture requires equal-length non-empty vectors."))
-        ps = Float64.(probs); as = Float64.(sus_vals); bs = Float64.(inf_vals)
-        (all(>=(0.0), ps) && sum(ps) > 0.0 && all(>=(0.0), as) && all(>=(0.0), bs)) ||
-            throw(ArgumentError("DiscreteTraitMixture values must be non-negative with positive prob sum."))
-        ps ./= sum(ps)
+        ps_raw = Float64.(probs); as = Float64.(sus_vals); bs = Float64.(inf_vals)
+        (all(x -> isfinite(x) && x >= 0.0, as) && all(x -> isfinite(x) && x >= 0.0, bs)) ||
+            throw(ArgumentError("DiscreteTraitMixture trait values must be finite and non-negative."))
+        ps = _normalize_weights_safe(ps_raw)
         return new(ps, as, bs)
     end
 end
@@ -514,8 +514,8 @@ function draw_correlated_traits(traits::AbstractCorrelatedTraits, N::Integer;
             z1 = _norm_invcdf(u1)
             z2 = ρ * z1 + s_orth * _norm_invcdf(u2)
             v2 = clamp(_std_norm_cdf(z2), nextfloat(0.0), prevfloat(1.0))
-            A[i] = max(0.0, Float64(Distributions.quantile(traits.sus_dist, u1)))
-            B[i] = max(0.0, Float64(Distributions.quantile(traits.inf_dist, v2)))
+            A[i] = max(0.0, _safe_quantile(traits.sus_dist, u1))
+            B[i] = max(0.0, _safe_quantile(traits.inf_dist, v2))
         end
     elseif traits isa GammaLinearTraits
         d_g = Gamma(traits.sus_shape, 1.0 / traits.sus_shape)

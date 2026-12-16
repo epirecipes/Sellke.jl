@@ -543,6 +543,10 @@ function simulate_waning(S0::Integer, I0::Integer, β::Real,
             # Drain any simultaneous recoveries whose scheduled timestamp is at or before `t` (never past `t1`)
             rec_fired_tie = false
             while !isempty(rec_heap) && first(rec_heap)[1] <= t
+                if n_events >= maxevents
+                    retcode = SciMLBase.ReturnCode.MaxIters
+                    break
+                end
                 _, j = pop!(rec_heap)
                 state[j] == Int8(1) || continue
                 state[j] = Int8(2)
@@ -580,6 +584,10 @@ function simulate_waning(S0::Integer, I0::Integer, β::Real,
             # Drain all recoveries occurring at or before `t` (never pulling future events past `t` / `t1`)
             rec_fired = false
             while !isempty(rec_heap) && first(rec_heap)[1] <= t
+                if n_events >= maxevents
+                    retcode = SciMLBase.ReturnCode.MaxIters
+                    break
+                end
                 _, j = pop!(rec_heap)
                 state[j] == Int8(1) || continue
                 state[j] = Int8(2)
@@ -641,23 +649,32 @@ function SciMLBase.solve(prob::SellkeProblem, alg::SellkeWaning;
     p_sym = Dict{Symbol, Float64}(ad.parameter_names[i] => prob.report.param_values[ad.parameters[i]]
                                   for i in eachindex(ad.parameters))
 
-    # Locate compiled @susceptibility kernel on metadata and validate declared species binding
+    # Locate compiled @susceptibility kernel and species-matched @infectivity kernel on metadata
     sus_kernels = SusceptibilityKernel[]
-    inf_kernel = nothing
+    inf_kernels = InfectivityKernel[]
     if meta !== nothing
         for (_, v) in meta.species_specs
             if v isa SusceptibilityKernel
                 push!(sus_kernels, v)
             elseif v isa InfectivityKernel
-                inf_kernel = v
+                push!(inf_kernels, v)
             elseif v isa SpeciesSellkeSpec && v.infectivity_kernel !== nothing
-                inf_kernel = v.infectivity_kernel
+                push!(inf_kernels, v.infectivity_kernel)
             end
         end
     end
     length(sus_kernels) == 1 ||
         throw(ArgumentError("`solve(prob, SellkeWaning())` requires exactly one `@susceptibility R(a) = ...` declaration on `@sellke_network`; found $(length(sus_kernels))."))
     sus_kernel = sus_kernels[1]
+    inf_sp_name = ad.species_names[p.i_idx]
+    inf_kernel = nothing
+    for ik in inf_kernels
+        if ik.species === inf_sp_name
+            inf_kernel = ik
+        else
+            throw(ArgumentError("`solve(prob, SellkeWaning())` only supports an `@infectivity` kernel on the infectious compartment `:$inf_sp_name`; found `@infectivity` on `:$(ik.species)`."))
+        end
+    end
 
     sc = prob.report.structural
     auto_specs = compile_autonomous_exits(prob.report)
@@ -955,9 +972,8 @@ function waning_flln(β::Real, dwell_dist::UnivariateDistribution,
         R_cur = r_init_cur + sum(r_bins)
 
         seff = S_cur + r_init_cur * waning_curve(n * h)
-        inv_h = 1.0 / h
         @inbounds for k in 1:(n_age - 1)
-            seff += r_bins[k] * (σ_int[k] * inv_h)
+            seff += r_bins[k] * waning_curve((k - 1) * h)
         end
         seff += r_bins[n_age] * σ_tail
 
