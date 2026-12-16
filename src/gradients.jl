@@ -247,10 +247,21 @@ function _make_gradient_estimate(param::Symbol, method::Symbol,
                                  vals::Vector{Float64}, grads::Vector{Float64},
                                  t0::Float64)::GradientEstimate
     M = length(grads)
-    vm = sum(vals) / M
-    vse = M > 1 ? sqrt(sum((v - vm)^2 for v in vals) / (M * (M - 1))) : 0.0
-    gm = sum(grads) / M
-    gse = M > 1 ? sqrt(sum((g - gm)^2 for g in grads) / (M * (M - 1))) : 0.0
+    @inline function _grad_mean_se(xs::Vector{Float64})::Tuple{Float64, Float64}
+        n = length(xs)
+        any(x -> !isfinite(x), xs) && return (sum(xs) / Float64(n), NaN)
+        max_a = maximum(abs, xs)
+        max_a == 0.0 && return (0.0, 0.0)
+        m_s = sum(x / max_a for x in xs) / Float64(n)
+        m = m_s * max_a
+        n <= 1 && return (m, 0.0)
+        max_d = maximum(abs(x / max_a - m_s) for x in xs)
+        max_d == 0.0 && return (m, 0.0)
+        ss = sum(((x / max_a - m_s) / max_d)^2 for x in xs)
+        return (m, (max_d * sqrt(ss / (Float64(n) * Float64(n - 1)))) * max_a)
+    end
+    vm, vse = _grad_mean_se(vals)
+    gm, gse = _grad_mean_se(grads)
     return GradientEstimate(param, method, vm, vse, gm, gse,
                             (gm - 1.959963984540054 * gse, gm + 1.959963984540054 * gse),
                             M, time() - t0)
@@ -556,6 +567,7 @@ function _run_split_coupled_ctmc(rgf!, has_params::Bool,
         _eval_prop_pvec!(rgf!, has_params, rb, fb, p_b, t)
 
         tot = 0.0
+        r_max = 0.0
         @inbounds for r in 1:n_rx
             en_a = reactions === nothing || _is_rx_enabled(reactions[r], ua)
             en_b = reactions === nothing || _is_rx_enabled(reactions[r], ub)
@@ -571,18 +583,30 @@ function _run_split_coupled_ctmc(rgf!, has_params::Bool,
             b = raw_b > 0.0 ? raw_b : 0.0
             ra[r] = a
             rb[r] = b
-            tot += max(a, b)   # min(a,b) + (a-b)+ + (b-a)+ = max(a,b)
+            mab = max(a, b)
+            mab > r_max && (r_max = mab)
+            tot += mab   # min(a,b) + (a-b)+ + (b-a)+ = max(a,b)
         end
-        tot <= 0.0 && break
+        r_max <= 0.0 && break
 
-        dt = -log(rand(rng)) / tot
+        scale_split = isfinite(tot) ? 1.0 : (1.0 / r_max)
+        tot_s = tot
+        if scale_split != 1.0
+            tot_s = 0.0
+            @inbounds for r in 1:n_rx
+                tot_s += max(ra[r], rb[r]) * scale_split
+            end
+        end
+
+        e_wait = -log(rand(rng))
+        dt = scale_split == 1.0 ? (e_wait / tot_s) : ((e_wait / tot_s) / r_max)
         t += dt
         t > t_end && break
 
-        u_draw = rand(rng) * tot
+        u_draw = rand(rng) * tot_s
         acc = 0.0
         @inbounds for r in 1:n_rx
-            a = ra[r]; b = rb[r]
+            a = ra[r] * scale_split; b = rb[r] * scale_split
             c_shared = min(a, b)
             acc += c_shared
             if u_draw <= acc
@@ -768,11 +792,13 @@ function auxiliary_path_gradient(prob::SellkeProblem, param::Symbol, f_state;
             deriv_rgf!(dra, fa, p_base, t)
 
             tot_rate = 0.0
+            r_max = 0.0
             da = Vector{Float64}(undef, n_rx)
             w_seg = 0.0
             @inbounds for j in 1:n_rx
                 rj = ra[j] > 0.0 ? ra[j] : 0.0
                 ra[j] = rj
+                rj > r_max && (r_max = rj)
                 tot_rate += rj
                 daj = if rj > 0.0
                     dra[j]
@@ -786,24 +812,34 @@ function auxiliary_path_gradient(prob::SellkeProblem, param::Symbol, f_state;
                 w_seg += abs(daj)
             end
 
-            dt = tot_rate > 0.0 ? (-log(rand(rng)) / tot_rate) : Inf
+            scale_r = (r_max > 0.0 && !isfinite(tot_rate)) ? (1.0 / r_max) : 1.0
+            tot_s = tot_rate
+            if scale_r != 1.0
+                tot_s = 0.0
+                @inbounds for j in 1:n_rx
+                    tot_s += ra[j] * scale_r
+                end
+            end
+
+            dt = r_max > 0.0 ? (scale_r == 1.0 ? (-log(rand(rng)) / tot_s) : ((-log(rand(rng)) / tot_s) / r_max)) : Inf
             dt_clipped = min(dt, t_end - t)
             if w_seg > 0.0 && dt_clipped > 0.0
                 push!(seg_t, t)
                 push!(seg_dt, dt_clipped)
                 push!(seg_u, copy(u))
                 push!(seg_da, da)
-                total_weight += w_seg * dt_clipped
+                seg_w = isfinite(w_seg) ? (w_seg * dt_clipped) : sum(abs(daj) * dt_clipped for daj in da)
+                total_weight += seg_w
             end
 
             t += dt
             t >= t_end && break
 
             # Execute base jump
-            u_draw = rand(rng) * tot_rate
+            u_draw = rand(rng) * tot_s
             acc = 0.0
             @inbounds for j in 1:n_rx
-                acc += ra[j]
+                acc += ra[j] * scale_r
                 if u_draw <= acc
                     ns = net_stoich[j]
                     for k in 1:n_sp
@@ -895,8 +931,8 @@ function _sim_network_sir_markov(W::Matrix{Float64}, γ::Vector{Float64},
     int_inf_rate = 0.0
     int_rec_rate = 0.0
 
-    while t < T
-        t_next = T
+    while t <= T
+        t_next = Inf
         ev_type = 0  # 1=inf, 2=rec
         ev_node = 0
 
@@ -904,14 +940,14 @@ function _sim_network_sir_markov(W::Matrix{Float64}, γ::Vector{Float64},
             if state[i] == 0 && i != clamped_node && λ[i] > 0.0
                 rem_q = Q_vec[i] - H[i]
                 cand = rem_q <= 0.0 ? t : (t + rem_q / λ[i])
-                if cand < t_next
+                if cand <= T && cand < t_next
                     t_next = cand
                     ev_type = 1
                     ev_node = i
                 end
             elseif state[i] == 1
                 cand = rec_time[i]
-                if cand < t_next
+                if cand <= T && cand < t_next
                     t_next = cand
                     ev_type = 2
                     ev_node = i
@@ -919,6 +955,9 @@ function _sim_network_sir_markov(W::Matrix{Float64}, γ::Vector{Float64},
             end
         end
 
+        if ev_type == 0
+            t_next = T
+        end
         dt = t_next - t
         if dt > 0.0
             @inbounds for i in 1:N
@@ -1069,8 +1108,9 @@ function network_sir_cavity_exact(W::AbstractMatrix{<:Real},
             Hi = cav_res.H[i]
             cav_mat[r, i] = -expm1(-Hi)
             # Exact pathwise cavity identity: {T_i <= T} <=> {Q_i <= H_i^{(-i)}(T)}
-            # (with tiny float tolerance for exact-boundary crossings)
-            if was_inf == (Q_vec[i] <= Hi + 1e-12) || (abs(Q_vec[i] - Hi) <= 1e-10)
+            # (allow only ulp-level float tolerance on exact boundary ties)
+            tol_cav = 64.0 * eps(max(1.0, abs(Hi), abs(Q_vec[i])))
+            if was_inf == (Q_vec[i] <= Hi) || abs(Q_vec[i] - Hi) <= tol_cav
                 matches += 1
             end
             total_checks += 1

@@ -208,13 +208,11 @@ function sellke_residuals(sol::SellkeSolution; class::Union{Nothing, Symbol} = n
                     u_float[j] = Float64(u_cur[j])
                 end
                 h_eval.eval!(h_buf, u_float, t_cur)
-                h_tot = 0.0
                 @inbounds for val in h_buf
                     if val > 0.0
-                        h_tot += val
+                        Λ += val * dt
                     end
                 end
-                Λ += h_tot * dt
             end
             u_before = u_cur[d_sp]
             for (si, dn) in adapted.reactions[rk].net
@@ -238,13 +236,12 @@ function sellke_residuals(sol::SellkeSolution; class::Union{Nothing, Symbol} = n
                 u_float[j] = Float64(u_cur[j])
             end
             h_eval.eval!(h_buf, u_float, t_cur)
-            h_tot = 0.0
+            dt_tail = t_end - t_cur
             @inbounds for val in h_buf
                 if val > 0.0
-                    h_tot += val
+                    Λ += val * dt_tail
                 end
             end
-            Λ += h_tot * (t_end - t_cur)
         end
         n_cens_end = u_cur[d_sp]
     else
@@ -258,13 +255,11 @@ function sellke_residuals(sol::SellkeSolution; class::Union{Nothing, Symbol} = n
                     u_float[j] = Float64(u_pre[j])
                 end
                 h_eval.eval!(h_buf, u_float, ts[k])
-                h_tot = 0.0
                 @inbounds for val in h_buf
                     if val > 0.0
-                        h_tot += val
+                        Λ += val * dt
                     end
                 end
-                Λ += h_tot * dt
             end
 
             delta = u_post[d_sp] - u_pre[d_sp]
@@ -433,17 +428,26 @@ function loglikelihood_jump_path(sol::SellkeSolution, pmap = nothing; net_jump::
             if u_post != u_pre
                 # Build canonical sparse net diff
                 du = Pair{Int, Int}[i => (u_post[i] - u_pre[i]) for i in eachindex(u_pre) if u_post[i] != u_pre[i]]
-                a_match = 0.0
+                a_max = 0.0
                 for j in obs_rxs
                     _diag_rx_enabled(adapted.reactions[j], u_pre) || continue
                     if adapted.reactions[j].net == du
                         rj = rates[j]
                         (!isfinite(rj) || rj < -1e-12) && return -Inf
-                        rj > 0.0 && (a_match += rj)
+                        rj > a_max && (a_max = rj)
                     end
                 end
-                (isfinite(a_match) && a_match > 0.0) || return -Inf
-                ll += log(a_match)
+                (isfinite(a_max) && a_max > 0.0) || return -Inf
+                s_match = 0.0
+                for j in obs_rxs
+                    _diag_rx_enabled(adapted.reactions[j], u_pre) || continue
+                    if adapted.reactions[j].net == du
+                        rj = rates[j]
+                        rj > 0.0 && (s_match += rj / a_max)
+                    end
+                end
+                (isfinite(s_match) && s_match > 0.0) || return -Inf
+                ll += log(a_max) + log(s_match)
             end
         end
         if sol.retcode === SciMLBase.ReturnCode.Success && isinf(sol.prob.tspan[2])
@@ -566,12 +570,16 @@ function _gamma_logq_ad(a::Real, z::Real)
                 d2_zz = df_dz * ((a_primal - 1.0) / z_primal - 1.0 - df_dz)
                 d2_az = df_dz * (log(z_primal) - SpecialFunctions.digamma(a_primal) - df_da)
                 h2 = max(1e-3, 1e-3 * sqrt(a_primal))
-                _, qp1_2 = SpecialFunctions.gamma_inc(a_primal + h2, z_primal, 0)
-                _, qm1_2 = SpecialFunctions.gamma_inc(a_primal - h2, z_primal, 0)
-                _, qp2_2 = SpecialFunctions.gamma_inc(a_primal + 2.0 * h2, z_primal, 0)
-                _, qm2_2 = SpecialFunctions.gamma_inc(a_primal - 2.0 * h2, z_primal, 0)
-                if qp1_2 > 0.0 && qm1_2 > 0.0 && qp2_2 > 0.0 && qm2_2 > 0.0
-                    d2_aa = (-log(qp2_2) + 16.0 * log(qp1_2) - 30.0 * logq0 + 16.0 * log(qm1_2) - log(qm2_2)) / (12.0 * h2 * h2)
+                pp1_2, qp1_2 = SpecialFunctions.gamma_inc(a_primal + h2, z_primal, 0)
+                pm1_2, qm1_2 = SpecialFunctions.gamma_inc(a_primal - h2, z_primal, 0)
+                pp2_2, qp2_2 = SpecialFunctions.gamma_inc(a_primal + 2.0 * h2, z_primal, 0)
+                pm2_2, qm2_2 = SpecialFunctions.gamma_inc(a_primal - 2.0 * h2, z_primal, 0)
+                if qp1_2 > 1e-250 && qm1_2 > 1e-250 && qp2_2 > 1e-250 && qm2_2 > 1e-250
+                    lqp1_2 = qp1_2 > 0.5 ? log1p(-pp1_2) : log(qp1_2)
+                    lqm1_2 = qm1_2 > 0.5 ? log1p(-pm1_2) : log(qm1_2)
+                    lqp2_2 = qp2_2 > 0.5 ? log1p(-pp2_2) : log(qp2_2)
+                    lqm2_2 = qm2_2 > 0.5 ? log1p(-pm2_2) : log(qm2_2)
+                    d2_aa = (-lqp2_2 + 16.0 * lqp1_2 - 30.0 * logq0 + 16.0 * lqm1_2 - lqm2_2) / (12.0 * h2 * h2)
                     return T(logq0) + T(df_da) * da + T(df_dz) * dz +
                            T(0.5) * (T(d2_aa) * da * da + T(2.0 * d2_az) * da * dz + T(d2_zz) * dz * dz)
                 end
@@ -757,7 +765,8 @@ end
             t_use = tol > 0.0 ? tol : 8.0 * eps(max(abs(μp), abs(xp), 0.0))
             return abs(μp - xp) <= t_use
         end
-        return _is_atom_at_ad(d.ρ, (xp - μp) / σp, tol / abs(σp))
+        z_eval = (tol == 0.0 && _dist_has_atoms(d.ρ)) ? _affine_inv_snap(xp, μp, σp, d.ρ, 0.0) : ((xp - μp) / σp)
+        return _is_atom_at_ad(d.ρ, z_eval, tol / abs(σp))
     elseif d isa Distributions.MixtureModel
         cs = Distributions.components(d)
         ps = Distributions.probs(d)
@@ -1141,14 +1150,25 @@ end
     elseif d isa Distributions.LocationScale
         μ = d.μ
         σ = d.σ
-        T = promote_type(typeof(μ), typeof(σ), typeof(float(x)))
+        T = promote_type(typeof(μ), typeof(σ), typeof(float(x)), float(Distributions.partype(d.ρ)))
+        μp = Float64(_primal_f64(μ))
         σp = Float64(_primal_f64(σ))
         if σp == 0.0
-            μp = Float64(_primal_f64(μ))
             t_use = tol > 0.0 ? tol : 8.0 * eps(max(abs(μp), abs(xp), 0.0))
             return abs(μp - xp) <= t_use ? zero(T) : T(-Inf)
         end
-        z = (T(x) - T(μ)) / T(σ)
+        z_raw = (xp - μp) / σp
+        z = if tol == 0.0 && _dist_has_atoms(d.ρ)
+            z_snap = _affine_inv_snap(xp, μp, σp, d.ρ, 0.0)
+            if z_snap != z_raw && (μp + σp * z_snap == xp)
+                (x isa AbstractFloat && μ isa AbstractFloat && σ isa AbstractFloat) ? z_snap :
+                    (convert(T, z_snap) + ((convert(T, x) - convert(T, μ)) / convert(T, σ) - convert(T, z_raw)))
+            else
+                (convert(T, x) - convert(T, μ)) / convert(T, σ)
+            end
+        else
+            (convert(T, x) - convert(T, μ)) / convert(T, σ)
+        end
         tol_z = tol > 0.0 ? tol / abs(σp) : 0.0
         lp = _logpdf_ad(d.ρ, z, tol_z)
         if _is_atom_at_ad(d.ρ, z, tol_z)
@@ -1291,7 +1311,7 @@ end
     elseif d isa Distributions.LocationScale
         μ = d.μ
         σ = d.σ
-        T = promote_type(typeof(μ), typeof(σ), typeof(float(x)))
+        T = promote_type(typeof(μ), typeof(σ), typeof(float(x)), float(Distributions.partype(d.ρ)))
         μp = Float64(_primal_f64(μ))
         σp = Float64(_primal_f64(σ))
         if σp == 0.0
@@ -1466,7 +1486,7 @@ end
     elseif d isa Distributions.LocationScale
         μ = d.μ
         σ = d.σ
-        T = promote_type(typeof(μ), typeof(σ), typeof(float(x)))
+        T = promote_type(typeof(μ), typeof(σ), typeof(float(x)), float(Distributions.partype(d.ρ)))
         μp = Float64(_primal_f64(μ))
         σp = Float64(_primal_f64(σ))
         if σp == 0.0

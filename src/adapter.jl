@@ -546,6 +546,16 @@ function _validate_param_bounds(adapted::AdaptedSystem, pdict::Dict{Any, Float64
     return nothing
 end
 
+@inline function _is_valid_nonneg_int(v)::Bool
+    if v isa Integer
+        return v >= 0 && v <= typemax(Int)
+    elseif v isa Real
+        vf = Float64(v)
+        return isfinite(vf) && isinteger(v) && vf >= 0.0 && vf < ldexp(1.0, 63)
+    end
+    return false
+end
+
 """
     resolve_u0(adapted::AdaptedSystem, u0map) -> Vector{Int}
 
@@ -557,7 +567,7 @@ function resolve_u0(adapted::AdaptedSystem, u0map)
     vmap = _symmap_to_varmap(adapted.system, u0map)
     udict = Dict{Int, Int}()
     for (k, v) in vmap
-        if !(v isa Real) || !isfinite(Float64(v)) || !isinteger(v) || v < 0 || Float64(v) >= ldexp(1.0, 63)
+        if !_is_valid_nonneg_int(v)
             throw(AdapterError(["Initial count for `$k` must be a non-negative integer representable as `Int`; got `$v`."]))
         end
         si = _find_species_index(Symbolics.unwrap(k), adapted.species)
@@ -573,7 +583,7 @@ function resolve_u0(adapted::AdaptedSystem, u0map)
             for (dk, dv) in defs
                 if isequal(Symbolics.unwrap(dk), Symbolics.unwrap(sp))
                     dv_num = _unwrap_numeric_default(dv)
-                    if dv_num !== nothing && isfinite(Float64(dv_num)) && isinteger(dv_num) && dv_num >= 0 && Float64(dv_num) < ldexp(1.0, 63)
+                    if dv_num !== nothing && _is_valid_nonneg_int(dv_num)
                         udict[i] = Int(dv_num)
                     end
                     break

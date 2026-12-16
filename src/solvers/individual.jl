@@ -1400,20 +1400,35 @@ function _individual_inner_loop!(
                         acc += l1_B[a, c_col] * u_eff[l1_inf[c_col]]
                     end
                     if !isfinite(acc)
-                        b_max = 0.0
+                        e_max = typemin(Int)
                         for c_col in 1:n_inf
-                            u_eff[l1_inf[c_col]] > 0.0 || continue
+                            ue_c = u_eff[l1_inf[c_col]]
                             b_c = l1_B[a, c_col]
-                            b_c > b_max && (b_max = b_c)
+                            if ue_c > 0.0 && b_c > 0.0
+                                _, eb = frexp(b_c)
+                                _, eu = frexp(ue_c)
+                                et = eb + eu
+                                et > e_max && (e_max = et)
+                            end
                         end
-                        if b_max > 0.0
-                            acc_s = 0.0
+                        if e_max > typemin(Int)
+                            s_tot = 0.0
                             for c_col in 1:n_inf
                                 ue_c = u_eff[l1_inf[c_col]]
-                                ue_c > 0.0 && (acc_s += (l1_B[a, c_col] / b_max) * ue_c)
+                                b_c = l1_B[a, c_col]
+                                if ue_c > 0.0 && b_c > 0.0
+                                    mb, eb = frexp(b_c)
+                                    mu, eu = frexp(ue_c)
+                                    sh = (eb + eu) - e_max
+                                    sh >= -1074 && (s_tot += ldexp(mb * mu, sh))
+                                end
                             end
-                            group_h[a] = acc_s
-                            group_h_scale[a] = b_max
+                            ms, es = frexp(s_tot)
+                            e_tot = e_max + es
+                            e1 = clamp(e_tot ÷ 2, -1020, 1022)
+                            e2 = e_tot - e1
+                            group_h[a] = ldexp(ms, e2)
+                            group_h_scale[a] = ldexp(1.0, e1)
                         else
                             group_h[a] = acc
                         end

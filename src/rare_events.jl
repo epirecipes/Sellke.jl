@@ -27,8 +27,20 @@ end
 
 @inline function _logbinom_pmf(m::Int, d::Int, logp::Float64, logq::Float64)::Float64
     (0 <= d <= m) || return -Inf
-    lc = SpecialFunctions.loggamma(m + 1) - SpecialFunctions.loggamma(d + 1) -
-         SpecialFunctions.loggamma(m - d + 1)
+    r = min(d, m - d)
+    lc = if r == 0
+        0.0
+    elseif r <= 1024
+        # Exact falling-factorial log-ratio avoids loggamma(m+1) - loggamma(m-r+1) cancellation at huge m
+        acc = 0.0
+        @inbounds for j in 0:(r - 1)
+            acc += log(Float64(m - j)) - log(Float64(j + 1))
+        end
+        acc
+    else
+        SpecialFunctions.loggamma(m + 1) - SpecialFunctions.loggamma(d + 1) -
+        SpecialFunctions.loggamma(m - d + 1)
+    end
     t1 = d == 0 ? 0.0 : d * logp
     t2 = (m - d) == 0 ? 0.0 : (m - d) * logq
     return lc + t1 + t2
@@ -201,13 +213,17 @@ function _build_tilted_dwell(d::UnivariateDistribution, μ_target::Float64,
             θ0 = Float64(Distributions.scale(d))
             one_m_tθ = 1.0 - tf * θ0
             one_m_tθ > 0.0 || throw(ArgumentError("Exponential tilt=$tf must satisfy tilt * scale < 1 (scale=$θ0)."))
-            return (d_tilt = Exponential(θ0 / one_m_tθ), tilt_param = tf, tilted = true)
+            θ_t = θ0 / one_m_tθ
+            (isfinite(θ_t) && θ_t > 0.0) || throw(ArgumentError("Exponential tilt=$tf overflows tilted scale (scale=$θ0)."))
+            return (d_tilt = Exponential(θ_t), tilt_param = tf, tilted = true)
         elseif d isa Gamma || d isa Erlang
             α = Float64(Distributions.shape(d))
             θ0 = Float64(Distributions.scale(d))
             one_m_tθ = 1.0 - tf * θ0
             one_m_tθ > 0.0 || throw(ArgumentError("Gamma/Erlang tilt=$tf must satisfy tilt * scale < 1 (scale=$θ0)."))
-            return (d_tilt = Gamma(α, θ0 / one_m_tθ), tilt_param = tf, tilted = true)
+            θ_t = θ0 / one_m_tθ
+            (isfinite(θ_t) && θ_t > 0.0) || throw(ArgumentError("Gamma/Erlang tilt=$tf overflows tilted scale (scale=$θ0)."))
+            return (d_tilt = Gamma(α, θ_t), tilt_param = tf, tilted = true)
         elseif d isa LogNormal
             return (d_tilt = LogNormal(d.μ + tf, d.σ), tilt_param = tf, tilted = true)
         elseif d isa Weibull
@@ -712,7 +728,21 @@ function rare_event_final_size(S0::Integer, I0::Integer, β::Real,
     # Exact 1-evaluation fast path when dwell_dist is Dirac under RB methods
     if dwell_dist isa Dirac && (method === :rb_esscher || method === :rb_plain)
         c = Float64(dwell_dist.value)
-        H = [β_over_N * c * Float64(i0 + m - 1) for m in 1:kf]
+        H = Vector{Float64}(undef, kf)
+        if c == 0.0
+            fill!(H, 0.0)
+        elseif isinf(c)
+            fill!(H, Inf)
+        else
+            mβ, eβ = frexp(βf)
+            mc, ec = frexp(c)
+            mN, eN = frexp(Nf)
+            base_m = (mβ * mc) / mN
+            base_e = eβ + ec - eN
+            @inbounds for m in 1:kf
+                H[m] = ldexp(base_m * Float64(i0 + m - 1), base_e)
+            end
+        end
         lp = rb_order_stat_logprob(H, s0)
         p = exp(lp)
         return RareEventResult(p, 0.0, (p, p), 0.0, 1.0, 1, method, 0.0, Inf, kf)

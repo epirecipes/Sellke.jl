@@ -172,11 +172,23 @@ function _eval_solution_states_exact(sol::SellkeSolution, ts::Vector{Float64})::
     t_saved = sol.t
     n_saved = length(t_saved)
     matched_idx = Vector{Int}(undef, length(ts))
+    has_replay = sol.events !== nothing && !_has_solution_state_pulses(sol)
     all_on_grid = true
     for (qi, tk) in enumerate(ts)
         idx = searchsortedlast(t_saved, tk)
         d_l = idx >= 1 ? abs(t_saved[idx] - tk) : Inf
         d_r = (idx + 1) <= n_saved ? abs(t_saved[idx + 1] - tk) : Inf
+        if has_replay
+            if d_l == 0.0
+                matched_idx[qi] = idx
+            elseif d_r == 0.0
+                matched_idx[qi] = idx + 1
+            else
+                all_on_grid = false
+                break
+            end
+            continue
+        end
         tol_base = max(1e-12, 8.0 * eps(max(1.0, abs(tk))))
         tol_l = if idx >= 1
             gap = Inf
@@ -578,6 +590,14 @@ end
         log_rf = yf * lϕ + (ϕf + yf - T(0.5)) * log1p(r_yϕ) - yf +
                  _stirling_B(ϕf + yf) - _stirling_B(ϕf)
         return log_rf - SpecialFunctions.loggamma(yf + one(T)) + ϕf * neg_l1p + yf * lμ_minus_sum
+    elseif yp > 1024 && ϕp <= 1e5 * yp
+        # Cancellation-free Stirling log(Γ(y+ϕ)/Γ(y+1)) avoids loggamma(y+ϕ) - loggamma(y+1) rounding to 0 at huge y
+        r_ϕy = ϕf / yf
+        r_1y = one(T) / yf
+        log_gamma_ratio = (ϕf - one(T)) * log(yf) + yf * (_l1mx(r_ϕy) - _l1mx(r_1y)) +
+                          (ϕf - T(0.5)) * log1p(r_ϕy) - T(0.5) * log1p(r_1y) +
+                          _stirling_B(yf + ϕf) - _stirling_B(yf + one(T))
+        return log_gamma_ratio - SpecialFunctions.loggamma(ϕf) + ϕf * neg_l1p + yf * lμ_minus_sum
     end
     return SpecialFunctions.loggamma(ϕf + yf) - SpecialFunctions.loggamma(ϕf) -
            SpecialFunctions.loggamma(yf + one(T)) + ϕf * neg_l1p + yf * lμ_minus_sum
@@ -803,9 +823,29 @@ end
 function _loglik_from_base(obs::PoissonReporting, sig::AbstractVector{<:Real},
                            y_obs::AbstractVector{<:Real})
     T = promote_type(typeof(obs.ρ), typeof(obs.background), eltype(sig), eltype(y_obs), Float64)
+    ρ_T = convert(T, obs.ρ)
+    bg_T = convert(T, obs.background)
     ll = zero(T)
     for k in eachindex(y_obs)
-        ll += _logpmf_poisson(y_obs[k], obs.ρ * sig[k] + obs.background)
+        sig_T = convert(T, sig[k])
+        prod_k = ρ_T * sig_T
+        λ_k = prod_k + bg_T
+        if _primal_val(λ_k) == 0 && _primal_val(obs.background) == 0 &&
+           _primal_val(obs.ρ) > 0 && _primal_val(sig[k]) > 0
+            # Underflowing positive mean ρ * sig -> evaluate directly in log-mean space
+            yp = _primal_val(y_obs[k])
+            if !isfinite(yp) || !isinteger(yp) || yp < 0
+                return convert(T, -Inf)
+            elseif yp == 0
+                ll += zero(T)
+            else
+                yf = convert(T, y_obs[k])
+                log_λ = log(ρ_T) + log(sig_T)
+                ll += yf * log_λ - SpecialFunctions.loggamma(yf + one(T))
+            end
+        else
+            ll += _logpmf_poisson(y_obs[k], λ_k)
+        end
     end
     return ll
 end
@@ -813,16 +853,20 @@ end
 function _loglik_from_base(obs::NegativeBinomialReporting, sig::AbstractVector{<:Real},
                            y_obs::AbstractVector{<:Real})
     T = promote_type(typeof(obs.ρ), typeof(obs.ϕ), typeof(obs.background), eltype(sig), eltype(y_obs), Float64)
+    ρ_T = convert(T, obs.ρ)
+    bg_T = convert(T, obs.background)
     ll = zero(T)
     for k in eachindex(y_obs)
-        prod_k = obs.ρ * sig[k]
-        μ_k = prod_k + obs.background
-        if isinf(_primal_val(μ_k)) && _primal_val(μ_k) > 0 &&
+        sig_T = convert(T, sig[k])
+        prod_k = ρ_T * sig_T
+        μ_k = prod_k + bg_T
+        if ((isinf(_primal_val(μ_k)) && _primal_val(μ_k) > 0) ||
+            (_primal_val(μ_k) == 0 && _primal_val(obs.background) == 0)) &&
            isfinite(_primal_val(obs.ρ)) && isfinite(_primal_val(sig[k])) &&
            _primal_val(obs.ρ) > 0 && _primal_val(sig[k]) > 0
-            log_prod = log(convert(T, obs.ρ)) + log(convert(T, sig[k]))
+            log_prod = log(ρ_T) + log(sig_T)
             log_μ = _primal_val(obs.background) > 0 ?
-                    (log_prod + log1p(exp(log(convert(T, obs.background)) - log_prod))) : log_prod
+                    (log_prod + log1p(exp(log(bg_T) - log_prod))) : log_prod
             ll += _logpmf_negbin_logmean(y_obs[k], log_μ, obs.ϕ)
         else
             ll += _logpmf_negbin_mean_disp(y_obs[k], μ_k, obs.ϕ)

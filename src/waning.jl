@@ -141,11 +141,24 @@ end
 const _GL4_X = (-0.8611363115940526, -0.3399810435848563, 0.3399810435848563, 0.8611363115940526)
 const _GL4_W = (0.3478548451374538, 0.6521451548625461, 0.6521451548625461, 0.3478548451374538)
 
+@inline function _exp_waning_span(max_sus::Float64, ω::Float64, u0::Float64, u1::Float64)::Float64
+    du = u1 - u0
+    (du <= 0.0 || ω == 0.0 || max_sus == 0.0) && return 0.0
+    wdu = ω * du
+    e0 = exp(-ω * u0)
+    if wdu < 1e-4
+        return max_sus * du * ((-expm1(-ω * u0)) + e0 * (0.5 * wdu - (wdu * wdu) / 6.0 + (wdu * wdu * wdu) / 24.0))
+    end
+    return max_sus * (du + e0 * expm1(-wdu) / ω)
+end
+
 @inline function _waning_interval_integral(w::ExponentialWaning, a0::Float64, a1::Float64)::Float64
-    return _waning_integral(w, a1) - _waning_integral(w, a0)
+    a1 <= a0 && return 0.0
+    return _exp_waning_span(w.max_sus, w.ω, max(0.0, a0), max(0.0, a1))
 end
 @inline function _waning_interval_integral(w::DelayedExponentialWaning, a0::Float64, a1::Float64)::Float64
-    return _waning_integral(w, a1) - _waning_integral(w, a0)
+    a1 <= a0 && return 0.0
+    return _exp_waning_span(w.max_sus, w.ω, max(0.0, a0 - w.delay), max(0.0, a1 - w.delay))
 end
 @inline function _waning_interval_integral(w::AbstractWaningCurve, a0::Float64, a1::Float64)::Float64
     a1 <= a0 && return 0.0
@@ -495,10 +508,6 @@ function simulate_waning(S0::Integer, I0::Integer, β::Real,
             end
             break
         end
-        if n_events >= maxevents
-            retcode = SciMLBase.ReturnCode.MaxIters
-            break
-        end
 
         t_next_rec = isempty(rec_heap) ? Inf : first(rec_heap)[1]
         t_step_end = min(t + dtf, t_next_rec, t1)
@@ -514,7 +523,7 @@ function simulate_waning(S0::Integer, I0::Integer, β::Real,
         @inbounds for i in 1:N
             state[i] == Int8(1) && continue
             dA = hazard_inc(i, t, t_step_end, λ_c)
-            if dA >= q_rem[i]
+            if dA >= q_rem[i] && (dA > 0.0 || (q_rem[i] == 0.0 && sus_at(i, t) * foi_at(t) > 0.0))
                 # Solve monotone crossing time t* ∈ [t, t_step_end]
                 t_cross = if state[i] == Int8(0) && infectivity === nothing
                     λ_c > 0.0 ? t + q_rem[i] / λ_c : t_step_end
@@ -546,37 +555,60 @@ function simulate_waning(S0::Integer, I0::Integer, β::Real,
                     save_idx += 1
                 end
             end
+            if n_events >= maxevents
+                retcode = SciMLBase.ReturnCode.MaxIters
+                break
+            end
             # Advance all surviving non-infectious individuals' q_rem to earliest_t
             @inbounds for i in 1:N
                 (state[i] == Int8(1) || i == earliest_i) && continue
                 q_rem[i] = max(0.0, q_rem[i] - hazard_inc(i, t, earliest_t, λ_c))
             end
             t = earliest_t
-            was_naive = state[earliest_i] == Int8(0)
-            state[earliest_i] = Int8(1)
-            inf_count[earliest_i] += 1
-            enter_t[earliest_i] = t
-            if was_naive
-                n_S -= 1
-            else
-                n_R -= 1
-                tot_reinf += 1
-            end
-            n_I += 1
-            tot_inf += 1
-            n_events += 1
-            τ = draw_dwell(noise, dwell_dist, UInt64(earliest_i), inf_count[earliest_i] - 1, 1)
-            push!(rec_heap, (t + τ, earliest_i))
-            push!(active_inf, earliest_i)
-            if save_grid === nothing
-                push!(ts_out, t); push!(S_out, n_S); push!(I_out, n_I); push!(R_out, n_R)
-                push!(Seff_out, total_s_eff(t))
+            # Commit `earliest_i` and drain any simultaneous tied infections (q_rem == 0.0) at `t`
+            cur_i = earliest_i
+            hit_max_ev = false
+            while cur_i > 0
+                if cur_i != earliest_i && n_events >= maxevents
+                    retcode = SciMLBase.ReturnCode.MaxIters
+                    hit_max_ev = true
+                    break
+                end
+                was_naive = state[cur_i] == Int8(0)
+                state[cur_i] = Int8(1)
+                inf_count[cur_i] += 1
+                enter_t[cur_i] = t
+                if was_naive
+                    n_S -= 1
+                else
+                    n_R -= 1
+                    tot_reinf += 1
+                end
+                n_I += 1
+                tot_inf += 1
+                n_events += 1
+                τ = draw_dwell(noise, dwell_dist, UInt64(cur_i), inf_count[cur_i] - 1, 1)
+                push!(rec_heap, (t + τ, cur_i))
+                push!(active_inf, cur_i)
+                if save_grid === nothing
+                    push!(ts_out, t); push!(S_out, n_S); push!(I_out, n_I); push!(R_out, n_R)
+                    push!(Seff_out, total_s_eff(t))
+                end
+                # Find next tied susceptible with q_rem == 0.0 at `t`
+                cur_i = 0
+                @inbounds for j in 1:N
+                    if state[j] != Int8(1) && q_rem[j] == 0.0 && sus_at(j, t) > 0.0
+                        cur_i = j
+                        break
+                    end
+                end
             end
             # Drain any simultaneous recoveries whose scheduled timestamp is at or before `t` (never past `t1`)
             rec_fired_tie = false
-            while !isempty(rec_heap) && first(rec_heap)[1] <= t
+            while !hit_max_ev && !isempty(rec_heap) && first(rec_heap)[1] <= t
                 if n_events >= maxevents
                     retcode = SciMLBase.ReturnCode.MaxIters
+                    hit_max_ev = true
                     break
                 end
                 _, j = pop!(rec_heap)
@@ -605,6 +637,9 @@ function simulate_waning(S0::Integer, I0::Integer, β::Real,
                 push!(ts_out, t); push!(S_out, n_S); push!(I_out, n_I); push!(R_out, n_R)
                 push!(Seff_out, total_s_eff(t))
             end
+            if hit_max_ev
+                break
+            end
         else
             # Flush any saveat points strictly before `t_step_end` before draining recoveries at `t_step_end`
             if save_grid !== nothing
@@ -624,9 +659,11 @@ function simulate_waning(S0::Integer, I0::Integer, β::Real,
 
             # Drain all recoveries occurring at or before `t` (never pulling future events past `t` / `t1`)
             rec_fired = false
+            hit_max_rec = false
             while !isempty(rec_heap) && first(rec_heap)[1] <= t
                 if n_events >= maxevents
                     retcode = SciMLBase.ReturnCode.MaxIters
+                    hit_max_rec = true
                     break
                 end
                 _, j = pop!(rec_heap)
@@ -646,7 +683,6 @@ function simulate_waning(S0::Integer, I0::Integer, β::Real,
                 # Draw fresh reinfection threshold keyed by (j, inf_count[j])
                 q_rem[j] = draw_exp(noise, LANE_REENTRY, j, inf_count[j], 1)
             end
-
             if save_grid !== nothing
                 while save_idx <= length(save_grid) && save_grid[save_idx] <= t
                     tg = save_grid[save_idx]
@@ -658,6 +694,9 @@ function simulate_waning(S0::Integer, I0::Integer, β::Real,
                 push!(ts_out, t); push!(S_out, n_S); push!(I_out, n_I); push!(R_out, n_R)
                 push!(Seff_out, total_s_eff(t))
             end
+            if hit_max_rec
+                break
+            end
         end
     end
 
@@ -668,6 +707,8 @@ end
 # SciMLBase.solve dispatch for SellkeProblem with `@susceptibility` kernel
 function SciMLBase.solve(prob::SellkeProblem, alg::SellkeWaning;
                          saveat = nothing,
+                         save_events = nothing,
+                         save_transmission_tree = nothing,
                          maxevents = nothing,
                          noise::Union{Nothing, AbstractSellkeNoise} = nothing,
                          seed::Union{Nothing, Integer} = nothing,
@@ -677,8 +718,10 @@ function SciMLBase.solve(prob::SellkeProblem, alg::SellkeWaning;
         bad = join(string.(keys(kwargs)), ", ")
         throw(ArgumentError("Unknown keyword argument(s) for `SellkeWaning`: $bad."))
     end
-    if get(prob.kwargs, :save_events, false) === true || get(prob.kwargs, :save_transmission_tree, false) === true
-        throw(ArgumentError("`SellkeWaning` does not support `save_events = true` or `save_transmission_tree = true` (set via problem kwargs)."))
+    save_ev_eff = save_events !== nothing ? Bool(save_events) : Bool(get(prob.kwargs, :save_events, false))
+    save_tt_eff = save_transmission_tree !== nothing ? Bool(save_transmission_tree) : Bool(get(prob.kwargs, :save_transmission_tree, false))
+    if save_ev_eff || save_tt_eff
+        throw(ArgumentError("`SellkeWaning` does not support `save_events = true` or `save_transmission_tree = true`."))
     end
     saveat_eff = saveat !== nothing ? saveat : get(prob.kwargs, :saveat, nothing)
     maxevents_eff = maxevents !== nothing ? Int(maxevents) : Int(get(prob.kwargs, :maxevents, alg.maxevents))

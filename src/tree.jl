@@ -13,7 +13,8 @@ weighted sampling via binary lifting.
 """
 mutable struct _FenwickPool
     tree::Vector{Float64}         # 1-based Fenwick array (length = capacity)
-    weights::Vector{Float64}      # per-slot weights
+    weights::Vector{Float64}      # per-slot scaled weights
+    raw_weights::Vector{Float64}  # per-slot unscaled weights (for lossless rescaling)
     slot_to_node::Vector{Int}     # 0 if slot is free
     node_to_slot::Dict{Int, Int}  # active node_id => slot
     free_slots::Vector{Int}
@@ -23,7 +24,7 @@ end
 
 function _FenwickPool(init_cap::Int = 64)
     cap = max(16, nextpow(2, init_cap))
-    return _FenwickPool(zeros(Float64, cap), zeros(Float64, cap), zeros(Int, cap),
+    return _FenwickPool(zeros(Float64, cap), zeros(Float64, cap), zeros(Float64, cap), zeros(Int, cap),
                         Dict{Int, Int}(), Int[], 0.0, 0)
 end
 
@@ -40,9 +41,11 @@ function _fenwick_grow!(fp::_FenwickPool)
     old_n = length(fp.tree)
     new_n = 2 * old_n
     resize!(fp.weights, new_n)
+    resize!(fp.raw_weights, new_n)
     resize!(fp.slot_to_node, new_n)
     @inbounds for i in (old_n + 1):new_n
         fp.weights[i] = 0.0
+        fp.raw_weights[i] = 0.0
         fp.slot_to_node[i] = 0
     end
     # Exact O(new_n) Fenwick tree build
@@ -74,6 +77,32 @@ function _fenwick_rebuild_total!(fp::_FenwickPool)::Float64
     return tot
 end
 
+function _fenwick_rescale_from_raw!(fp::_FenwickPool)::Float64
+    max_raw = 0.0
+    @inbounds for j in eachindex(fp.raw_weights)
+        if fp.slot_to_node[j] != 0
+            rw = fp.raw_weights[j]
+            rw > max_raw && (max_raw = rw)
+        end
+    end
+    if max_raw > 0.0 && isfinite(max_raw)
+        fp.scale_exp = -exponent(max_raw) - 16
+        @inbounds for j in eachindex(fp.weights)
+            if fp.slot_to_node[j] != 0
+                fp.weights[j] = ldexp(fp.raw_weights[j], fp.scale_exp)
+            else
+                fp.weights[j] = 0.0
+            end
+        end
+    else
+        fp.scale_exp = 0
+        @inbounds for j in eachindex(fp.weights)
+            fp.weights[j] = fp.slot_to_node[j] != 0 ? fp.raw_weights[j] : 0.0
+        end
+    end
+    return _fenwick_rebuild_total!(fp)
+end
+
 function _fenwick_insert!(fp::_FenwickPool, node_id::Int, weight::Float64)
     # Prevent duplicate node_id insertion
     if haskey(fp.node_to_slot, node_id)
@@ -90,20 +119,11 @@ function _fenwick_insert!(fp::_FenwickPool, node_id::Int, weight::Float64)
     end
     fp.slot_to_node[slot] = node_id
     fp.node_to_slot[node_id] = slot
+    fp.raw_weights[slot] = weight
     w_s = fp.scale_exp == 0 ? weight : ldexp(weight, fp.scale_exp)
     fp.weights[slot] = w_s
     if !isfinite(fp.total + w_s) || !isfinite(fp.tree[end] + w_s)
-        max_w = maximum(fp.weights)
-        if max_w > 0.0 && isfinite(max_w)
-            sh = -exponent(max_w) - 16
-            fp.scale_exp += sh
-            @inbounds for j in eachindex(fp.weights)
-                if fp.slot_to_node[j] != 0
-                    fp.weights[j] = ldexp(fp.weights[j], sh)
-                end
-            end
-            _fenwick_rebuild_total!(fp)
-        end
+        _fenwick_rescale_from_raw!(fp)
     else
         _fenwick_add!(fp.tree, slot, w_s)
         fp.total += w_s
@@ -116,6 +136,7 @@ function _fenwick_remove!(fp::_FenwickPool, node_id::Int)
     slot == 0 && return
     old_w = fp.weights[slot]
     fp.weights[slot] = 0.0
+    fp.raw_weights[slot] = 0.0
     fp.slot_to_node[slot] = 0
     delete!(fp.node_to_slot, node_id)
     push!(fp.free_slots, slot)
@@ -136,19 +157,12 @@ function _fenwick_sample(fp::_FenwickPool, u::Float64)::Int
     n = length(fp.tree)
     tree_tot = fp.tree[n] # exact Fenwick root sum (power-of-two capacity)
     if !isfinite(tree_tot)
-        max_w = maximum(fp.weights)
-        if max_w > 0.0 && isfinite(max_w)
-            sh = -exponent(max_w) - 16
-            fp.scale_exp += sh
-            @inbounds for j in eachindex(fp.weights)
-                if fp.slot_to_node[j] != 0
-                    fp.weights[j] = ldexp(fp.weights[j], sh)
-                end
-            end
-        end
-        tree_tot = _fenwick_rebuild_total!(fp)
+        tree_tot = _fenwick_rescale_from_raw!(fp)
     elseif tree_tot <= 0.0
         tree_tot = _fenwick_rebuild_total!(fp)
+        if tree_tot <= 0.0 && fp.scale_exp != 0
+            tree_tot = _fenwick_rescale_from_raw!(fp)
+        end
         tree_tot <= 0.0 && return 0
     end
     target = u * tree_tot

@@ -83,13 +83,39 @@ Symbolics.@register_derivative _safe_scaled_prod(w, m, L) 3 -_safe_scaled_prod(w
     if !isfinite(Lp) || !isfinite(bp) || bp == 0.0
         return zero(T)
     end
+    ap = _primal_f64(a)
     e_tot = floor(Int, Lp / log(2.0))
     rem_scale = exp(-(Lp - Float64(e_tot) * log(2.0)))
-    ap = _primal_f64(a)
     ea = (ap != 0.0 && isfinite(ap)) ? clamp(exponent(ap), -1074, 1023) : 0
-    a_norm = _safe_ldexp_scale(convert(T, a), -ea)
-    q = a_norm / convert(T, b)
-    return convert(T, _safe_ldexp_scale(q, ea - e_tot) * rem_scale)
+    eb = (bp != 0.0 && isfinite(bp)) ? clamp(exponent(bp), -1074, 1023) : 0
+    if a isa Union{AbstractFloat, Integer} && b isa Union{AbstractFloat, Integer}
+        a_norm = _safe_ldexp_scale(convert(T, a), -ea)
+        b_norm = _safe_ldexp_scale(convert(T, b), -eb)
+        q = a_norm / b_norm
+        return convert(T, _safe_ldexp_scale(q, (ea - eb) - e_tot) * rem_scale)
+    end
+    # Dual-safe path: only distribute the required shift -e_tot (plus overflow avoidance)
+    # without amplifying tiny-primal Dual partials when e_tot == 0.
+    sh_total = -e_tot
+    if sh_total == 0 && abs(ea - eb) < 1000
+        return convert(T, (convert(T, a) / convert(T, b)) * rem_scale)
+    end
+    sh_a = if sh_total >= 0
+        clamp(sh_total, 0, max(0, 500 - ea))
+    else
+        clamp(sh_total, min(0, -500 - ea), 0)
+    end
+    rem1 = sh_total - sh_a
+    sh_b = if rem1 >= 0
+        clamp(-rem1, min(0, -500 - eb), 0)
+    else
+        clamp(-rem1, 0, max(0, 500 - eb))
+    end
+    rem2 = rem1 + sh_b
+    a_s = sh_a == 0 ? convert(T, a) : _safe_ldexp_scale(convert(T, a), sh_a)
+    b_s = sh_b == 0 ? convert(T, b) : _safe_ldexp_scale(convert(T, b), sh_b)
+    q = a_s / b_s
+    return convert(T, _safe_ldexp_scale(q, rem2) * rem_scale)
 end
 Symbolics.@register_symbolic _safe_scaled_div(a, b, L)
 Symbolics.@register_derivative _safe_scaled_div(a, b, L) 1 _safe_scaled_div(1.0, b, L)
@@ -1132,10 +1158,22 @@ function _parse_sellke_block(block_ex::Expr)
                 elseif a isa Expr && a.head === :(=)
                     lhs_s = a.args[1]
                     rhs_s = a.args[2]
+                    if rhs_s isa Expr && rhs_s.head === :block
+                        non_ln = Any[arg for arg in rhs_s.args if !(arg isa LineNumberNode)]
+                        if length(non_ln) == 1
+                            rhs_s = non_ln[1]
+                        end
+                    end
                     if rhs_s isa Expr && rhs_s.head === :ref
                         sp_head = lhs_s
                         default_val_ex = rhs_s.args[1]
                         append!(meta_entries, rhs_s.args[2:end])
+                        idx += 1
+                    elseif rhs_s isa Expr && rhs_s.head === :tuple && length(rhs_s.args) == 2 &&
+                           rhs_s.args[2] isa Expr && rhs_s.args[2].head === :vect
+                        sp_head = lhs_s
+                        default_val_ex = rhs_s.args[1]
+                        append!(meta_entries, rhs_s.args[2].args)
                         idx += 1
                     elseif idx < length(raw_items) && raw_items[idx + 1] isa Expr && raw_items[idx + 1].head === :vect
                         sp_head = lhs_s

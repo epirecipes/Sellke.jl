@@ -78,7 +78,8 @@ function _infer_qmc_layout(prob::SellkeProblem)::Tuple{Int, Int, Int}
     return (n_founders, dwell_sub, n_classes)
 end
 
-function _resolve_deterministic_engine(prob::SellkeProblem, alg::DeterministicSellke)
+function _resolve_deterministic_engine(prob::SellkeProblem, alg::DeterministicSellke;
+                                       need_tree::Bool = false)
     if alg.engine === :order_stat
         return SellkeOrderStat()
     elseif alg.engine === :individual
@@ -103,7 +104,7 @@ function _resolve_deterministic_engine(prob::SellkeProblem, alg::DeterministicSe
         sp !== nothing && (sp.susceptibility !== nothing || sp.infectivity !== nothing)
     end, sc.driven)
     has_thresh = !isempty(_compile_driven_thresholds(prob.report))
-    if (report.level === :final_size || report.level === :trajectory) &&
+    if !need_tree && (report.level === :final_size || report.level === :trajectory) &&
        !has_het_driven && !has_thresh && prob.equivalence === :counts
         return SellkeOrderStat()
     end
@@ -126,13 +127,18 @@ function SciMLBase.solve(prob::SellkeProblem, alg::DeterministicSellke;
                                              sum(Int(prob.u0[s]) for s in prob.report.structural.driven),
                                          0,
                                          _infer_class_susceptibles(prob))
-    inner_alg = _resolve_deterministic_engine(prob, alg)
+    need_tree = save_transmission_tree !== nothing ? Bool(save_transmission_tree) :
+                Bool(get(prob.kwargs, :save_transmission_tree, false))
+    inner_alg = _resolve_deterministic_engine(prob, alg; need_tree = need_tree)
     sol = if inner_alg isa SellkeWaning
-        if save_events === true || save_transmission_tree === true
+        save_ev_eff = save_events !== nothing ? Bool(save_events) : Bool(get(prob.kwargs, :save_events, false))
+        if save_ev_eff || need_tree
             throw(ArgumentError("`DeterministicSellke` on `@susceptibility` waning models (`SellkeWaning`) does not support `save_events = true` or `save_transmission_tree = true`."))
         end
         SciMLBase.solve(prob, inner_alg;
                         saveat = saveat,
+                        save_events = save_ev_eff,
+                        save_transmission_tree = need_tree,
                         maxevents = maxevents,
                         noise = det_noise,
                         kwargs...)
@@ -390,6 +396,30 @@ function qmc_ensemble(prob::SellkeProblem, summary_fn, M::Integer;
     end
     n_founders, dwell_sub, n_classes = _infer_qmc_layout(prob)
 
+    @inline function _scaled_mean(xs::AbstractVector{Float64})::Float64
+        any(x -> !isfinite(x), xs) && return sum(xs) / Float64(length(xs))
+        max_a = maximum(abs, xs)
+        max_a == 0.0 && return 0.0
+        return (sum(x / max_a for x in xs) / Float64(length(xs))) * max_a
+    end
+    @inline function _scaled_mean_se(xs::AbstractVector{Float64})::Tuple{Float64, Float64}
+        n_x = length(xs)
+        if any(x -> !isfinite(x), xs)
+            return (sum(xs) / Float64(n_x), NaN)
+        end
+        max_a = maximum(abs, xs)
+        max_a == 0.0 && return (0.0, 0.0)
+        m_s = sum(x / max_a for x in xs) / Float64(n_x)
+        m = m_s * max_a
+        max_d = maximum(abs(x / max_a - m_s) for x in xs)
+        if max_d == 0.0
+            return (m, 0.0)
+        end
+        ss = sum(((x / max_a - m_s) / max_d)^2 for x in xs)
+        se_scaled = max_d * sqrt(ss / (Float64(n_x - 1) * Float64(n_x)))
+        return (m, se_scaled * max_a)
+    end
+
     shift_means = Vector{Float64}(undef, ns)
     all_vals = Vector{Float64}(undef, total)
     idx = 0
@@ -397,7 +427,7 @@ function qmc_ensemble(prob::SellkeProblem, summary_fn, M::Integer;
         # Non-zero shift seed per shift (supports arbitrary signed Integer seeds)
         sh_seed = ((seed % UInt64) * 0x9e3779b97f4a7c15) ⊻ UInt64(s) ⊻ 0x243f6a8885a308d3
         sh_seed == UInt64(0) && (sh_seed = UInt64(s))
-        m_s = 0.0
+        idx_start = idx + 1
         for r in 1:m_per
             noise = QMCSellkeNoise(r, sh_seed, max_qmc_dim, n_founders, dwell_sub, n_classes)
             sol = SciMLBase.solve(prob, resolved_alg; noise = noise, kwargs...)
@@ -407,25 +437,14 @@ function qmc_ensemble(prob::SellkeProblem, summary_fn, M::Integer;
             v = Float64(summary_fn(sol))
             idx += 1
             all_vals[idx] = v
-            m_s += (v - m_s) / Float64(r)
         end
-        shift_means[s] = m_s
+        shift_means[s] = _scaled_mean(@view all_vals[idx_start:idx])
     end
 
-    est = 0.0
-    for (k_s, sm) in enumerate(shift_means)
-        est += (sm - est) / Float64(k_s)
-    end
-    max_ds = maximum(abs(sm - est) for sm in shift_means)
-    se = max_ds > 0.0 ? max_ds * sqrt(sum(((sm - est) / max_ds)^2 for sm in shift_means) / (Float64(ns - 1) * Float64(ns))) : 0.0
-    # Plain-MC equivalent SE from overall sample variance (overflow-free Welford/scaled)
-    grand_mean = 0.0
-    for (k_v, v) in enumerate(all_vals)
-        grand_mean += (v - grand_mean) / Float64(k_v)
-    end
-    max_da = maximum(abs(v - grand_mean) for v in all_vals)
-    mc_se = max_da > 0.0 ? max_da * sqrt(sum(((v - grand_mean) / max_da)^2 for v in all_vals) / (Float64(total - 1) * Float64(total))) : 0.0
-    vrf = se > 0.0 ? (mc_se / se)^2 : (mc_se == 0.0 ? 1.0 : Inf)
+    est, se = _scaled_mean_se(shift_means)
+    _, mc_se = _scaled_mean_se(all_vals)
+    vrf = (!isfinite(se) || !isfinite(mc_se)) ? NaN :
+          (se > 0.0 ? (mc_se / se)^2 : (mc_se == 0.0 ? 1.0 : Inf))
     t_crit = Float64(Distributions.quantile(Distributions.TDist(ns - 1), 0.975))
     return QMCEnsembleResult(est, se, (est - t_crit * se, est + t_crit * se),
                              shift_means, all_vals, total, ns, mc_se, vrf)

@@ -243,9 +243,11 @@ function _rtc_inner_loop!(cp::CompiledPropensities{F},
                 @inbounds for j in 1:n_rx
                     rj = rates[j]
                     if rj > 0.0
-                        residuals[j] -= rj * dt_rem
+                        res_prev = residuals[j]
+                        residuals[j] = res_prev - rj * dt_rem
                         if residuals[j] < 0.0
-                            residuals[j] >= -const_tol || error("Negative residual $(residuals[j]) at horizon for channel $j.")
+                            tol_j = max(const_tol, 64.0 * eps(max(abs(res_prev), abs(rj * dt_rem), 1.0)))
+                            residuals[j] >= -tol_j || error("Negative residual $(residuals[j]) at horizon for channel $j.")
                             residuals[j] = 0.0
                         end
                     end
@@ -294,10 +296,16 @@ function _rtc_inner_loop!(cp::CompiledPropensities{F},
         @inbounds for j in 1:n_rx
             rj = rates[j]
             if rj > 0.0
-                residuals[j] -= rj * dt_min
-                if residuals[j] < 0.0
-                    residuals[j] >= -const_tol || error("Negative residual $(residuals[j]) for channel $j at t=$t_next.")
+                if j == j_star
                     residuals[j] = 0.0
+                else
+                    res_prev = residuals[j]
+                    residuals[j] = res_prev - rj * dt_min
+                    if residuals[j] < 0.0
+                        tol_j = max(const_tol, 64.0 * eps(max(abs(res_prev), abs(rj * dt_min), 1.0)))
+                        residuals[j] >= -tol_j || error("Negative residual $(residuals[j]) for channel $j at t=$t_next.")
+                        residuals[j] = 0.0
+                    end
                 end
             end
         end

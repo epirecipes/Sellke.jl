@@ -150,30 +150,60 @@ function _competing_interval_weights!(w::Vector{Float64},
         return nothing
     end
 
-    # Exact boundary predicate matching `_dist_surv_at` (including `_affine_inv_snap` for LocationScale
-    # while keeping exact boundaries for Dirac / explicit-support distributions!)
-    @inline function _atom_fired_at_volterra(d::UnivariateDistribution, ta::Float64, t::Float64)::Bool
-        if d isa Distributions.LocationScale
-            μ_ls = Float64(d.μ); σ_ls = Float64(d.σ)
-            σ_ls == 0.0 && return μ_ls <= t
-            u_t = _affine_inv_snap(t, μ_ls, σ_ls, d.ρ)
-            u_a = _affine_inv_snap(ta, μ_ls, σ_ls, d.ρ)
-            return σ_ls > 0.0 ? _atom_fired_at_volterra(d.ρ, u_a, u_t) : (u_a >= u_t)
+    # Per-component exact interval atom mass matching `_dist_surv_at` drop semantics on (a0, a1]
+    @inline function _atom_interval_prob_volterra(d::UnivariateDistribution, ta::Float64,
+                                                  a0::Float64, a1::Float64, include_zero::Bool)::Float64
+        if d isa Distributions.MixtureModel
+            ps = Distributions.probs(d)
+            cs = Distributions.components(d)
+            acc = 0.0
+            @inbounds for i in eachindex(cs)
+                pi = Float64(ps[i])
+                pi > 0.0 && (acc += pi * _atom_interval_prob_volterra(cs[i], ta, a0, a1, include_zero))
+            end
+            return clamp(acc, 0.0, 1.0)
         elseif d isa Distributions.Truncated
-            return _atom_fired_at_volterra(d.untruncated, ta, t)
+            lo = _bound_lo(d.lower); hi = _bound_hi(d.upper)
+            (ta < lo || ta > hi) && return 0.0
+            tp = Float64(d.tp)
+            tp > 0.0 || return 0.0
+            return clamp(_atom_interval_prob_volterra(d.untruncated, ta, a0, a1, include_zero) / tp, 0.0, 1.0)
         elseif d isa Distributions.Censored
             lo_c = _bound_lo(d.lower); hi_c = _bound_hi(d.upper)
-            (ta == lo_c || ta == hi_c) && return ta <= t
-            return _atom_fired_at_volterra(d.uncensored, ta, t)
-        elseif d isa Distributions.MixtureModel
-            for c in Distributions.components(d)
-                if _atom_prob_comp(c, ta) > 0.0 && _atom_fired_at_volterra(c, ta, t)
-                    return true
-                end
+            p = 0.0
+            in_direct = (ta <= a1) && ((a0 == 0.0 && include_zero) ? (ta >= 0.0) : (ta > a0))
+            if isfinite(lo_c) && ta == lo_c && in_direct
+                p += _safe_cdf(d.uncensored, lo_c)
             end
-            return false
+            if isfinite(hi_c) && ta == hi_c && in_direct
+                p += (hi_c > lo_c ? _surv_inclusive_comp(d.uncensored, hi_c) : _safe_ccdf(d.uncensored, hi_c))
+            end
+            if ta > lo_c && ta < hi_c && _dist_has_atoms(d.uncensored)
+                p += _atom_interval_prob_volterra(d.uncensored, ta, a0, a1, include_zero)
+            end
+            return clamp(p, 0.0, 1.0)
+        elseif d isa Distributions.LocationScale
+            μ_ls = Float64(d.μ); σ_ls = Float64(d.σ)
+            if σ_ls == 0.0
+                return (ta == μ_ls && μ_ls <= a1 && ((a0 == 0.0 && include_zero) ? (μ_ls >= 0.0) : (μ_ls > a0))) ? 1.0 : 0.0
+            end
+            p_at = _atom_prob_comp(d, ta)
+            p_at <= 0.0 && return 0.0
+            u_a = _affine_inv_snap(ta, μ_ls, σ_ls, d.ρ)
+            u_1 = _affine_inv_snap(a1, μ_ls, σ_ls, d.ρ)
+            u_0 = _affine_inv_snap(a0, μ_ls, σ_ls, d.ρ)
+            if σ_ls > 0.0
+                fired_1 = (u_a <= u_1)
+                fired_0 = (a0 == 0.0 && include_zero) ? (ta < 0.0) : (u_a <= u_0)
+                return (fired_1 && !fired_0) ? p_at : 0.0
+            else
+                fired_1 = (u_a >= u_1)
+                fired_0 = (a0 == 0.0 && include_zero) ? (ta < 0.0) : (u_a >= u_0)
+                return (fired_1 && !fired_0) ? p_at : 0.0
+            end
         end
-        return ta <= t
+        in_direct = (ta <= a1) && ((a0 == 0.0 && include_zero) ? (ta >= 0.0) : (ta > a0))
+        return in_direct ? _atom_prob_comp(d, ta) : 0.0
     end
 
     tol_a1 = 16.0 * eps(max(abs(a1), 0.0))
@@ -183,10 +213,7 @@ function _competing_interval_weights!(w::Vector{Float64},
     for ta in raw_atoms
         in_interval = false
         for dr in dists
-            _atom_prob_comp(dr, ta) > 0.0 || continue
-            fired_1 = _atom_fired_at_volterra(dr, ta, a1)
-            fired_0 = (a0 == 0.0 && include_zero) ? (ta < 0.0) : _atom_fired_at_volterra(dr, ta, a0)
-            if fired_1 && !fired_0
+            if _atom_interval_prob_volterra(dr, ta, a0, a1, include_zero) > 0.0
                 in_interval = true
                 break
             end
@@ -199,7 +226,7 @@ function _competing_interval_weights!(w::Vector{Float64},
     # 1. Exact discrete/Dirac/Censored atom winning probabilities with first-index tie-breaking matching runtime `<`
     for ta in atoms
         for k in 1:n_routes
-            pk = _atom_prob_comp(dists[k], ta)
+            pk = _atom_interval_prob_volterra(dists[k], ta, a0, a1, include_zero)
             pk <= 0.0 && continue
             for j in 1:n_routes
                 j == k && continue
@@ -248,7 +275,8 @@ end
 function _build_auto_volterra_kernel(sp_idx::Int, spec::CompiledAutonomousExit,
                                      n_steps::Int, h::Float64,
                                      inf_fn, ad::AdaptedSystem,
-                                     counter_set::Set{Int})::Union{Nothing, _AutoVolterraKernel}
+                                     counter_set::Set{Int};
+                                     t_span::Float64 = n_steps * h)::Union{Nothing, _AutoVolterraKernel}
     # Determine effective routes (dists, weights, dests, rx_idxs)
     is_branch = (spec.policy === :branching) || !isempty(spec.branch_probs)
     dists = is_branch ? spec.branch_dists : spec.dists
@@ -304,6 +332,9 @@ function _build_auto_volterra_kernel(sp_idx::Int, spec::CompiledAutonomousExit,
     p_init_end = zeros(Float64, n_steps, n_dest)
     p_mid  = zeros(Float64, n_steps, n_dest)
 
+    a_grid = collect(Float64, range(0.0, t_span; length = n_steps + 1))
+    a_mid = [0.5 * (a_grid[d] + a_grid[d + 1]) for d in 1:n_steps]
+
     if is_branch || n_routes == 1
         # Exact mixture of routes (each route j has probability probs[j] and dwell dists[j])
         S_init .= 0.0
@@ -313,8 +344,8 @@ function _build_auto_volterra_kernel(sp_idx::Int, spec::CompiledAutonomousExit,
             pr = Float64(probs[r])
             dk = route_to_dest[r]
             has_at_r = _dist_has_atoms(dr)
-            si_r = [_dist_surv_at(dr, d * h) for d in 0:n_steps]
-            sm_r = [_dist_surv_at(dr, (d - 0.5) * h) for d in 1:n_steps]
+            si_r = [_dist_surv_at(dr, a_grid[d + 1]) for d in 0:n_steps]
+            sm_r = [_dist_surv_at(dr, a_mid[d]) for d in 1:n_steps]
             p_init0[dk] += pr * max(0.0, 1.0 - si_r[1])
             @inbounds for d in 0:n_steps
                 S_init[d + 1] += pr * si_r[d + 1]
@@ -324,7 +355,7 @@ function _build_auto_volterra_kernel(sp_idx::Int, spec::CompiledAutonomousExit,
                 dp_i = pr * max(0.0, si_r[d] - si_r[d + 1])
                 p_init[d, dk] += dp_i
                 if has_at_r && dp_i > 0.0
-                    p_end = pr * _atom_prob_comp(dr, d * h)
+                    p_end = pr * _atom_prob_comp(dr, a_grid[d + 1])
                     p_init_end[d, dk] += min(dp_i, p_end)
                 end
                 s_prev = d == 1 ? 1.0 : sm_r[d - 1]
@@ -333,8 +364,8 @@ function _build_auto_volterra_kernel(sp_idx::Int, spec::CompiledAutonomousExit,
         end
     else
         # Competing risks: S(a) = ∏_r F̄_r(a); exact Dirac ordering + midpoint continuous product rule
-        si_mat = [_dist_surv_at(dists[r], d * h) for d in 0:n_steps, r in 1:n_routes]
-        sm_mat = [_dist_surv_at(dists[r], (d - 0.5) * h) for d in 1:n_steps, r in 1:n_routes]
+        si_mat = [_dist_surv_at(dists[r], a_grid[d + 1]) for d in 0:n_steps, r in 1:n_routes]
+        sm_mat = [_dist_surv_at(dists[r], a_mid[d]) for d in 1:n_steps, r in 1:n_routes]
         for d in 0:n_steps
             S_init[d + 1] = prod(@view si_mat[d + 1, :])
         end
@@ -355,17 +386,17 @@ function _build_auto_volterra_kernel(sp_idx::Int, spec::CompiledAutonomousExit,
             s_prev_m = d == 1 ? 1.0 : S_mid[d - 1]
             tot_m = max(0.0, s_prev_m - S_mid[d])
 
-            _competing_interval_weights!(w_i, dists, (d - 1) * h, d * h; include_zero = false)
-            a0_m = d == 1 ? 0.0 : (d - 1.5) * h
-            _competing_interval_weights!(w_m, dists, a0_m, (d - 0.5) * h; include_zero = true)
+            _competing_interval_weights!(w_i, dists, a_grid[d], a_grid[d + 1]; include_zero = false)
+            a0_m = d == 1 ? 0.0 : a_mid[d - 1]
+            _competing_interval_weights!(w_m, dists, a0_m, a_mid[d]; include_zero = true)
             sw_i = sum(w_i); sw_m = sum(w_m)
             if tot_i > 1e-12 && sw_i <= 0.0
-                throw(ErrorException("Volterra competing-clock weights vanished despite positive initial-cohort exit mass ($tot_i) on [$((d - 1) * h), $(d * h)]."))
+                throw(ErrorException("Volterra competing-clock weights vanished despite positive initial-cohort exit mass ($tot_i) on [$(a_grid[d]), $(a_grid[d + 1])]."))
             end
             if tot_m > 1e-12 && sw_m <= 0.0
-                throw(ErrorException("Volterra competing-clock weights vanished despite positive midpoint exit mass ($tot_m) on [$a0_m, $((d - 0.5) * h)]."))
+                throw(ErrorException("Volterra competing-clock weights vanished despite positive midpoint exit mass ($tot_m) on [$a0_m, $(a_mid[d])]."))
             end
-            a_end = d * h
+            a_end = a_grid[d + 1]
             for r in 1:n_routes
                 dk = route_to_dest[r]
                 if sw_i > 0.0
@@ -481,8 +512,9 @@ function _extract_volterra_setup(prob::SellkeProblem, dt::Real)
         throw(ArgumentError("Requires finite dt > 0 and tspan[2] > tspan[1]."))
 
     n_steps = max(1, ceil(Int, (t1 - t0) / dtf))
-    h = (t1 - t0) / n_steps
-    ts = [t0 + n * h for n in 0:n_steps]
+    t_span = t1 - t0
+    h = t_span / n_steps
+    ts = collect(Float64, range(t0, t1; length = n_steps + 1))
 
     sc = prob.report.structural
     ad = sc.adapted
@@ -497,7 +529,7 @@ function _extract_volterra_setup(prob::SellkeProblem, dt::Real)
     for a in plan.active_auto
         haskey(auto_specs, a) || continue
         inf_fn = (inf_kernels !== nothing && haskey(inf_kernels, a)) ? inf_kernels[a] : nothing
-        k = _build_auto_volterra_kernel(a, auto_specs[a], n_steps, h, inf_fn, ad, counter_set)
+        k = _build_auto_volterra_kernel(a, auto_specs[a], n_steps, h, inf_fn, ad, counter_set; t_span = t_span)
         k !== nothing && (kernels[a] = k)
     end
     # Topological sort of autonomous compartments so upstream stages (e.g. E) precede downstream (e.g. Ia, Is)
@@ -678,8 +710,14 @@ function _solve_volterra_flln(prob::SellkeProblem, st)
                 rm = get(src_max_rate, src_sp, 0.0)
                 rm > 0.0 || continue
                 rs = 0.0
-                for pos in plan.grp_rx_pos[g]
-                    rs += max(0.0, h_buf[pos]) / rm
+                if isinf(rm)
+                    for pos in plan.grp_rx_pos[g]
+                        isinf(h_buf[pos]) && h_buf[pos] > 0.0 && (rs += 1.0)
+                    end
+                else
+                    for pos in plan.grp_rx_pos[g]
+                        rs += max(0.0, h_buf[pos]) / rm
+                    end
                 end
                 src_scaled_sum[src_sp] = get(src_scaled_sum, src_sp, 0.0) + rs
             end
@@ -689,13 +727,19 @@ function _solve_volterra_flln(prob::SellkeProblem, st)
                 rs = get(src_scaled_sum, src_sp, 0.0)
                 in_sp = src_inflow[src_sp]
                 (rm > 0.0 && rs > 0.0 && (u_cur[src_sp] > 0.0 || in_sp > 0.0)) || continue
-                rh = rs * (rm * h)
+                rh = isinf(rm) ? Inf : (rs * (rm * h))
                 ex1 = -expm1(-rh)
-                in_frac = rh < 1e-6 ? (0.5 * rh - (rh * rh) / 6.0) : (1.0 - ex1 / rh)
+                in_frac = rh < 1e-6 ? (0.5 * rh - (rh * rh) / 6.0) : (isinf(rh) ? 1.0 : (1.0 - ex1 / rh))
                 tot_out = u_cur[src_sp] * ex1 + in_sp * in_frac
-                for pos in plan.grp_rx_pos[g]
-                    hr = max(0.0, h_buf[pos])
-                    d_rx[pos] = tot_out * ((hr / rm) / rs)
+                if isinf(rm)
+                    for pos in plan.grp_rx_pos[g]
+                        d_rx[pos] = (isinf(h_buf[pos]) && h_buf[pos] > 0.0) ? (tot_out / rs) : 0.0
+                    end
+                else
+                    for pos in plan.grp_rx_pos[g]
+                        hr = max(0.0, h_buf[pos])
+                        d_rx[pos] = tot_out * ((hr / rm) / rs)
+                    end
                 end
             end
             for pos in 1:n_drx
@@ -947,9 +991,10 @@ function to_volterra_fclt(prob::SellkeProblem;
             end
             for pos in 1:n_drx
                 sp_s = rx_src[pos]
-                p0 = u_raw_bar[sp_s] * max(0.0, h_base[pos])
-                p1 = u_rp[sp_s] * max(0.0, h_pert[pos])
-                J_raw[n, pos, k] = (p1 - p0) / δ_r
+                h0 = max(0.0, h_base[pos])
+                h1 = max(0.0, h_pert[pos])
+                dh = (h1 == h0) ? 0.0 : ((h1 - h0) / δ_r)
+                J_raw[n, pos, k] = (k == sp_s ? h0 : 0.0) + (dh == 0.0 ? 0.0 : u_raw_bar[sp_s] * dh)
             end
             if has_wd
                 δ_e = max(1e-5, 1e-4 * max(1.0, u_eff_b[k]))
@@ -960,9 +1005,10 @@ function to_volterra_fclt(prob::SellkeProblem;
                                           u_raw_bar, u_ep, t_mid)
                 for pos in 1:n_drx
                     sp_s = rx_src[pos]
-                    p0 = u_raw_bar[sp_s] * max(0.0, h_base[pos])
-                    p1 = u_raw_bar[sp_s] * max(0.0, h_pert[pos])
-                    J_eff[n, pos, k] = (p1 - p0) / δ_e
+                    h0 = max(0.0, h_base[pos])
+                    h1 = max(0.0, h_pert[pos])
+                    dh_e = (h1 == h0) ? 0.0 : ((h1 - h0) / δ_e)
+                    J_eff[n, pos, k] = dh_e == 0.0 ? 0.0 : u_raw_bar[sp_s] * dh_e
                 end
             end
         end
@@ -1036,13 +1082,39 @@ function to_volterra_fclt(prob::SellkeProblem;
 
     # Precompute per-step diagonal self-drain rates r_diag[n, sp] and driven exit groupings
     # so stiff driven exits (r_diag * h > 1) use exact exponential-Euler damping + Binomial/Multinomial noise!
+    r_diag_max = zeros(Float64, n_steps, n_sp)
+    r_diag_scaled = zeros(Float64, n_steps, n_sp)
     x_diag_mat = zeros(Float64, n_steps, n_sp)
     drx_by_src = [Int[] for _ in 1:n_sp]
     for pos in 1:n_drx
         sp_s = rx_src[pos]
         push!(drx_by_src[sp_s], pos)
         for n in 1:n_steps
-            x_diag_mat[n, sp_s] += max(0.0, J_raw[n, pos, sp_s]) * h
+            rj = max(0.0, J_raw[n, pos, sp_s])
+            rj > r_diag_max[n, sp_s] && (r_diag_max[n, sp_s] = rj)
+        end
+    end
+    for sp_s in 1:n_sp
+        plist = drx_by_src[sp_s]
+        isempty(plist) && continue
+        for n in 1:n_steps
+            rm = r_diag_max[n, sp_s]
+            if rm > 0.0
+                rs = 0.0
+                if isinf(rm)
+                    for pos in plist
+                        isinf(J_raw[n, pos, sp_s]) && J_raw[n, pos, sp_s] > 0.0 && (rs += 1.0)
+                    end
+                    r_diag_scaled[n, sp_s] = rs
+                    x_diag_mat[n, sp_s] = Inf
+                else
+                    for pos in plist
+                        rs += max(0.0, J_raw[n, pos, sp_s]) / rm
+                    end
+                    r_diag_scaled[n, sp_s] = rs
+                    x_diag_mat[n, sp_s] = (rm * h) * rs
+                end
+            end
         end
     end
 
@@ -1104,19 +1176,49 @@ function to_volterra_fclt(prob::SellkeProblem;
             # 1. Exponential-Euler stabilized linearized driven flux perturbation + exact Binomial/Multinomial noise
             δ_rx = zeros(Float64, n_drx)
             for pos in 1:n_drx
-                lin_h = 0.0
-                if has_wd
-                    @inbounds for k in 1:n_sp
-                        lin_h += (J_raw[n, pos, k] * h) * δu[k] + (J_eff[n, pos, k] * h) * δu_eff[k]
+                sp_s = rx_src[pos]
+                x_diag = x_diag_mat[n, sp_s]
+                rm = r_diag_max[n, sp_s]
+                rs = r_diag_scaled[n, sp_s]
+                if isinf(rm) && rs > 0.0
+                    # Instantaneous drain limit: infinite-rate channels drain δu[sp_s] proportionally
+                    δ_rx[pos] = (isinf(J_raw[n, pos, sp_s]) && J_raw[n, pos, sp_s] > 0.0) ? (δu[sp_s] / rs) : 0.0
+                elseif x_diag > 1e-8 && rm > 0.0 && rs > 0.0
+                    # Exact overflow-free form: (-expm1(-x_diag) / (rm * rs * h)) * (J * h * δu)
+                    # simplifies with `h` cancelling identically and `J / rm` O(1)!
+                    lin_scaled = 0.0
+                    if has_wd
+                        @inbounds for k in 1:n_sp
+                            du_k = δu[k]
+                            du_k != 0.0 && (lin_scaled += (J_raw[n, pos, k] / rm) * du_k)
+                            due_k = δu_eff[k]
+                            due_k != 0.0 && (lin_scaled += (J_eff[n, pos, k] / rm) * due_k)
+                        end
+                    else
+                        @inbounds for k in 1:n_sp
+                            du_k = δu[k]
+                            du_k != 0.0 && (lin_scaled += (J_raw[n, pos, k] / rm) * du_k)
+                        end
                     end
+                    δ_rx[pos] = (-expm1(-x_diag) / rs) * lin_scaled
                 else
-                    @inbounds for k in 1:n_sp
-                        lin_h += (J_raw[n, pos, k] * h) * δu[k]
+                    lin_h = 0.0
+                    if has_wd
+                        @inbounds for k in 1:n_sp
+                            du_k = δu[k]
+                            du_k != 0.0 && (lin_h += (J_raw[n, pos, k] * h) * du_k)
+                            due_k = δu_eff[k]
+                            due_k != 0.0 && (lin_h += (J_eff[n, pos, k] * h) * due_k)
+                        end
+                    else
+                        @inbounds for k in 1:n_sp
+                            du_k = δu[k]
+                            du_k != 0.0 && (lin_h += (J_raw[n, pos, k] * h) * du_k)
+                        end
                     end
+                    phi1 = 1.0 - 0.5 * x_diag + (x_diag * x_diag) / 6.0
+                    δ_rx[pos] = phi1 * lin_h
                 end
-                x_diag = x_diag_mat[n, rx_src[pos]]
-                phi1 = x_diag > 1e-8 ? (-expm1(-x_diag) / x_diag) : (1.0 - 0.5 * x_diag + (x_diag * x_diag) / 6.0)
-                δ_rx[pos] = phi1 * lin_h
             end
             for sp_s in 1:n_sp
                 plist = drx_by_src[sp_s]

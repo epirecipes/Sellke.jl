@@ -36,7 +36,7 @@ end
         return min(t_end, Float64(step_range[step_idx + 1]))
     end
     t_cand = Float64(range(t0; step = dt, length = step_idx + 1)[end])
-    return isfinite(t_end) ? min(t_end, t_cand) : t_cand
+    return isfinite(t_end) ? (isfinite(t_cand) ? min(t_end, t_cand) : t_end) : t_cand
 end
 
 """
@@ -321,7 +321,7 @@ end
             # Exact discrete-time geometric sojourn with p_step = 1 - exp(-total_rate * dt)
             # Coupled monotonically to continuous-time dwell e / total_rate!
             e = draw_exp(noise, LANE_DWELL, entity_id, 0, hop_step)
-            τ_cont = e / spec.total_rate
+            τ_cont = _div_total_rate(e, spec)
             steps = max(1.0, ceil(τ_cont / dt - 1e-12))
             k = length(spec.rx_idxs) == 1 ? 1 :
                 draw_categorical(noise, spec.rates, entity_id, 0, hop_step)
@@ -620,12 +620,14 @@ end
                                            h_buf::Vector{Float64}, ev_num::Int)::Int
     length(rx_cands) == 1 && return grp.rx_idxs[rx_cands[1]]
     n_inf = 0
+    w_max = 0.0
     tot_w = 0.0
     @inbounds for local_ri in rx_cands
         hv = h_buf[rpos[local_ri]]
         if isinf(hv)
             n_inf += 1
         elseif hv > 0.0
+            hv > w_max && (w_max = hv)
             tot_w += hv
         end
     end
@@ -639,13 +641,21 @@ end
             end
         end
     end
+    inv_scale = (!isfinite(tot_w) && w_max > 0.0) ? (1.0 / w_max) : 1.0
+    if inv_scale != 1.0
+        tot_w = 0.0
+        @inbounds for local_ri in rx_cands
+            hv = h_buf[rpos[local_ri]]
+            hv > 0.0 && (tot_w += hv * inv_scale)
+        end
+    end
     u_r = draw_uniform(noise, LANE_DONOR, ev_num, 0, 1) * tot_w
     acc_w = 0.0
     picked = grp.rx_idxs[rx_cands[end]]
     @inbounds for local_ri in rx_cands
         hv = h_buf[rpos[local_ri]]
         hv > 0.0 || continue
-        acc_w += hv
+        acc_w += hv * inv_scale
         if u_r <= acc_w
             picked = grp.rx_idxs[local_ri]
             break
@@ -1047,10 +1057,6 @@ function _drain_discrete_zero_exits!(
         elseif tree !== nothing && ev_nid > 0
             tree.t_rec_time[ev_nid] = t_now
             delete!(tree.node_of_eid, ev.entity_id)
-        end
-        if st.n_events >= maxevents
-            st.retcode = SciMLBase.ReturnCode.MaxIters
-            return drained
         end
     end
     return drained
@@ -1607,16 +1613,17 @@ function _discrete_wellmixed_inner_loop!(
         drain_lim = is_partial_final ? (t + dt + tol_t_step) : (t_next + tol_t_step)
         deferred_partial = is_partial_final ? _AutoEvent[] : nothing
         while !isempty(event_heap) && first(event_heap).time <= drain_lim
-            if st.n_events >= maxevents
-                st.retcode = SciMLBase.ReturnCode.MaxIters
-                break
-            end
             ev = pop!(event_heap)
             if is_partial_final && ev.time > t_next + tol_t_step
                 if !(ev.raw_time <= t_end + tol_t_step)
                     push!(deferred_partial::Vector{_AutoEvent}, ev)
                     continue
                 end
+            end
+            if st.n_events >= maxevents
+                push!(event_heap, ev)
+                st.retcode = SciMLBase.ReturnCode.MaxIters
+                break
             end
             fired_rx = ev.rx_idx
             rx = reactions[fired_rx]
@@ -2852,10 +2859,6 @@ function _simulate_discrete_network_graph(report::CompilationReport,
                     push!(exposed_nodes, j)
                 end
             end
-            if n_events >= maxevents
-                retcode = SciMLBase.ReturnCode.MaxIters
-                break
-            end
         end
     end
 
@@ -3159,16 +3162,17 @@ function _simulate_discrete_network_graph(report::CompilationReport,
         drain_lim_net = is_partial_final_net ? (t + dt + tol_t_net) : (t_next + tol_t_net)
         deferred_partial_net = is_partial_final_net ? _NetAutoEvent[] : nothing
         while !isempty(event_heap) && first(event_heap).time <= drain_lim_net
-            if n_events >= maxevents
-                retcode = SciMLBase.ReturnCode.MaxIters
-                break
-            end
             ev = pop!(event_heap)
             if is_partial_final_net && ev.time > t_next + tol_t_net
                 if !(ev.raw_time <= t_end + tol_t_net)
                     push!(deferred_partial_net::Vector{_NetAutoEvent}, ev)
                     continue
                 end
+            end
+            if n_events >= maxevents
+                push!(event_heap, ev)
+                retcode = SciMLBase.ReturnCode.MaxIters
+                break
             end
             j = ev.node
             fired_rx = ev.rx_idx
@@ -3899,10 +3903,6 @@ function _simulate_discrete_households(report::CompilationReport,
                 I_eff_tot = 0.0
                 fill!(I_eff_tot_by_c, 0.0)
             end
-            if n_events >= maxevents
-                retcode = SciMLBase.ReturnCode.MaxIters
-                break
-            end
         end
     end
 
@@ -4073,16 +4073,17 @@ function _simulate_discrete_households(report::CompilationReport,
         drain_lim_hh = is_partial_final_hh ? (t + dt + tol_t_hh) : (t_next + tol_t_hh)
         deferred_partial_hh = is_partial_final_hh ? _NetAutoEvent[] : nothing
         while !isempty(event_heap) && first(event_heap).time <= drain_lim_hh
-            if n_events >= maxevents
-                retcode = SciMLBase.ReturnCode.MaxIters
-                break
-            end
             ev = pop!(event_heap)
             if is_partial_final_hh && ev.time > t_next + tol_t_hh
                 if !(ev.raw_time <= t_end + tol_t_hh)
                     push!(deferred_partial_hh::Vector{_NetAutoEvent}, ev)
                     continue
                 end
+            end
+            if n_events >= maxevents
+                push!(event_heap, ev)
+                retcode = SciMLBase.ReturnCode.MaxIters
+                break
             end
             j = ev.node
             h = hh.household_of[j]

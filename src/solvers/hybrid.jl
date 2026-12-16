@@ -1617,7 +1617,8 @@ end
     @inbounds for g in 1:nG
         rq = s.rem_Q[g]
         if isfinite(rq)
-            v = y[n_xc + g] - rq
+            yg = y[n_xc + g]
+            v = rq == 0.0 ? (yg > zero(yg) ? yg : convert(eltype(y), -1.0)) : (yg - rq)
             if v > m
                 m = v
             end
@@ -1885,7 +1886,8 @@ end
             gk = s.thresh_gids[k]
             rq = s.rem_Q[gk]
             if isfinite(rq)
-                v = y[off + gk] - rq
+                yg = y[off + gk]
+                v = rq == 0.0 ? (yg > zero(yg) ? yg : convert(eltype(y), -1.0)) : (yg - rq)
                 if v > m
                     m = v
                 end
@@ -1956,10 +1958,24 @@ function _step_calendar_time!(
     nG = length(groups)
     nE = length(entry_residuals)
 
+    has_zero_rem = false
     @inbounds for g in 1:nG
         grp = groups[g]
         q_next = _peek_group_threshold(pools[grp.class_idx], grp.group_local)
-        rem_Q[g] = isfinite(q_next) ? max(0.0, q_next - Λ[g]) : Inf
+        rq = isfinite(q_next) ? max(0.0, q_next - Λ[g]) : Inf
+        rem_Q[g] = rq
+        rq == 0.0 && (has_zero_rem = true)
+    end
+    if has_zero_rem
+        _eval_hybrid_hazards!(gh_tmp, er_tmp, h_buf, h_alt_buf, u_counts, u_eff, u, xc, t,
+                              driven_h_eval, driven_het_base_eval, het_rx_mode, entry_eval,
+                              cflow, groups, grp_rx_pos, has_driven_rxs, has_entries,
+                              inf_dists, has_het_inf, kernel_vec, active_inf_pool)
+        @inbounds for g in 1:nG
+            if rem_Q[g] == 0.0 && gh_tmp[g] > 0.0
+                return (t_cross = t, event_kind = :driven, g_star = g, e_star = 0)
+            end
+        end
     end
     @inbounds for e in 1:nE
         rem_E[e] = entry_residuals[e]
@@ -2013,7 +2029,9 @@ function _step_calendar_time!(
         @inbounds for g in 1:nG
             rq = rem_Q[g]
             if isfinite(rq)
-                v = y_end[n_xc + g] - rq
+                yg = y_end[n_xc + g]
+                (rq == 0.0 && yg <= 0.0) && continue
+                v = yg - rq
                 if v > best_val
                     best_val = v
                     event_kind = :driven
@@ -2113,7 +2131,13 @@ function _step_chv!(
             gk = thresh_gids[k]
             grp = groups[gk]
             q_next = _peek_group_threshold(pools[grp.class_idx], grp.group_local)
-            rem_Q[gk] = isfinite(q_next) ? max(0.0, q_next - Λ[gk]) : Inf
+            rq = isfinite(q_next) ? max(0.0, q_next - Λ[gk]) : Inf
+            rem_Q[gk] = rq
+            if rq == 0.0 && gh_tmp[gk] > 0.0
+                return (t_cross = t, event_kind = :driven, g_star = gk, e_star = 0,
+                        chv_budget = chv_budget, chv_budget_seq = chv_budget_seq,
+                        null_draw_seq = null_draw_seq)
+            end
         end
     end
     ε_floor = pr_eff > 0.0 ? 0.0 : 1e-14
@@ -2166,7 +2190,9 @@ function _step_chv!(
                     gk = thresh_gids[k]
                     rq = rem_Q[gk]
                     if isfinite(rq)
-                        v = y_end[1 + n_xc + gk] - rq
+                        yg = y_end[1 + n_xc + gk]
+                        yg > 0.0 || continue
+                        v = yg - rq
                         scale_q = max(1.0, abs(rq))
                         tol_g = max(1e-9 * scale_q, inv_alg.abstol + inv_alg.reltol * scale_q)
                         if v >= -tol_g && (v / scale_q) > best_ratio
@@ -2747,9 +2773,22 @@ function _hybrid_inner_loop!(
                     isfinite(q_next) || continue
                     Δ = max(0.0, q_next - Λ[g])
                     tot_inc = Float64(inv_alg.cum_hazard_fn(u, g, t, best_t))
-                    if tot_inc >= Δ
+                    if (Δ > 0.0 && tot_inc >= Δ) || (Δ == 0.0 && tot_inc > 0.0)
                         tg = if inv_alg.inv_cum_hazard_fn !== nothing
                             Float64(inv_alg.inv_cum_hazard_fn(u, g, t, Δ))
+                        elseif Δ == 0.0
+                            lo_a, hi_a = t, best_t
+                            for _ in 1:80
+                                ulp_a = max(16.0 * eps(max(abs(lo_a), abs(hi_a))), floatmin(Float64))
+                                (hi_a - lo_a <= max(ulp_a, inv_alg.abstol, inv_alg.reltol * max(abs(lo_a), abs(hi_a)))) && break
+                                mid_a = lo_a + 0.5 * (hi_a - lo_a)
+                                if Float64(inv_alg.cum_hazard_fn(u, g, t, mid_a)) > 0.0
+                                    hi_a = mid_a
+                                else
+                                    lo_a = mid_a
+                                end
+                            end
+                            lo_a == t ? t : (lo_a + 0.5 * (hi_a - lo_a))
                         else
                             let cum_fn = inv_alg.cum_hazard_fn, u_c = u, g_c = g, t_c = t, Δ_c = Δ
                                 Roots.find_zero(s -> Float64(cum_fn(u_c, g_c, t_c, s)) - Δ_c,
@@ -2820,7 +2859,7 @@ function _hybrid_inner_loop!(
                     isfinite(q_next) || continue
                     Δ = max(0.0, q_next - Λ[g])
                     tot_inc = quad_seg(g, t, best_t)
-                    if tot_inc >= Δ
+                    if (Δ > 0.0 && tot_inc >= Δ) || (Δ == 0.0 && tot_inc > 0.0)
                         # Incremental bracketed bisection: integrate ONLY [lo, mid] each step!
                         lo, hi = t, best_t
                         acc_lo = 0.0
@@ -2838,7 +2877,7 @@ function _hybrid_inner_loop!(
                             mid = lo + 0.5 * (hi - lo)
                             inc_left = quad_seg(g, lo, mid)
                             val_mid = acc_lo + inc_left
-                            if val_mid >= Δ
+                            if (Δ > 0.0 ? (val_mid >= Δ) : (val_mid > 0.0))
                                 hi = mid
                                 acc_hi = val_mid
                             else
@@ -2846,7 +2885,7 @@ function _hybrid_inner_loop!(
                                 acc_lo = val_mid
                             end
                         end
-                        tg = 0.5 * (lo + hi)
+                        tg = (Δ == 0.0 && lo == t) ? t : (lo + 0.5 * (hi - lo))
                         if tg <= best_t
                             best_t = tg
                             best_inc = 0.5 * (acc_lo + acc_hi)

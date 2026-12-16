@@ -61,7 +61,33 @@ function lowrank_final_size(lr::LowRankMixing,
     W_sus, W_inf, col_shifts = _balance_lowrank_factors(lr.W_sus, lr.W_inf)
     infected = falses(N)
     Q = [draw_exp(noise, LANE_Q_IND, 1, 0, i) for i in 1:N]
-    H = zeros(Float64, R)
+
+    H_val = zeros(Float64, R)
+    H_exp = zeros(Int, R)
+    @inline function _add_scaled_h!(hv::Vector{Float64}, he::Vector{Int}, r::Int, w::Float64, τ::Float64)
+        (w > 0.0 && τ > 0.0) || return nothing
+        mw, ew = frexp(w)
+        mτ, eτ = frexp(τ)
+        mp, ep = frexp(mw * mτ)
+        e_new = ew + eτ + ep
+        if hv[r] == 0.0
+            hv[r] = mp
+            he[r] = e_new
+        elseif e_new >= he[r]
+            sh = he[r] - e_new
+            s = mp + (sh >= -1074 ? ldexp(hv[r], sh) : 0.0)
+            ms, es = frexp(s)
+            hv[r] = ms
+            he[r] = e_new + es
+        else
+            sh = e_new - he[r]
+            s = hv[r] + (sh >= -1074 ? ldexp(mp, sh) : 0.0)
+            ms, es = frexp(s)
+            hv[r] = ms
+            he[r] = he[r] + es
+        end
+        return nothing
+    end
 
     for j in initial_infected
         (1 <= j <= N) || throw(ArgumentError("Initial infected index $j out of 1:$N."))
@@ -70,7 +96,7 @@ function lowrank_final_size(lr::LowRankMixing,
         @inbounds for r in 1:R
             w = W_inf[j, r]
             if w != 0.0
-                H[r] += w * τ
+                _add_scaled_h!(H_val, H_exp, r, w, τ)
             end
         end
     end
@@ -84,8 +110,10 @@ function lowrank_final_size(lr::LowRankMixing,
             pressure = 0.0
             @inbounds for r in 1:R
                 w = W_sus[i, r]
-                if w != 0.0
-                    pressure += w * H[r]
+                hr = H_val[r]
+                if w != 0.0 && hr != 0.0
+                    mw, ew = frexp(w)
+                    pressure += ldexp(mw * hr, ew + H_exp[r])
                 end
             end
             if pressure >= Q[i]
@@ -95,7 +123,7 @@ function lowrank_final_size(lr::LowRankMixing,
                 @inbounds for r in 1:R
                     w = W_inf[i, r]
                     if w != 0.0
-                        H[r] += w * τ
+                        _add_scaled_h!(H_val, H_exp, r, w, τ)
                     end
                 end
             end
@@ -103,7 +131,7 @@ function lowrank_final_size(lr::LowRankMixing,
     end
 
     total_inf = count(infected)
-    H_out = Float64[col_shifts[r] == 0 ? H[r] : ldexp(H[r], col_shifts[r]) for r in 1:R]
+    H_out = Float64[H_val[r] == 0.0 ? 0.0 : ldexp(H_val[r], H_exp[r] + col_shifts[r]) for r in 1:R]
     return (final_size = total_inf - n_init,
             total_ever_infected = total_inf,
             infected_mask = infected,
@@ -142,8 +170,8 @@ density `f_T(t) = -dS/dt = β * S(t) * I(t)` on `t_grid` via RK4 integration of 
 limiting Sellke survival ODE:
 `dS/dt = -β S I`, `dI/dt = β S I - γ I` with `S(0) = 1`, `I(0) = ρ`.
 """
-function dsa_survival_curve(spec::DSASpec, t_grid::AbstractVector{<:Real};
-                            dt_max::Float64 = 1e-3)
+function _dsa_survival_curve_internal(spec::DSASpec, t_grid::AbstractVector{<:Real};
+                                      dt_max::Float64 = 1e-3)
     (isfinite(dt_max) && dt_max > 0.0) ||
         throw(ArgumentError("dt_max must be finite and > 0; got $dt_max."))
     ts = Float64.(t_grid)
@@ -155,7 +183,7 @@ function dsa_survival_curve(spec::DSASpec, t_grid::AbstractVector{<:Real};
 
     β, γ = spec.β, spec.γ
     S = 1.0
-    I = spec.ρ
+    logI = log(spec.ρ)
     H = 0.0
     t = 0.0
 
@@ -163,17 +191,20 @@ function dsa_survival_curve(spec::DSASpec, t_grid::AbstractVector{<:Real};
     I_out = Vector{Float64}(undef, length(ts))
     H_out = Vector{Float64}(undef, length(ts))
     f_out = Vector{Float64}(undef, length(ts))
+    logf_out = Vector{Float64}(undef, length(ts))
 
-    @inline function rk4_raw(s, i, h_cum, h)
-        k1s = -β * s * i;                       k1i = β * s * i - γ * i;            k1h = β * i
-        s2 = s + 0.5 * h * k1s;                 i2 = i + 0.5 * h * k1i
-        k2s = -β * s2 * i2;                     k2i = β * s2 * i2 - γ * i2;         k2h = β * i2
-        s3 = s + 0.5 * h * k2s;                 i3 = i + 0.5 * h * k2i
-        k3s = -β * s3 * i3;                     k3i = β * s3 * i3 - γ * i3;         k3h = β * i3
-        s4 = s + h * k3s;                       i4 = i + h * k3i
-        k4s = -β * s4 * i4;                     k4i = β * s4 * i4 - γ * i4;         k4h = β * i4
+    # Propagate (S, logI, H) so d(logI)/dt = β*S - γ stays smooth and exact even when I < 1e-308
+    @inline function rk4_log(s, li, h_cum, h)
+        i1 = exp(li)
+        k1s = -β * s * i1;                      k1li = β * s - γ;                    k1h = β * i1
+        s2 = clamp(s + 0.5 * h * k1s, 0.0, s);  li2 = li + 0.5 * h * k1li;           i2 = exp(li2)
+        k2s = -β * s2 * i2;                     k2li = β * s2 - γ;                   k2h = β * i2
+        s3 = clamp(s + 0.5 * h * k2s, 0.0, s);  li3 = li + 0.5 * h * k2li;           i3 = exp(li3)
+        k3s = -β * s3 * i3;                     k3li = β * s3 - γ;                   k3h = β * i3
+        s4 = clamp(s + h * k3s, 0.0, s);        li4 = li + h * k3li;                 i4 = exp(li4)
+        k4s = -β * s4 * i4;                     k4li = β * s4 - γ;                   k4h = β * i4
         return (s + (h / 6.0) * (k1s + 2k2s + 2k3s + k4s),
-                i + (h / 6.0) * (k1i + 2k2i + 2k3i + k4i),
+                li + (h / 6.0) * (k1li + 2k2li + 2k3li + k4li),
                 h_cum + (h / 6.0) * (k1h + 2k2h + 2k3h + k4h))
     end
 
@@ -184,30 +215,29 @@ function dsa_survival_curve(spec::DSASpec, t_grid::AbstractVector{<:Real};
         while t < t_target
             rem = t_target - t
             h = min(h_cur, dt_max, rem)
-            rate_scale = β * (S + I) + γ
+            I_now = exp(logI)
+            rate_scale = β * (S + I_now) + γ
             if rate_scale > 0.0 && h * rate_scale > 0.25
                 h = min(h, 0.25 / rate_scale)
             end
             accepted = false
-            s_acc = S; i_acc = I; h_acc = H
+            s_acc = S; li_acc = logI; h_acc = H
             while !accepted
                 if !(isfinite(h) && h > 0.0) || (t + h <= t)
                     throw(ArgumentError("dsa_survival_curve step size underflowed at t=$t (dt_max=$dt_max, t_target=$t_target); use a smaller time range or larger dt_max."))
                 end
-                # Compare one full step vs two half steps for error & stability control
-                s1, i1, h1 = rk4_raw(S, I, H, h)
-                sm, im, hm = rk4_raw(S, I, H, 0.5 * h)
-                s2, i2, h2 = rk4_raw(sm, im, hm, 0.5 * h)
-                valid_phys = isfinite(s1) && isfinite(i1) && isfinite(h1) &&
-                             isfinite(s2) && isfinite(i2) && isfinite(h2) &&
+                s1, li1, h1 = rk4_log(S, logI, H, h)
+                sm, lim, hm = rk4_log(S, logI, H, 0.5 * h)
+                s2, li2, h2 = rk4_log(sm, lim, hm, 0.5 * h)
+                valid_phys = isfinite(s1) && isfinite(li1) && isfinite(h1) &&
+                             isfinite(s2) && isfinite(li2) && isfinite(h2) &&
                              s2 >= -1e-9 && s2 <= S + 1e-9 &&
-                             i2 >= -1e-9 && (s2 + i2) <= (S + I) + 1e-6 &&
                              h2 >= H - 1e-9
-                err = valid_phys ? max(abs(s2 - s1), abs(i2 - i1)) : Inf
-                scale = max(1.0, S, I)
+                err = valid_phys ? max(abs(s2 - s1), abs(li2 - li1) / max(1.0, abs(li2)), abs(exp(li2) - exp(li1))) : Inf
+                scale = max(1.0, S, I_now)
                 if valid_phys && err <= tol_abs * scale
                     s_acc = clamp(s2, 0.0, S)
-                    i_acc = max(0.0, i2)
+                    li_acc = li2
                     h_acc = max(H, h2)
                     accepted = true
                     if h < rem
@@ -221,16 +251,24 @@ function dsa_survival_curve(spec::DSASpec, t_grid::AbstractVector{<:Real};
                     h *= 0.5
                 end
             end
-            S, I, H = s_acc, i_acc, h_acc
+            S, logI, H = s_acc, li_acc, h_acc
             t = (h == rem) ? t_target : (t + h)
         end
+        I_cur = exp(logI)
         S_out[idx] = S
-        I_out[idx] = I
+        I_out[idx] = I_cur
         H_out[idx] = H
-        f_out[idx] = β * S * I
+        f_out[idx] = β * S * I_cur
+        logf_out[idx] = (β > 0.0 && S > 0.0) ? (log(β) + log(S) + logI) : -Inf
     end
 
-    return (t = ts, S = S_out, I = I_out, cum_hazard = H_out, infection_density = f_out)
+    return (t = ts, S = S_out, I = I_out, cum_hazard = H_out, infection_density = f_out, log_infection_density = logf_out)
+end
+
+function dsa_survival_curve(spec::DSASpec, t_grid::AbstractVector{<:Real};
+                            dt_max::Float64 = 1e-3)
+    res = _dsa_survival_curve_internal(spec, t_grid; dt_max = dt_max)
+    return (t = res.t, S = res.S, I = res.I, cum_hazard = res.cum_hazard, infection_density = res.infection_density)
 end
 
 """
@@ -251,16 +289,16 @@ function dsa_loglikelihood(spec::DSASpec,
         throw(ArgumentError("All infection times must be finite and satisfy 0 < t_i <= T_obs."))
     isempty(times) && return 0.0
     grid = vcat(times, Float64[T])
-    res = dsa_survival_curve(spec, grid)
+    res = _dsa_survival_curve_internal(spec, grid)
     # Use -expm1(-H(T)) to avoid catastrophic cancellation in 1 - S(T) at small T
     τ_T = -expm1(-res.cum_hazard[end])
     τ_T > 0.0 || return -Inf
     log_τ_T = log(τ_T)
     ll = 0.0
     for i in eachindex(times)
-        fi = res.infection_density[i]
-        fi > 0.0 || return -Inf
-        ll += log(fi) - log_τ_T
+        lfi = res.log_infection_density[i]
+        isfinite(lfi) || return -Inf
+        ll += lfi - log_τ_T
     end
     return ll
 end

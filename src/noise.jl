@@ -339,20 +339,48 @@ function draw_categorical(noise::AbstractSellkeNoise, probs::AbstractVector{<:Re
                           entity_id::Integer, sub_id::Integer, step::Integer)::Int
     n = length(probs)
     n == 1 && return 1
-    max_w = 0.0
-    @inbounds for k in 1:n
-        pk = Float64(probs[k])
-        if pk > max_w
-            max_w = pk
+    if eltype(probs) <: Float64
+        max_w = 0.0
+        @inbounds for k in 1:n
+            pk = probs[k]
+            pk > max_w && (max_w = pk)
         end
+        max_w > 0.0 || error("draw_categorical requires strictly positive weight sum.")
+        need_scale = (max_w > 1e150 || max_w < 1e-150)
+        tot = 0.0
+        @inbounds for k in 1:n
+            pk = probs[k]
+            pk > 0.0 && (tot += need_scale ? (pk / max_w) : pk)
+        end
+        tot > 0.0 || error("draw_categorical requires strictly positive weight sum.")
+        u = draw_uniform(noise, LANE_BRANCH, entity_id, sub_id, step) * tot
+        acc = 0.0
+        last_pos = 1
+        @inbounds for k in 1:n
+            pk = probs[k]
+            if pk > 0.0
+                last_pos = k
+                acc += need_scale ? (pk / max_w) : pk
+                if u <= acc
+                    return k
+                end
+            end
+        end
+        return last_pos
     end
-    max_w > 0.0 || error("draw_categorical requires strictly positive weight sum.")
-    need_scale = (max_w > 1e150 || max_w < 1e-150)
+    # Generic Real path (e.g. BigFloat, Float32, Rational): find max & normalize in input precision before Float64
+    T = promote_type(eltype(probs), Float64)
+    max_w = zero(T)
+    @inbounds for k in 1:n
+        pk = convert(T, probs[k])
+        pk > max_w && (max_w = pk)
+    end
+    max_w > zero(T) || error("draw_categorical requires strictly positive weight sum.")
     tot = 0.0
     @inbounds for k in 1:n
-        pk = Float64(probs[k])
-        if pk > 0.0
-            tot += need_scale ? (pk / max_w) : pk
+        pk = convert(T, probs[k])
+        if pk > zero(T)
+            tot += Float64(pk / max_w)
         end
     end
     tot > 0.0 || error("draw_categorical requires strictly positive weight sum.")
@@ -360,10 +388,10 @@ function draw_categorical(noise::AbstractSellkeNoise, probs::AbstractVector{<:Re
     acc = 0.0
     last_pos = 1
     @inbounds for k in 1:n
-        pk = Float64(probs[k])
-        if pk > 0.0
+        pk = convert(T, probs[k])
+        if pk > zero(T)
             last_pos = k
-            acc += need_scale ? (pk / max_w) : pk
+            acc += Float64(pk / max_w)
             if u <= acc
                 return k
             end

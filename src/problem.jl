@@ -64,7 +64,7 @@ end
 
 function _validate_u0_vec(u0_raw, adapted::AdaptedSystem)::Vector{Int}
     u0 = if u0_raw isa AbstractVector{<:Real}
-        all(x -> isfinite(Float64(x)) && isinteger(x) && x >= 0 && Float64(x) < ldexp(1.0, 63), u0_raw) ||
+        all(_is_valid_nonneg_int, u0_raw) ||
             throw(ArgumentError("Initial species counts must be non-negative integers representable as `Int`; got $u0_raw."))
         Int.(u0_raw)
     else
@@ -85,7 +85,7 @@ function _merge_remake_u0(prob::SellkeProblem, u0_update)::Vector{Int}
         vmap = Base.@lock _SYMBOLICS_LOCK _symmap_to_varmap(adapted.system, u0_update)
         merged = copy(prob.u0)
         for (k, v) in vmap
-            if !(v isa Real) || !isfinite(Float64(v)) || !isinteger(v) || v < 0 || Float64(v) >= ldexp(1.0, 63)
+            if !_is_valid_nonneg_int(v)
                 throw(AdapterError(["Initial count for `$k` must be a non-negative integer representable as `Int`; got `$v`."]))
             end
             si = _find_species_index(Symbolics.unwrap(k), adapted.species)
@@ -756,7 +756,9 @@ function SciMLBase.solve(prob::SellkeProblem, alg = SellkeAuto();
         (save_events_eff || save_tree_eff) &&
             throw(ArgumentError("`SellkeWaning` does not support `save_events = true` or `save_transmission_tree = true`."))
         return SciMLBase.solve(prob, resolved_alg;
-                               saveat = saveat_eff, maxevents = maxevents_eff, noise = tape, kwargs...)
+                               saveat = saveat_eff, save_events = save_events_eff,
+                               save_transmission_tree = save_tree_eff,
+                               maxevents = maxevents_eff, noise = tape, kwargs...)
     end
     if _has_susceptibility_kernels(prob.report.structural.adapted)
         throw(ArgumentError("`$(typeof(resolved_alg))` does not support `@susceptibility` continuous waning immunity kernels; use `SellkeAuto()` or `SellkeWaning()`."))

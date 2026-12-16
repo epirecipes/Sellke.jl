@@ -200,7 +200,7 @@ end
 
 @inline function _std_norm_neglogccdf(z::Float64)::Float64
     e = -Float64(Distributions.logccdf(Distributions.Normal(), z))
-    return e > 0.0 ? e : 1e-300
+    return e > 0.0 ? e : nextfloat(0.0)
 end
 
 @inline function _gaussian_agent_slot(noise::GaussianSellkeNoise, cls::Int, lo::Int)::Int
@@ -687,15 +687,20 @@ end
     # Returns (x, log|dx/dη|)
     if isfinite(b.lo) && isfinite(b.hi)
         span = b.hi - b.lo
+        log_span = isfinite(span) ? log(span) : (log(0.5 * b.hi - 0.5 * b.lo) + log(2.0))
         if η >= 0.0
             e = exp(-η)
-            x = b.hi - span * (e / (1.0 + e))
-            log_jac = log(span) - η - 2.0 * log1p(e)
+            w_lo = e / (1.0 + e)
+            w_hi = 1.0 / (1.0 + e)
+            x = isfinite(span) ? (b.hi - span * w_lo) : (w_lo * b.lo + w_hi * b.hi)
+            log_jac = log_span - η - 2.0 * log1p(e)
             return (x, log_jac)
         else
             e = exp(η)
-            x = b.lo + span * (e / (1.0 + e))
-            log_jac = log(span) + η - 2.0 * log1p(e)
+            w_hi = e / (1.0 + e)
+            w_lo = 1.0 / (1.0 + e)
+            x = isfinite(span) ? (b.lo + span * w_hi) : (w_lo * b.lo + w_hi * b.hi)
+            log_jac = log_span + η - 2.0 * log1p(e)
             return (x, log_jac)
         end
     elseif isfinite(b.lo)
@@ -801,6 +806,7 @@ function ncp_elliptical_slice(prob::SellkeProblem,
         throw(ArgumentError("ncp_elliptical_slice requires n_samples >= 4, burnin >= 0, and >= 1 prior."))
 
     p_names = Symbol[first(pr) for pr in priors]
+    allunique(p_names) || throw(ArgumentError("Duplicate parameter name(s) in `priors`: $p_names."))
     p_dists = UnivariateDistribution[last(pr) for pr in priors]
     bijs = [_make_bijection(d) for d in p_dists]
     resolved_alg = _select_coupled_alg(prob, alg)
@@ -1022,6 +1028,7 @@ function ncp_smc(prob::SellkeProblem,
         throw(ArgumentError("ncp_smc requires n_particles >= 16, >= 1 prior, ess_target ∈ [0.1, 0.95], and max_temps >= 1."))
 
     p_names = Symbol[first(pr) for pr in priors]
+    allunique(p_names) || throw(ArgumentError("Duplicate parameter name(s) in `priors`: $p_names."))
     p_dists = UnivariateDistribution[last(pr) for pr in priors]
     bijs = [_make_bijection(d) for d in p_dists]
     resolved_alg = _select_coupled_alg(prob, alg)
@@ -1469,6 +1476,7 @@ function _centered_or_asis_mcmc(prob::SellkeProblem,
     length(sc.driven) == 1 ||
         throw(ArgumentError("`$mode_alg` requires a single driven susceptible class (e.g., SIR/SEIR)."))
     p_names = Symbol[first(pr) for pr in priors]
+    allunique(p_names) || throw(ArgumentError("Duplicate parameter name(s) in `priors`: $p_names."))
     p_dists = UnivariateDistribution[last(pr) for pr in priors]
     bijs = [_make_bijection(d) for d in p_dists]
     rng = Random.Xoshiro((seed % UInt64) ⊻ 0xbf58476d1ce4e5b9)

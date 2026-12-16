@@ -588,34 +588,77 @@ function _affine_inv_snap(t::Float64, μ_ls::Float64, σ_ls::Float64, ρ::Univar
                           tol::Float64 = 0.0)::Float64
     u = (t - μ_ls) / σ_ls
     (isfinite(t) && isfinite(u) && _dist_has_atoms(ρ)) || return u
-    @inline _tol_at(val_c::Float64) = max(tol, 16.0 * eps(max(abs(t), abs(μ_ls), abs(σ_ls * val_c))))
+    @inline function _match_or_order(a::Float64)::Tuple{Bool, Float64}
+        isfinite(a) || return (false, u)
+        y_a = μ_ls + σ_ls * a
+        if tol > 0.0
+            abs(y_a - t) <= tol && return (true, a)
+            return (false, u)
+        end
+        if y_a == t
+            return (true, a)
+        elseif u == a
+            # Division rounded onto atom `a` even though exact forward image `μ + σ*a != t`:
+            # nudge `u` by 1 ULP so strict ordering of `u` vs `a` matches exact forward ordering of `t` vs `y_a`.
+            if σ_ls > 0.0
+                return (true, y_a > t ? prevfloat(a) : nextfloat(a))
+            else
+                return (true, y_a > t ? nextfloat(a) : prevfloat(a))
+            end
+        end
+        return (false, u)
+    end
     if _is_integer_lattice_dist(ρ)
         kr = round(u)
-        if isfinite(kr) && abs(μ_ls + σ_ls * kr - t) <= _tol_at(kr)
-            return kr
+        if isfinite(kr)
+            # Check nearest integer lattice points for exact forward-image equality or strict ordering
+            for dk in (0.0, -1.0, 1.0)
+                k_try = kr + dk
+                isfinite(k_try) || continue
+                y_k = μ_ls + σ_ls * k_try
+                if (tol > 0.0 ? abs(y_k - t) <= tol : y_k == t)
+                    return k_try
+                end
+            end
+            if tol == 0.0
+                # Ensure `u` lies on the exact side of `kr` matching `t` vs `μ_ls + σ_ls * kr`
+                y_k = μ_ls + σ_ls * kr
+                if σ_ls > 0.0
+                    if y_k > t && u >= kr
+                        return prevfloat(kr)
+                    elseif y_k < t && u <= kr
+                        return nextfloat(kr)
+                    end
+                else
+                    if y_k > t && u <= kr
+                        return nextfloat(kr)
+                    elseif y_k < t && u >= kr
+                        return prevfloat(kr)
+                    end
+                end
+            end
         end
         return u
     elseif ρ isa Dirac
-        v = Float64(ρ.value)
-        if isfinite(v) && abs(μ_ls + σ_ls * v - t) <= _tol_at(v)
-            return v
-        end
-        return u
+        matched, u_out = _match_or_order(Float64(ρ.value))
+        return matched ? u_out : u
     elseif ρ isa Distributions.DiscreteNonParametric
         for xv in Distributions.support(ρ)
             xvf = Float64(xv)
-            if isfinite(xvf) && abs(μ_ls + σ_ls * xvf - t) <= _tol_at(xvf)
-                return xvf
-            end
+            matched, u_out = _match_or_order(xvf)
+            matched && return u_out
         end
         return u
     elseif ρ isa Distributions.Censored
         lo_c = _bound_lo(ρ.lower)
         hi_c = _bound_hi(ρ.upper)
-        if isfinite(lo_c) && abs(μ_ls + σ_ls * lo_c - t) <= _tol_at(lo_c)
-            return lo_c
-        elseif isfinite(hi_c) && abs(μ_ls + σ_ls * hi_c - t) <= _tol_at(hi_c)
-            return hi_c
+        if isfinite(lo_c)
+            matched, u_out = _match_or_order(lo_c)
+            matched && return u_out
+        end
+        if isfinite(hi_c)
+            matched, u_out = _match_or_order(hi_c)
+            matched && return u_out
         end
         return _affine_inv_snap(t, μ_ls, σ_ls, ρ.uncensored, tol)
     elseif ρ isa Distributions.Truncated
@@ -623,10 +666,8 @@ function _affine_inv_snap(t::Float64, μ_ls::Float64, σ_ls::Float64, ρ::Univar
     elseif ρ isa Distributions.LocationScale
         μ2 = Float64(ρ.μ); σ2 = Float64(ρ.σ)
         if σ2 == 0.0
-            if abs(μ_ls + σ_ls * μ2 - t) <= _tol_at(μ2)
-                return μ2
-            end
-            return u
+            matched, u_out = _match_or_order(μ2)
+            return matched ? u_out : u
         end
         z_snap = _affine_inv_snap(t, μ_ls + σ_ls * μ2, σ_ls * σ2, ρ.ρ, tol)
         return μ2 + σ2 * z_snap
@@ -855,15 +896,133 @@ end
 end
 
 @inline function _safe_cdf(d::UnivariateDistribution, t::Float64)::Float64
+    if d isa Distributions.MixtureModel
+        ps = Distributions.probs(d)
+        cs = Distributions.components(d)
+        acc = 0.0
+        @inbounds for i in eachindex(cs)
+            pi = Float64(ps[i])
+            pi > 0.0 && (acc += pi * _safe_cdf(cs[i], t))
+        end
+        return clamp(acc, 0.0, 1.0)
+    elseif d isa Distributions.Censored
+        lo = _bound_lo(d.lower)
+        hi = _bound_hi(d.upper)
+        t < lo && return 0.0
+        t >= hi && return 1.0
+        return _safe_cdf(d.uncensored, t)
+    elseif d isa Distributions.LocationScale
+        μ_ls = Float64(d.μ)
+        σ_ls = Float64(d.σ)
+        if σ_ls > 0.0
+            return _safe_cdf(d.ρ, _affine_inv_snap(t, μ_ls, σ_ls, d.ρ))
+        elseif σ_ls < 0.0
+            return _surv_inclusive_comp(d.ρ, _affine_inv_snap(t, μ_ls, σ_ls, d.ρ))
+        else
+            return t >= μ_ls ? 1.0 : 0.0
+        end
+    end
     s = _safe_ccdf(d, t)
-    if s >= 0.5 && !(d isa Distributions.Truncated || d isa Distributions.LocationScale ||
-                     d isa Distributions.Censored || d isa Distributions.MixtureModel)
+    if s >= 0.5 && !(d isa Distributions.Truncated)
         c = try Float64(Distributions.cdf(d, t)) catch; NaN end
         if isfinite(c) && 0.0 <= c <= 1.0
             return c
         end
     end
     return clamp(1.0 - s, 0.0, 1.0)
+end
+
+function _bounded_discrete_trunc_bounds(d::Distributions.Truncated)::Tuple{Bool, Int, Int}
+    du = d.untruncated
+    _is_integer_lattice_dist(du) || return (false, 0, -1)
+    lo = _bound_lo(d.lower)
+    hi = _bound_hi(d.upper)
+    (isfinite(lo) && isfinite(hi)) || return (false, 0, -1)
+    d_lo = try Float64(Distributions.minimum(du)) catch; -Inf end
+    d_hi = try Float64(Distributions.maximum(du)) catch; Inf end
+    a = max(lo, d_lo)
+    b = min(hi, d_hi)
+    (isfinite(a) && isfinite(b)) || return (false, 0, -1)
+    k_lo_f = ceil(a)
+    k_hi_f = floor(b)
+    (k_lo_f <= k_hi_f && (k_hi_f - k_lo_f) <= 10_000.0 &&
+     abs(k_lo_f) < Float64(typemax(Int) - 1024) && abs(k_hi_f) < Float64(typemax(Int) - 1024)) || return (false, 0, -1)
+    return (true, Int(k_lo_f), Int(k_hi_f))
+end
+
+function _bounded_discrete_trunc_logccdf(d::Distributions.Truncated, t::Float64, k_lo::Int, k_hi::Int)::Float64
+    n_k = k_hi - k_lo + 1
+    lps = Vector{Float64}(undef, n_k)
+    m_all = -Inf
+    m_gt = -Inf
+    du = d.untruncated
+    @inbounds for idx in 1:n_k
+        k = k_lo + idx - 1
+        lp = Float64(Distributions.logpdf(du, k))
+        lps[idx] = lp
+        lp > m_all && (m_all = lp)
+        if Float64(k) > t && lp > m_gt
+            m_gt = lp
+        end
+    end
+    (isfinite(m_all) && isfinite(m_gt)) || return -Inf
+    z_all = 0.0
+    z_gt = 0.0
+    @inbounds for idx in 1:n_k
+        lp = lps[idx]
+        isfinite(lp) || continue
+        z_all += exp(lp - m_all)
+        if Float64(k_lo + idx - 1) > t
+            z_gt += exp(lp - m_gt)
+        end
+    end
+    (z_all > 0.0 && z_gt > 0.0) || return -Inf
+    return min(0.0, (m_gt + log(z_gt)) - (m_all + log(z_all)))
+end
+
+function _bounded_discrete_trunc_inv_logccdf(d::Distributions.Truncated, target_lc::Float64, k_lo::Int, k_hi::Int)::Float64
+    n_k = k_hi - k_lo + 1
+    lps = Vector{Float64}(undef, n_k)
+    m_all = -Inf
+    du = d.untruncated
+    @inbounds for idx in 1:n_k
+        lp = Float64(Distributions.logpdf(du, k_lo + idx - 1))
+        lps[idx] = lp
+        lp > m_all && (m_all = lp)
+    end
+    isfinite(m_all) || return Float64(k_lo)
+    ws = Vector{Float64}(undef, n_k)
+    z_all = 0.0
+    @inbounds for idx in 1:n_k
+        w = isfinite(lps[idx]) ? exp(lps[idx] - m_all) : 0.0
+        ws[idx] = w
+        z_all += w
+    end
+    z_all > 0.0 || return Float64(k_lo)
+    if target_lc >= -0.6931471805599453
+        u_target = (-expm1(target_lc)) * z_all
+        acc = 0.0
+        @inbounds for idx in 1:n_k
+            acc += ws[idx]
+            if acc >= u_target
+                return Float64(k_lo + idx - 1)
+            end
+        end
+        return Float64(k_hi)
+    else
+        ccdf_target = exp(target_lc) * z_all
+        acc = 0.0
+        @inbounds for idx in n_k:-1:1
+            # `acc` is proportional to P(X > k_lo + idx - 1)
+            if acc <= ccdf_target
+                if idx == 1 || (acc + ws[idx]) > ccdf_target
+                    return Float64(k_lo + idx - 1)
+                end
+            end
+            acc += ws[idx]
+        end
+        return Float64(k_lo)
+    end
 end
 
 @inline function _safe_logccdf(d::UnivariateDistribution, t::Float64)::Float64
@@ -903,6 +1062,12 @@ end
         lc_lo = isfinite(lo) ? _safe_logsurv_inclusive(d.untruncated, lo) : 0.0
         lc_hi = isfinite(hi) ? _safe_logccdf(d.untruncated, hi) : -Inf
         tp = Float64(d.tp)
+        if tp <= 1e-12 || (isfinite(lc_hi) && lc_hi >= lc_lo)
+            ok_bd, k_lo_bd, k_hi_bd = _bounded_discrete_trunc_bounds(d)
+            if ok_bd
+                return _bounded_discrete_trunc_logccdf(d, t, k_lo_bd, k_hi_bd)
+            end
+        end
         l_tp = if tp > 1e-200
             log(tp)
         elseif isfinite(lc_lo)
@@ -1045,13 +1210,12 @@ end
                 return p
             end
             if d.ρ isa Distributions.DiscreteNonParametric
-                tol_t = 16.0 * eps(max(abs(t), abs(μ_ls)))
                 xs = Distributions.support(d.ρ)
                 ps = Distributions.probs(d.ρ)
                 acc = 0.0
                 @inbounds for i in eachindex(xs)
                     xi = Float64(xs[i])
-                    if isfinite(xi) && abs(μ_ls + σ_ls * xi - t) <= tol_t
+                    if isfinite(xi) && (μ_ls + σ_ls * xi == t)
                         acc += Float64(ps[i])
                     end
                 end
@@ -1527,32 +1691,78 @@ function surrogate_rates_competing(dists::AbstractVector{<:UnivariateDistributio
     # Remaining infinite tail [t_hi, ∞) when t_cap == Inf
     if isinf(t_cap)
         t_hi = uniq_knots[end]
+        @inline function _pareto_tail_alpha(d_p::UnivariateDistribution)::Float64
+            if d_p isa Pareto
+                return Float64(Distributions.shape(d_p))
+            elseif d_p isa Distributions.LocationScale
+                return Float64(d_p.σ) > 0.0 ? _pareto_tail_alpha(d_p.ρ) : Inf
+            elseif d_p isa Distributions.Truncated
+                return isinf(_bound_hi(d_p.upper)) ? _pareto_tail_alpha(d_p.untruncated) : Inf
+            elseif d_p isa Distributions.Censored
+                return isinf(_bound_hi(d_p.upper)) ? _pareto_tail_alpha(d_p.uncensored) : Inf
+            elseif d_p isa Distributions.MixtureModel
+                ps_m = Distributions.probs(d_p); cs_m = Distributions.components(d_p)
+                a_min = Inf
+                for i in eachindex(cs_m)
+                    Float64(ps_m[i]) > 0.0 && (a_min = min(a_min, _pareto_tail_alpha(cs_m[i])))
+                end
+                return a_min
+            end
+            return Inf
+        end
+        alpha_sum = 0.0
+        for j in 1:K
+            aj = _pareto_tail_alpha(dists[j])
+            if !isfinite(aj)
+                alpha_sum = Inf
+                break
+            end
+            alpha_sum += aj
+        end
+        tail_diverges = alpha_sum <= 1.0
         tail_surv = 1.0
         for j in 1:K
             tail_surv *= _surv_strict_comp(dists[j], t_hi)
             tail_surv == 0.0 && break
         end
+        if tail_diverges && tail_surv > 0.0
+            mean_min = Inf
+        end
         if tail_surv > 1e-15
-            s_tail = t_hi > 0.0 ? (t_hi * 0.25) : 1.0
-            mean_min += _adapt_gl_quad(u -> begin
-                u >= 1.0 - 1e-14 && return 0.0
-                om = 1.0 - u
-                t = t_hi + s_tail * u / om
-                jac = s_tail / (om * om)
-                prod_s = 1.0
-                @inbounds for j in 1:K
-                    prod_s *= _surv_strict_comp(dists[j], t)
-                    prod_s == 0.0 && return 0.0
+            if !tail_diverges
+                s_tail = t_hi > 0.0 ? (t_hi * 0.25) : 1.0
+                t_p1 = max(t_hi + 1.0, 1e100)
+                t_p2 = 1e200
+                s_p1 = 1.0; s_p2 = 1.0
+                for j in 1:K
+                    s_p1 *= _surv_strict_comp(dists[j], t_p1)
+                    s_p2 *= _surv_strict_comp(dists[j], t_p2)
                 end
-                prod_s * jac
-            end, 0.0, 1.0)
+                if s_p1 > 0.0 && s_p2 > 0.0 && (s_p2 * t_p2) >= 0.5 * (s_p1 * t_p1)
+                    mean_min = Inf
+                else
+                    mean_min += _adapt_gl_quad(u -> begin
+                        u >= 1.0 - 1e-14 && return 0.0
+                        om = 1.0 - u
+                        t = t_hi + s_tail * u / om
+                        jac = s_tail / (om * om)
+                        prod_s = 1.0
+                        @inbounds for j in 1:K
+                            prod_s *= _surv_strict_comp(dists[j], t)
+                            prod_s == 0.0 && return 0.0
+                        end
+                        prod_s * jac
+                    end, 0.0, 1.0)
+                end
+            end
+            s_tail_p = t_hi > 0.0 ? (t_hi * 0.25) : 1.0
             for k in cont_idxs
                 dk = dists[k]
                 probs[k] += _adapt_gl_quad(u -> begin
                     u >= 1.0 - 1e-14 && return 0.0
                     om = 1.0 - u
-                    t = t_hi + s_tail * u / om
-                    jac = s_tail / (om * om)
+                    t = t_hi + s_tail_p * u / om
+                    jac = s_tail_p / (om * om)
                     val = if dk isa Distributions.Censored
                         (t > _bound_lo(dk.lower) && t < _bound_hi(dk.upper)) ? Float64(Distributions.pdf(dk.uncensored, t)) : 0.0
                     else
@@ -1709,6 +1919,25 @@ CompiledAutonomousExit(species_idx::Int, policy::Symbol,
 Zero-allocation concrete-return version of `sample_autonomous_hop` encoding `nothing`
 destinations as `0`.
 """
+@inline function _div_total_rate(e::Float64, spec::CompiledAutonomousExit)::Float64
+    tr = spec.total_rate
+    if isfinite(tr)
+        return e / tr
+    end
+    r_max = 0.0
+    @inbounds for r in spec.rates
+        r > r_max && (r_max = r)
+    end
+    if isfinite(r_max) && r_max > 0.0
+        s_norm = 0.0
+        @inbounds for r in spec.rates
+            r > 0.0 && (s_norm += r / r_max)
+        end
+        return (e / s_norm) / r_max
+    end
+    return e / tr
+end
+
 @inline function _sample_autonomous_hop_int(noise::AbstractSellkeNoise, spec::CompiledAutonomousExit,
                                             entity_id::UInt64, hop_step::Int)::Tuple{Float64, Int, Int}
     pol = spec.policy
@@ -1716,7 +1945,7 @@ destinations as `0`.
         return (Inf, 0, 0)
     elseif pol === :markov
         e = draw_exp(noise, LANE_DWELL, entity_id, 0, hop_step)
-        τ = e / spec.total_rate
+        τ = _div_total_rate(e, spec)
         k = length(spec.rx_idxs) == 1 ? 1 :
             draw_categorical(noise, spec.rates, entity_id, 0, hop_step)
         @inbounds return (τ, _dest_to_int(spec.dest_idxs[k]), spec.rx_idxs[k])
@@ -2031,6 +2260,12 @@ function _inv_logccdf_safe(d::UnivariateDistribution, target_lc::Float64)::Float
         elseif isfinite(hi) && isfinite(lc_lo)
             lc_hi = _safe_logccdf(d.untruncated, hi)
             tp = Float64(d.tp)
+            if tp <= 1e-12 || (isfinite(lc_hi) && lc_hi >= lc_lo)
+                ok_bd, k_lo_bd, k_hi_bd = _bounded_discrete_trunc_bounds(d)
+                if ok_bd
+                    return _bounded_discrete_trunc_inv_logccdf(d, target_lc, k_lo_bd, k_hi_bd)
+                end
+            end
             l_tp = if tp > 1e-200
                 log(tp)
             elseif isfinite(lc_hi) && lc_hi < lc_lo
@@ -2322,6 +2557,13 @@ function sample_conditional_residual(noise::AbstractSellkeNoise, d::UnivariateDi
     if d isa Distributions.Censored
         lo_c = _bound_lo(d.lower)
         hi_c = _bound_hi(d.upper)
+        if isfinite(lo_c) && lo_c == hi_c
+            if age < lo_c || (inclusive && age == lo_c)
+                return lo_c - age
+            end
+            cmp_str = inclusive ? ">=" : ">"
+            throw(DomainError(age, "Impossible initial age $age for distribution $d: P(D $cmp_str a) = 0."))
+        end
         if age > hi_c || (!inclusive && age >= hi_c)
             cmp_str = inclusive ? ">=" : ">"
             throw(DomainError(age, "Impossible initial age $age for distribution $d: P(D $cmp_str a) = 0."))
@@ -2717,10 +2959,9 @@ function _build_age_density_table(density_fn::Function, t_cap::Float64, scale_hi
     end
     sort!(raw_knots)
     knots = Float64[raw_knots[1]]
-    knot_scale = max(1e-300, t_hi_fin)
     for k in 2:length(raw_knots)
         xk = raw_knots[k]
-        if xk - knots[end] > 1e-13 * max(knot_scale, xk)
+        if xk - knots[end] > 1e-13 * max(1e-300, xk)
             push!(knots, xk)
         elseif k == length(raw_knots) && xk > knots[end]
             knots[end] = xk
@@ -3089,15 +3330,12 @@ function _integrate_exp_surv(d::UnivariateDistribution, r::Float64)::Float64
     if isfinite(t_cap) && t_cap <= 0.0
         return 0.0
     end
+    _safe_ccdf(d, 0.0) <= 0.0 && return 0.0
     s_hint = min(_dist_scale_hint(d), 1.0 / r)
     ek = Float64[1.0 / r]
     _collect_dist_age_knots!(ek, d, t_cap)
-    tbl = try
-        _build_age_density_table(t -> exp(-r * t) * _safe_ccdf(d, t), t_cap, s_hint; extra_knots = ek)
-    catch
-        nothing
-    end
-    return tbl !== nothing ? tbl.total_mass : 0.0
+    tbl = _build_age_density_table(t -> exp(-r * t) * _safe_ccdf(d, t), t_cap, s_hint; extra_knots = ek)
+    return tbl.total_mass
 end
 
 function _sample_given_age(noise::AbstractSellkeNoise, spec::CompiledAutonomousExit, age::Float64,
@@ -4066,6 +4304,12 @@ function with_sellke(rn::ReactionSystem;
                 end
                 tag = Symbol(:prog_, src, :_to_, dst === nothing ? :sink : dst)
                 ps = if val isa PassageSpec
+                    if val.source !== :_ && val.source !== src
+                        throw(ArgumentError("`with_sellke`: conflicting source in `PassageSpec` (`$(val.source)`) for exit key `$src => $(dst === nothing ? :nothing : dst)`."))
+                    end
+                    if val.dest !== nothing && val.dest !== dst
+                        throw(ArgumentError("`with_sellke`: conflicting destination in `PassageSpec` (`$(val.dest)`) for exit key `$src => $(dst === nothing ? :nothing : dst)`."))
+                    end
                     PassageSpec(val.rx_tag === :direct ? tag : val.rx_tag,
                                 val.source === :_ ? src : val.source,
                                 val.dest === nothing ? dst : val.dest,

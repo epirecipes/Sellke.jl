@@ -83,7 +83,7 @@ end
 @inline function _dm_safe_exp_prod(a::Float64, b::Float64, h::Float64)::Float64
     (a == 0.0 || b == 0.0) && return 0.0
     eh = exp(-h)
-    if eh > 0.0
+    if eh >= floatmin(Float64)
         return _dm_safe_prod3(a, b, eh)
     end
     isfinite(h) || return 0.0
@@ -103,9 +103,10 @@ derivative matrices `∂P / ∂β`, `∂P / ∂γ` over all states `(S, I, R)` w
 function build_discrete_sir_oracle(S0::Int, I0::Int, β::Real, γ::Real;
                                    N::Int = S0 + I0, dt::Real = 1.0,
                                    max_states::Int = 5000)::ExactDiscreteOracle
-    (S0 >= 0 && I0 >= 0 && N >= S0 + I0 && β >= 0 && γ >= 0 && dt > 0 && max_states >= 1) ||
-        throw(ArgumentError("Invalid parameters for build_discrete_sir_oracle."))
     βf, γf, dtf = Float64(β), Float64(γ), Float64(dt)
+    (S0 >= 0 && I0 >= 0 && N >= S0 + I0 && isfinite(βf) && βf >= 0.0 &&
+     isfinite(γf) && γf >= 0.0 && isfinite(dtf) && dtf > 0.0 && max_states >= 1) ||
+        throw(ArgumentError("Invalid parameters for build_discrete_sir_oracle."))
     R0_init = N - S0 - I0
     est_states = (S0 + 1) * (S0 + 2 * I0 + 2) ÷ 2
     est_states <= max_states ||
@@ -286,7 +287,8 @@ function discrete_score_gradient(S0::Int, I0::Int, β::Real, γ::Real, K::Int;
     t0 = time()
     (param === :β || param === :γ) || throw(ArgumentError("param must be :β or :γ."))
     βf, γf, dtf = Float64(β), Float64(γ), Float64(dt)
-    (S0 >= 0 && I0 >= 0 && K >= 0 && βf >= 0.0 && γf >= 0.0 && dtf > 0.0 && N >= 1 && N >= S0 + I0 && n_replicates >= 1) ||
+    (S0 >= 0 && I0 >= 0 && K >= 0 && isfinite(βf) && βf >= 0.0 &&
+     isfinite(γf) && γf >= 0.0 && isfinite(dtf) && dtf > 0.0 && N >= 1 && N >= S0 + I0 && n_replicates >= 1) ||
         throw(ArgumentError("Invalid arguments for discrete_score_gradient."))
     if param === :β && (βf <= 0.0)
         throw(DomainError(βf, "discrete_score_gradient is singular at the support-changing boundary β = 0 (p_I = 0); use discrete_weak_derivative_gradient or discrete_boundary_gradient."))
@@ -789,6 +791,9 @@ function verify_discrete_dkw_coverage(S0::Int, I0::Int, β::Real, γ::Real, K::I
                                       seed::Integer = 1)
     eps_dkw = discrete_dkw_band(S0; alpha = alpha)
     βf, γf, dtf = Float64(β), Float64(γ), Float64(dt)
+    (I0 >= 0 && N >= S0 + I0 && K >= 0 && n_replicates >= 1 &&
+     isfinite(βf) && βf >= 0.0 && isfinite(γf) && γf >= 0.0 && isfinite(dtf) && dtf > 0.0) ||
+        throw(ArgumentError("Invalid arguments for verify_discrete_dkw_coverage."))
     pR = -expm1(-γf * dtf)
 
     sup_errs = Vector{Float64}(undef, n_replicates)
@@ -839,7 +844,7 @@ function discrete_fluctuation_covariance(s0::Real, i0::Real, β::Real, γ::Real,
                                          dt::Real = 1.0)
     sf, i_f, βf, γf, dtf = Float64(s0), Float64(i0), Float64(β), Float64(γ), Float64(dt)
     (0.0 <= sf <= 1.0 && 0.0 <= i_f <= 1.0 && sf + i_f <= 1.0 + 1e-12 &&
-     isfinite(βf) && βf >= 0.0 && isfinite(γf) && γf >= 0.0 && K >= 0 && dtf > 0.0) ||
+     isfinite(βf) && βf >= 0.0 && isfinite(γf) && γf >= 0.0 && K >= 0 && isfinite(dtf) && dtf > 0.0) ||
         throw(ArgumentError("Invalid initial proportions, rates, or K/dt."))
     rf = max(0.0, 1.0 - sf - i_f)
 
@@ -866,8 +871,8 @@ function discrete_fluctuation_covariance(s0::Real, i0::Real, β::Real, γ::Real,
         hI = i > 0.0 ? _dm_safe_prod3(βf, dtf, i) : 0.0
         p = -expm1(-hI)
         surv_p = exp(-hI)
-        dp_di = (surv_p == 0.0 || βf == 0.0) ? 0.0 : _dm_safe_prod3(βf, dtf, surv_p)
-        s_dp_di = (s == 0.0 || dp_di == 0.0) ? 0.0 : (isfinite(dp_di) ? (s * dp_di) : _dm_safe_prod3(s * βf, dtf, surv_p))
+        dp_di = βf == 0.0 ? 0.0 : _dm_safe_exp_prod(βf, dtf, hI)
+        s_dp_di = (s == 0.0 || dp_di == 0.0) ? 0.0 : (isfinite(dp_di) ? (s * dp_di) : _dm_safe_exp_prod(s * βf, dtf, hI))
 
         # Jacobian DF(x) of F(s, i, r) = (s * surv_p, i * surv_q + s * p, r + i * q)
         DF = [surv_p    -s_dp_di            0.0;

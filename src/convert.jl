@@ -279,6 +279,12 @@ struct _CompartmentExpansionPlan
     reason::String
 end
 
+@inline function _is_finite_exp(d::UnivariateDistribution)::Bool
+    d isa Exponential || return false
+    r = 1.0 / Float64(Distributions.scale(d))
+    return isfinite(r) && r > 0.0
+end
+
 function _analyze_compartment_expansion(spec::CompiledAutonomousExit, u0_count::Int,
                                         sp_name::Symbol;
                                         expand_erlang::Bool = false,
@@ -303,7 +309,7 @@ function _analyze_compartment_expansion(spec::CompiledAutonomousExit, u0_count::
         nonexp_idxs = Int[]
         for i in eachindex(spec.dists)
             d = spec.dists[i]
-            if d isa Exponential
+            if _is_finite_exp(d)
                 push!(exp_dests, spec.dest_idxs[i])
                 push!(exp_rates, 1.0 / Float64(Distributions.scale(d)))
                 push!(exp_rxs, spec.rx_idxs[i])
@@ -421,7 +427,7 @@ function _analyze_compartment_expansion(spec::CompiledAutonomousExit, u0_count::
         if spec.policy === :composite
             for i in eachindex(spec.ext_dists)
                 d = spec.ext_dists[i]
-                if d isa Exponential
+                if _is_finite_exp(d)
                     push!(exp_dests, spec.ext_dest_idxs[i])
                     push!(exp_rates, 1.0 / Float64(Distributions.scale(d)))
                     push!(exp_rxs, spec.ext_rx_idxs[i])
@@ -627,7 +633,7 @@ function _analyze_conversion_traits(prob::SellkeProblem;
         spec = auto_exits[u]
         plan = _analyze_compartment_expansion(spec, prob.u0[u], ad.species_names[u])
         plans[u] = plan
-        is_mem_exp = (spec.policy === :competing && !spec.has_time_dep && all(d -> d isa Exponential, spec.dists))
+        is_mem_exp = (spec.policy === :competing && !spec.has_time_dep && all(_is_finite_exp, spec.dists))
         if spec.policy !== :absorbing && spec.policy !== :markov && !is_mem_exp
             if prob.u0[u] > 0
                 has_nonexp_init_occ = true
@@ -663,7 +669,7 @@ function _analyze_conversion_traits(prob::SellkeProblem;
     nonmarkov_sp_set = Set(u for u in sc.autonomous if begin
         sp_u = auto_exits[u]
         sp_u !== nothing && !(sp_u.policy === :absorbing || sp_u.policy === :markov ||
-                              (sp_u.policy === :competing && !sp_u.has_time_dep && all(d -> d isa Exponential, sp_u.dists)))
+                              (sp_u.policy === :competing && !sp_u.has_time_dep && all(_is_finite_exp, sp_u.dists)))
     end)
     # Treat pure all-Exponential PassageSpec overrides as Markov (exact without Erlang expansion)
     has_nonexp_eff = !isempty(nonmarkov_sp_set) || !isempty(_compile_driven_thresholds(rep))
@@ -2434,16 +2440,12 @@ function SciMLBase.DiscreteProblem(prob::SellkeProblem;
     init_cb = SciMLBase.DiscreteCallback(
         (u, t, integrator) -> false,
         integrator -> nothing;
-        initialize = (c, u, t, integrator) -> (cb.last_t[] = Float64(t); nothing),
+        initialize = (c, u, t, integrator) -> (integrator.p.last_t[] = Float64(t); SciMLBase.u_modified!(integrator, false); nothing),
         save_positions = (false, false),
     )
-    if haskey(kwargs, :callback) && kwargs[:callback] !== nothing
-        user_cb = kwargs[:callback]
-        merged_cb = SciMLBase.CallbackSet(init_cb, user_cb)
-        kw_rest = Base.structdiff(NamedTuple(kwargs), (callback = nothing,))
-        return SciMLBase.DiscreteProblem(_chain_binomial_step!, u0_vec, prob.tspan, cb; dt = dtf, callback = merged_cb, kw_rest...)
-    end
-    return SciMLBase.DiscreteProblem(_chain_binomial_step!, u0_vec, prob.tspan, cb; dt = dtf, callback = init_cb, kwargs...)
+    kw_rest = haskey(kwargs, :callback) ? Base.structdiff(NamedTuple(kwargs), (callback = nothing,)) : NamedTuple(kwargs)
+    cb_use = (haskey(kwargs, :callback) && kwargs[:callback] !== nothing) ? SciMLBase.CallbackSet(init_cb, kwargs[:callback]) : init_cb
+    return SciMLBase.DiscreteProblem(_chain_binomial_step!, u0_vec, prob.tspan, cb; dt = dtf, callback = cb_use, kw_rest...)
 end
 
 """
@@ -2553,6 +2555,9 @@ function SciMLBase.solve(dprob::SciMLBase.DiscreteProblem, alg::SellkeChainBinom
     (isfinite(t0) && isfinite(t1) && t1 >= t0) ||
         throw(ArgumentError("SellkeChainBinomial requires finite tspan `(t0, t1)` with `t1 >= t0`."))
     ΔT = t1 - t0
+    if ΔT > 0.0 && (t0 + dt_use <= t0 || t1 - dt_use >= t1)
+        throw(DomainError(dt_use, "SellkeChainBinomial time step dt=$dt_use is below Float64 resolution on tspan=($t0, $t1); cannot advance without zero-width steps."))
+    end
     step_range_cb = _build_discrete_step_range(t0, dt_use, t1)
     if ΔT == 0.0
         n_full = 0
@@ -2561,8 +2566,13 @@ function SciMLBase.solve(dprob::SciMLBase.DiscreteProblem, alg::SellkeChainBinom
         n_full = max(0, length(step_range_cb) - 1)
         has_partial = Float64(step_range_cb[end]) < t1
     else
-        n_full = max(0, floor(Int, ΔT / dt_use))
-        while t0 + Float64(n_full + 1) * dt_use <= t1
+        q_steps = ΔT / dt_use
+        (isfinite(q_steps) && q_steps < Float64(typemax(Int) - 2)) ||
+            throw(DomainError(dt_use, "SellkeChainBinomial step count $(q_steps) on tspan=($t0, $t1) exceeds Int range."))
+        n_full = max(0, floor(Int, q_steps))
+        while n_full < typemax(Int) - 1
+            t_try = t0 + Float64(n_full + 1) * dt_use
+            (isfinite(t_try) && t_try > t0 + Float64(n_full) * dt_use && t_try <= t1) || break
             n_full += 1
         end
         has_partial = (t0 + Float64(n_full) * dt_use) < t1
@@ -2597,6 +2607,9 @@ function SciMLBase.solve(dprob::SciMLBase.DiscreteProblem, alg::SellkeChainBinom
     for step in 1:total_steps
         is_last_partial = (step > n_full)
         t_next = is_last_partial ? t1 : _discrete_step_time(step_range_cb, t0, dt_use, step, t1)
+        if t_next <= t_cur
+            throw(DomainError(dt_use, "SellkeChainBinomial time step dt=$dt_use stalled at t=$t_cur (t_next=$t_next)."))
+        end
         # In :probability (discrete-generation) mode, a partial remainder < dt before the next
         # generation tick does not execute a full generation transition; advance time with state unchanged.
         if is_last_partial && p_run isa _ChainBinomialParams && p_run.hazard_mode === :probability

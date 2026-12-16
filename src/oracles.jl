@@ -694,7 +694,30 @@ function _ball_laplace_bigfloat(dwell::UnivariateDistribution)
     elseif dwell isa Distributions.LocationScale
         μb = BigFloat(dwell.μ)
         σb = BigFloat(dwell.σ)
-        sub_ϕ, sub_exact = _ball_laplace_bigfloat(dwell.ρ)
+        ρ = dwell.ρ
+        if ρ isa Dirac
+            vb = μb + σb * BigFloat(ρ.value)
+            return (θ -> (θ == zero(BigFloat) ? one(BigFloat) : exp(-θ * vb)), true)
+        elseif ρ isa Binomial
+            nb_int, pb_raw = Distributions.params(ρ)
+            nb_int == 0 && return (θ -> (θ == zero(BigFloat) ? one(BigFloat) : exp(-θ * μb)), true)
+            pb = BigFloat(pb_raw)
+            qb = one(BigFloat) - pb
+            μ_per = μb / BigFloat(nb_int)
+            return (θ -> (θ == zero(BigFloat) ? one(BigFloat) :
+                          (qb * exp(-θ * μ_per) + pb * exp(-θ * (μ_per + σb)))^nb_int), true)
+        elseif ρ isa DiscreteNonParametric
+            xsb = [μb + σb * BigFloat(x) for x in Distributions.support(ρ)]
+            psb = BigFloat.(Distributions.probs(ρ))
+            return (θ -> (θ == zero(BigFloat) ? one(BigFloat) :
+                          sum(psb[i] * exp(-θ * xsb[i]) for i in eachindex(psb) if psb[i] > zero(BigFloat))), true)
+        elseif ρ isa Distributions.MixtureModel
+            psb = BigFloat.(Distributions.probs(ρ))
+            subs = [_ball_laplace_bigfloat(Distributions.LocationScale(dwell.μ, dwell.σ, c; check_args = false)) for c in Distributions.components(ρ)]
+            all_ex = all(last, subs)
+            return (θ -> sum(psb[i] * subs[i][1](θ) for i in eachindex(psb) if psb[i] > zero(BigFloat)), all_ex)
+        end
+        sub_ϕ, sub_exact = _ball_laplace_bigfloat(ρ)
         return (θ -> (θ == zero(BigFloat) ? one(BigFloat) : exp(-θ * μb) * sub_ϕ(θ * σb)), sub_exact)
     elseif dwell isa Distributions.MixtureModel
         psb = BigFloat.(Distributions.probs(dwell))

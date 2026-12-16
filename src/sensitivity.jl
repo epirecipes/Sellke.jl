@@ -382,16 +382,44 @@ end
 function _summarize_counterfactual(base_vals::Vector{Float64}, alt_vals::Vector{Float64})::CounterfactualResult
     M = length(base_vals)
     diffs = alt_vals .- base_vals
-    mb = sum(base_vals) / M
-    ma = sum(alt_vals) / M
-    md = ma - mb
-    vb = M > 1 ? sum((x - mb)^2 for x in base_vals) / (M - 1) : 0.0
-    va = M > 1 ? sum((x - ma)^2 for x in alt_vals) / (M - 1) : 0.0
-    vd = M > 1 ? sum((x - md)^2 for x in diffs) / (M - 1) : 0.0
-    se = sqrt(vd / M)
-    cov_ab = M > 1 ? sum((base_vals[i] - mb) * (alt_vals[i] - ma) for i in 1:M) / (M - 1) : 0.0
-    corr = (vb > 0.0 && va > 0.0) ? clamp(cov_ab / sqrt(vb * va), -1.0, 1.0) : 0.0
-    vrf = vd > 0.0 ? (vb + va) / vd : ((vb + va) == 0.0 ? 1.0 : Inf)
+    @inline function _cf_mean_var_scale(xs::Vector{Float64})
+        n = length(xs)
+        any(x -> !isfinite(x), xs) && return (sum(xs) / Float64(n), NaN, 0.0)
+        max_a = maximum(abs, xs)
+        max_a == 0.0 && return (0.0, 0.0, 0.0)
+        m_s = sum(x / max_a for x in xs) / Float64(n)
+        m = m_s * max_a
+        n <= 1 && return (m, 0.0, 0.0)
+        max_d = maximum(abs(x / max_a - m_s) for x in xs)
+        max_d == 0.0 && return (m, 0.0, 0.0)
+        ss = sum(((x / max_a - m_s) / max_d)^2 for x in xs)
+        sd_scaled = max_d * sqrt(ss / Float64(n - 1))
+        sd = sd_scaled * max_a
+        return (m, sd * sd, sd)
+    end
+    mb, vb, sdb = _cf_mean_var_scale(base_vals)
+    ma, va, sda = _cf_mean_var_scale(alt_vals)
+    md, vd, sdd = _cf_mean_var_scale(diffs)
+    se = sdd / sqrt(Float64(M))
+    corr = if M > 1 && sdb > 0.0 && sda > 0.0 && isfinite(mb) && isfinite(ma)
+        max_db = maximum(abs(x - mb) for x in base_vals)
+        max_da = maximum(abs(x - ma) for x in alt_vals)
+        if max_db > 0.0 && max_da > 0.0
+            sb_s = sum(((x - mb) / max_db)^2 for x in base_vals)
+            sa_s = sum(((x - ma) / max_da)^2 for x in alt_vals)
+            cov_s = sum(((base_vals[i] - mb) / max_db) * ((alt_vals[i] - ma) / max_da) for i in 1:M)
+            (sb_s > 0.0 && sa_s > 0.0) ? clamp(cov_s / (sqrt(sb_s) * sqrt(sa_s)), -1.0, 1.0) : 0.0
+        else
+            0.0
+        end
+    else
+        0.0
+    end
+    vrf = if sdd > 0.0
+        (sdb / sdd)^2 + (sda / sdd)^2
+    else
+        (sdb == 0.0 && sda == 0.0) ? 1.0 : Inf
+    end
     return CounterfactualResult(mb, ma, md, se, (md - 1.96 * se, md + 1.96 * se),
                                 corr, vrf, base_vals, alt_vals, diffs, M)
 end
@@ -923,6 +951,7 @@ function simulate_split_coupled(prob_base::SellkeProblem, prob_alt::SellkeProble
         _eval_prop_pvec!(rgf1!, has_params1, rb, fb, pb, t)
 
         tot = 0.0
+        r_max = 0.0
         @inbounds for r in 1:n_rx
             a_en = _is_rx_enabled(ad0.reactions[r], ua)
             b_en = _is_rx_enabled(ad1.reactions[r], ub)
@@ -936,18 +965,30 @@ function simulate_split_coupled(prob_base::SellkeProblem, prob_alt::SellkeProble
             b = b_raw > 0.0 ? b_raw : 0.0
             ra[r] = a
             rb[r] = b
-            tot += max(a, b)
+            mab = max(a, b)
+            mab > r_max && (r_max = mab)
+            tot += mab
         end
-        tot <= 0.0 && break
+        r_max <= 0.0 && break
 
-        dt = -log(rand(rng)) / tot
+        scale_split = isfinite(tot) ? 1.0 : (1.0 / r_max)
+        tot_s = tot
+        if scale_split != 1.0
+            tot_s = 0.0
+            @inbounds for r in 1:n_rx
+                tot_s += max(ra[r], rb[r]) * scale_split
+            end
+        end
+
+        e_wait = -log(rand(rng))
+        dt = scale_split == 1.0 ? (e_wait / tot_s) : ((e_wait / tot_s) / r_max)
         t += dt
         t > t_end && break
 
-        u_draw = rand(rng) * tot
+        u_draw = rand(rng) * tot_s
         acc = 0.0
         @inbounds for r in 1:n_rx
-            a = ra[r]; b = rb[r]
+            a = ra[r] * scale_split; b = rb[r] * scale_split
             c_shared = min(a, b)
             acc += c_shared
             if u_draw <= acc
@@ -1117,20 +1158,12 @@ function compare_couplings(prob_base::SellkeProblem, prob_alt::SellkeProblem,
             throw(ArgumentError("Unknown coupling :$cpl; expected :independent, :order_stat, :individual, or :split."))
         end
 
-        diffs = ya .- yb
-        mb = sum(yb) / M
-        ma = sum(ya) / M
-        md = sum(diffs) / M
-        vb = sum((x - mb)^2 for x in yb) / max(1, M - 1)
-        va = sum((x - ma)^2 for x in ya) / max(1, M - 1)
-        vd = sum((x - md)^2 for x in diffs) / max(1, M - 1)
-        cov_ba = sum((yb[i] - mb) * (ya[i] - ma) for i in 1:M) / max(1, M - 1)
-        corr = (vb > 0.0 && va > 0.0) ? clamp(cov_ba / sqrt(vb * va), -1.0, 1.0) : 0.0
-        vrf = vd > 0.0 ? (vb + va) / vd : Inf
-        dse = sqrt(vd / M)
+        cf_row = _summarize_counterfactual(yb, ya)
+        md = cf_row.mean_diff
+        dse = cf_row.se_diff
         push!(rows, CouplingComparisonRow(cpl, md, dse,
                                           (md - 1.959963984540054 * dse, md + 1.959963984540054 * dse),
-                                          corr, vrf, time() - t0))
+                                          cf_row.corr, cf_row.vrf, time() - t0))
     end
     return rows
 end

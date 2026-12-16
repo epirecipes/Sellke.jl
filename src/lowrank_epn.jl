@@ -748,7 +748,7 @@ function draw_correlated_traits(traits::AbstractCorrelatedTraits, N::Integer;
             B[i] = traits.inf_vals[idx]
         end
     end
-    ma = sum(A) / Nf; mb = sum(B) / Nf
+    ma = sum(a / Nf for a in A); mb = sum(b / Nf for b in B)
     max_da = Nf > 1 ? maximum(abs(a - ma) for a in A) : 0.0
     max_db = Nf > 1 ? maximum(abs(b - mb) for b in B) : 0.0
     corr = if Nf > 1 && max_da > 0.0 && max_db > 0.0
@@ -759,7 +759,8 @@ function draw_correlated_traits(traits::AbstractCorrelatedTraits, N::Integer;
     else
         0.0
     end
-    eab = sum(A[i] * B[i] for i in 1:Nf) / Nf
+    inv_Nf = 1.0 / Float64(Nf)
+    eab = sum(_lr_safe_prod3(A[i], B[i], inv_Nf) for i in 1:Nf)
     return (A = A, B = B, emp_corr = corr, emp_eab = eab)
 end
 
@@ -793,14 +794,17 @@ function final_size_correlated_traits(traits::AbstractCorrelatedTraits,
     tr = draw_correlated_traits(traits, N_tot; noise = noise)
     A, B = tr.A, tr.B
 
-    # Sort susceptible effective thresholds θ_i = Q_i / A_i once in O(S0 log S0)
-    # Uses sub_id = 1 to match rank-1 simulate_lowrank(..., mode = :channel_exact) pathwise!
-    sus_pairs = Tuple{Float64, Int}[]
+    # Sort susceptible effective thresholds by log(Q_i) - log(A_i) once in O(S0 log S0)
+    # without overflowing Q_i / A_i; uses sub_id = 1 to match rank-1 simulate_lowrank!
+    sus_pairs = Tuple{Float64, Float64, Float64, Int}[]
     sizehint!(sus_pairs, s0)
     for i in 1:s0
         q = draw_exp(noise, LANE_Q_IND, i, 1, 1)
-        θ = A[i] > 0.0 ? q / A[i] : Inf
-        push!(sus_pairs, (θ, i))
+        ai = A[i]
+        if ai > 0.0
+            key = q > 0.0 ? (log(q) - log(ai)) : -Inf
+            push!(sus_pairs, (key, q, ai, i))
+        end
     end
     sort!(sus_pairs; by = first)
 
@@ -819,8 +823,10 @@ function final_size_correlated_traits(traits::AbstractCorrelatedTraits,
     end
     z = 0
     ptr = 1
-    while ptr <= s0 && isfinite(sus_pairs[ptr][1]) && sus_pairs[ptr][1] <= H
-        i = sus_pairs[ptr][2]
+    n_sus_pos = length(sus_pairs)
+    while ptr <= n_sus_pos
+        _, qi, ai, i = sus_pairs[ptr]
+        (isinf(H) || _lr_safe_prod2(ai, H) >= qi) || break
         infected[i] = true
         z += 1
         τ = draw_dwell(noise, dwell_dist, UInt64(i), 0, 1)
@@ -861,8 +867,34 @@ function simulate_correlated_traits(traits::AbstractCorrelatedTraits,
     (isfinite(βf) && βf >= 0.0) || throw(ArgumentError("β must be finite and >= 0; got $β."))
     N_tot >= 1 || throw(ArgumentError("simulate_correlated_traits requires S0 + I0 >= 1; got S0=$s0, I0=$i0."))
     tr = draw_correlated_traits(traits, N_tot; noise = noise)
-    W_sus = reshape(tr.A, N_tot, 1)
-    W_inf = reshape((βf / Nf) .* tr.B, N_tot, 1)
+    # Balance binary exponent of (β / N) across W_sus and W_inf to avoid intermediate overflow/underflow
+    W_sus = Matrix{Float64}(undef, N_tot, 1)
+    W_inf = Matrix{Float64}(undef, N_tot, 1)
+    if βf == 0.0
+        @inbounds for i in 1:N_tot
+            W_sus[i, 1] = tr.A[i]
+            W_inf[i, 1] = 0.0
+        end
+    else
+        mβ, eβ = frexp(βf)
+        mN, eN = frexp(Nf)
+        m_ratio = mβ / mN
+        e_ratio = eβ - eN
+        max_a = maximum(tr.A)
+        max_b = maximum(tr.B)
+        ea_max = max_a > 0.0 ? exponent(max_a) : 0
+        eb_max = max_b > 0.0 ? exponent(max_b) : 0
+        # Choose shift `k` on W_sus and `e_ratio - k` on W_inf so both maxima stay near exponent 0
+        k_ideal = fld(e_ratio + eb_max - ea_max, 2)
+        k_lo = max(-1020 - ea_max, e_ratio + eb_max - 1020)
+        k_hi = min(1020 - ea_max, e_ratio + eb_max + 1020)
+        k_sus = k_lo <= k_hi ? clamp(k_ideal, k_lo, k_hi) : clamp(k_ideal, -1020 - ea_max, 1020 - ea_max)
+        k_inf = e_ratio - k_sus
+        @inbounds for i in 1:N_tot
+            W_sus[i, 1] = ldexp(tr.A[i], k_sus)
+            W_inf[i, 1] = ldexp(m_ratio * tr.B[i], k_inf)
+        end
+    end
     lr = LowRankContact(W_sus, W_inf)
     init_inf = collect((s0 + 1):N_tot)
     return simulate_lowrank(lr, init_inf, dwell_dist, tspan;
@@ -988,31 +1020,32 @@ function build_epn(contact::Households, dwell_dist::UnivariateDistribution;
     bg_arg = Float64(β_global)
     (isfinite(bl_arg) && bl_arg >= 0.0) || throw(ArgumentError("β_local must be finite and >= 0."))
     (isfinite(bg_arg) && bg_arg >= 0.0) || throw(ArgumentError("β_global must be finite and >= 0."))
-    bl = bl_arg * contact.β_local
-    bg = bg_arg * contact.β_global / Float64(N)
+    has_local = bl_arg > 0.0 && contact.β_local > 0.0
+    has_global = bg_arg > 0.0 && contact.β_global > 0.0
     dwells = [draw_dwell(noise, dwell_dist, UInt64(j), 0, 1) for j in 1:N]
     src = Int[]
     dst = Int[]
     # Local household clique edges
-    for members in contact.members
-        mh = length(members)
-        mh <= 1 && continue
-        denom = contact.freq_dep_local ? Float64(mh) : 1.0
-        w_loc = bl / denom
-        w_loc > 0.0 || continue
-        for a in 1:mh, b in 1:mh
-            a == b && continue
-            j = members[a]; i = members[b]
-            e_thresh = draw_exp(noise, LANE_Q_IND, pack_entity_id(1, j), i, 1)
-            if w_loc * dwells[j] >= e_thresh
-                push!(src, j); push!(dst, i)
+    if has_local
+        for members in contact.members
+            mh = length(members)
+            mh <= 1 && continue
+            inv_denom = contact.freq_dep_local ? (1.0 / Float64(mh)) : 1.0
+            for a in 1:mh, b in 1:mh
+                a == b && continue
+                j = members[a]; i = members[b]
+                e_thresh = draw_exp(noise, LANE_Q_IND, pack_entity_id(1, j), i, 1)
+                if _lr_safe_prod4(bl_arg, contact.β_local, inv_denom, dwells[j]) >= e_thresh
+                    push!(src, j); push!(dst, i)
+                end
             end
         end
     end
-    # Global well-mixed edges (exact Poisson-thinned sampling in O(N + E_global) when bg > 0!)
-    if bg > 0.0
+    # Global well-mixed edges (exact Poisson-thinned sampling in O(N + E_global) when global rate > 0!)
+    if has_global
+        inv_N = 1.0 / Float64(N)
         for j in 1:N
-            rate_j = bg * dwells[j]
+            rate_j = _lr_safe_prod4(bg_arg, contact.β_global, inv_N, dwells[j])
             rate_j > 0.0 || continue
             p_edge = -expm1(-rate_j)
             if N <= 500
