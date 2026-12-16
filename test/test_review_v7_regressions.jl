@@ -453,12 +453,15 @@ Sellke._primal_f64(x::_DualV7) = Sellke._primal_f64(x.val)
         op_re.f(du_outer, [1.0, 1.0, 0.0, 0.0], nothing, 0.0)
         @test isapprox(du_outer, [-1.0, 0.9, 0.1, 1.0]; atol = 1e-12)
 
-        # R7-M14: JumpProblem throws DomainError on negative hazard_multiplier (matching SellkeHybrid)
+        # R7-M14 & R19-H1: JumpProblem throws DomainError on negative hazard_multiplier (at init & runtime)
         cf_bad = ContinuousFlow([1.0], (dxc, xc, xd, t) -> (dxc[1] = 0.0);
                                 hazard_multiplier = (xc, xd, g, t) -> -1.0)
-        jprob_bad = JumpProblem(prob_re, SortingDirect(); continuous_flow = cf_bad)
+        @test_throws DomainError JumpProblem(prob_re, SortingDirect(); continuous_flow = cf_bad)
+        cf_bad_later = ContinuousFlow([1.0], (dxc, xc, xd, t) -> (dxc[1] = 0.0);
+                                      hazard_multiplier = (xc, xd, g, t) -> t > 0.0 ? -1.0 : 1.0)
+        jprob_bad = JumpProblem(prob_re, SortingDirect(); continuous_flow = cf_bad_later)
         vrj = jprob_bad.variable_jumps[1]
-        @test_throws DomainError vrj.rate([1.0, 1.0, 0.0, 1.0], nothing, 0.0)
+        @test_throws DomainError vrj.rate([1.0, 1.0, 0.0, 1.0], nothing, 1.0)
 
         # R7-H4: approximate = :erlang rejects :general_rtc consuming expanded compartment
         rn_mb = @sellke_network begin

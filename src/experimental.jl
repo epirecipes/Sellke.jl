@@ -6,7 +6,7 @@
 module Experimental
 
 using Distributions
-using ..Sellke: AbstractSellkeNoise, SellkeNoise, LANE_Q_IND, LANE_DWELL, draw_exp, draw_dwell
+using ..Sellke: AbstractSellkeNoise, SellkeNoise, LANE_Q_IND, LANE_DWELL, draw_exp, draw_dwell, _balance_lowrank_factors
 
 export LowRankMixing, lowrank_final_size,
        DSASpec, dsa_survival_curve, dsa_loglikelihood
@@ -58,6 +58,7 @@ function lowrank_final_size(lr::LowRankMixing,
     N, R = lr.N, lr.R
     allunique(initial_infected) ||
         throw(ArgumentError("`initial_infected` contains duplicate indices."))
+    W_sus, W_inf, col_shifts = _balance_lowrank_factors(lr.W_sus, lr.W_inf)
     infected = falses(N)
     Q = [draw_exp(noise, LANE_Q_IND, 1, 0, i) for i in 1:N]
     H = zeros(Float64, R)
@@ -67,7 +68,7 @@ function lowrank_final_size(lr::LowRankMixing,
         infected[j] = true
         τ = draw_dwell(noise, dwell_dist, UInt64(j), 0, 1)
         @inbounds for r in 1:R
-            w = lr.W_inf[j, r]
+            w = W_inf[j, r]
             if w != 0.0
                 H[r] += w * τ
             end
@@ -82,7 +83,7 @@ function lowrank_final_size(lr::LowRankMixing,
             infected[i] && continue
             pressure = 0.0
             @inbounds for r in 1:R
-                w = lr.W_sus[i, r]
+                w = W_sus[i, r]
                 if w != 0.0
                     pressure += w * H[r]
                 end
@@ -92,7 +93,7 @@ function lowrank_final_size(lr::LowRankMixing,
                 changed = true
                 τ = draw_dwell(noise, dwell_dist, UInt64(i), 0, 1)
                 @inbounds for r in 1:R
-                    w = lr.W_inf[i, r]
+                    w = W_inf[i, r]
                     if w != 0.0
                         H[r] += w * τ
                     end
@@ -102,10 +103,11 @@ function lowrank_final_size(lr::LowRankMixing,
     end
 
     total_inf = count(infected)
+    H_out = Float64[col_shifts[r] == 0 ? H[r] : ldexp(H[r], col_shifts[r]) for r in 1:R]
     return (final_size = total_inf - n_init,
             total_ever_infected = total_inf,
             infected_mask = infected,
-            hazard_coords = H)
+            hazard_coords = H_out)
 end
 
 # ---------------------------------------------------------------------------

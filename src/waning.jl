@@ -853,7 +853,7 @@ function waning_flln(β::Real, dwell_dist::UnivariateDistribution,
 
     if t1 == t0
         s0_tau = (dwell_dist isa Dirac && Float64(dwell_dist.value) == 0.0) ? 0.0 :
-                 clamp(Float64(Distributions.ccdf(dwell_dist, 0.0)), 0.0, 1.0)
+                 clamp(_safe_ccdf(dwell_dist, 0.0), 0.0, 1.0)
         i_at0 = i0f * s0_tau
         r_at0 = r0f + i0f * (1.0 - s0_tau)
         seff0 = s0f + r_at0 * waning_curve(0.0)

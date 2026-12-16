@@ -273,9 +273,9 @@ Unbiased complete-path likelihood-ratio / score-function estimator of
 `∂E[f(sol)] / ∂θ = E[(f(sol) - b) * ∂ℓ(sol; θ) / ∂θ]`, using exact CTMC jump-path
 log-likelihood (`loglikelihood_jump_path`) for Markovian models or exact
 non-Markovian Sellke path log-likelihood (`loglikelihood_sellke_path`) when
-non-exponential dwell times are present. Subtracting the sample mean baseline
-`b = mean(f)` (when `control_variate = true`) leaves the estimator unbiased while
-substantially reducing variance.
+non-exponential dwell times are present. Subtracting the leave-one-out sample mean
+baseline `b_r = (∑_{j ≠ r} f_j) / (M - 1)` (when `control_variate = true` and `M >= 2`)
+leaves the estimator strictly unbiased in finite samples while substantially reducing variance.
 """
 function score_function_gradient(prob::SellkeProblem, param::Symbol, f;
                                  n_replicates::Int = 2000,
@@ -424,21 +424,6 @@ function score_function_gradient(prob::SellkeProblem, param::Symbol, f;
             end
             return acc
         end
-        # Map grouped representative driven rx_idx -> member rx_idxs (mirrors loglikelihood_jump_path)
-        grouped_map = Dict{Int, Vector{Int}}()
-        if !(use_alg isa SellkeRTC)
-            plan = _get_cached_driven_plan(prob.report, prob.exit_grouping)
-            for grp in plan.groups
-                for r_cands in grp.outcome_rx_groups
-                    if length(r_cands) > 1
-                        rxs_in_grp = Int[grp.rx_idxs[li] for li in r_cands]
-                        for r_m in rxs_in_grp
-                            grouped_map[r_m] = rxs_in_grp
-                        end
-                    end
-                end
-            end
-        end
         t_start = Float64(prob.tspan[1])
         t_end = Float64(prob.tspan[2])
 
@@ -464,16 +449,7 @@ function score_function_gradient(prob::SellkeProblem, param::Symbol, f;
                 t_ev = is_markov_inhom ? tk : t_cur
                 _eval_prop_pvec!(rgf!, has_params, rates, u_float, pvec, t_ev)
                 deriv_rgf!(drates, u_float, pvec, t_ev)
-                if haskey(grouped_map, rk)
-                    ark = 0.0; dark = 0.0
-                    for rj in grouped_map[rk]
-                        ark += max(0.0, rates[rj])
-                        dark += drates[rj]
-                    end
-                    sc += dark / ark
-                else
-                    sc += drates[rk] / rates[rk]
-                end
+                sc += drates[rk] / rates[rk]
                 ns = net_stoich[rk]
                 @inbounds for j in 1:n_sp
                     u_cur[j] += ns[j]
@@ -977,7 +953,21 @@ function _sim_network_sir_markov(W::Matrix{Float64}, γ::Vector{Float64},
             n_rec_events += 1
             @inbounds for i in 1:N
                 if i != ev_node
-                    λ[i] = max(0.0, λ[i] - W[i, ev_node])
+                    w_sub = W[i, ev_node]
+                    if w_sub > 0.0
+                        λ_new = max(0.0, λ[i] - w_sub)
+                        if λ_new <= 1e-12 * max(1.0, w_sub)
+                            acc_λ = 0.0
+                            for j in 1:N
+                                if j != i && j != clamped_node && state[j] == 1
+                                    acc_λ += W[i, j]
+                                end
+                            end
+                            λ[i] = acc_λ
+                        else
+                            λ[i] = λ_new
+                        end
+                    end
                 end
             end
         end

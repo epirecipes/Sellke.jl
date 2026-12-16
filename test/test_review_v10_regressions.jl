@@ -479,7 +479,8 @@ using Sellke
         s_noev = solve(p_obs, SellkeOrderStat(); seed = 3, saveat = [0.0, 0.5], save_events = false)
         @test_throws ArgumentError observed_signal(s_noev, [0.0, 1.0]; species = :R)
 
-        # R10-M12: loglikelihood_jump_path includes newly activated zero-pruned reaction sharing net
+        # R10-M12 & R19-H3: loglikelihood_jump_path(; net_jump=true) includes newly activated zero-pruned reaction sharing net,
+        # while reaction-labeled (!net_jump) returns -Inf when the fired rx_1 now has rate 0
         rn_2d = @sellke_network begin
             @parameters β1 β2 γ N
             β1 / N, S + I1 --> I1 + E
@@ -489,8 +490,9 @@ using Sellke
         p_2d = SellkeProblem(rn_2d, [:S => 10, :I1 => 2, :I2 => 2, :E => 0, :R => 0], (0.0, 5.0),
                              [:β1 => 0.8, :β2 => 0.0, :γ => 0.1, :N => 14.0])
         s_2d = solve(p_2d, SellkeOrderStat(); seed = 1, save_events = true)
-        ll_swap = loglikelihood_jump_path(s_2d, [:β1 => 0.0, :β2 => 0.8, :γ => 0.1, :N => 14.0])
-        @test isfinite(ll_swap)
+        ll_swap_net = loglikelihood_jump_path(s_2d, [:β1 => 0.0, :β2 => 0.8, :γ => 0.1, :N => 14.0]; net_jump = true)
+        @test isfinite(ll_swap_net)
+        @test loglikelihood_jump_path(s_2d, [:β1 => 0.0, :β2 => 0.8, :γ => 0.1, :N => 14.0]) == -Inf
 
         # R10-M13: DiscreteProblem(prob; dt) carries dt in kwargs
         dprob = DiscreteProblem(p_obs; dt = 0.1)

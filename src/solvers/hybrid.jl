@@ -859,15 +859,16 @@ function _apply_hybrid_state_pulses!(pulses::Vector{StatePulse}, t::Float64,
                     event_heap, absorbing_occ[src], src, n_move, noise, st.entry_agent_seq
                 )
                 has_k_src = _has_kernel(kernel_vec, src)
+                w_rem_tot = 0.0
                 for (rem_eid, rem_ι, _, _, _) in removed_occ
-                    if has_het_inf && inf_dists[src] !== nothing && !has_k_src
-                        _sub_u_eff_exact!(u_eff, src, u[src], rem_ι, event_heap, absorbing_occ, driven_inf_weights)
-                    end
+                    w_rem_tot += rem_ι
                     if has_k_src && active_inf_pool !== nothing
                         _remove_active_infective!(active_inf_pool, rem_eid)
                     end
                 end
-                if (!has_het_inf || inf_dists[src] === nothing) && !has_k_src
+                if has_het_inf && inf_dists[src] !== nothing && !has_k_src
+                    _sub_u_eff_exact!(u_eff, src, u[src], w_rem_tot, event_heap, absorbing_occ, driven_inf_weights)
+                elseif (!has_het_inf || inf_dists[src] === nothing) && !has_k_src
                     u_eff[src] = Float64(u[src])
                 end
             else
@@ -2991,8 +2992,7 @@ function _hybrid_inner_loop!(
                                           inf_dists, has_het_inf, kernel_vec, active_inf_pool)
                 end
                 rpos = grp_rx_pos[g_star]
-                rx_ws = Float64[max(0.0, h_buf[rpos[local_ri]]) for local_ri in rxs_oi]
-                sum(rx_ws) > 0.0 ? grp.rx_idxs[rxs_oi[draw_categorical(noise, rx_ws, eid, 2, out_idx)]] : grp.rx_idxs[rxs_oi[1]]
+                _pick_fired_rx(noise, grp, rxs_oi, rpos, h_buf, eid, out_idx)
             else
                 grp.rx_idxs[rxs_oi[1]]
             end
@@ -3706,12 +3706,13 @@ function _carry_event_heap(event_heap::BinaryMinHeap{_AutoEvent},
             best_dest = 0
             best_rx = 0
             for (kn, rx_k) in enumerate(new_sp.rx_idxs)
+                t_en_k = _find_rx_enable_time(epoch_specs, epoch_times, ev_ep, ev.src_u, rx_k, t_birth)
+                d_old_k = _find_rx_dist_at(old_sp, rx_k, t_en_k)
+                t_eval_new = d_old_k === nothing ? t_iv : t_en_k
                 d_new_k = (new_sp.has_time_dep && kn <= length(new_sp.dist_time_dep) && new_sp.dist_time_dep[kn]) ?
-                          _eval_dist_at(new_sp.dist_fns[kn], new_sp.p_sym, t_birth, true) :
+                          _eval_dist_at(new_sp.dist_fns[kn], new_sp.p_sym, t_eval_new, true) :
                           new_sp.dists[kn]
-                d_old_k = _find_rx_dist_at(old_sp, rx_k, t_birth)
                 τ_cand = if rx_k == ev.rx_idx && d_old_k !== nothing
-                    t_en_k = _find_rx_enable_time(epoch_specs, epoch_times, ev_ep, ev.src_u, rx_k, t_birth)
                     if t_en_k > t_birth
                         a_k = max(0.0, t_iv - t_en_k)
                         τ_k = max(a_k, ev.raw_time - t_en_k)
@@ -3729,7 +3730,6 @@ function _carry_event_heap(event_heap::BinaryMinHeap{_AutoEvent},
                                             ke = something(findfirst(==(rx_k), old_sp.ext_rx_idxs), 0)
                                             we > 0 && ke > we
                                         end)))
-                    t_en_k = _find_rx_enable_time(epoch_specs, epoch_times, ev_ep, ev.src_u, rx_k, t_birth)
                     age_win_k = max(0.0, ev.raw_time - t_en_k)
                     a_k = max(0.0, t_iv - t_en_k)
                     can_surv = loser_inclusive ? _has_surv_ge(d_old_k, age_win_k) :
@@ -3818,10 +3818,11 @@ function _carry_event_heap(event_heap::BinaryMinHeap{_AutoEvent},
                                something(findfirst(==(ev.rx_idx), old_sp.rx_idxs), 0) : 0
                 for (kn, rx_k) in enumerate(new_sp.ext_rx_idxs)
                     t_en_k = _find_rx_enable_time(epoch_specs, epoch_times, ev_ep, ev.src_u, rx_k, t_birth)
-                    d_new_k = (new_sp.has_time_dep && kn <= length(new_sp.ext_time_dep) && new_sp.ext_time_dep[kn]) ?
-                              _eval_dist_at(new_sp.ext_dist_fns[kn], new_sp.p_sym, t_en_k, true) :
-                              new_sp.ext_dists[kn]
                     d_old_k = _find_rx_dist_at(old_sp, rx_k, t_en_k)
+                    t_eval_new = d_old_k === nothing ? t_iv : t_en_k
+                    d_new_k = (new_sp.has_time_dep && kn <= length(new_sp.ext_time_dep) && new_sp.ext_time_dep[kn]) ?
+                              _eval_dist_at(new_sp.ext_dist_fns[kn], new_sp.p_sym, t_eval_new, true) :
+                              new_sp.ext_dists[kn]
                     τ_cand = if rx_k == ev.rx_idx && d_old_k !== nothing
                         if t_en_k > t_birth
                             a_k = max(0.0, t_iv - t_en_k)

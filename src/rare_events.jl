@@ -199,15 +199,15 @@ function _build_tilted_dwell(d::UnivariateDistribution, μ_target::Float64,
         tf == 0.0 && return (d_tilt = d, tilt_param = 0.0, tilted = false)
         if d isa Exponential
             θ0 = Float64(Distributions.scale(d))
-            rate_new = 1.0 / θ0 - tf
-            rate_new > 0.0 || throw(ArgumentError("Exponential tilt=$tf must be < rate $(1.0 / θ0)."))
-            return (d_tilt = Exponential(1.0 / rate_new), tilt_param = tf, tilted = true)
+            one_m_tθ = 1.0 - tf * θ0
+            one_m_tθ > 0.0 || throw(ArgumentError("Exponential tilt=$tf must satisfy tilt * scale < 1 (scale=$θ0)."))
+            return (d_tilt = Exponential(θ0 / one_m_tθ), tilt_param = tf, tilted = true)
         elseif d isa Gamma || d isa Erlang
             α = Float64(Distributions.shape(d))
             θ0 = Float64(Distributions.scale(d))
-            rate_new = 1.0 / θ0 - tf
-            rate_new > 0.0 || throw(ArgumentError("Gamma/Erlang tilt=$tf must be < rate $(1.0 / θ0)."))
-            return (d_tilt = Gamma(α, 1.0 / rate_new), tilt_param = tf, tilted = true)
+            one_m_tθ = 1.0 - tf * θ0
+            one_m_tθ > 0.0 || throw(ArgumentError("Gamma/Erlang tilt=$tf must satisfy tilt * scale < 1 (scale=$θ0)."))
+            return (d_tilt = Gamma(α, θ0 / one_m_tθ), tilt_param = tf, tilted = true)
         elseif d isa LogNormal
             return (d_tilt = LogNormal(d.μ + tf, d.σ), tilt_param = tf, tilted = true)
         elseif d isa Weibull
@@ -226,13 +226,13 @@ function _build_tilted_dwell(d::UnivariateDistribution, μ_target::Float64,
     if d isa Exponential
         θ0 = Float64(Distributions.scale(d))
         θ_new = θ0 * ratio
-        η = 1.0 / θ0 - 1.0 / θ_new
+        η = (1.0 - 1.0 / ratio) / θ0
         return (d_tilt = Exponential(θ_new), tilt_param = η, tilted = true)
     elseif d isa Gamma || d isa Erlang
         α = Float64(Distributions.shape(d))
         θ0 = Float64(Distributions.scale(d))
         θ_new = θ0 * ratio
-        η = 1.0 / θ0 - 1.0 / θ_new
+        η = (1.0 - 1.0 / ratio) / θ0
         return (d_tilt = Gamma(α, θ_new), tilt_param = η, tilted = true)
     elseif d isa LogNormal
         δ = log(ratio)
@@ -250,12 +250,12 @@ end
     if d_orig isa Exponential && d_tilt isa Exponential
         θ0 = Float64(Distributions.scale(d_orig))
         θ1 = Float64(Distributions.scale(d_tilt))
-        return log(θ1 / θ0) - x * (1.0 / θ0 - 1.0 / θ1)
+        return log(θ1 / θ0) - ((x / θ0) - (x / θ1))
     elseif (d_orig isa Gamma || d_orig isa Erlang) && d_tilt isa Gamma
         α = Float64(Distributions.shape(d_orig))
         θ0 = Float64(Distributions.scale(d_orig))
         θ1 = Float64(Distributions.scale(d_tilt))
-        return α * log(θ1 / θ0) - x * (1.0 / θ0 - 1.0 / θ1)
+        return α * log(θ1 / θ0) - ((x / θ0) - (x / θ1))
     else
         return Float64(Distributions.logpdf(d_orig, x)) - Float64(Distributions.logpdf(d_tilt, x))
     end
@@ -736,23 +736,23 @@ function rare_event_final_size(S0::Integer, I0::Integer, β::Real,
         H_buf = Vector{Float64}(undef, kf)
         for rep in 1:M
             noise = SellkeNoise(seed, rep)
-            cum_τ = 0.0
+            cum_H = 0.0
             log_w = 0.0
             for j in 1:i0
                 τ = draw_dwell(noise, d_prop, UInt64(j), 0, 1)
-                cum_τ += τ
+                cum_H += β_over_N * τ
                 if tilted
                     log_w += _log_dwell_lr(dwell_dist, d_prop, τ)
                 end
             end
-            H_buf[1] = β_over_N * cum_τ
+            H_buf[1] = cum_H
             for m in 2:kf
                 τ = draw_dwell(noise, d_prop, UInt64(i0 + m - 1), 0, 1)
-                cum_τ += τ
+                cum_H += β_over_N * τ
                 if tilted
                     log_w += _log_dwell_lr(dwell_dist, d_prop, τ)
                 end
-                H_buf[m] = β_over_N * cum_τ
+                H_buf[m] = cum_H
             end
             lp_rb = rb_order_stat_logprob(H_buf, s0)
             log_est[rep] = lp_rb + log_w
@@ -773,15 +773,15 @@ function rare_event_final_size(S0::Integer, I0::Integer, β::Real,
         log_est = Vector{Float64}(undef, M)
         for rep in 1:M
             noise = SellkeNoise(seed, rep)
-            cum_τ = 0.0
+            cum_H = 0.0
             for j in 1:i0
-                cum_τ += draw_dwell(noise, dwell_dist, UInt64(j), 0, 1)
+                cum_H += β_over_N * draw_dwell(noise, dwell_dist, UInt64(j), 0, 1)
             end
             Q_prev = 0.0
             log_w = 0.0
             survived = true
             for m in 1:(kf - 1)
-                H_m = β_over_N * cum_τ
+                H_m = cum_H
                 rem = Float64(s0 - m + 1)
                 # Under Exp(λ) tilted spacing D_m = rem * (Q_(m) - Q_(m-1))
                 # Draw D_m ~ Exp(λ) via E / λ
@@ -795,12 +795,12 @@ function rare_event_final_size(S0::Integer, I0::Integer, β::Real,
                 # Exact Radon–Nikodym ratio for D_m: exp(-D_m) / (λ exp(-λ D_m)) = exp((λ - 1) D_m) / λ
                 log_w += (λ - 1.0) * D_m - log(λ)
                 Q_prev = Q_m
-                cum_τ += draw_dwell(noise, dwell_dist, UInt64(i0 + m), 0, 1)
+                cum_H += β_over_N * draw_dwell(noise, dwell_dist, UInt64(i0 + m), 0, 1)
             end
             if survived
                 # 1-step lookahead RB on the final crossing Q_(k) <= H_k:
                 # P(Q_(k) <= H_k | Q_(k-1), H_k) = 1 - exp(-(S0 - k + 1) * (H_k - Q_(k-1)))
-                H_k = β_over_N * cum_τ
+                H_k = cum_H
                 gap = H_k - Q_prev
                 if gap <= 0.0
                     log_est[rep] = -Inf
@@ -819,14 +819,14 @@ function rare_event_final_size(S0::Integer, I0::Integer, β::Real,
         log_est = Vector{Float64}(undef, M)
         for rep in 1:M
             noise = SellkeNoise(seed, rep)
-            cum_τ = 0.0
+            cum_H = 0.0
             for j in 1:i0
-                cum_τ += draw_dwell(noise, dwell_dist, UInt64(j), 0, 1)
+                cum_H += β_over_N * draw_dwell(noise, dwell_dist, UInt64(j), 0, 1)
             end
             Q_prev = 0.0
             reached = true
             for m in 1:kf
-                H_m = β_over_N * cum_τ
+                H_m = cum_H
                 rem = Float64(s0 - m + 1)
                 D_m = draw_exp(noise, LANE_Q_ORD, 1, 0, m)
                 Q_m = Q_prev + D_m / rem
@@ -836,7 +836,7 @@ function rare_event_final_size(S0::Integer, I0::Integer, β::Real,
                 end
                 Q_prev = Q_m
                 if m < kf
-                    cum_τ += draw_dwell(noise, dwell_dist, UInt64(i0 + m), 0, 1)
+                    cum_H += β_over_N * draw_dwell(noise, dwell_dist, UInt64(i0 + m), 0, 1)
                 end
             end
             log_est[rep] = reached ? 0.0 : -Inf
@@ -893,9 +893,32 @@ function rare_event_exceedance_posterior(S0::Integer, I0::Integer,
     log_est = Vector{Float64}(undef, M)
     for rep in 1:M
         noise = SellkeNoise(seed, rep)
-        cum_τ = 0.0
+        # Track cumulative dwell as `cum_τ_scaled * 2^scale_exp` to avoid `1e308 + 1e308 = Inf` overflow
+        cum_τ_s = 0.0
+        scale_exp = 0
+        cum_is_inf = false
+        @inline function _add_dwell_scaled!(τ_v::Float64)
+            if isinf(τ_v)
+                cum_is_inf = true
+                return nothing
+            end
+            if τ_v > 0.0
+                ex_t = exponent(τ_v)
+                if ex_t - scale_exp > 500
+                    d_shift = ex_t - scale_exp
+                    cum_τ_s = ldexp(cum_τ_s, -d_shift)
+                    scale_exp = ex_t
+                end
+                cum_τ_s += ldexp(τ_v, -scale_exp)
+                if cum_τ_s > 1e150
+                    cum_τ_s = ldexp(cum_τ_s, -512)
+                    scale_exp += 512
+                end
+            end
+            return nothing
+        end
         for j in 1:i0
-            cum_τ += draw_dwell(noise, dwell_dist, UInt64(j), 0, 1)
+            _add_dwell_scaled!(draw_dwell(noise, dwell_dist, UInt64(j), 0, 1))
         end
         Q_prev = 0.0
         β_crit = 0.0
@@ -903,13 +926,13 @@ function rare_event_exceedance_posterior(S0::Integer, I0::Integer,
         for m in 1:kf
             rem = Float64(s0 - m + 1)
             Q_m = Q_prev + draw_exp(noise, LANE_Q_ORD, 1, 0, m) / rem
-            if isinf(cum_τ)
+            if cum_is_inf
                 # Inf * β >= Q_m holds iff β > 0 (since β == 0 yields 0 < Q_m a.s.)
                 if β_crit == 0.0
                     strict_zero = true
                 end
             else
-                req = cum_τ > 0.0 ? (Nf * Q_m / cum_τ) : Inf
+                req = cum_τ_s > 0.0 ? ldexp(Nf * (Q_m / cum_τ_s), -scale_exp) : Inf
                 if req > β_crit
                     β_crit = req
                     strict_zero = false
@@ -917,7 +940,7 @@ function rare_event_exceedance_posterior(S0::Integer, I0::Integer,
             end
             Q_prev = Q_m
             if m < kf
-                cum_τ += draw_dwell(noise, dwell_dist, UInt64(i0 + m), 0, 1)
+                _add_dwell_scaled!(draw_dwell(noise, dwell_dist, UInt64(i0 + m), 0, 1))
             end
         end
         log_est[rep] = if !isfinite(β_crit)

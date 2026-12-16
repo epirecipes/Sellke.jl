@@ -110,12 +110,6 @@ function _resolve_deterministic_engine(prob::SellkeProblem, alg::DeterministicSe
     return _select_auto_alg(prob)
 end
 
-"""
-    deterministic_sellke(prob::SellkeProblem; threshold_mode = :harmonic,
-                         dwell_mode = :stratified, engine = :auto, kwargs...) -> SellkeSolution
-
-Convenience wrapper for `solve(prob, DeterministicSellke(; threshold_mode, dwell_mode, engine); kwargs...)`.
-"""
 function SciMLBase.solve(prob::SellkeProblem, alg::DeterministicSellke;
                          saveat = nothing,
                          save_events = nothing,
@@ -161,6 +155,12 @@ function SciMLBase.solve(prob::SellkeProblem, alg::DeterministicSellke;
                           sol.transmission_tree, sol.hybrid_metadata, sol.observation_mode)
 end
 
+"""
+    deterministic_sellke(prob::SellkeProblem; threshold_mode = :harmonic,
+                         dwell_mode = :stratified, engine = :auto, kwargs...) -> SellkeSolution
+
+Convenience wrapper for `solve(prob, DeterministicSellke(; threshold_mode, dwell_mode, engine); kwargs...)`.
+"""
 function deterministic_sellke(prob::SellkeProblem;
                               threshold_mode::Symbol = :harmonic,
                               dwell_mode::Symbol = :stratified,

@@ -113,7 +113,7 @@ function gaussian_noise_dim(prob::SellkeProblem; extra::Integer = 0)
         cnt_r = count(r -> sc.reaction_sources[r] == d_sp, eachindex(ad.reactions))
         if prob.exit_grouping === :combined
             struct_max_g = max(struct_max_g, cnt_r > 0 ? 1 : 0)
-        elseif prob.exit_grouping === :by_role
+        elseif prob.exit_grouping === :role
             n_inf_r = count(r -> sc.reaction_sources[r] == d_sp && _is_driven_rx_infection(sc, ad, r), eachindex(ad.reactions))
             n_oth_r = cnt_r - n_inf_r
             struct_max_g = max(struct_max_g, (n_inf_r > 0 ? 1 : 0) + n_oth_r)

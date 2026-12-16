@@ -159,10 +159,11 @@ function sellke_residuals(sol::SellkeSolution; class::Union{Nothing, Symbol} = n
     if isempty(inf_rxs)
         throw(ArgumentError("`sellke_residuals`: driven class `:$class_sym` has no infection reactions to score."))
     end
-    # Under exit_grouping = :combined, same-net reactions leaving `d_sp` (e.g. `β/N, S+I --> 2I`
-    # and `ε, S --> I`) share one combined Sellke outcome in `sol.events.reaction_ids`, so
-    # include any same-net sibling exit in `inf_rxs` to match the exact combined S-->I hazard!
-    if sol.prob.exit_grouping === :combined && !isempty(inf_rxs)
+    # When `sol.events === nothing` under `exit_grouping = :combined`, same-net reactions
+    # leaving `d_sp` cannot be distinguished from trajectory counts alone; when `sol.events !== nothing`,
+    # every Sellke solver records the exact proportionally sampled `rk`, so only true infection
+    # reactions are in `inf_rxs` and non-infection exits (e.g. external `S --> I`) are right-censored!
+    if sol.events === nothing && sol.prob.exit_grouping === :combined && !isempty(inf_rxs)
         inf_nets = Set(adapted.reactions[r].net for r in inf_rxs)
         for r in all_out_rxs
             if !(r in inf_rxs) && (adapted.reactions[r].net in inf_nets)
@@ -347,38 +348,9 @@ function loglikelihood_jump_path(sol::SellkeSolution, pmap = nothing; net_jump::
     if !net_jump
         sol.events === nothing &&
             throw(ArgumentError("`loglikelihood_jump_path` requires `save_events = true` (or pass `net_jump = true`)."))
-        # For individual/order-stat engines that group driven reactions sharing identical
-        # net stoichiometry under a single representative rx_idx, score by the grouped sum
-        # across ALL structural reactions (including ones zero-pruned in sol.report but
-        # activated under the evaluated `pmap`).
-        grouped_map = Dict{Int, Vector{Int}}()
-        if !(sol.alg isa SellkeRTC)
-            sc = sol.report.structural
-            plan = _get_cached_driven_plan(sol.report, sol.prob.exit_grouping)
-            for grp in plan.groups
-                d_sp = grp.src_sp
-                for (oi, r_cands) in enumerate(grp.outcome_rx_groups)
-                    net_o = grp.outcome_nets[oi]
-                    rxs_in_grp = Int[grp.rx_idxs[li] for li in r_cands]
-                    # Also include any zero-pruned structural driven reaction on the same source
-                    # with identical net stoichiometry and matching infection/non-infection kind
-                    for r_all in 1:n_rx
-                        r_all in rxs_in_grp && continue
-                        sc.reaction_sources[r_all] == d_sp || continue
-                        adapted.reactions[r_all].net == net_o || continue
-                        if sol.prob.exit_grouping === :combined ||
-                           (grp.is_infection_group && _is_driven_rx_infection(sc, adapted, r_all))
-                            push!(rxs_in_grp, r_all)
-                        end
-                    end
-                    if length(rxs_in_grp) > 1
-                        for r in rxs_in_grp
-                            grouped_map[r] = rxs_in_grp
-                        end
-                    end
-                end
-            end
-        end
+        # Every Sellke solver records the exact proportionally sampled reaction ID `rk` in
+        # `sol.events.reaction_ids`, so score by `rates[rk]` directly (use `net_jump = true`
+        # to sum across indistinguishable same-stoichiometry reactions).
         ev_t = sol.events.times
         ev_r = sol.events.reaction_ids
         u_cur = copy(sol.prob.u0)
@@ -395,16 +367,7 @@ function loglikelihood_jump_path(sol::SellkeSolution, pmap = nothing; net_jump::
                 rj > 0.0 && (a_tot += rj)
             end
             ll -= a_tot * dt
-            ark = if haskey(grouped_map, rk)
-                s_g = 0.0
-                for rj in grouped_map[rk]
-                    _diag_rx_enabled(adapted.reactions[rj], u_cur) || continue
-                    rates[rj] > 0.0 && (s_g += rates[rj])
-                end
-                s_g
-            else
-                _diag_rx_enabled(adapted.reactions[rk], u_cur) ? rates[rk] : 0.0
-            end
+            ark = _diag_rx_enabled(adapted.reactions[rk], u_cur) ? rates[rk] : 0.0
             (isfinite(ark) && ark > 0.0) || return -Inf
             ll += log(ark)
             for (si, dn) in adapted.reactions[rk].net
@@ -808,8 +771,89 @@ end
         p = _safe_cdf(d, Float64(x))
         return p > 0.0 ? log(p) : -Inf
     end
+    if d isa LogNormal
+        μ = d.μ
+        σ = d.σ
+        T = promote_type(typeof(μ), typeof(σ), typeof(float(x)))
+        xp = Float64(_primal_f64(x))
+        xp <= 0.0 && return T(-Inf)
+        isinf(xp) && return zero(T)
+        # F(x) = 0.5 * erfc(-z), where z = (log(x) - μ) / (σ * sqrt(2))
+        nz = (T(μ) - log(T(x))) / (T(σ) * T(sqrt(2.0)))
+        if _primal_f64(nz) > 20.0
+            inv2z2 = inv(T(2.0) * nz * nz)
+            s = one(T)
+            term = one(T)
+            for m in 1:8
+                term *= -T(2 * m - 1) * inv2z2
+                s += term
+            end
+            return -nz * nz - log(T(2.0 * sqrt(π)) * nz) + log(s)
+        elseif _primal_f64(nz) > 0.0
+            try
+                return SpecialFunctions.logerfc(nz) - T(log(2.0))
+            catch e
+                e isa MethodError || rethrow()
+            end
+        end
+        return log(T(0.5) * SpecialFunctions.erfc(nz))
+    end
     lc = _logccdf_ad(d, x, tol)
     return _log1mexp_ad(lc)
+end
+
+# AD-safe log regularized incomplete beta `log I_z(a, b)` with explicit `omz = 1 - z`
+# (Lentz continued fraction, DLMF 8.17.22: zero allocation, exact at tails & boundaries).
+function _log_incbeta_cf_ad(z::T, omz::T, a::T, b::T) where {T <: Real}
+    qab = a + b
+    qap = a + one(T)
+    qam = a - one(T)
+    c = one(T)
+    d = one(T) - qab * z / qap
+    if abs(_primal_f64(d)) < 1e-30
+        d = T(1e-30)
+    end
+    d = inv(d)
+    h = d
+    for m in 1:400
+        m2 = T(2 * m)
+        aa = T(m) * (b - T(m)) * z / ((qam + m2) * (a + m2))
+        d = one(T) + aa * d
+        abs(_primal_f64(d)) < 1e-30 && (d = T(1e-30))
+        c = one(T) + aa / c
+        abs(_primal_f64(c)) < 1e-30 && (c = T(1e-30))
+        d = inv(d)
+        h *= d * c
+        aa = -(a + T(m)) * (qab + T(m)) * z / ((a + m2) * (qap + m2))
+        d = one(T) + aa * d
+        abs(_primal_f64(d)) < 1e-30 && (d = T(1e-30))
+        c = one(T) + aa / c
+        abs(_primal_f64(c)) < 1e-30 && (c = T(1e-30))
+        d = inv(d)
+        del = d * c
+        h *= del
+        abs(_primal_f64(del) - 1.0) < 1e-15 && break
+    end
+    logB = SpecialFunctions.loggamma(a) + SpecialFunctions.loggamma(b) - SpecialFunctions.loggamma(a + b)
+    return a * log(z) + b * log(omz) - logB - log(a) + log(h)
+end
+
+function _log_incbeta_ad(z::T, omz::T, a::T, b::T) where {T <: Real}
+    zp = _primal_f64(z)
+    omzp = _primal_f64(omz)
+    ap = _primal_f64(a)
+    bp = _primal_f64(b)
+    zp <= 0.0 && return convert(T, -Inf)
+    if omzp <= 0.0
+        return bp == 1.0 ? a * log(z) : zero(T)
+    end
+    bp == 1.0 && return a * log(z)
+    ap == 1.0 && return _log1mexp_ad(b * log(omz))
+    if zp < (ap + 1.0) / (ap + bp + 2.0)
+        return _log_incbeta_cf_ad(z, omz, a, b)
+    else
+        return _log1mexp_ad(_log_incbeta_cf_ad(omz, z, b, a))
+    end
 end
 
 @inline function _logcdf_strict_ad(d::UnivariateDistribution, x::Real, tol::Float64 = 0.0)
@@ -1004,8 +1048,10 @@ end
         elseif isnan(vp)
             return T(-Inf)
         end
-        t_use = tol > 0.0 ? tol : 8.0 * eps(max(abs(vp), abs(xp), 0.0))
-        return xp < vp - t_use ? zero(T) : T(-Inf)
+        if tol > 0.0
+            return xp < vp - tol ? zero(T) : T(-Inf)
+        end
+        return xp < vp ? zero(T) : T(-Inf)
     elseif d isa Exponential
         θ = Distributions.scale(d)
         T = promote_type(typeof(θ), typeof(float(x)))
@@ -1133,74 +1179,64 @@ end
         λ = Distributions.rate(d)
         T = promote_type(typeof(float(λ)), typeof(float(x)))
         xs = _snap_discrete_x(d, xp, tol)
-        k = floor(Int, xs)
-        k < 0 && return zero(T)
+        xs < 0.0 && return zero(T)
         if Distributions.partype(d) <: AbstractFloat && x isa AbstractFloat
             return _safe_logccdf(d, xs)
         end
+        kf = floor(xs)
+        isinf(kf) && return T(-Inf)
         λt = T(λ)
         λp = _primal_f64(λt)
         λp <= 0.0 && return T(-Inf)
-        if λp >= Float64(k + 1)
-            return _log1mexp_ad(_gamma_logq_ad(T(k + 1), λt))
+        a_f = kf + 1.0
+        a_t = T(a_f)
+        if λp >= a_f
+            return _log1mexp_ad(_gamma_logq_ad(a_t, λt))
         end
-        # Convergent positive-term series for lower incomplete gamma P(k+1, λ) when λ < k+1
+        # Convergent positive-term series for lower incomplete gamma P(k+1, λ) when λ < k+1;
+        # scale iteration budget with sqrt(a) so large-λ / near-mean calls converge to full precision.
+        max_m = min(200_000, max(2000, ceil(Int, 12.0 * sqrt(a_f)) + 500))
         s = one(T)
         term = one(T)
-        for m in 1:400
-            term *= λt / T(k + 1 + m)
+        for m in 1:max_m
+            term *= λt / (a_t + T(m))
             s += term
             abs(_primal_f64(term)) <= 1e-16 * abs(_primal_f64(s)) && break
         end
-        return -λt + T(k + 1) * log(λt) - SpecialFunctions.loggamma(T(k + 2)) + log(s)
+        return -λt + a_t * log(λt) - SpecialFunctions.loggamma(a_t + one(T)) + log(s)
     elseif d isa Geometric
         p = Distributions.succprob(d)
         T = promote_type(typeof(float(p)), typeof(float(x)))
         xs = _snap_discrete_x(d, xp, tol)
-        k = floor(Int, xs)
-        k < 0 && return zero(T)
-        return T(k + 1) * log1p(-T(p))
+        xs < 0.0 && return zero(T)
+        kf = floor(xs)
+        isinf(kf) && return T(-Inf)
+        return T(kf + 1.0) * log1p(-T(p))
     elseif d isa Binomial
         n = Distributions.ntrials(d)
         p = Distributions.succprob(d)
         T = promote_type(typeof(float(p)), typeof(float(x)))
         xs = _snap_discrete_x(d, xp, tol)
-        k = floor(Int, xs)
-        k < 0 && return zero(T)
-        k >= n && return T(-Inf)
+        xs < 0.0 && return zero(T)
+        xs >= Float64(n) && return T(-Inf)
         if Distributions.partype(d) <: AbstractFloat && x isa AbstractFloat
             return _safe_logccdf(d, xs)
         end
+        kf = floor(xs)
         pt = T(p)
-        lps = T[_logpmf_binomial(j, n, pt) for j in (k + 1):n]
-        m_idx = argmax(_primal_f64.(lps))
-        m_val = lps[m_idx]
-        isfinite(_primal_f64(m_val)) || return T(-Inf)
-        acc = zero(T)
-        for lp in lps
-            isfinite(_primal_f64(lp)) && (acc += exp(lp - m_val))
-        end
-        return min(zero(T), m_val + log(acc))
+        return _log_incbeta_ad(pt, one(T) - pt, T(kf + 1.0), T(Float64(n) - kf))
     elseif d isa NegativeBinomial
         r, p = Distributions.params(d)
         T = promote_type(typeof(float(r)), typeof(float(p)), typeof(float(x)))
         xs = _snap_discrete_x(d, xp, tol)
-        k = floor(Int, xs)
-        k < 0 && return zero(T)
+        xs < 0.0 && return zero(T)
         if Distributions.partype(d) <: AbstractFloat && x isa AbstractFloat
             return _safe_logccdf(d, xs)
         end
+        kf = floor(xs)
+        isinf(kf) && return T(-Inf)
         rt, pt = T(r), T(p)
-        lps = T[SpecialFunctions.loggamma(rt + T(j)) - SpecialFunctions.loggamma(rt) -
-                SpecialFunctions.loggamma(T(j + 1)) + rt * log(pt) + T(j) * log1p(-pt) for j in 0:k]
-        m_idx = argmax(_primal_f64.(lps))
-        m_val = lps[m_idx]
-        isfinite(_primal_f64(m_val)) || return zero(T)
-        acc = zero(T)
-        for lp in lps
-            isfinite(_primal_f64(lp)) && (acc += exp(lp - m_val))
-        end
-        return _log1mexp_ad(min(zero(T), m_val + log(acc)))
+        return _log_incbeta_ad(one(T) - pt, pt, T(kf + 1.0), rt)
     elseif d isa DiscreteUnivariateDistribution
         xs = _snap_discrete_x(d, xp, tol)
         return (Distributions.partype(d) <: AbstractFloat && x isa AbstractFloat) ? _safe_logccdf(d, xs) : Distributions.logccdf(d, x isa AbstractFloat ? xs : x)
@@ -1720,9 +1756,16 @@ end
 end
 
 function _score_autonomous_censored(gspec, τ_c::Float64, init_age::Float64, ::Type{T};
-                                    conditioned::Bool = false) where {T <: Real}
+                                    conditioned::Bool = false,
+                                    t_ent::Float64 = NaN,
+                                    t_end::Float64 = NaN,
+                                    is_maxiters::Bool = false) where {T <: Real}
     cond = conditioned || (init_age > 0.0)
     pol = gspec.policy
+    # Normal horizon termination drains all events with `t_ent + D <= t_end`, so a right-censored
+    # occupant strictly survived `D > τ_c`. Use inclusive survival only under `MaxIters` (where an
+    # event at `t_end` may remain unpopped) or when IEEE-754 rounding yields `t_ent + τ_c > t_end`.
+    use_incl = is_maxiters || (isfinite(t_ent) && isfinite(t_end) && isfinite(τ_c) && (t_ent + τ_c > t_end))
     if pol === :invalid
         return T(-Inf)
     elseif pol === :competing
@@ -1735,11 +1778,10 @@ function _score_autonomous_censored(gspec, τ_c::Float64, init_age::Float64, ::T
             end
         end
         ll = zero(T)
-        tol_c = isfinite(τ_c) ? 8.0 * eps(max(abs(τ_c), 1.0)) : 0.0
         for j in eachindex(gspec.dists)
             dj = gspec.dists[j]
             ll += isinf(τ_c) ? _logsurv_at_inf_ad(dj, T) :
-                  (_is_atom_at_ad(dj, τ_c, tol_c) ? T(_logsurv_ge_ad(dj, τ_c, tol_c)) : T(_logccdf_ad(dj, τ_c)))
+                  (use_incl ? T(_logsurv_ge_ad(dj, τ_c, 0.0)) : T(_logccdf_ad(dj, τ_c, 0.0)))
         end
         return ll - lc_init
     elseif pol === :branching
@@ -1749,8 +1791,7 @@ function _score_autonomous_censored(gspec, τ_c::Float64, init_age::Float64, ::T
             lc_init = _logsumexp_weighted(gspec.branch_probs, lcs_a, T)
             isfinite(_primal_f64(lc_init)) || return T(-Inf)
         end
-        tol_c = isfinite(τ_c) ? 8.0 * eps(max(abs(τ_c), 1.0)) : 0.0
-        lcs_c = T[iszero(gspec.branch_probs[j]) ? T(-Inf) : (isinf(τ_c) ? _logsurv_at_inf_ad(gspec.branch_dists[j], T) : (_is_atom_at_ad(gspec.branch_dists[j], τ_c, tol_c) ? T(_logsurv_ge_ad(gspec.branch_dists[j], τ_c, tol_c)) : T(_logccdf_ad(gspec.branch_dists[j], τ_c)))) for j in eachindex(gspec.branch_dists)]
+        lcs_c = T[iszero(gspec.branch_probs[j]) ? T(-Inf) : (isinf(τ_c) ? _logsurv_at_inf_ad(gspec.branch_dists[j], T) : (use_incl ? T(_logsurv_ge_ad(gspec.branch_dists[j], τ_c, 0.0)) : T(_logccdf_ad(gspec.branch_dists[j], τ_c, 0.0)))) for j in eachindex(gspec.branch_dists)]
         ll = _logsumexp_weighted(gspec.branch_probs, lcs_c, T)
         return ll - lc_init
     elseif pol === :composite
@@ -1767,13 +1808,12 @@ function _score_autonomous_censored(gspec, τ_c::Float64, init_age::Float64, ::T
             lc_init += lc_b
         end
         ll = zero(T)
-        tol_c = isfinite(τ_c) ? 8.0 * eps(max(abs(τ_c), 1.0)) : 0.0
         for e in eachindex(gspec.ext_dists)
             de = gspec.ext_dists[e]
             ll += isinf(τ_c) ? _logsurv_at_inf_ad(de, T) :
-                  (_is_atom_at_ad(de, τ_c, tol_c) ? T(_logsurv_ge_ad(de, τ_c, tol_c)) : T(_logccdf_ad(de, τ_c)))
+                  (use_incl ? T(_logsurv_ge_ad(de, τ_c, 0.0)) : T(_logccdf_ad(de, τ_c, 0.0)))
         end
-        lcs_c = T[iszero(gspec.branch_probs[j]) ? T(-Inf) : (isinf(τ_c) ? _logsurv_at_inf_ad(gspec.branch_dists[j], T) : (_is_atom_at_ad(gspec.branch_dists[j], τ_c, tol_c) ? T(_logsurv_ge_ad(gspec.branch_dists[j], τ_c, tol_c)) : T(_logccdf_ad(gspec.branch_dists[j], τ_c)))) for j in eachindex(gspec.branch_dists)]
+        lcs_c = T[iszero(gspec.branch_probs[j]) ? T(-Inf) : (isinf(τ_c) ? _logsurv_at_inf_ad(gspec.branch_dists[j], T) : (use_incl ? T(_logsurv_ge_ad(gspec.branch_dists[j], τ_c, 0.0)) : T(_logccdf_ad(gspec.branch_dists[j], τ_c, 0.0)))) for j in eachindex(gspec.branch_dists)]
         ll += _logsumexp_weighted(gspec.branch_probs, lcs_c, T)
         return ll - lc_init
     else
@@ -2006,23 +2046,9 @@ function loglikelihood_sellke_path(sol::SellkeSolution, pmap = nothing)
         end
 
         if !is_auto_rx[rk]
-            ark = if haskey(grouped_map, rk)
-                s = zero(T)
-                for rj in grouped_map[rk]
-                    _diag_rx_enabled(adapted.reactions[rj], u_cur) || continue
-                    rv = rates[rj]
-                    rp = _primal_f64(rv)
-                    if !isfinite(rp) || rp < -1e-12
-                        return T(-Inf)
-                    elseif rp >= 0.0
-                        s += rv
-                    end
-                end
-                s
-            else
-                _diag_rx_enabled(adapted.reactions[rk], u_cur) ? rates[rk] : zero(T)
-            end
-            _primal_f64(ark) > 0.0 || return T(-Inf)
+            ark = _diag_rx_enabled(adapted.reactions[rk], u_cur) ? rates[rk] : zero(T)
+            arp = _primal_f64(ark)
+            (isfinite(arp) && arp > 0.0) || return T(-Inf)
             ll += log(ark)
         else
             src = sc.reaction_sources[rk]
@@ -2089,7 +2115,7 @@ function loglikelihood_sellke_path(sol::SellkeSolution, pmap = nothing)
         @inbounds for r in non_auto_rxs
             _diag_rx_enabled(adapted.reactions[r], u_cur) || continue
             rp = _primal_f64(rates[r])
-            if !isfinite(rp) || abs(rp) > 1e-12
+            if !isfinite(rp) || rp > 0.0 || rp < -1e-12
                 return T(-Inf)
             end
         end
@@ -2097,6 +2123,7 @@ function loglikelihood_sellke_path(sol::SellkeSolution, pmap = nothing)
 
     # Right-censored autonomous occupants still active at t_end (or surviving to Inf on infinite horizon)
     if isfinite(t_end) || is_inf_success
+        is_maxiters_sol = sol.retcode == SciMLBase.ReturnCode.MaxIters
         for (src_u, t_ent, init_a) in ledger.censored_sojourns
             τ_c = is_inf_success ? Inf : (t_end - t_ent)
             is_zero_ih_cens = (init_a == 0.0 && t_ent == t0_prob && rem_zero_init_founders[src_u] > 0)
@@ -2110,7 +2137,10 @@ function loglikelihood_sellke_path(sol::SellkeSolution, pmap = nothing)
                 generic_auto_specs[src_u]
             end
             gspec === nothing && continue
-            ll += _score_autonomous_censored(gspec, τ_c, init_a, T; conditioned = is_zero_ih_cens)
+            ll += _score_autonomous_censored(gspec, τ_c, init_a, T;
+                                             conditioned = is_zero_ih_cens,
+                                             t_ent = t_ent, t_end = t_end,
+                                             is_maxiters = is_maxiters_sol)
         end
     end
 

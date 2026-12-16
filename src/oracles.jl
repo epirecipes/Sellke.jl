@@ -684,12 +684,12 @@ function _ball_laplace_bigfloat(dwell::UnivariateDistribution)
     elseif dwell isa Geometric
         pb = BigFloat(Distributions.succprob(dwell))
         qb = one(BigFloat) - pb
-        return (θ -> pb / (one(BigFloat) - qb * exp(-θ)), true)
+        return (θ -> pb / (pb + qb * (-expm1(-θ))), true)
     elseif dwell isa NegativeBinomial
         rb = BigFloat(Distributions.params(dwell)[1])
         pb = BigFloat(Distributions.succprob(dwell))
         qb = one(BigFloat) - pb
-        return (θ -> (pb / (one(BigFloat) - qb * exp(-θ)))^rb, true)
+        return (θ -> (pb / (pb + qb * (-expm1(-θ))))^rb, true)
     elseif dwell isa Distributions.LocationScale
         μb = BigFloat(dwell.μ)
         σb = BigFloat(dwell.σ)

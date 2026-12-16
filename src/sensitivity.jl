@@ -92,7 +92,7 @@ function _auto_sobol_lanes(prob::SellkeProblem)::Vector{Symbol}
     auto_specs = compile_autonomous_exits(prob.report)
     plan = _get_cached_driven_plan(prob.report, prob.exit_grouping)
     if any(sp -> length(sp.dists) > 1 || sp.policy === :branching || !isempty(sp.branch_probs), values(auto_specs)) ||
-       any(g -> length(g.outcome_nets) > 1, plan.groups)
+       any(g -> length(g.outcome_nets) > 1 || any(rxs -> length(rxs) > 1, g.outcome_rx_groups), plan.groups)
         push!(lanes, :branch)
     end
     if !isempty(plan.entry_rxs) || prob.report.level === :rtc

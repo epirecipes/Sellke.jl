@@ -119,6 +119,49 @@ struct LowRankSolution
     retcode::SciMLBase.ReturnCode.T
 end
 
+# Exact binary-exponent column balancing for low-rank factorization W = W_sus * W_inf':
+# preserves W identically (zero mantissa rounding!) while preventing intermediate V*τ / Q/W_sus overflow.
+function _balance_lowrank_factors(W_sus::Matrix{Float64}, W_inf::Matrix{Float64})
+    N, R = size(W_sus)
+    shifts = zeros(Int, R)
+    need_bal = false
+    for r in 1:R
+        ms = 0.0
+        mi = 0.0
+        @inbounds for i in 1:N
+            ws = W_sus[i, r]
+            wi = W_inf[i, r]
+            ws > ms && (ms = ws)
+            wi > mi && (mi = wi)
+        end
+        if ms > 0.0 && mi > 0.0 && isfinite(ms) && isfinite(mi)
+            sh = div(exponent(mi) - exponent(ms), 2)
+            if abs(sh) > 64
+                shifts[r] = sh
+                need_bal = true
+            end
+        end
+    end
+    need_bal || return (W_sus, W_inf, shifts)
+    Ws_b = similar(W_sus)
+    Wi_b = similar(W_inf)
+    @inbounds for r in 1:R
+        sh = shifts[r]
+        if sh == 0
+            for i in 1:N
+                Ws_b[i, r] = W_sus[i, r]
+                Wi_b[i, r] = W_inf[i, r]
+            end
+        else
+            for i in 1:N
+                Ws_b[i, r] = ldexp(W_sus[i, r], sh)
+                Wi_b[i, r] = ldexp(W_inf[i, r], -sh)
+            end
+        end
+    end
+    return (Ws_b, Wi_b, shifts)
+end
+
 """
     simulate_lowrank(lr::LowRankContact, initial_infected::AbstractVector{<:Integer},
                      dwell_dist::UnivariateDistribution, tspan::Tuple{Real, Real};
@@ -146,6 +189,7 @@ function simulate_lowrank(lr::LowRankContact,
     t0, t1 = Float64(tspan[1]), Float64(tspan[2])
     (isfinite(t0) && isfinite(t1) && t1 >= t0) || throw(ArgumentError("Invalid tspan $tspan."))
     allunique(initial_infected) || throw(ArgumentError("initial_infected contains duplicate indices."))
+    W_sus, W_inf, col_shifts = _balance_lowrank_factors(lr.W_sus, lr.W_inf)
 
     state = zeros(Int8, N)  # 0 = S, 1 = I, 2 = R
     inf_t = fill(Inf, N)
@@ -164,7 +208,7 @@ function simulate_lowrank(lr::LowRankContact,
         τ = draw_dwell(noise, dwell_dist, UInt64(j), 0, 1)
         push!(rec_heap, (t0 + τ, j))
         @inbounds for r in 1:R
-            V[r] += lr.W_inf[j, r]
+            V[r] += W_inf[j, r]
         end
     end
 
@@ -185,7 +229,7 @@ function simulate_lowrank(lr::LowRankContact,
             sizehint!(pairs, n_S)
             for i in 1:N
                 state[i] == Int8(0) || continue
-                w = lr.W_sus[i, r]
+                w = W_sus[i, r]
                 w > 0.0 || continue
                 q = draw_exp(noise, LANE_Q_IND, i, r, 1)
                 push!(pairs, (q / w, i))
@@ -206,7 +250,7 @@ function simulate_lowrank(lr::LowRankContact,
             @inbounds for k_act in 1:N
                 state[k_act] == Int8(1) || continue
                 for r_act in 1:R
-                    V[r_act] += lr.W_inf[k_act, r_act]
+                    V[r_act] += W_inf[k_act, r_act]
                 end
             end
         end
@@ -220,7 +264,7 @@ function simulate_lowrank(lr::LowRankContact,
             rec_t[j] = t0
             n_I -= 1; n_R += 1
             @inbounds for r in 1:R
-                V[r] = max(0.0, V[r] - lr.W_inf[j, r])
+                V[r] = max(0.0, V[r] - W_inf[j, r])
             end
         end
     end
@@ -278,7 +322,7 @@ function simulate_lowrank(lr::LowRankContact,
                 rate_i = 0.0
                 acc_i = 0.0
                 for r in 1:R
-                    w = lr.W_sus[i, r]
+                    w = W_sus[i, r]
                     if w != 0.0
                         rate_i += w * V[r]
                         acc_i += w * H[r]
@@ -326,7 +370,7 @@ function simulate_lowrank(lr::LowRankContact,
             τ = draw_dwell(noise, dwell_dist, UInt64(next_node), 0, 1)
             push!(rec_heap, (t + τ, next_node))
             @inbounds for r in 1:R
-                V[r] += lr.W_inf[next_node, r]
+                V[r] += W_inf[next_node, r]
                 if V[r] > V_peak[r]
                     V_peak[r] = V[r]
                 end
@@ -407,7 +451,8 @@ function simulate_lowrank(lr::LowRankContact,
         push!(ts_out, t1); push!(S_out, n_S); push!(I_out, n_I); push!(R_out, n_R)
     end
 
-    return LowRankSolution(ts_out, S_out, I_out, R_out, H, n_sec, n_init + n_sec,
+    H_out = Float64[col_shifts[r] == 0 ? H[r] : ldexp(H[r], col_shifts[r]) for r in 1:R]
+    return LowRankSolution(ts_out, S_out, I_out, R_out, H_out, n_sec, n_init + n_sec,
                            inf_t, rec_t, mode, SciMLBase.ReturnCode.Success)
 end
 

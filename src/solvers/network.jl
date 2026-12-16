@@ -404,6 +404,12 @@ function _simulate_network_graph(report::CompilationReport,
         end
         if isempty(inf_nodes)
             I_glob_tot_ref[] = 0.0
+        elseif w_old > 0.0 && I_glob_tot_ref[] <= 1e-12 * max(1.0, w_old)
+            acc_g = 0.0
+            @inbounds for j_g in inf_nodes
+                acc_g += inf_node_w[j_g]
+            end
+            I_glob_tot_ref[] = acc_g
         end
     end
 
@@ -1259,7 +1265,7 @@ function _simulate_households(report::CompilationReport,
                 ci_old = comp_to_inf_idx[ev.src_u]
                 w_sub = rk_old * ev.infectivity
                 I_eff_hh_by_c[ci_old, h] = max(0.0, I_eff_hh_by_c[ci_old, h] - w_sub)
-                if I_eff_hh_by_c[ci_old, h] > 0.0 && I_eff_hh_by_c[ci_old, h] <= 1e-12 * max(1.0, w_sub)
+                if I_eff_hh_by_c[ci_old, h] <= 1e-12 * max(1.0, w_sub)
                     acc_hc = 0.0
                     for j_m in hh.members[h]
                         (j_m != j && node_comp[j_m] == ev.src_u) && (acc_hc += rk_old * node_ι[j_m])
@@ -1267,11 +1273,11 @@ function _simulate_households(report::CompilationReport,
                     I_eff_hh_by_c[ci_old, h] = acc_hc
                 end
                 I_eff_tot_by_c[ci_old] = max(0.0, I_eff_tot_by_c[ci_old] - w_sub)
-                if I_eff_tot_by_c[ci_old] > 0.0 && I_eff_tot_by_c[ci_old] <= 1e-12 * max(1.0, w_sub)
+                if I_eff_tot_by_c[ci_old] <= 1e-12 * max(1.0, w_sub)
                     I_eff_tot_by_c[ci_old] = sum(I_eff_hh_by_c[ci_old, ha] for ha in active_hhs_vec; init = 0.0)
                 end
                 I_eff_hh[h] = max(0.0, I_eff_hh[h] - w_sub)
-                if I_eff_hh[h] > 0.0 && I_eff_hh[h] <= 1e-12 * max(1.0, w_sub)
+                if I_eff_hh[h] <= 1e-12 * max(1.0, w_sub)
                     acc_h = 0.0
                     for j_m in hh.members[h]
                         j_m == j && continue
@@ -1281,7 +1287,7 @@ function _simulate_households(report::CompilationReport,
                     I_eff_hh[h] = acc_h
                 end
                 I_eff_tot = max(0.0, I_eff_tot - w_sub)
-                if I_eff_tot > 0.0 && I_eff_tot <= 1e-12 * max(1.0, w_sub)
+                if I_eff_tot <= 1e-12 * max(1.0, w_sub)
                     I_eff_tot = sum(I_eff_hh[ha] for ha in active_hhs_vec; init = 0.0)
                 end
                 inf_cnt_hh[h] -= 1

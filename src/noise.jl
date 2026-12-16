@@ -180,6 +180,19 @@ end
     return _inv_dwell(d, e, u)
 end
 
+@inline function _draw_from_dist_unvalidated(noise::AbstractSellkeNoise, lane::UInt64, d::UnivariateDistribution,
+                                             entity_id::Integer, sub_id::Integer, step::Integer)::Float64
+    if d isa Dirac
+        return Float64(d.value)
+    end
+    u = draw_uniform(noise, lane, entity_id, sub_id, step)
+    e = -log1p(-u)
+    if d isa Exponential
+        return Float64(scale(d)) * e
+    end
+    return _inv_dwell_unvalidated(d, e, u)
+end
+
 @inline function _validate_nonneg_dwell(val::Float64, d)::Float64
     if val >= 0.0
         return val
@@ -274,9 +287,7 @@ function _inv_dwell(d::DiscreteUnivariateDistribution, e::Float64, u::Float64)::
             x_sub = _inv_dwell_unvalidated(d.ρ, e, u)
             return _validate_nonneg_dwell(μ_ls + σ_ls * x_sub, d)
         else
-            u_flip = clamp(1.0 - u, nextfloat(0.0), prevfloat(1.0))
-            x_sub = _inv_dwell_unvalidated(d.ρ, -log1p(-u_flip), u_flip)
-            return _validate_nonneg_dwell(μ_ls + σ_ls * x_sub, d)
+            return _validate_nonneg_dwell(_safe_quantile(d, u; e = e), d)
         end
     elseif d isa Distributions.Truncated
         return _validate_nonneg_dwell(_safe_quantile(d, u; e = e), d)

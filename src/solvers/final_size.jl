@@ -1416,13 +1416,14 @@ function _prior_interval_mass_and_sample(prior::UnivariateDistribution, lo::Floa
         elseif σ_ls > 0.0
             a_raw = (lo - μ_ls) / σ_ls
             b_raw = isinf(hi) ? Inf : (hi - μ_ls) / σ_ls
-            if !(prior.ρ isa Distributions.MixtureModel ||
-                 prior.ρ isa Distributions.LocationScale || prior.ρ isa Distributions.Censored || prior.ρ isa Distributions.Truncated)
+            if _is_integer_lattice_dist(prior.ρ)
                 k_lo = isfinite(a_raw) ? ceil(a_raw) : -Inf
-                while isfinite(k_lo) && (k_lo - 1.0 < k_lo) && (μ_ls + σ_ls * (k_lo - 1.0) >= lo)
+                for _ in 1:8
+                    (isfinite(k_lo) && (k_lo - 1.0 < k_lo) && (μ_ls + σ_ls * (k_lo - 1.0) >= lo)) || break
                     k_lo -= 1.0
                 end
-                while isfinite(k_lo) && (μ_ls + σ_ls * k_lo < lo)
+                for _ in 1:8
+                    (isfinite(k_lo) && (μ_ls + σ_ls * k_lo < lo)) || break
                     k_next = max(k_lo + 1.0, nextfloat(k_lo))
                     k_next == k_lo && break
                     k_lo = k_next
@@ -1430,10 +1431,12 @@ function _prior_interval_mass_and_sample(prior::UnivariateDistribution, lo::Floa
                 lo_s = k_lo
                 if isfinite(b_raw)
                     k_hi = floor(b_raw)
-                    while isfinite(k_hi) && (k_hi + 1.0 > k_hi) && (μ_ls + σ_ls * (k_hi + 1.0) < hi)
+                    for _ in 1:8
+                        (isfinite(k_hi) && (k_hi + 1.0 > k_hi) && (μ_ls + σ_ls * (k_hi + 1.0) < hi)) || break
                         k_hi += 1.0
                     end
-                    while isfinite(k_hi) && (μ_ls + σ_ls * k_hi >= hi)
+                    for _ in 1:8
+                        (isfinite(k_hi) && (μ_ls + σ_ls * k_hi >= hi)) || break
                         k_prev = min(k_hi - 1.0, prevfloat(k_hi))
                         k_prev == k_hi && break
                         k_hi = k_prev
@@ -1444,36 +1447,60 @@ function _prior_interval_mass_and_sample(prior::UnivariateDistribution, lo::Floa
                 end
             else
                 lo_s = a_raw
-                while isfinite(lo_s) && (μ_ls + σ_ls * lo_s < lo)
-                    lo_s = nextfloat(lo_s)
-                end
-                while isfinite(lo_s) && (μ_ls + σ_ls * prevfloat(lo_s) >= lo)
-                    lo_s = prevfloat(lo_s)
+                if isfinite(lo_s) && lo != μ_ls
+                    for _ in 1:8
+                        (μ_ls + σ_ls * lo_s < lo) || break
+                        lo_s = nextfloat(lo_s)
+                    end
+                    for _ in 1:8
+                        (μ_ls + σ_ls * prevfloat(lo_s) >= lo) || break
+                        lo_s = prevfloat(lo_s)
+                    end
                 end
                 hi_s = b_raw
-                while isfinite(hi_s) && (μ_ls + σ_ls * hi_s < hi)
-                    hi_s = nextfloat(hi_s)
-                end
-                while isfinite(hi_s) && (μ_ls + σ_ls * prevfloat(hi_s) >= hi)
-                    hi_s = prevfloat(hi_s)
+                if isfinite(hi_s) && hi != μ_ls
+                    for _ in 1:8
+                        (μ_ls + σ_ls * hi_s < hi) || break
+                        hi_s = nextfloat(hi_s)
+                    end
+                    for _ in 1:8
+                        (μ_ls + σ_ls * prevfloat(hi_s) >= hi) || break
+                        hi_s = prevfloat(hi_s)
+                    end
                 end
             end
             w_sub, s_sub = _prior_interval_mass_and_sample(prior.ρ, lo_s, hi_s, u)
             return w_sub > 0.0 ? (w_sub, μ_ls + σ_ls * s_sub) : (0.0, NaN)
         else
             lo_sub = isinf(hi) ? -Inf : (hi - μ_ls) / σ_ls
-            while isfinite(lo_sub) && (μ_ls + σ_ls * lo_sub >= hi)
-                lo_sub = nextfloat(lo_sub)
-            end
-            while isfinite(lo_sub) && (μ_ls + σ_ls * prevfloat(lo_sub) < hi)
-                lo_sub = prevfloat(lo_sub)
+            if isfinite(lo_sub)
+                if hi == μ_ls
+                    lo_sub = nextfloat(0.0)
+                else
+                    for _ in 1:8
+                        (μ_ls + σ_ls * lo_sub >= hi) || break
+                        lo_sub = nextfloat(lo_sub)
+                    end
+                    for _ in 1:8
+                        (μ_ls + σ_ls * prevfloat(lo_sub) < hi) || break
+                        lo_sub = prevfloat(lo_sub)
+                    end
+                end
             end
             hi_sub = (lo - μ_ls) / σ_ls
-            while isfinite(hi_sub) && (μ_ls + σ_ls * hi_sub >= lo)
-                hi_sub = nextfloat(hi_sub)
-            end
-            while isfinite(hi_sub) && (μ_ls + σ_ls * prevfloat(hi_sub) < lo)
-                hi_sub = prevfloat(hi_sub)
+            if isfinite(hi_sub)
+                if lo == μ_ls
+                    hi_sub = nextfloat(0.0)
+                else
+                    for _ in 1:8
+                        (μ_ls + σ_ls * hi_sub >= lo) || break
+                        hi_sub = nextfloat(hi_sub)
+                    end
+                    for _ in 1:8
+                        (μ_ls + σ_ls * prevfloat(hi_sub) < lo) || break
+                        hi_sub = prevfloat(hi_sub)
+                    end
+                end
             end
             w_sub, s_sub = _prior_interval_mass_and_sample(prior.ρ, lo_sub, hi_sub, u)
             return w_sub > 0.0 ? (w_sub, μ_ls + σ_ls * s_sub) : (0.0, NaN)

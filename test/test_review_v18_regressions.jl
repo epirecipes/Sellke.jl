@@ -134,7 +134,13 @@ Sellke._primal_f64(d::_R18Dual) = d.val
         p_2d_both = SellkeProblem(rn_2d, [:S => 15, :I1 => 2, :I2 => 2, :R => 0], (0.0, 10.0),
                                   [:β1 => 0.6, :β2 => 0.6, :γ1 => 0.2, :γ2 => 0.2, :N => 19.0])
         s2h = solve(p_2d_both, SellkeHybrid(); save_events = true, seed = 3)
-        @test isapprox(loglikelihood_jump_path(s2h), loglikelihood_jump_path(s2h; net_jump = true); atol = 1e-10)
+        ll_s2h_rx = loglikelihood_jump_path(s2h)
+        ll_s2h_net = loglikelihood_jump_path(s2h; net_jump = true)
+        @test isfinite(ll_s2h_rx) && isfinite(ll_s2h_net) && ll_s2h_rx < ll_s2h_net
+        p_2d_alt = [:β1 => 0.9, :β2 => 0.3, :γ1 => 0.25, :γ2 => 0.15, :N => 19.0]
+        @test isapprox(loglikelihood_jump_path(s2h, p_2d_alt) - ll_s2h_rx,
+                       loglikelihood_sellke_path(s2h, p_2d_alt) - loglikelihood_sellke_path(s2h);
+                       atol = 1e-10)
         # GaussianSellkeNoise maps LANE_BRANCH sub_id = 2 without unmapped lane error
         dims2 = gaussian_noise_dim(p_2d_both)
         gn2 = GaussianSellkeNoise(zeros(dims2.total_dim), dims2)
@@ -395,7 +401,7 @@ Sellke._primal_f64(d::_R18Dual) = d.val
         @test !can_convert(p_td_a, SciMLBase.SDEProblem)
         @test all(c -> c.status === :unsupported, ct_td_a.candidates)
 
-        # R18-M10: negative declarative @flow multiplier throws DomainError in ODE & Jump (matching Hybrid)
+        # R18-M10 / R19-H1: negative initial declarative @flow multiplier throws DomainError in ODE & Jump
         rn_nf = @sellke_network begin
             @flow begin
                 W(t) = -1.0 => 0.0
@@ -403,10 +409,8 @@ Sellke._primal_f64(d::_R18Dual) = d.val
             W, S --> I
         end
         p_nf = SellkeProblem(rn_nf, [:S => 2, :I => 0], (0.0, 1.0), [])
-        op_nf = ODEProblem(p_nf)
-        @test_throws DomainError op_nf.f(zeros(3), Float64.(op_nf.u0), op_nf.p, 0.0)
-        jp_nf = to_jump_problem(p_nf)
-        @test_throws DomainError jp_nf.variable_jumps[1].rate(Float64.(jp_nf.prob.u0), jp_nf.prob.p, 0.0)
+        @test_throws DomainError ODEProblem(p_nf)
+        @test_throws DomainError to_jump_problem(p_nf)
 
         # R18-M11: large dt executes 1 partial step of duration 1.0 instead of skipping horizon
         rn_ldt = @reaction_network begin

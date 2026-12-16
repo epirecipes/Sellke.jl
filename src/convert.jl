@@ -1188,6 +1188,7 @@ function _lower_to_markov_system_impl(prob::SellkeProblem;
             orig_rx_idxs = collect(1:length(ad.reactions)),
             n_orig = n_sp,
             expanded = false,
+            branch_entry_stage_names = [Tuple{Symbol, Float64}[] for _ in 1:n_sp],
         )
     end
 
@@ -1216,6 +1217,7 @@ function _lower_to_markov_system_impl(prob::SellkeProblem;
     stage_syms = Vector{Vector{Any}}(undef, n_sp)
     stage_names = Vector{Vector{Symbol}}(undef, n_sp)
     entry_branches = Vector{Vector{Tuple{Float64, Any}}}(undef, n_sp)
+    branch_entry_stage_names = [Tuple{Symbol, Float64}[] for _ in 1:n_sp]
     sum_expr = Vector{Any}(undef, n_sp)
     stage_map = Dict{Symbol, Vector{Symbol}}()
 
@@ -1323,6 +1325,9 @@ function _lower_to_markov_system_impl(prob::SellkeProblem;
                     push!(syms, sp)
                     push!(nms, nm)
                     push!(b_syms, sp)
+                    if j == 1
+                        push!(branch_entry_stage_names[i], (nm, br.prob))
+                    end
                     if for_fluid
                         if ic === :equilibrium && eq_tot > 0.0
                             push!(u0_new, Float64(prob.u0[i]) * ws_b[j] / eq_tot)
@@ -1698,6 +1703,7 @@ function _lower_to_markov_system_impl(prob::SellkeProblem;
         orig_rx_idxs = orig_rx_idxs,
         n_orig = n_sp,
         expanded = true,
+        branch_entry_stage_names = branch_entry_stage_names,
     )
 end
 
@@ -1838,6 +1844,27 @@ function SciMLBase.ODEProblem(prob::SellkeProblem;
         end
     end
 
+    # Validate accepted-state hazard multipliers at initial condition t0 (and on accepted ODE steps
+    # for declarative `_FlowHazardMult`, while clamping transient RK trial-stage undershoots in RHS).
+    used_gids = sort!(unique(g for g in rx_gid if g > 0))
+    function _validate_accepted_hm(u_acc, t_acc)
+        hm === nothing && return nothing
+        xd_a = @view u_acc[1:n_sp]
+        xc_a = @view u_acc[(n_sp + 1):(n_sp + n_xc)]
+        xd_cf_a = is_exp ? _project_expanded_state!(zeros(eltype(u_acc), n_orig), xd_a, stage_to_orig) : xd_a
+        xd_cf_eff_a = has_nonunit_cf_inf ? eltype(u_acc)[xd_cf_a[i] * cf_inf_means[i] for i in 1:n_orig] : xd_cf_a
+        for gid in used_gids
+            xd_hm_a = (hm isa _FlowHazardMult && hm.use_raw_xd[gid]) ? xd_cf_a : xd_cf_eff_a
+            mv = hm(xc_a, xd_hm_a, gid, t_acc)
+            mv_p = _primal_f64(mv)
+            if !isfinite(mv_p) || mv_p < -1e-12
+                throw(DomainError(mv, "ContinuousFlow hazard_multiplier returned invalid value $mv at t=$t_acc for group $gid."))
+            end
+        end
+        return nothing
+    end
+    _validate_accepted_hm(u0_full, Float64(prob.tspan[1]))
+
     function _coupled_ode_rhs!(du, u, p, t)
         xd = @view u[1:n_sp]
         xc = @view u[(n_sp + 1):(n_sp + n_xc)]
@@ -1865,7 +1892,7 @@ function SciMLBase.ODEProblem(prob::SellkeProblem;
                 xd_hm = (hm isa _FlowHazardMult && hm.use_raw_xd[gid]) ? xd_cf : xd_cf_eff
                 mv = hm(xc, xd_hm, gid, t)
                 mv_p = _primal_f64(mv)
-                if !isfinite(mv_p) || mv_p < -1e-12
+                if !isfinite(mv_p) || (!(hm isa _FlowHazardMult) && mv_p < -1e-12)
                     throw(DomainError(mv, "ContinuousFlow hazard_multiplier returned invalid value $mv at t=$t for group $gid."))
                 end
                 rate_r = mv_p > 0.0 ? rate_r * mv : zero(rate_r * mv)
@@ -1878,6 +1905,14 @@ function SciMLBase.ODEProblem(prob::SellkeProblem;
         return nothing
     end
 
+    if hm isa _FlowHazardMult && !isempty(used_gids) && !haskey(kwargs, :callback)
+        hm_cb = SciMLBase.DiscreteCallback(
+            (u, t, integrator) -> true,
+            integrator -> _validate_accepted_hm(integrator.u, integrator.t);
+            save_positions = (false, false),
+        )
+        return SciMLBase.ODEProblem(_coupled_ode_rhs!, u0_full, prob.tspan; callback = hm_cb, kwargs...)
+    end
     return SciMLBase.ODEProblem(_coupled_ode_rhs!, u0_full, prob.tspan; kwargs...)
 end
 
@@ -2042,10 +2077,20 @@ function _chain_binomial_step!(u_next::AbstractVector{Int}, u::AbstractVector{In
             H_tot = 0.0
             for k in 1:nr
                 r_idx = rxs[k]
-                hr = _cb_rx_enabled(cb.substrates[r_idx], u) ? max(0.0, rates[r_idx] / us_f) : 0.0
+                if _cb_rx_enabled(cb.substrates[r_idx], u)
+                    rv_r = rates[r_idx]
+                    if !isfinite(rv_r) || rv_r < -1e-12
+                        throw(DomainError(rv_r, "Reaction propensity for reaction $r_idx returned invalid value $rv_r at t=$t_eval."))
+                    end
+                    hr = rv_r > 0.0 ? (rv_r / us_f) : 0.0
+                    isfinite(hr) || throw(DomainError(hr, "Per-capita hazard for reaction $r_idx overflowed to $hr at t=$t_eval."))
+                else
+                    hr = 0.0
+                end
                 cb.h_buf[k] = hr
                 H_tot += hr
             end
+            isfinite(H_tot) || throw(DomainError(H_tot, "Total per-capita exit hazard overflowed to $H_tot at t=$t_eval."))
             H_tot <= 0.0 && continue
             p_tot = clamp(-expm1(-H_tot * dt), 0.0, 1.0)
             m_tot = p_tot == 0.0 ? 0 : (p_tot == 1.0 ? us : rand(rng, Binomial(us, p_tot)))
@@ -2144,7 +2189,12 @@ function _chain_binomial_step!(u_next::AbstractVector{Int}, u::AbstractVector{In
     # 2. Sample pure entry reactions (births, immigration, shedding) via Poisson(a_r * dt)
     @inbounds for r_idx in cb.entry_rxs
         _cb_rx_enabled(cb.substrates[r_idx], u) || continue
-        lam = max(0.0, rates[r_idx]) * dt
+        rv_e = rates[r_idx]
+        if !isfinite(rv_e) || rv_e < -1e-12
+            throw(DomainError(rv_e, "Entry reaction propensity for reaction $r_idx returned invalid value $rv_e at t=$t_eval."))
+        end
+        lam = (rv_e > 0.0 ? rv_e : 0.0) * dt
+        isfinite(lam) || throw(DomainError(lam, "Entry reaction Poisson mean overflowed to $lam at t=$t_eval."))
         if lam > 0.0
             counts[r_idx] = rand(rng, Poisson(lam))
         end
@@ -2208,27 +2258,16 @@ function _get_cached_discrete_template(prob::SellkeProblem, hm::Symbol, expand_e
             _DiscreteProbRxInfo[]
         max_out = max(1, maximum(length, out_rxs))
         first_stage_idx = Int[findfirst(==(i), low.stage_to_orig)::Int for i in 1:low.n_orig]
-        # Store branch-entry stage indices & weights for multi-branch Erlang approximations
+        # Store branch-entry stage indices & weights directly from lowering metadata (no fragile regex!)
         branch_entry_stages = Vector{Vector{Tuple{Int, Float64}}}(undef, low.n_orig)
+        sp_name_to_idx = Dict{Symbol, Int}(nm => idx for (idx, nm) in enumerate(ad_low.species_names))
         for i in 1:low.n_orig
-            # Check if low.rn has multi-branch entry stages (named `*_b<k>_1`) for orig species i
-            sp_i_idxs = Int[idx for idx in 1:n_sp if low.stage_to_orig[idx] == i]
-            if length(sp_i_idxs) > 1 && any(idx -> occursin(r"_b\d+_1$", String(ad_low.species_names[idx])), sp_i_idxs)
-                # Extract matching branch probabilities from original compiled autonomous exit
-                aex = _get_cached_auto_exits_vec(prob.report)[i]
-                b_entries = Tuple{Int, Float64}[]
-                if aex !== nothing && !isempty(aex.branch_probs)
-                    b_firsts = Int[idx for idx in sp_i_idxs if occursin(r"_b\d+_1$", String(ad_low.species_names[idx]))]
-                    if length(b_firsts) == length(aex.branch_probs)
-                        for (bi, st_idx) in enumerate(b_firsts)
-                            push!(b_entries, (st_idx, aex.branch_probs[bi]))
-                        end
-                    end
-                end
-                branch_entry_stages[i] = b_entries
-            else
-                branch_entry_stages[i] = Tuple{Int, Float64}[]
+            b_entries = Tuple{Int, Float64}[]
+            for (b_nm, b_prob) in low.branch_entry_stage_names[i]
+                st_idx = get(sp_name_to_idx, b_nm, 0)
+                st_idx > 0 && push!(b_entries, (st_idx, b_prob))
             end
+            branch_entry_stages[i] = b_entries
         end
         tpl = (cp = cp, n_sp = n_sp, n_rx = n_rx, out_rxs = out_rxs, entry_rxs = entry_rxs,
                nets = nets, substrates = substrates, prob_info = prob_info, max_out = max_out,
@@ -2397,11 +2436,13 @@ function SciMLBase.solve(dprob::SciMLBase.DiscreteProblem, alg::SellkeChainBinom
                          rng = nothing,
                          seed::Union{Nothing, Integer} = nothing,
                          kwargs...)
-    if get(kwargs, :save_events, false) === true || get(kwargs, :save_transmission_tree, false) === true
-        throw(ArgumentError("`SellkeChainBinomial` is an aggregate O(1)-in-N chain-binomial solver and does not support `save_events = true` or `save_transmission_tree = true`; use `SellkeDiscrete()` instead."))
-    end
     p = dprob.p
     dp_kwargs = dprob.kwargs
+    save_ev_eff = haskey(kwargs, :save_events) ? kwargs[:save_events] : get(dp_kwargs, :save_events, false)
+    save_tt_eff = haskey(kwargs, :save_transmission_tree) ? kwargs[:save_transmission_tree] : get(dp_kwargs, :save_transmission_tree, false)
+    if save_ev_eff === true || save_tt_eff === true
+        throw(ArgumentError("`SellkeChainBinomial` is an aggregate O(1)-in-N chain-binomial solver and does not support `save_events = true` or `save_transmission_tree = true`; use `SellkeDiscrete()` instead."))
+    end
     saveat_use = saveat !== nothing ? saveat : get(dp_kwargs, :saveat, nothing)
     dt_use = if dt !== nothing
         Float64(dt)

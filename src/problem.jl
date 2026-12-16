@@ -862,6 +862,13 @@ function SciMLBase.solve(prob::SellkeProblem, alg = SellkeAuto();
             throw(ArgumentError("`save_events = true` is not supported on aggregate `SellkeChainBinomial()`; use `SellkeDiscrete()` or `SellkeIndividual()`."))
         save_tree_eff &&
             throw(ArgumentError("`save_transmission_tree = true` is not supported on aggregate `SellkeChainBinomial()`; use `SellkeDiscrete()` or `SellkeIndividual()`."))
+        rng_kw = get(kwargs, :rng, nothing)
+        if noise !== nothing && !(noise isa SellkeNoise)
+            throw(ArgumentError("Custom Sellke `noise` tape `$(typeof(noise))` cannot be consumed by aggregate `SellkeChainBinomial()`; use `SellkeDiscrete()` or pass `rng` / `seed`."))
+        end
+        if rng_kw === nothing && seed === nothing && !(tape isa SellkeNoise)
+            throw(ArgumentError("`prob.noise` (`$(typeof(tape))`) is not a standard PRNG `SellkeNoise` tape and cannot be consumed by aggregate `SellkeChainBinomial()`; use `SellkeDiscrete()` or pass explicit `rng` / `seed`."))
+        end
         dprob = SciMLBase.DiscreteProblem(prob;
                                           dt = something(resolved_alg.dt, 1.0),
                                           hazard_mode = resolved_alg.hazard_mode === nothing ? :exp_survival : resolved_alg.hazard_mode,
@@ -869,7 +876,8 @@ function SciMLBase.solve(prob::SellkeProblem, alg = SellkeAuto();
                                           approximate = resolved_alg.approximate,
                                           max_stages = resolved_alg.max_stages,
                                           force_counts = resolved_alg.force_counts)
-        cb_rng = get(kwargs, :rng, Random.Xoshiro(_noise_seed(tape) ⊻ (_noise_replicate(tape) * 0x9e3779b97f4a7c15)))
+        cb_rng = rng_kw !== nothing ? rng_kw :
+                 Random.Xoshiro(_noise_seed(tape) ⊻ (_noise_replicate(tape) * 0x9e3779b97f4a7c15))
         kw_filtered = Base.structdiff(NamedTuple(kwargs), (rng = nothing,))
         return SciMLBase.solve(dprob, resolved_alg; saveat = saveat_eff, rng = cb_rng, kw_filtered...)
     elseif resolved_alg isa SellkeFinalSize

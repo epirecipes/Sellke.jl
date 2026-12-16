@@ -91,6 +91,19 @@ function _to_pdmp_problem_impl(prob::Sellke.SellkeProblem;
 
     xc0 = eff_cf === nothing ? [0.0] : copy(eff_cf.u0)
     xd0 = copy(low.u0_vec)
+    if hm !== nothing
+        xd0_cf = is_exp ? Sellke._project_expanded_state!(zeros(Float64, n_orig), xd0, stage_to_orig) : Float64.(xd0)
+        t0_hm = Float64(prob.tspan[1])
+        checked_gids = Set{Int}()
+        for g_r in rx_gid
+            (g_r > 0 && !(g_r in checked_gids)) || continue
+            push!(checked_gids, g_r)
+            mv0 = Float64(hm(xc0, xd0_cf, g_r, t0_hm))
+            if !isfinite(mv0) || mv0 < -1e-12
+                throw(DomainError(mv0, "ContinuousFlow hazard_multiplier returned invalid initial value $mv0 at t=$t0_hm for group $g_r."))
+            end
+        end
+    end
 
     function F!(dxc, xc, xd, parms, t)
         if eff_cf === nothing
@@ -128,10 +141,14 @@ function _to_pdmp_problem_impl(prob::Sellke.SellkeProblem;
                 rate[r] = 0.0
                 continue
             end
-            rv = max(0.0, rate[r])
+            rv_raw = rate[r]
+            if !isfinite(rv_raw) || rv_raw < -1e-12
+                throw(DomainError(rv_raw, "Reaction propensity for reaction $r returned invalid value $rv_raw at t=$t."))
+            end
+            rv = rv_raw > 0.0 ? rv_raw : 0.0
             if hm !== nothing && rx_gid[r] > 0
                 mv = Float64(hm(xc, xd_cf, rx_gid[r], t))
-                if !isfinite(mv) || mv < -1e-12
+                if !isfinite(mv) || (!(hm isa Sellke._FlowHazardMult) && mv < -1e-12)
                     throw(DomainError(mv, "ContinuousFlow hazard_multiplier returned invalid value $mv at t=$t for group $(rx_gid[r])."))
                 end
                 rv = mv > 0.0 ? rv * mv : 0.0

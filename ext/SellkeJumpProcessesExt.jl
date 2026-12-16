@@ -108,6 +108,21 @@ function _build_jump_problem(prob::Sellke.SellkeProblem,
     ode_prob = SciMLBase.ODEProblem(_pdmp_ode!, u0_full, prob.tspan)
 
     hm = eff_cf.hazard_multiplier
+    if hm !== nothing
+        xd0_hm = is_exp ? Sellke._project_expanded_state!(zeros(Float64, n_orig), @view(u0_full[1:n_sp]), stage_to_orig) : @view(u0_full[1:n_sp])
+        xc0_hm = @view u0_full[(n_sp + 1):(n_sp + n_xc)]
+        t0_hm = Float64(prob.tspan[1])
+        checked_gids = Set{Int}()
+        for g_r in rx_gid
+            (g_r > 0 && !(g_r in checked_gids)) || continue
+            push!(checked_gids, g_r)
+            mv0 = hm(xc0_hm, xd0_hm, g_r, t0_hm)
+            mv0_p = Sellke._primal_f64(mv0)
+            if !isfinite(mv0_p) || mv0_p < -1e-12
+                throw(DomainError(mv0, "ContinuousFlow hazard_multiplier returned invalid initial value $mv0 at t=$t0_hm for group $g_r."))
+            end
+        end
+    end
     ja! = eff_cf.jump_affect!
     vrjs = JumpProcesses.VariableRateJump[]
     for r_idx in 1:n_rx
@@ -123,7 +138,11 @@ function _build_jump_problem(prob::Sellke.SellkeProblem,
                 xd[si] < st && return zero(eltype(u))
             end
             rv_raw = prop_r(xd, t)
-            rv = rv_raw > zero(rv_raw) ? rv_raw : zero(rv_raw)
+            rv_p = Sellke._primal_f64(rv_raw)
+            if !isfinite(rv_p) || rv_p < -1e-12
+                throw(DomainError(rv_raw, "Reaction propensity for reaction $r_idx returned invalid value $rv_raw at t=$t."))
+            end
+            rv = rv_p > 0.0 ? rv_raw : zero(rv_raw)
             if hm !== nothing && gid_r > 0
                 xc = @view u[(n_sp + 1):(n_sp + n_xc)]
                 mv = if is_exp
@@ -133,10 +152,11 @@ function _build_jump_problem(prob::Sellke.SellkeProblem,
                 else
                     hm(xc, xd, gid_r, t)
                 end
-                if !isfinite(mv) || mv < -1e-12
+                mv_p = Sellke._primal_f64(mv)
+                if !isfinite(mv_p) || (!(hm isa Sellke._FlowHazardMult) && mv_p < -1e-12)
                     throw(DomainError(mv, "ContinuousFlow hazard_multiplier returned invalid value $mv at t=$t for group $gid_r."))
                 end
-                rv = mv > zero(mv) ? rv * mv : zero(rv * mv)
+                rv = mv_p > 0.0 ? rv * mv : zero(rv * mv)
             end
             return rv
         end
@@ -221,16 +241,23 @@ function SciMLBase.solve(prob::Sellke.SellkeProblem,
                        :seed, :replicate, :equivalence, :exit_grouping,
                        :initial_condition, :counter_species, :allow_shed_species,
                        :continuous_flow, :interventions)
-    if haskey(kwargs, :interventions) && kwargs[:interventions] !== nothing && !isempty(kwargs[:interventions])
-        throw(ArgumentError("Scheduled `interventions` are not supported by `JumpProcesses` aggregators; use `SellkeHybrid()` or `SellkeDiscrete()`."))
+    if haskey(kwargs, :interventions) && kwargs[:interventions] !== nothing
+        ivs_kw = kwargs[:interventions]
+        has_iv_kw = ivs_kw isa Sellke.InterventionProgram ? !isempty(ivs_kw.atoms) :
+                    (ivs_kw isa Sellke.ScheduledIntervention ? true : !isempty(ivs_kw))
+        has_iv_kw &&
+            throw(ArgumentError("Scheduled `interventions` are not supported by `JumpProcesses` aggregators; use `SellkeHybrid()` or `SellkeDiscrete()`."))
     end
     if haskey(kwargs, :noise) && kwargs[:noise] !== nothing
         throw(ArgumentError("Custom Sellke `noise` tapes (e.g., `QMCSellkeNoise` / `GaussianSellkeNoise`) are not consumed by `JumpProcesses` aggregators; use a Sellke solver or pass `rng` / `seed`."))
     end
+    if rng === nothing && seed === nothing && !(prob.noise isa Sellke.SellkeNoise)
+        throw(ArgumentError("`prob.noise` (`$(typeof(prob.noise))`) is not a standard PRNG `SellkeNoise` tape and cannot be consumed by `JumpProcesses` aggregators; use a Sellke solver or pass explicit `rng` / `seed`."))
+    end
     save_ev_eff = haskey(kwargs, :save_events) ? kwargs[:save_events] : get(prob.kwargs, :save_events, false)
     save_tt_eff = haskey(kwargs, :save_transmission_tree) ? kwargs[:save_transmission_tree] : get(prob.kwargs, :save_transmission_tree, false)
     if save_ev_eff === true || save_tt_eff === true
-        throw(ArgumentError("`save_events = true` and `save_transmission_tree = true` are not supported by `JumpProcesses` aggregators; use `SellkeIndividual()` or `SellkeHybrid()`."))
+        throw(ArgumentError("`save_events = true` and `save_transmission_tree = true` are not supported by `JumpProcesses` aggregators; use `SellkeIndividual()`, `SellkeOrderStat()`, or `SellkeDiscrete()` (or `SellkeHybrid()` for `save_events = true` only)."))
     end
     rep_eff = haskey(kwargs, :replicate) && kwargs[:replicate] !== nothing ? kwargs[:replicate] : nothing
     use_rng = if rng !== nothing

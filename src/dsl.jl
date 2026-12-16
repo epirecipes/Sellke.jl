@@ -10,6 +10,19 @@
 # into a genuine Catalyst.ReactionSystem with moment-and-routing-matched
 # Markovian surrogate rates and typed SellkeSystemMetadata.
 
+@inline function _safe_div(a::Real, b::Real)
+    T = typeof(float(a) / float(b))
+    bp = _primal_f64(b)
+    return bp == 0.0 ? zero(T) : convert(T, float(a) / float(b))
+end
+Symbolics.@register_symbolic _safe_div(a, b)
+function Symbolics.derivative(::typeof(_safe_div), args::NTuple{2, Any}, ::Val{1})
+    return _safe_div(1.0, args[2])
+end
+function Symbolics.derivative(::typeof(_safe_div), args::NTuple{2, Any}, ::Val{2})
+    return -_safe_div(_safe_div(args[1], args[2]), args[2])
+end
+
 const _SELLKE_DSL_TAG_COUNTER = Threads.Atomic{Int}(0)
 
 const _DSL_STD_DISTS = Set{Symbol}([
@@ -26,6 +39,7 @@ const _DSL_SELLKE_DIST_HELPERS = Set{Symbol}([
 
 const _DSL_NON_PARAMS = Set{Symbol}([
     :t, :∅, :Ø, :nothing, :missing, :π, :pi, :ℯ, :Inf, :NaN, Symbol("true"), Symbol("false"),
+    :__sellke_gamma__, :__sellke_sdiv__,
     :+, :-, :*, :/, :^, :÷, :%,
     :Exponential, :Gamma, :Erlang, :Weibull, :LogNormal, :Uniform, :Dirac,
     :InverseGaussian, :Beta, :Normal, :Poisson, :Binomial, :NegativeBinomial,
@@ -1296,16 +1310,14 @@ function _parse_sellke_block(block_ex::Expr)
                 elseif length(b_tags) == 1
                     :(ifelse(($(b_w_exprs[i])) > 0.0, 1.0 / ($(b_mean_exprs[i])), 0.0))
                 else
-                    # Overflow/underflow-free equivalent of w_i / sum_j (w_j * m_j):
-                    # divide numerator & denominator by w_i (exact for 1e-310 and 1e308 weights)
-                    wi = b_w_exprs[i]
-                    d_terms = Any[b_mean_exprs[i]]
-                    for j in eachindex(b_tags)
-                        j == i && continue
-                        push!(d_terms, :(((1.0 * ($(b_w_exprs[j]))) / (1.0 * ($wi))) * ($(b_mean_exprs[j]))))
-                    end
-                    denom_i = Expr(:call, :+, d_terms...)
-                    :(ifelse(($wi) > 0.0, 1.0 / ($denom_i), 0.0))
+                    # Overflow/underflow-free & ForwardDiff-safe (including w_i = 0) equivalent of
+                    # w_i / sum_j(w_j * m_j): scale by w_max and m_max through opaque `_safe_div`
+                    # so Symbolics cannot reassociate ratios back into overflowing products!
+                    w_max_ex = foldl((a, b) -> :(max($a, $b)), b_w_exprs)
+                    m_max_ex = foldl((a, b) -> :(max($a, $b)), b_mean_exprs)
+                    d_terms = Any[:(__sellke_sdiv__($(b_w_exprs[j]), $w_max_ex) * __sellke_sdiv__($(b_mean_exprs[j]), $m_max_ex)) for j in eachindex(b_tags)]
+                    denom_ex = Expr(:call, :+, d_terms...)
+                    :(__sellke_sdiv__(__sellke_sdiv__(__sellke_sdiv__($(b_w_exprs[i]), $w_max_ex), $denom_ex), $m_max_ex))
                 end
                 meta_vec = _merge_misc_bracket(nothing, b_tags[i], nothing)
                 push!(catalyst_stmts, Expr(:tuple, q_ex, b_rx_exprs[i], meta_vec))
@@ -1533,7 +1545,11 @@ end
 
 function _emit_sellke_network(cat_call, parsed)
     rn_sym = gensym(:sellke_rn)
-    wrapped_cat = Expr(:let, Expr(:(=), esc(:__sellke_gamma__), GlobalRef(SpecialFunctions, :gamma)), esc(cat_call))
+    wrapped_cat = Expr(:let,
+                       Expr(:block,
+                            Expr(:(=), esc(:__sellke_gamma__), GlobalRef(SpecialFunctions, :gamma)),
+                            Expr(:(=), esc(:__sellke_sdiv__), GlobalRef(Sellke, :_safe_div))),
+                       esc(cat_call))
     has_any_meta = !isempty(parsed.rx_spec_exprs) || !isempty(parsed.sp_spec_exprs) ||
                    !isempty(parsed.notes) || parsed.flow_spec_ex !== nothing ||
                    !isempty(parsed.param_bound_exprs) || !isempty(parsed.description) ||

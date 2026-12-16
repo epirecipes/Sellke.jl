@@ -85,13 +85,29 @@ end
                                 rxs_oi::Vector{Int}, rpos::Vector{Int},
                                 h_buf::Vector{Float64}, eid::UInt64, out_idx::Int)::Int
     length(rxs_oi) == 1 && return grp.rx_idxs[rxs_oi[1]]
+    n_inf = 0
     tot = 0.0
     @inbounds for li in rxs_oi
-        tot += max(0.0, h_buf[rpos[li]])
+        w = h_buf[rpos[li]]
+        if isinf(w) && w > 0.0
+            n_inf += 1
+        elseif w > 0.0
+            tot += w
+        end
+    end
+    if n_inf > 0
+        if n_inf == 1
+            @inbounds for li in rxs_oi
+                w = h_buf[rpos[li]]
+                (isinf(w) && w > 0.0) && return grp.rx_idxs[li]
+            end
+        end
+        inf_ws = Float64[(isinf(h_buf[rpos[li]]) && h_buf[rpos[li]] > 0.0) ? 1.0 : 0.0 for li in rxs_oi]
+        return grp.rx_idxs[rxs_oi[draw_categorical(noise, inf_ws, eid, 2, 1)]]
     end
     tot > 0.0 || return grp.rx_idxs[rxs_oi[1]]
     rx_ws = Float64[max(0.0, h_buf[rpos[li]]) for li in rxs_oi]
-    return grp.rx_idxs[rxs_oi[draw_categorical(noise, rx_ws, eid, 2, out_idx)]]
+    return grp.rx_idxs[rxs_oi[draw_categorical(noise, rx_ws, eid, 2, 1)]]
 end
 
 @inline function _sub_u_eff_exact!(u_eff::Vector{Float64}, sp::Int, u_after::Int, w_sub::Float64,
@@ -102,7 +118,7 @@ end
         return nothing
     end
     ue_new = max(0.0, u_eff[sp] - w_sub)
-    if ue_new > 0.0 && ue_new <= 1e-12 * max(1.0, w_sub)
+    if ue_new <= 1e-12 * max(1.0, w_sub)
         acc = 0.0
         for ev_live in event_heap.valtree
             ev_live.src_u == sp && (acc += ev_live.infectivity)

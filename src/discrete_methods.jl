@@ -105,10 +105,11 @@ function build_discrete_sir_oracle(S0::Int, I0::Int, β::Real, γ::Real;
     pR = -expm1(-γf * dtf)
     dpR_dγ = dtf * exp(-γf * dtf)
 
+    β_dt = βf * dtf
     for (idx, (s, i, r)) in enumerate(states)
-        hI = N > 0 ? (βf * i * dtf / N) : 0.0
+        hI = (N > 0 && i > 0) ? (β_dt * (Float64(i) / Float64(N))) : 0.0
         pI = -expm1(-hI)
-        dpI_dβ = N > 0 ? ((i * dtf / N) * exp(-hI)) : 0.0
+        dpI_dβ = (N > 0 && i > 0) ? ((Float64(i) * (dtf / Float64(N))) * exp(-hI)) : 0.0
         for c in 0:s
             pc, dpc_dpI = _binom_pmf_and_dp(s, c, pI)
             dpc_dβ = dpc_dpI * dpI_dβ
@@ -275,18 +276,19 @@ function discrete_score_gradient(S0::Int, I0::Int, β::Real, γ::Real, K::Int;
     vals = Vector{Float64}(undef, n_replicates)
     scores = Vector{Float64}(undef, n_replicates)
 
+    β_dt = βf * dtf
     for r in 1:n_replicates
         rng = Random.Xoshiro((seed % UInt64) * 0x9e3779b97f4a7c15 + UInt64(r))
         s, i, rec = S0, I0, R0_init
         sc = 0.0
         for _ in 1:K
-            hI = βf * i * dtf / N
+            hI = i > 0 ? (β_dt * (Float64(i) / Float64(N))) : 0.0
             pI = -expm1(-hI)
             c = (s > 0 && pI > 0.0) ? rand(rng, Distributions.Binomial(s, pI)) : 0
             d = (i > 0 && pR > 0.0) ? rand(rng, Distributions.Binomial(i, pR)) : 0
             if param === :β && s > 0 && i > 0
                 # Exact algebraic cancellation of exp(-hI) / (1 - pI) == 1 avoids precision loss at large hI
-                sc += (i * dtf / N) * ((c == 0 ? 0.0 : (c * exp(-hI) / pI)) - Float64(s - c))
+                sc += (Float64(i) * (dtf / Float64(N))) * ((c == 0 ? 0.0 : (c * exp(-hI) / pI)) - Float64(s - c))
             elseif param === :γ && i > 0
                 sc += dtf * ((d == 0 ? 0.0 : (d * exp_neg_γdt / pR)) - Float64(i - d))
             end
@@ -363,16 +365,17 @@ function discrete_weak_derivative_gradient(S0::Int, I0::Int, β::Real, γ::Real,
     st_hist = Vector{Tuple{Int, Int, Int}}(undef, K)
     w_hist = Vector{Float64}(undef, K)
 
+    β_dt = βf * dtf
     for r in 1:n_replicates
         rng = Random.Xoshiro((seed % UInt64) * 0xbf58476d1ce4e5b9 + UInt64(r))
         s, i, rec = S0, I0, R0_init
         W_tot = 0.0
         for k in 1:K
             st_hist[k] = (s, i, rec)
-            hI = βf * i * dtf / N
+            hI = i > 0 ? (β_dt * (Float64(i) / Float64(N))) : 0.0
             pI = -expm1(-hI)
             wk = if param === :β
-                s > 0 ? Float64(s) * (i * dtf / N) * exp(-hI) : 0.0
+                (s > 0 && i > 0) ? Float64(s) * (Float64(i) * (dtf / Float64(N))) * exp(-hI) : 0.0
             else
                 i > 0 ? Float64(i) * dpR_dγ : 0.0
             end
@@ -405,7 +408,7 @@ function discrete_weak_derivative_gradient(S0::Int, I0::Int, β::Real, γ::Real,
         end
 
         sk, ik, rk = st_hist[k_star]
-        hI = βf * ik * dtf / N
+        hI = ik > 0 ? (β_dt * (Float64(ik) / Float64(N))) : 0.0
         pI = -expm1(-hI)
         sgn = w_hist[k_star] >= 0.0 ? 1.0 : -1.0
 
@@ -424,8 +427,8 @@ function discrete_weak_derivative_gradient(S0::Int, I0::Int, β::Real, γ::Real,
 
         # Propagate (X^+, X^-) comonotonically from k_star + 1 to K
         for _ in (k_star + 1):K
-            pIp = -expm1(-βf * ip * dtf / N)
-            pIm = -expm1(-βf * im * dtf / N)
+            pIp = ip > 0 ? -expm1(-(β_dt * (Float64(ip) / Float64(N)))) : 0.0
+            pIm = im > 0 ? -expm1(-(β_dt * (Float64(im) / Float64(N)))) : 0.0
             cp, cm = _coupled_binomial_pair(sp, pIp, sm, pIm, rng)
             dp, dm = _coupled_binomial_pair(ip, pR,  im, pR,  rng)
             sp -= cp; ip += cp - dp; rp += dp
@@ -738,9 +741,10 @@ for **any** endogenous cumulative hazard sequence `H_k^n` (since `S_k^n / n = 1 
 holds pathwise; `Discrete_Sellke_Research_and_Implementation.md` §7).
 """
 function discrete_dkw_band(n_sus::Int; alpha::Real = 0.05)::Float64
-    (n_sus >= 1 && 0.0 < alpha < 1.0) ||
+    (n_sus >= 1 && 0 < alpha < 1) ||
         throw(ArgumentError("Requires n_sus >= 1 and 0 < alpha < 1."))
-    return sqrt((log(2.0) - log(Float64(alpha))) / (2.0 * Float64(n_sus)))
+    log_a = Float64(log(alpha))
+    return sqrt((log(2.0) - log_a) / (2.0 * Float64(n_sus)))
 end
 
 """
@@ -763,6 +767,7 @@ function verify_discrete_dkw_coverage(S0::Int, I0::Int, β::Real, γ::Real, K::I
     βf, γf, dtf = Float64(β), Float64(γ), Float64(dt)
     pR = -expm1(-γf * dtf)
 
+    β_dt = βf * dtf
     sup_errs = Vector{Float64}(undef, n_replicates)
     covered = 0
     for r in 1:n_replicates
@@ -771,7 +776,7 @@ function verify_discrete_dkw_coverage(S0::Int, I0::Int, β::Real, γ::Real, K::I
         H = 0.0
         sup_e = 0.0
         for _ in 1:K
-            hI = βf * i * dtf / N
+            hI = i > 0 ? (β_dt * (Float64(i) / Float64(N))) : 0.0
             pI = -expm1(-hI)
             c = (s > 0 && pI > 0.0) ? rand(rng, Distributions.Binomial(s, pI)) : 0
             d = (i > 0 && pR > 0.0) ? rand(rng, Distributions.Binomial(i, pR)) : 0
@@ -833,12 +838,13 @@ function discrete_fluctuation_covariance(s0::Real, i0::Real, β::Real, γ::Real,
     V1 = v1 * v1'
     V2 = v2 * v2'
 
+    β_dt = βf * dtf
     for k in 1:K
         s = s_vec[k]; i = i_vec[k]; r = r_vec[k]
-        hI = βf * i * dtf
+        hI = i > 0.0 ? (β_dt * i) : 0.0
         p = -expm1(-hI)
         surv_p = exp(-hI)
-        dp_di = βf * dtf * surv_p
+        dp_di = (surv_p == 0.0 || β_dt == 0.0) ? 0.0 : (β_dt * surv_p)
 
         # Jacobian DF(x) of F(s, i, r) = (s * surv_p, i * surv_q + s * p, r + i * q)
         DF = [surv_p    -s * dp_di            0.0;

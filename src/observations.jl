@@ -437,33 +437,31 @@ end
 
 @inline function _logpmf_binomial(y::Real, n::Real, p::Real)
     T = promote_type(typeof(y), typeof(n), typeof(p), Float64)
-    if !isfinite(y) || !isinteger(y) || !isfinite(n) || !isinteger(n) || y < 0 || n < 0 || y > n
+    yp = _primal_val(y)
+    np = _primal_val(n)
+    pp = _primal_val(p)
+    if !isfinite(yp) || !isinteger(yp) || !isfinite(np) || !isinteger(np) ||
+       yp < 0 || np < 0 || yp > np || !(pp >= 0 && pp <= 1)
         return convert(T, -Inf)
     end
     yf, nf, pf = convert(T, y), convert(T, n), convert(T, p)
-    yp = _primal_f64(yf)
-    np = _primal_f64(nf)
-    pp = _primal_f64(pf)
-    if yp < 0.0 || yp > np || !(pp >= 0.0 && pp <= 1.0)
-        return convert(T, -Inf)
-    end
-    if yp == 0.0
-        if pp >= 1.0
-            return np == 0.0 ? zero(T) : convert(T, -Inf)
+    if yp == 0
+        if pp >= 1
+            return np == 0 ? zero(T) : convert(T, -Inf)
         end
         return nf * log1p(-pf)
     elseif yp == np
-        if pp <= 0.0
+        if pp <= 0
             return convert(T, -Inf)
         end
         return nf * log(pf)
     end
-    if pp <= 0.0 || pp >= 1.0
+    if pp <= 0 || pp >= 1
         return convert(T, -Inf)
     end
     nyf = nf - yf
-    nyp = _primal_f64(nyf)
-    if yp > 1024.0 && nyp > 1024.0
+    nyp = _primal_val(nyf)
+    if yp > 1024 && nyp > 1024
         qf = one(T) - pf
         δ = nf * pf - yf
         dev = if abs(_primal_f64(δ)) < 1e-3 * min(yp, nyp)
@@ -494,12 +492,17 @@ end
         return convert(T, -Inf)
     end
     yf, λf = convert(T, y), convert(T, λ)
-    _primal_f64(yf) < 0.0 && return convert(T, -Inf)
-    if _primal_f64(yf) == 0.0
-        return _primal_f64(λf) < 0.0 ? convert(T, -Inf) : -λf
+    yp = _primal_val(yf)
+    λp = _primal_val(λf)
+    (yp < 0 || isnan(λp)) && return convert(T, -Inf)
+    if isinf(λp)
+        return convert(T, -Inf)
     end
-    _primal_f64(λf) <= 0.0 && return convert(T, -Inf)
-    if _primal_f64(yf) > 1024.0
+    if yp == 0
+        return λp < 0 ? convert(T, -Inf) : -λf
+    end
+    λp <= 0 && return convert(T, -Inf)
+    if yp > 1024
         return _logpmf_poisson_stirling(yf, λf)
     end
     return yf * log(λf) - λf - SpecialFunctions.loggamma(yf + one(T))
@@ -529,8 +532,8 @@ end
 end
 
 @inline function _log1p_ratio(μf::T, ϕf::T) where {T <: Real}
-    μp = _primal_f64(μf)
-    ϕp = _primal_f64(ϕf)
+    μp = _primal_val(μf)
+    ϕp = _primal_val(ϕf)
     r_p = μp / ϕp
     if isfinite(r_p) && r_p < 1e250
         return log1p(μf / ϕf)
@@ -539,22 +542,37 @@ end
     return d_log + log1p(exp(-d_log))
 end
 
+@inline function _logpmf_negbin_logmean(y::Real, log_μ::Real, ϕ::Real)
+    T = promote_type(typeof(y), typeof(log_μ), typeof(ϕ), Float64)
+    yp = _primal_val(y)
+    if !isfinite(yp) || !isinteger(yp) || yp < 0
+        return convert(T, -Inf)
+    end
+    yf, lμ, ϕf = convert(T, y), convert(T, log_μ), convert(T, ϕ)
+    lϕ = log(ϕf)
+    diff_l = lμ - lϕ
+    log_sum = _primal_val(diff_l) >= 0 ? (lμ + log1p(exp(-diff_l))) : (lϕ + log1p(exp(diff_l)))
+    return SpecialFunctions.loggamma(ϕf + yf) - SpecialFunctions.loggamma(ϕf) -
+           SpecialFunctions.loggamma(yf + one(T)) + ϕf * (lϕ - log_sum) + yf * (lμ - log_sum)
+end
+
 @inline function _logpmf_negbin_mean_disp(y::Real, μ::Real, ϕ::Real)
     T = promote_type(typeof(y), typeof(μ), typeof(ϕ), Float64)
-    if !isfinite(y) || !isinteger(y)
+    yp_raw = _primal_val(y)
+    if !isfinite(yp_raw) || !isinteger(yp_raw)
         return convert(T, -Inf)
     end
     yf, μf, ϕf = convert(T, y), convert(T, μ), convert(T, ϕ)
-    _primal_f64(yf) < 0.0 && return convert(T, -Inf)
-    if _primal_f64(yf) == 0.0
-        return _primal_f64(μf) < 0.0 ? convert(T, -Inf) : (-ϕf * _log1p_ratio(μf, ϕf))
+    yp = _primal_val(yf)
+    ϕp = _primal_val(ϕf)
+    μp = _primal_val(μf)
+    (yp < 0 || isnan(μp) || isnan(ϕp) || ϕp <= 0) && return convert(T, -Inf)
+    if yp == 0
+        return μp < 0 ? convert(T, -Inf) : (isinf(μp) ? convert(T, -Inf) : (-ϕf * _log1p_ratio(μf, ϕf)))
     end
-    _primal_f64(μf) <= 0.0 && return convert(T, -Inf)
+    (μp <= 0 || isinf(μp)) && return convert(T, -Inf)
     # NB(r = ϕ, p = ϕ / (ϕ + μ))
-    yp = _primal_f64(yf)
-    ϕp = _primal_f64(ϕf)
-    μp = _primal_f64(μf)
-    if isinteger(yp) && yp <= 1024.0 && (ϕp > 1e5 * max(1.0, yp) || !isfinite(ϕp + μp))
+    if isinteger(yp) && yp <= 1024 && (ϕp > 1e5 * max(one(yp), yp) || !isfinite(ϕp + μp))
         yi = Int(yp)
         # Exact rising-factorial form avoiding loggamma(ϕ+y) - loggamma(ϕ) cancellation & ϕ + μ overflow:
         # ∑_{j=0}^{y-1} log((ϕ + j) / (ϕ + μ)) + y*log(μ) - loggamma(y+1) - ϕ*log(1 + μ/ϕ)
@@ -565,11 +583,11 @@ end
             acc += log1p(T(j) / ϕf)
         end
         return acc
-    elseif yp > 1024.0
+    elseif yp > 1024
         # Centered Stirling deviance avoids catastrophic loggamma cancellation for all large y
-        if log(ϕp) > log(1e12) + 2.0 * log(max(1.0, yp, μp))
+        if log(ϕp) > log(1e12) + 2.0 * log(max(one(yp), yp, μp))
             return _logpmf_poisson_stirling(yf, μf)
-        elseif ϕp >= 16.0
+        elseif ϕp >= 16
             s_scale = max(yp, μp, ϕp)
             inv_s = inv(s_scale)
             ys = yf * inv_s
@@ -578,17 +596,17 @@ end
             δs = μs - ys
             yϕs = ys + ϕs
             μϕs = μs + ϕs
-            dev = if abs(_primal_f64(δs)) < 1e-3 * _primal_f64(ys)
+            dev = if abs(_primal_val(δs)) < 1e-3 * _primal_val(ys)
                 l_yϕ = _l1mx(δs / yϕs)
                 yf * _l1mx(δs / ys) - yf * l_yϕ - ϕf * l_yϕ
             else
-                # Exact cancellation-free identity (scaled to avoid y+ϕ or μ+ϕ overflow at 1e308):
-                # y*log(μ/y) - (y+ϕ)*log((μ+ϕ)/(y+ϕ)) = y*log1p(ϕ*(μ-y)/(y*(μ+ϕ))) - ϕ*log((μ+ϕ)/(y+ϕ))
+                # Exact cancellation-free identity (scaled to avoid y+ϕ or μ+ϕ overflow at 1e308,
+                # using direct log(μf) - log(yf) when μs underflows to 0):
                 r_nb = (δs / ys) * (ϕs / μϕs)
-                t1 = _primal_f64(r_nb) > -0.5 ?
+                t1 = _primal_val(r_nb) > -0.5 ?
                      (yf * log1p(r_nb)) :
-                     (yf * (log(μs) - log(ys) - (log(μϕs) - log(yϕs))))
-                t2 = abs(_primal_f64(δs)) < 0.5 * _primal_f64(yϕs) ?
+                     (yf * (log(μf) - log(yf) - (log(μϕs) - log(yϕs))))
+                t2 = abs(_primal_val(δs)) < 0.5 * _primal_val(yϕs) ?
                      ϕf * log1p(δs / yϕs) :
                      ϕf * (log(μϕs) - log(yϕs))
                 t1 - t2
@@ -770,7 +788,18 @@ function _loglik_from_base(obs::NegativeBinomialReporting, sig::AbstractVector{<
     T = promote_type(typeof(obs.ρ), typeof(obs.ϕ), typeof(obs.background), eltype(sig), eltype(y_obs), Float64)
     ll = zero(T)
     for k in eachindex(y_obs)
-        ll += _logpmf_negbin_mean_disp(y_obs[k], obs.ρ * sig[k] + obs.background, obs.ϕ)
+        prod_k = obs.ρ * sig[k]
+        μ_k = prod_k + obs.background
+        if isinf(_primal_val(μ_k)) && _primal_val(μ_k) > 0 &&
+           isfinite(_primal_val(obs.ρ)) && isfinite(_primal_val(sig[k])) &&
+           _primal_val(obs.ρ) > 0 && _primal_val(sig[k]) > 0
+            log_prod = log(convert(T, obs.ρ)) + log(convert(T, sig[k]))
+            log_μ = _primal_val(obs.background) > 0 ?
+                    (log_prod + log1p(exp(log(convert(T, obs.background)) - log_prod))) : log_prod
+            ll += _logpmf_negbin_logmean(y_obs[k], log_μ, obs.ϕ)
+        else
+            ll += _logpmf_negbin_mean_disp(y_obs[k], μ_k, obs.ϕ)
+        end
     end
     return ll
 end
@@ -806,8 +835,8 @@ function observation_loglikelihood(obs::AbstractObservationModel,
         for k in eachindex(y_obs)
             nt_k = obs.n_tested isa Vector{Int} ? obs.n_tested[k] : obs.n_tested
             prev_k = signal[k]
-            pk_p = _primal_f64(prev_k)
-            if !(pk_p >= 0.0 && pk_p <= 1.0)
+            pk_p = _primal_val(prev_k)
+            if !(pk_p >= 0 && pk_p <= 1)
                 return convert(T, -Inf)
             end
             p_pos = obs.sensitivity * prev_k + (one(T) - obs.specificity) * (one(T) - prev_k)

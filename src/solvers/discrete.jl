@@ -691,10 +691,9 @@ function _apply_discrete_state_pulses!(
                 )
                 has_k_src = _has_kernel(kernel_vec, src)
                 dst_in_inf = tree !== nothing && is_auto[dst] && tree.in_inf_subsystem[dst]
+                w_rem_tot = 0.0
                 for (rem_eid, rem_ι, _, _, _) in removed_occ
-                    if has_het_inf && inf_dists[src] !== nothing && !has_k_src
-                        _sub_u_eff_exact!(u_eff, src, u[src], rem_ι, event_heap, absorbing_occ, driven_inf_weights)
-                    end
+                    w_rem_tot += rem_ι
                     if has_k_src && active_inf_pool !== nothing
                         _remove_active_infective!(active_inf_pool, rem_eid)
                     end
@@ -714,7 +713,9 @@ function _apply_discrete_state_pulses!(
                     end
                     push!(removed_nids, ev_nid)
                 end
-                if (!has_het_inf || inf_dists[src] === nothing) && !has_k_src
+                if has_het_inf && inf_dists[src] !== nothing && !has_k_src
+                    _sub_u_eff_exact!(u_eff, src, u[src], w_rem_tot, event_heap, absorbing_occ, driven_inf_weights)
+                elseif (!has_het_inf || inf_dists[src] === nothing) && !has_k_src
                     u_eff[src] = Float64(u[src])
                 end
             else
@@ -2423,7 +2424,20 @@ function _simulate_discrete_network_graph(report::CompilationReport,
             _fenwick_remove!(glob_fenwick::_FenwickPool, j)
             c_new = max(0, inf_glob_count_ref[] - 1)
             inf_glob_count_ref[] = c_new
-            λ_glob_tot_ref[] = c_new == 0 ? 0.0 : max(0.0, λ_glob_tot_ref[] - hg_old)
+            if c_new == 0
+                λ_glob_tot_ref[] = 0.0
+            else
+                λ_g_new = max(0.0, λ_glob_tot_ref[] - hg_old)
+                if λ_g_new <= 1e-12 * max(1.0, hg_old)
+                    acc_g = 0.0
+                    @inbounds for w_g in (glob_fenwick::_FenwickPool).weights
+                        acc_g += w_g
+                    end
+                    λ_glob_tot_ref[] = acc_g
+                else
+                    λ_glob_tot_ref[] = λ_g_new
+                end
+            end
         end
     end
 
@@ -2691,7 +2705,7 @@ function _simulate_discrete_network_graph(report::CompilationReport,
                         λ_in[nb] = 0.0
                     elseif isfinite(λ_in[nb]) && isfinite(h_old)
                         λ_new = λ_in[nb] - h_old
-                        if λ_new > 0.0
+                        if λ_new > 1e-12 * max(1.0, h_old)
                             λ_in[nb] = λ_new
                         else
                             acc = 0.0
@@ -3131,7 +3145,7 @@ function _simulate_discrete_network_graph(report::CompilationReport,
                         λ_in[nb] = 0.0
                     elseif isfinite(λ_in[nb]) && isfinite(h_old)
                         λ_new = λ_in[nb] - h_old
-                        if λ_new > 0.0
+                        if λ_new > 1e-12 * max(1.0, h_old)
                             λ_in[nb] = λ_new
                         else
                             acc = 0.0
@@ -3317,7 +3331,7 @@ function _simulate_discrete_network_graph(report::CompilationReport,
                         λ_in[nb] = 0.0
                     elseif isfinite(λ_in[nb]) && isfinite(h_old)
                         λ_new = λ_in[nb] - h_old
-                        if λ_new > 0.0
+                        if λ_new > 1e-12 * max(1.0, h_old)
                             λ_in[nb] = λ_new
                         else
                             acc = 0.0
@@ -3713,7 +3727,7 @@ function _simulate_discrete_households(report::CompilationReport,
                 inf_cnt_hh_by_c[ci_old, h] = max(0, inf_cnt_hh_by_c[ci_old, h] - 1)
                 inf_cnt_tot_by_c[ci_old] = max(0, inf_cnt_tot_by_c[ci_old] - 1)
                 I_eff_hh_by_c[ci_old, h] = inf_cnt_hh_by_c[ci_old, h] == 0 ? 0.0 : max(0.0, I_eff_hh_by_c[ci_old, h] - w_sub)
-                if I_eff_hh_by_c[ci_old, h] > 0.0 && I_eff_hh_by_c[ci_old, h] <= 1e-12 * max(1.0, w_sub)
+                if inf_cnt_hh_by_c[ci_old, h] > 0 && I_eff_hh_by_c[ci_old, h] <= 1e-12 * max(1.0, w_sub)
                     acc_hc = 0.0
                     for j_m in hh.members[h]
                         (j_m != j && node_comp[j_m] == ev.src_u) && (acc_hc += rk_old * node_ι[j_m])
@@ -3721,11 +3735,11 @@ function _simulate_discrete_households(report::CompilationReport,
                     I_eff_hh_by_c[ci_old, h] = acc_hc
                 end
                 I_eff_tot_by_c[ci_old] = inf_cnt_tot_by_c[ci_old] == 0 ? 0.0 : max(0.0, I_eff_tot_by_c[ci_old] - w_sub)
-                if I_eff_tot_by_c[ci_old] > 0.0 && I_eff_tot_by_c[ci_old] <= 1e-12 * max(1.0, w_sub)
+                if inf_cnt_tot_by_c[ci_old] > 0 && I_eff_tot_by_c[ci_old] <= 1e-12 * max(1.0, w_sub)
                     I_eff_tot_by_c[ci_old] = sum(I_eff_hh_by_c[ci_old, ha] for ha in active_hhs_vec; init = 0.0)
                 end
                 I_eff_hh[h] = max(0.0, I_eff_hh[h] - w_sub)
-                if I_eff_hh[h] > 0.0 && I_eff_hh[h] <= 1e-12 * max(1.0, w_sub)
+                if I_eff_hh[h] <= 1e-12 * max(1.0, w_sub)
                     acc_h = 0.0
                     for j_m in hh.members[h]
                         j_m == j && continue
@@ -3735,7 +3749,7 @@ function _simulate_discrete_households(report::CompilationReport,
                     I_eff_hh[h] = acc_h
                 end
                 I_eff_tot = max(0.0, I_eff_tot - w_sub)
-                if I_eff_tot > 0.0 && I_eff_tot <= 1e-12 * max(1.0, w_sub)
+                if I_eff_tot <= 1e-12 * max(1.0, w_sub)
                     I_eff_tot = sum(I_eff_hh[ha] for ha in active_hhs_vec; init = 0.0)
                 end
                 inf_cnt_hh[h] -= 1
@@ -3988,7 +4002,7 @@ function _simulate_discrete_households(report::CompilationReport,
                 inf_cnt_hh_by_c[ci_old, h] = max(0, inf_cnt_hh_by_c[ci_old, h] - 1)
                 inf_cnt_tot_by_c[ci_old] = max(0, inf_cnt_tot_by_c[ci_old] - 1)
                 I_eff_hh_by_c[ci_old, h] = inf_cnt_hh_by_c[ci_old, h] == 0 ? 0.0 : max(0.0, I_eff_hh_by_c[ci_old, h] - w_sub)
-                if I_eff_hh_by_c[ci_old, h] > 0.0 && I_eff_hh_by_c[ci_old, h] <= 1e-12 * max(1.0, w_sub)
+                if inf_cnt_hh_by_c[ci_old, h] > 0 && I_eff_hh_by_c[ci_old, h] <= 1e-12 * max(1.0, w_sub)
                     acc_hc = 0.0
                     for j_m in hh.members[h]
                         (j_m != j && node_comp[j_m] == ev.src_u) && (acc_hc += rk_old * node_ι[j_m])
@@ -3996,11 +4010,11 @@ function _simulate_discrete_households(report::CompilationReport,
                     I_eff_hh_by_c[ci_old, h] = acc_hc
                 end
                 I_eff_tot_by_c[ci_old] = inf_cnt_tot_by_c[ci_old] == 0 ? 0.0 : max(0.0, I_eff_tot_by_c[ci_old] - w_sub)
-                if I_eff_tot_by_c[ci_old] > 0.0 && I_eff_tot_by_c[ci_old] <= 1e-12 * max(1.0, w_sub)
+                if inf_cnt_tot_by_c[ci_old] > 0 && I_eff_tot_by_c[ci_old] <= 1e-12 * max(1.0, w_sub)
                     I_eff_tot_by_c[ci_old] = sum(I_eff_hh_by_c[ci_old, ha] for ha in active_hhs_vec; init = 0.0)
                 end
                 I_eff_hh[h] = max(0.0, I_eff_hh[h] - w_sub)
-                if I_eff_hh[h] > 0.0 && I_eff_hh[h] <= 1e-12 * max(1.0, w_sub)
+                if I_eff_hh[h] <= 1e-12 * max(1.0, w_sub)
                     acc_h = 0.0
                     for j_m in hh.members[h]
                         j_m == j && continue
@@ -4010,7 +4024,7 @@ function _simulate_discrete_households(report::CompilationReport,
                     I_eff_hh[h] = acc_h
                 end
                 I_eff_tot = max(0.0, I_eff_tot - w_sub)
-                if I_eff_tot > 0.0 && I_eff_tot <= 1e-12 * max(1.0, w_sub)
+                if I_eff_tot <= 1e-12 * max(1.0, w_sub)
                     I_eff_tot = sum(I_eff_hh[ha] for ha in active_hhs_vec; init = 0.0)
                 end
                 inf_cnt_hh[h] -= 1
@@ -4161,7 +4175,7 @@ function _simulate_discrete_households(report::CompilationReport,
                 inf_cnt_hh_by_c[ci_old, h] = max(0, inf_cnt_hh_by_c[ci_old, h] - 1)
                 inf_cnt_tot_by_c[ci_old] = max(0, inf_cnt_tot_by_c[ci_old] - 1)
                 I_eff_hh_by_c[ci_old, h] = inf_cnt_hh_by_c[ci_old, h] == 0 ? 0.0 : max(0.0, I_eff_hh_by_c[ci_old, h] - w_sub)
-                if I_eff_hh_by_c[ci_old, h] > 0.0 && I_eff_hh_by_c[ci_old, h] <= 1e-12 * max(1.0, w_sub)
+                if inf_cnt_hh_by_c[ci_old, h] > 0 && I_eff_hh_by_c[ci_old, h] <= 1e-12 * max(1.0, w_sub)
                     acc_hc = 0.0
                     for j_m in hh.members[h]
                         (j_m != j && node_comp[j_m] == ev.src_u) && (acc_hc += rk_old * node_ι[j_m])
@@ -4169,11 +4183,11 @@ function _simulate_discrete_households(report::CompilationReport,
                     I_eff_hh_by_c[ci_old, h] = acc_hc
                 end
                 I_eff_tot_by_c[ci_old] = inf_cnt_tot_by_c[ci_old] == 0 ? 0.0 : max(0.0, I_eff_tot_by_c[ci_old] - w_sub)
-                if I_eff_tot_by_c[ci_old] > 0.0 && I_eff_tot_by_c[ci_old] <= 1e-12 * max(1.0, w_sub)
+                if inf_cnt_tot_by_c[ci_old] > 0 && I_eff_tot_by_c[ci_old] <= 1e-12 * max(1.0, w_sub)
                     I_eff_tot_by_c[ci_old] = sum(I_eff_hh_by_c[ci_old, ha] for ha in active_hhs_vec; init = 0.0)
                 end
                 I_eff_hh[h] = max(0.0, I_eff_hh[h] - w_sub)
-                if I_eff_hh[h] > 0.0 && I_eff_hh[h] <= 1e-12 * max(1.0, w_sub)
+                if I_eff_hh[h] <= 1e-12 * max(1.0, w_sub)
                     acc_h = 0.0
                     for j_m in hh.members[h]
                         j_m == j && continue
@@ -4183,7 +4197,7 @@ function _simulate_discrete_households(report::CompilationReport,
                     I_eff_hh[h] = acc_h
                 end
                 I_eff_tot = max(0.0, I_eff_tot - w_sub)
-                if I_eff_tot > 0.0 && I_eff_tot <= 1e-12 * max(1.0, w_sub)
+                if I_eff_tot <= 1e-12 * max(1.0, w_sub)
                     I_eff_tot = sum(I_eff_hh[ha] for ha in active_hhs_vec; init = 0.0)
                 end
                 inf_cnt_hh[h] -= 1
