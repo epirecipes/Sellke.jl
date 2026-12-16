@@ -8,7 +8,7 @@ using SciMLBase
 using JumpProcesses
 using Random
 
-# Exact ForwardDiff 1.5.0 semantics Dual (value-only == and iszero, lexicographical <)
+# Exact ForwardDiff 1.5.0 semantics Dual (value+partials == and iszero, lexicographical <)
 struct _R20Dual <: Real
     val::Float64
     der::Float64
@@ -22,16 +22,16 @@ Base.float(x::_R20Dual) = x
 Base.Float64(x::_R20Dual) = throw(MethodError(Float64, (x,)))
 Base.zero(::Type{_R20Dual}) = _R20Dual(0.0, 0.0)
 Base.one(::Type{_R20Dual}) = _R20Dual(1.0, 0.0)
-Base.iszero(x::_R20Dual) = iszero(x.val)
-Base.isone(x::_R20Dual) = isone(x.val)
+Base.iszero(x::_R20Dual) = iszero(x.val) && iszero(x.der)
+Base.isone(x::_R20Dual) = isone(x.val) && iszero(x.der)
 Base.isfinite(x::_R20Dual) = isfinite(x.val)
 Base.isnan(x::_R20Dual) = isnan(x.val)
 Base.isinf(x::_R20Dual) = isinf(x.val)
-Base.isinteger(x::_R20Dual) = isinteger(x.val)
+Base.isinteger(x::_R20Dual) = isinteger(x.val) && iszero(x.der)
 Base.isless(a::_R20Dual, b::_R20Dual) = a.val < b.val || (a.val == b.val && a.der < b.der)
 Base.:<(a::_R20Dual, b::_R20Dual) = isless(a, b)
 Base.:<=(a::_R20Dual, b::_R20Dual) = isless(a, b) || (a.val == b.val && a.der == b.der)
-Base.:(==)(a::_R20Dual, b::_R20Dual) = a.val == b.val
+Base.:(==)(a::_R20Dual, b::_R20Dual) = a.val == b.val && a.der == b.der
 Base.:+(a::_R20Dual, b::_R20Dual) = _R20Dual(a.val + b.val, a.der + b.der)
 Base.:-(a::_R20Dual, b::_R20Dual) = _R20Dual(a.val - b.val, a.der - b.der)
 Base.:-(a::_R20Dual) = _R20Dual(-a.val, -a.der)

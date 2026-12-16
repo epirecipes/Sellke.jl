@@ -35,7 +35,7 @@ end
     if step_range !== nothing && step_idx + 1 <= length(step_range)
         return min(t_end, Float64(step_range[step_idx + 1]))
     end
-    t_cand = t0 + Float64(step_idx) * dt
+    t_cand = Float64(range(t0; step = dt, length = step_idx + 1)[end])
     return isfinite(t_end) ? min(t_end, t_cand) : t_cand
 end
 
@@ -582,25 +582,35 @@ end
                                           rpos::Vector{Int}, h_buf::Vector{Float64})
     n_out = length(grp.outcome_nets)
     has_inf = false
+    h_max = 0.0
     @inbounds for oi in 1:n_out
-        w = 0.0
         for local_ri in grp.outcome_rx_groups[oi]
             hv = h_buf[rpos[local_ri]]
             if isinf(hv)
                 has_inf = true
-                w = Inf
                 break
-            elseif hv > 0.0
-                w += hv
+            elseif hv > h_max
+                h_max = hv
+            end
+        end
+        has_inf && break
+    end
+    @inbounds for oi in 1:n_out
+        w = 0.0
+        if has_inf
+            for local_ri in grp.outcome_rx_groups[oi]
+                if isinf(h_buf[rpos[local_ri]])
+                    w = 1.0
+                    break
+                end
+            end
+        elseif h_max > 0.0
+            for local_ri in grp.outcome_rx_groups[oi]
+                hv = h_buf[rpos[local_ri]]
+                hv > 0.0 && (w += hv / h_max)
             end
         end
         outcome_w[oi] = w
-    end
-    if has_inf
-        # Deterministic certainty (p == 1) outcomes strictly dominate finite competitors
-        @inbounds for oi in 1:n_out
-            outcome_w[oi] = isinf(outcome_w[oi]) ? 1.0 : 0.0
-        end
     end
     return n_out
 end
@@ -1224,7 +1234,7 @@ function _discrete_wellmixed_inner_loop!(
             throw(DomainError(dt, "SellkeDiscrete time step dt=$dt is below Float64 resolution at t=$t (t_next == t); cannot advance toward t_end=$t_end."))
         end
         tol_t_step = _discrete_time_tol(max(abs(t_next), abs(t0)), dt, horizon_ref)
-        is_partial_final = isfinite(t_end) && step_dt < dt - tol_t_step
+        is_partial_final = isfinite(t_end) && (step_range_wm !== nothing ? (step_idx + 1 > length(step_range_wm)) : (step_dt < dt - tol_t_step))
         # In :probability (discrete-generation) mode, a partial remainder < dt before the next
         # generation tick does not fire a full generation transition; advance time holding state constant,
         # accumulate severity, flush strictly intermediate saveat points, and let outer loop record t_end!
@@ -1798,10 +1808,23 @@ function _discrete_wellmixed_inner_loop!(
             save_events, ev_times, ev_rxs, maxevents, st
         )
 
-        st.t = t_next
         if st.retcode == SciMLBase.ReturnCode.MaxIters
+            if step_events > 0
+                st.t = t_next
+                if save_grid === nothing
+                    push!(ts, t_next)
+                    push!(us, copy(u))
+                else
+                    while st.save_cursor <= length(save_grid) && save_grid[st.save_cursor] <= t_next
+                        push!(ts, save_grid[st.save_cursor])
+                        push!(us, copy(u))
+                        st.save_cursor += 1
+                    end
+                end
+            end
             return false
         end
+        st.t = t_next
 
         # Pause for any ScheduledIntervention occurring on (t_prev, t_next]
         if st.iv_cursor <= length(ivs) && ivs[st.iv_cursor].time <= t_next + tol_t_step
@@ -1826,8 +1849,7 @@ function _discrete_wellmixed_inner_loop!(
             st.rebase_count = div(st.n_events, rebase_every)
         end
 
-        if st.retcode == SciMLBase.ReturnCode.MaxIters || (st.n_events >= maxevents && t_next < t_end - tol_t_step)
-            st.retcode = SciMLBase.ReturnCode.MaxIters
+        if st.retcode == SciMLBase.ReturnCode.MaxIters
             return false
         end
     end
@@ -2317,8 +2339,7 @@ function _simulate_discrete_wellmixed(report::CompilationReport,
             end
         end
 
-        if st.retcode == SciMLBase.ReturnCode.MaxIters || (st.n_events >= maxevents && t_cur < t_end - tol_t_cur)
-            st.retcode = SciMLBase.ReturnCode.MaxIters
+        if st.retcode == SciMLBase.ReturnCode.MaxIters
             break
         end
         if isfinite(t_end) && t_cur >= t_end - tol_t_cur
@@ -2881,6 +2902,7 @@ function _simulate_discrete_network_graph(report::CompilationReport,
                 break
             end
         end
+        n_events_step_start_net = n_events
         step_idx += 1
         step_dt = isfinite(t_end) ? min(dt, t_end - t) : dt
         t_next = _discrete_step_time(step_range_net, t0, dt, step_idx, t_end)
@@ -2889,7 +2911,7 @@ function _simulate_discrete_network_graph(report::CompilationReport,
         end
 
         tol_sv_net = _discrete_time_tol(max(abs(t_next), abs(t0)), dt, horizon_net)
-        is_partial_final_net = isfinite(t_end) && step_dt < dt - tol_sv_net
+        is_partial_final_net = isfinite(t_end) && (step_range_net !== nothing ? (step_idx + 1 > length(step_range_net)) : (step_dt < dt - tol_sv_net))
         if is_partial_final_net && hazard_mode === :probability
             if save_grid !== nothing
                 while save_cursor <= length(save_grid) && save_grid[save_cursor] <= t_next
@@ -3474,6 +3496,9 @@ function _simulate_discrete_network_graph(report::CompilationReport,
             end
         end
 
+        if retcode == SciMLBase.ReturnCode.MaxIters && n_events == n_events_step_start_net
+            break
+        end
         t = t_next
         if save_grid === nothing
             push!(ts, t)
@@ -3486,8 +3511,7 @@ function _simulate_discrete_network_graph(report::CompilationReport,
             end
         end
 
-        if retcode == SciMLBase.ReturnCode.MaxIters || (n_events >= maxevents && t < t_end - _discrete_time_tol(max(abs(t), abs(t0)), dt, horizon_net))
-            retcode = SciMLBase.ReturnCode.MaxIters
+        if retcode == SciMLBase.ReturnCode.MaxIters
             break
         end
     end
@@ -3926,6 +3950,7 @@ function _simulate_discrete_households(report::CompilationReport,
                 break
             end
         end
+        n_events_step_start_hh = n_events
         step_idx += 1
         step_dt = isfinite(t_end) ? min(dt, t_end - t) : dt
         t_next = _discrete_step_time(step_range_hh, t0, dt, step_idx, t_end)
@@ -3934,7 +3959,7 @@ function _simulate_discrete_households(report::CompilationReport,
         end
 
         tol_sv_hh = _discrete_time_tol(max(abs(t_next), abs(t0)), dt, horizon_hh)
-        is_partial_final_hh = isfinite(t_end) && step_dt < dt - tol_sv_hh
+        is_partial_final_hh = isfinite(t_end) && (step_range_hh !== nothing ? (step_idx + 1 > length(step_range_hh)) : (step_dt < dt - tol_sv_hh))
         if is_partial_final_hh && hazard_mode === :probability
             if save_grid !== nothing
                 while save_cursor <= length(save_grid) && save_grid[save_cursor] <= t_next
@@ -4334,6 +4359,9 @@ function _simulate_discrete_households(report::CompilationReport,
             end
         end
 
+        if retcode == SciMLBase.ReturnCode.MaxIters && n_events == n_events_step_start_hh
+            break
+        end
         t = t_next
         if save_grid === nothing
             push!(ts, t)
@@ -4345,8 +4373,7 @@ function _simulate_discrete_households(report::CompilationReport,
                 save_cursor += 1
             end
         end
-        if retcode == SciMLBase.ReturnCode.MaxIters || (n_events >= maxevents && t < t_end - _discrete_time_tol(max(abs(t), abs(t0)), dt, horizon_hh))
-            retcode = SciMLBase.ReturnCode.MaxIters
+        if retcode == SciMLBase.ReturnCode.MaxIters
             break
         end
     end

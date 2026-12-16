@@ -494,7 +494,9 @@ function _apply_param_atoms_to_value(base_val::Float64, atoms::Vector{Interventi
         end
     end
     if has_scale
-        if v == 0.0 || !isfinite(v)
+        if v == 0.0
+            v = 0.0
+        elseif !isfinite(v)
             scale_prod = 1.0
             for a in atoms
                 if a.effect isa ScaleEffect

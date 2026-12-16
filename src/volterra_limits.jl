@@ -150,27 +150,48 @@ function _competing_interval_weights!(w::Vector{Float64},
         return nothing
     end
 
-    # Collect all discrete/boundary atoms in [a0, a1], snapping interval edges with the exact same
-    # 16*eps tolerance used by `_dist_surv_at` / `_affine_inv_snap` so atoms on step boundaries are never lost.
-    tol_a0 = 16.0 * eps(max(abs(a0), 0.0))
+    # Exact boundary predicate matching `_dist_surv_at` (including `_affine_inv_snap` for LocationScale
+    # while keeping exact boundaries for Dirac / explicit-support distributions!)
+    @inline function _atom_fired_at_volterra(d::UnivariateDistribution, ta::Float64, t::Float64)::Bool
+        if d isa Distributions.LocationScale
+            μ_ls = Float64(d.μ); σ_ls = Float64(d.σ)
+            σ_ls == 0.0 && return μ_ls <= t
+            u_t = _affine_inv_snap(t, μ_ls, σ_ls, d.ρ)
+            u_a = _affine_inv_snap(ta, μ_ls, σ_ls, d.ρ)
+            return σ_ls > 0.0 ? _atom_fired_at_volterra(d.ρ, u_a, u_t) : (u_a >= u_t)
+        elseif d isa Distributions.Truncated
+            return _atom_fired_at_volterra(d.untruncated, ta, t)
+        elseif d isa Distributions.Censored
+            lo_c = _bound_lo(d.lower); hi_c = _bound_hi(d.upper)
+            (ta == lo_c || ta == hi_c) && return ta <= t
+            return _atom_fired_at_volterra(d.uncensored, ta, t)
+        elseif d isa Distributions.MixtureModel
+            for c in Distributions.components(d)
+                if _atom_prob_comp(c, ta) > 0.0 && _atom_fired_at_volterra(c, ta, t)
+                    return true
+                end
+            end
+            return false
+        end
+        return ta <= t
+    end
+
     tol_a1 = 16.0 * eps(max(abs(a1), 0.0))
     raw_atoms = Float64[]
     _collect_discrete_atoms!(raw_atoms, dists, a1 + tol_a1)
-    a0_eff = a0
-    a1_eff = a1
-    for ta in raw_atoms
-        if abs(ta - a0) <= tol_a0 && ta > a0_eff
-            a0_eff = ta
-        end
-        if abs(ta - a1) <= tol_a1 && ta > a1_eff
-            a1_eff = ta
-        end
-    end
     atoms = Float64[]
     for ta in raw_atoms
-        if ((a0 == 0.0 && include_zero) ? (ta >= 0.0) : (ta > a0_eff)) && ta <= a1_eff
-            push!(atoms, ta)
+        in_interval = false
+        for dr in dists
+            _atom_prob_comp(dr, ta) > 0.0 || continue
+            fired_1 = _atom_fired_at_volterra(dr, ta, a1)
+            fired_0 = (a0 == 0.0 && include_zero) ? (ta < 0.0) : _atom_fired_at_volterra(dr, ta, a0)
+            if fired_1 && !fired_0
+                in_interval = true
+                break
+            end
         end
+        in_interval && push!(atoms, ta)
     end
     sort!(atoms)
     unique!(atoms)
@@ -192,7 +213,8 @@ function _competing_interval_weights!(w::Vector{Float64},
     # 2. Continuous-route exit mass on each open subinterval between discrete atoms
     knots = Float64[a0]
     for ta in atoms
-        ta > knots[end] && push!(knots, ta)
+        ta_k = clamp(ta, a0, a1)
+        ta_k > knots[end] && push!(knots, ta_k)
     end
     a1 > knots[end] && push!(knots, a1)
     for ki in 1:(length(knots) - 1)
@@ -640,27 +662,40 @@ function _solve_volterra_flln(prob::SellkeProblem, st)
             end
 
             fill!(d_rx, 0.0)
-            src_tot_rate = Dict{Int, Float64}()
+            src_max_rate = Dict{Int, Float64}()
             for g in eachindex(plan.groups)
                 src_sp = plan.groups[g].src_sp
-                r_sum = 0.0
+                rm = get(src_max_rate, src_sp, 0.0)
                 for pos in plan.grp_rx_pos[g]
-                    r_sum += max(0.0, h_buf[pos])
+                    hr = max(0.0, h_buf[pos])
+                    hr > rm && (rm = hr)
                 end
-                src_tot_rate[src_sp] = get(src_tot_rate, src_sp, 0.0) + r_sum
+                src_max_rate[src_sp] = rm
+            end
+            src_scaled_sum = Dict{Int, Float64}()
+            for g in eachindex(plan.groups)
+                src_sp = plan.groups[g].src_sp
+                rm = get(src_max_rate, src_sp, 0.0)
+                rm > 0.0 || continue
+                rs = 0.0
+                for pos in plan.grp_rx_pos[g]
+                    rs += max(0.0, h_buf[pos]) / rm
+                end
+                src_scaled_sum[src_sp] = get(src_scaled_sum, src_sp, 0.0) + rs
             end
             for g in eachindex(plan.groups)
                 src_sp = plan.groups[g].src_sp
-                r_tot = get(src_tot_rate, src_sp, 0.0)
+                rm = get(src_max_rate, src_sp, 0.0)
+                rs = get(src_scaled_sum, src_sp, 0.0)
                 in_sp = src_inflow[src_sp]
-                (r_tot > 0.0 && (u_cur[src_sp] > 0.0 || in_sp > 0.0)) || continue
-                rh = r_tot * h
+                (rm > 0.0 && rs > 0.0 && (u_cur[src_sp] > 0.0 || in_sp > 0.0)) || continue
+                rh = rs * (rm * h)
                 ex1 = -expm1(-rh)
                 in_frac = rh < 1e-6 ? (0.5 * rh - (rh * rh) / 6.0) : (1.0 - ex1 / rh)
                 tot_out = u_cur[src_sp] * ex1 + in_sp * in_frac
                 for pos in plan.grp_rx_pos[g]
                     hr = max(0.0, h_buf[pos])
-                    d_rx[pos] = tot_out * (hr / r_tot)
+                    d_rx[pos] = tot_out * ((hr / rm) / rs)
                 end
             end
             for pos in 1:n_drx
@@ -1001,13 +1036,13 @@ function to_volterra_fclt(prob::SellkeProblem;
 
     # Precompute per-step diagonal self-drain rates r_diag[n, sp] and driven exit groupings
     # so stiff driven exits (r_diag * h > 1) use exact exponential-Euler damping + Binomial/Multinomial noise!
-    r_diag_mat = zeros(Float64, n_steps, n_sp)
+    x_diag_mat = zeros(Float64, n_steps, n_sp)
     drx_by_src = [Int[] for _ in 1:n_sp]
     for pos in 1:n_drx
         sp_s = rx_src[pos]
         push!(drx_by_src[sp_s], pos)
         for n in 1:n_steps
-            r_diag_mat[n, sp_s] += max(0.0, J_raw[n, pos, sp_s])
+            x_diag_mat[n, sp_s] += max(0.0, J_raw[n, pos, sp_s]) * h
         end
     end
 
@@ -1069,24 +1104,24 @@ function to_volterra_fclt(prob::SellkeProblem;
             # 1. Exponential-Euler stabilized linearized driven flux perturbation + exact Binomial/Multinomial noise
             δ_rx = zeros(Float64, n_drx)
             for pos in 1:n_drx
-                lin = 0.0
+                lin_h = 0.0
                 if has_wd
                     @inbounds for k in 1:n_sp
-                        lin += J_raw[n, pos, k] * δu[k] + J_eff[n, pos, k] * δu_eff[k]
+                        lin_h += (J_raw[n, pos, k] * h) * δu[k] + (J_eff[n, pos, k] * h) * δu_eff[k]
                     end
                 else
                     @inbounds for k in 1:n_sp
-                        lin += J_raw[n, pos, k] * δu[k]
+                        lin_h += (J_raw[n, pos, k] * h) * δu[k]
                     end
                 end
-                x_diag = r_diag_mat[n, rx_src[pos]] * h
+                x_diag = x_diag_mat[n, rx_src[pos]]
                 phi1 = x_diag > 1e-8 ? (-expm1(-x_diag) / x_diag) : (1.0 - 0.5 * x_diag + (x_diag * x_diag) / 6.0)
-                δ_rx[pos] = phi1 * lin * h
+                δ_rx[pos] = phi1 * lin_h
             end
             for sp_s in 1:n_sp
                 plist = drx_by_src[sp_s]
                 isempty(plist) && continue
-                x_diag = r_diag_mat[n, sp_s] * h
+                x_diag = x_diag_mat[n, sp_s]
                 exp_neg_x = exp(-x_diag)
                 if length(plist) == 1
                     pos = plist[1]

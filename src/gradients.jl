@@ -714,6 +714,8 @@ Samples a random perturbation epoch `s*` weighted by `|∂a_k(X(s))/∂θ| ds` a
 each base trajectory, launches a split-coupled continuation pair `(X^+, X^0)` from
 `(X(s*) + ν_k, X(s*))` to `T`, and returns an unbiased zero-step-size gradient
 estimate for any bounded terminal-state functional `f_state(u_end::Vector{Int})`.
+The `fd_eps` keyword is accepted for API compatibility and ignored (exact symbolic
+propensity derivatives are used).
 """
 function auxiliary_path_gradient(prob::SellkeProblem, param::Symbol, f_state;
                                  n_replicates::Int = 1000,

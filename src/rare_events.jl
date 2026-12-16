@@ -212,7 +212,9 @@ function _build_tilted_dwell(d::UnivariateDistribution, μ_target::Float64,
             return (d_tilt = LogNormal(d.μ + tf, d.σ), tilt_param = tf, tilted = true)
         elseif d isa Weibull
             α, θ0 = Float64(Distributions.shape(d)), Float64(Distributions.scale(d))
-            return (d_tilt = Weibull(α, θ0 * exp(tf)), tilt_param = tf, tilted = true)
+            θ_t = exp(log(θ0) + tf)
+            (isfinite(θ_t) && θ_t > 0.0) || throw(ArgumentError("Weibull tilt=$tf overflows scale (scale=$θ0)."))
+            return (d_tilt = Weibull(α, θ_t), tilt_param = tf, tilted = true)
         else
             return (d_tilt = d, tilt_param = 0.0, tilted = false)
         end

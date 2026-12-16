@@ -128,6 +128,7 @@ Right-continuous piecewise-constant interpolation `sol(t_query)`.
 function (sol::RTCSolution)(t_query::Real)
     isempty(sol.t) && error("Empty RTCSolution.")
     tq = Float64(t_query)
+    isnan(tq) && throw(DomainError(tq, "Query time must not be NaN."))
     if tq < sol.t[1]
         throw(DomainError(tq, "Query time $tq precedes simulation start $(sol.t[1])."))
     end

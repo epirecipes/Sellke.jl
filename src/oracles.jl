@@ -155,8 +155,9 @@ end
 Independently enumerate the finite reachable state space of a small autonomous
 Markovian `SellkeProblem` via BFS directly from its stoichiometry and stochastic
 propensities (never invoking any Sellke solver backend), build the dense CTMC
-generator `Q`, and compute generator parameter derivatives `dQ[param]` for all
-(or selected `params`) parameters.
+generator `Q`, and compute exact analytical generator parameter derivatives `dQ[param]`
+for all (or selected `params`) parameters. The `fd_eps` keyword is accepted for API
+compatibility and ignored.
 """
 function build_ctmc_oracle(prob::SellkeProblem;
                            max_states::Int = 5000,

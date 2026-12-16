@@ -501,7 +501,7 @@ function _simulate_network_graph(report::CompilationReport,
         ι = d_inf === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_INF, d_inf, eid, c, 1)
         node_ι[j] = ι
         κ_c = κ_vec[c]
-        if κ_c > 0.0 && ι > 0.0
+        if κ_c * ι > 0.0
             _set_glob_inf!(j, κ_c * ι)
             for (i, w) in net.out_neighbors[j]
                 if node_comp[i] == s_sp && w > 0.0
@@ -792,7 +792,7 @@ function _simulate_network_graph(report::CompilationReport,
                 ι_new = d_inf === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_INF, d_inf, eid, dest, 1)
                 node_ι[i_star] = ι_new
                 κ_new = κ_vec[dest]
-                if κ_new > 0.0 && ι_new > 0.0
+                if κ_new * ι_new > 0.0
                     _set_glob_inf!(i_star, κ_new * ι_new)
                     update_neighbors!(i_star, κ_new * ι_new, 1, t)
                 end
@@ -1434,6 +1434,7 @@ function _multilayer_to_network(ml::MultiLayer; include_global::Bool = false)::N
         β_l = layer.β
         β_l > 0.0 || continue
         for grp in layer.groups
+            length(grp) < 2 && continue
             denom = layer.freq_dep ? Float64(length(grp)) : 1.0
             w_pair = β_l / denom
             for j in grp, i in grp
@@ -1460,6 +1461,7 @@ function _multilayer_to_prob_network(ml::MultiLayer)::NetworkContact
         β_l = layer.β
         β_l > 0.0 || continue
         for grp in layer.groups
+            length(grp) < 2 && continue
             denom = layer.freq_dep ? Float64(length(grp)) : 1.0
             p_pair = β_l / denom
             (0.0 <= p_pair <= 1.0) ||

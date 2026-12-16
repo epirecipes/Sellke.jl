@@ -360,15 +360,13 @@ function loglikelihood_jump_path(sol::SellkeSolution, pmap = nothing; net_jump::
             rk = ev_r[k]
             cp(rates, u_cur, t_cur)
             dt = tk - t_cur
-            a_tot = 0.0
             @inbounds for j in 1:n_rx
                 _diag_rx_enabled(adapted.reactions[j], u_cur) || continue
                 rj = rates[j]
                 (!isfinite(rj) || rj < -1e-12) && return -Inf
-                rj > 0.0 && (a_tot += rj)
-            end
-            if dt > 0.0
-                ll -= a_tot * dt
+                if dt > 0.0 && rj > 0.0
+                    ll -= rj * dt
+                end
             end
             ark = _diag_rx_enabled(adapted.reactions[rk], u_cur) ? rates[rk] : 0.0
             (isfinite(ark) && ark > 0.0) || return -Inf
@@ -384,14 +382,13 @@ function loglikelihood_jump_path(sol::SellkeSolution, pmap = nothing; net_jump::
                 (isfinite(sol.prob.tspan[2]) ? sol.prob.tspan[2] : (isempty(ts) ? t_cur : ts[end]))
         if isfinite(t_end) && t_end > t_cur
             cp(rates, u_cur, t_cur)
-            a_rem = 0.0
+            dt_rem = t_end - t_cur
             @inbounds for j in 1:n_rx
                 _diag_rx_enabled(adapted.reactions[j], u_cur) || continue
                 rj = rates[j]
                 (!isfinite(rj) || rj < -1e-12) && return -Inf
-                rj > 0.0 && (a_rem += rj)
+                rj > 0.0 && (ll -= rj * dt_rem)
             end
-            ll -= a_rem * (t_end - t_cur)
         end
         if sol.retcode === SciMLBase.ReturnCode.Success && isinf(sol.prob.tspan[2])
             cp(rates, u_cur, isfinite(t_end) ? t_end : t_cur)
@@ -420,14 +417,12 @@ function loglikelihood_jump_path(sol::SellkeSolution, pmap = nothing; net_jump::
             u_post = us[k + 1]
             cp(rates, u_pre, ts[k])
             if dt > 0.0
-                a_obs = 0.0
                 for j in obs_rxs
                     _diag_rx_enabled(adapted.reactions[j], u_pre) || continue
                     rj = rates[j]
                     (!isfinite(rj) || rj < -1e-12) && return -Inf
-                    rj > 0.0 && (a_obs += rj)
+                    rj > 0.0 && (ll -= rj * dt)
                 end
-                ll -= a_obs * dt
             else
                 for j in obs_rxs
                     _diag_rx_enabled(adapted.reactions[j], u_pre) || continue
@@ -539,25 +534,29 @@ function _gamma_logq_ad(a::Real, z::Real)
     # 4-point Richardson ∂/∂a (skipped when `a` is non-dual), exact 2nd-order Taylor for nested duals,
     # and 24-point Gauss-Laguerre quadrature in type T for the ultra-extreme right tail (q <= 1e-250).
     if a_primal > 400.0
-        _, q0 = SpecialFunctions.gamma_inc(a_primal, z_primal, 0)
+        p0, q0 = SpecialFunctions.gamma_inc(a_primal, z_primal, 0)
         if q0 > 1e-250 && isfinite(q0)
-            logq0 = log(q0)
+            logq0 = q0 > 0.5 ? log1p(-p0) : log(q0)
             # Exact analytical ∂(log Q)/∂z = -z^(a-1) exp(-z) / (Γ(a) * Q(a, z))
-            log_dz = -z_primal + (a_primal - 1.0) * log(z_primal) - SpecialFunctions.loggamma(a_primal) - logq0
+            log_dz = _stirling_log_poisson_pdf_f64(a_primal, z_primal) - logq0
             df_dz = log_dz < -700.0 ? 0.0 : -exp(log_dz)
             nested = _is_nested_dual(aa) || _is_nested_dual(zz)
             # Fast path when `a` carries no dual derivative and we are not in nested AD
-            if (a isa Float64 || a isa Integer) && !nested
+            if (a isa AbstractFloat || a isa Integer) && !nested
                 return T(logq0) + T(df_dz) * (zz - T(z_primal))
             end
             # 4-point Richardson central difference for ∂(log Q)/∂a (relative error < 1e-13 in O(1) time)
-            h = max(1e-5, 1e-5 * sqrt(a_primal))
-            _, qp1 = SpecialFunctions.gamma_inc(a_primal + h, z_primal, 0)
-            _, qm1 = SpecialFunctions.gamma_inc(a_primal - h, z_primal, 0)
-            _, qp2 = SpecialFunctions.gamma_inc(a_primal + 2.0 * h, z_primal, 0)
-            _, qm2 = SpecialFunctions.gamma_inc(a_primal - 2.0 * h, z_primal, 0)
-            if qp1 > 0.0 && qm1 > 0.0 && qp2 > 0.0 && qm2 > 0.0
-                df_da = (8.0 * (log(qp1) - log(qm1)) - (log(qp2) - log(qm2))) / (12.0 * h)
+            h = max(1e-5, 1e-5 * sqrt(a_primal), 64.0 * eps(a_primal))
+            pp1, qp1 = SpecialFunctions.gamma_inc(a_primal + h, z_primal, 0)
+            pm1, qm1 = SpecialFunctions.gamma_inc(a_primal - h, z_primal, 0)
+            pp2, qp2 = SpecialFunctions.gamma_inc(a_primal + 2.0 * h, z_primal, 0)
+            pm2, qm2 = SpecialFunctions.gamma_inc(a_primal - 2.0 * h, z_primal, 0)
+            if qp1 > 1e-250 && qm1 > 1e-250 && qp2 > 1e-250 && qm2 > 1e-250
+                lqp1 = qp1 > 0.5 ? log1p(-pp1) : log(qp1)
+                lqm1 = qm1 > 0.5 ? log1p(-pm1) : log(qm1)
+                lqp2 = qp2 > 0.5 ? log1p(-pp2) : log(qp2)
+                lqm2 = qm2 > 0.5 ? log1p(-pm2) : log(qm2)
+                df_da = (8.0 * (lqp1 - lqm1) - (lqp2 - lqm2)) / (12.0 * h)
                 da = aa - T(a_primal)
                 dz = zz - T(z_primal)
                 if !nested
@@ -777,9 +776,60 @@ end
     return lqp > -0.6931471805599453 ? log(-expm1(lq)) : log1p(-exp(lq))
 end
 
+@inline function _stirling_log_poisson_pdf_f64(a::Float64, z::Float64)::Float64
+    δ = (z - a) / a
+    main = if abs(δ) < 0.5
+        a * _l1mx(δ) - log1p(δ)
+    else
+        (a - z) + (a - 1.0) * (log(z) - log(a))
+    end
+    return main - 0.5 * (log(a) + log(2.0 * Float64(π))) - _stirling_B(a)
+end
+
+@inline function _stirling_log_beta_pdf_f64(z::Float64, omz::Float64, a::Float64, b::Float64)::Float64
+    s = a + b
+    log_s = isfinite(s) ? log(s) : (log(max(a, b)) + log1p(min(a, b) / max(a, b)))
+    log_z = omz < 0.5 ? log1p(-omz) : log(z)
+    log_omz = z < 0.5 ? log1p(-z) : log(omz)
+    diff_num = z * b - omz * a
+    δa = diff_num / a
+    δb = -diff_num / b
+    main = if isfinite(s) && isfinite(diff_num) && abs(δa) < 0.5 && abs(δb) < 0.5
+        a * _l1mx(δa) + b * _l1mx(δb)
+    else
+        a * (log_z - (log(a) - log_s)) + b * (log_omz - (log(b) - log_s))
+    end
+    st_s = isfinite(s) ? _stirling_B(s) : 0.0
+    return main - log_z - log_omz + 0.5 * (log(a) + log(b) - log_s - log(2.0 * Float64(π))) -
+           (_stirling_B(a) + _stirling_B(b) - st_s)
+end
+
+@inline function _affine_discrete_eval_z(d_base::UnivariateDistribution, x::Real, μ::Real, σ::Real,
+                                         xp::Float64, μp::Float64, σp::Float64, tol::Float64,
+                                         mode::Symbol, ::Type{T}) where {T <: Real}
+    if tol == 0.0 && _dist_has_atoms(d_base)
+        z_raw = (xp - μp) / σp
+        a = _affine_inv_snap(xp, μp, σp, d_base)
+        if a != z_raw || _atom_prob_comp(d_base, a) > 0.0
+            y_a = μp + σp * a
+            a_eff = if mode === :gt
+                σp > 0.0 ? (y_a <= xp ? a : prevfloat(a)) : (y_a <= xp ? a : nextfloat(a))
+            else # :ge
+                σp > 0.0 ? (y_a >= xp ? a : nextfloat(a)) : (y_a >= xp ? a : prevfloat(a))
+            end
+            if x isa AbstractFloat && μ isa AbstractFloat && σ isa AbstractFloat
+                return a_eff
+            end
+            return convert(T, a_eff) + ((convert(T, x) - convert(T, μ)) / convert(T, σ) - convert(T, z_raw))
+        end
+    end
+    return (convert(T, x) - convert(T, μ)) / convert(T, σ)
+end
+
 @inline function _logcdf_inclusive_ad(d::UnivariateDistribution, x::Real, tol::Float64 = 0.0)
     if Distributions.partype(d) <: AbstractFloat && x isa AbstractFloat
-        p = _safe_cdf(d, Float64(x))
+        x_eff = tol > 0.0 ? _snap_discrete_x(d, Float64(x), tol) : Float64(x)
+        p = _safe_cdf(d, x_eff)
         return p > 0.0 ? log(p) : -Inf
     end
     if d isa LogNormal
@@ -833,14 +883,14 @@ function _log_incbeta_cf_ad(z::T, omz::T, a::T, b::T) where {T <: Real}
     converged = false
     for m in 1:max_m
         m2 = T(2 * m)
-        aa = T(m) * (b - T(m)) * z / ((qam + m2) * (a + m2))
+        aa = (T(m) / (qam + m2)) * (((b - T(m)) * z) / (a + m2))
         d = one(T) + aa * d
         abs(_primal_f64(d)) < 1e-30 && (d = T(1e-30))
         c = one(T) + aa / c
         abs(_primal_f64(c)) < 1e-30 && (c = T(1e-30))
         d = inv(d)
         h *= d * c
-        aa = -(a + T(m)) * (qab + T(m)) * z / ((a + m2) * (qap + m2))
+        aa = -((a + T(m)) / (a + m2)) * (((qab + T(m)) * z) / (qap + m2))
         d = one(T) + aa * d
         abs(_primal_f64(d)) < 1e-30 && (d = T(1e-30))
         c = one(T) + aa / c
@@ -854,9 +904,14 @@ function _log_incbeta_cf_ad(z::T, omz::T, a::T, b::T) where {T <: Real}
         end
     end
     converged || error("_log_incbeta_cf_ad did not converge for a=$ap, b=$bp, z=$zp within $max_m iterations.")
-    logB = SpecialFunctions.loggamma(a) + SpecialFunctions.loggamma(b) - SpecialFunctions.loggamma(a + b)
     log_z = omzp < 0.5 ? log1p(-omz) : log(z)
     log_omz = zp < 0.5 ? log1p(-z) : log(omz)
+    if bp > 1e5 * ap && bp > 400.0
+        r_ab = a / b
+        log_rf_b = a * log(b) + (a - T(0.5)) * log1p(r_ab) + b * _l1mx(r_ab) + _stirling_B(a + b) - _stirling_B(b)
+        return a * log_z + log_rf_b + b * log_omz - SpecialFunctions.loggamma(a) - log(a) + log(h)
+    end
+    logB = SpecialFunctions.loggamma(a) + SpecialFunctions.loggamma(b) - SpecialFunctions.loggamma(a + b)
     return a * log_z + b * log_omz - logB - log(a) + log(h)
 end
 
@@ -869,7 +924,7 @@ function _log_incbeta_ad(z::Real, omz::Real, a::Real, b::Real)
     bp = _primal_f64(bt)
     zp <= 0.0 && return convert(T, -Inf)
     if omzp <= 0.0
-        return (b isa Union{AbstractFloat, Integer} && bp == 1.0) ? at * (omzp < 0.5 ? log1p(-omzt) : log(zt)) : zero(T)
+        return bp == 1.0 ? at * (omzp < 0.5 ? log1p(-omzt) : log(zt)) : zero(T)
     end
     if a isa Union{AbstractFloat, Integer} && ap == 1.0
         log_omz = zp < 0.5 ? log1p(-zt) : log(omzt)
@@ -879,52 +934,63 @@ function _log_incbeta_ad(z::Real, omz::Real, a::Real, b::Real)
         log_z = omzp < 0.5 ? log1p(-omzt) : log(zt)
         return at * log_z
     end
-    # Large-shape O(1) path via SpecialFunctions.beta_inc + exact ∂/∂z (and Richardson ∂/∂a, ∂/∂b when dual)
+    # Large-shape O(1) path via 4-arg SpecialFunctions.beta_inc + cancellation-free exact ∂/∂z
+    # (and 4-point Richardson ∂/∂a, ∂/∂b when dual); only used when p0 > 1e-12 so deep left tails
+    # retain full relative log precision via the continued fraction below.
     if min(ap, bp) > 400.0
-        p0, _ = SpecialFunctions.beta_inc(ap, bp, zp)
-        if p0 > 1e-250 && isfinite(p0)
-            logp0 = log(p0)
-            logB0 = SpecialFunctions.loggamma(ap) + SpecialFunctions.loggamma(bp) - SpecialFunctions.loggamma(ap + bp)
-            log_z0 = omzp < 0.5 ? log1p(-omzp) : log(zp)
-            log_omz0 = zp < 0.5 ? log1p(-zp) : log(omzp)
-            log_dz = (ap - 1.0) * log_z0 + (bp - 1.0) * log_omz0 - logB0 - logp0
+        p0, q0 = SpecialFunctions.beta_inc(ap, bp, zp, omzp)
+        if p0 > 1e-250 && isfinite(p0) && (p0 <= 0.5 || q0 > 1e-250)
+            logp0 = p0 > 0.5 ? log1p(-q0) : log(p0)
+            log_dz = _stirling_log_beta_pdf_f64(zp, omzp, ap, bp) - logp0
             df_dz = log_dz < -700.0 ? 0.0 : exp(log_dz)
             nested = _is_nested_dual(zt) || _is_nested_dual(at) || _is_nested_dual(bt)
+            z_const = (z isa AbstractFloat || z isa Integer) && (omz isa AbstractFloat || omz isa Integer)
             a_const = (a isa AbstractFloat || a isa Integer)
             b_const = (b isa AbstractFloat || b isa Integer)
-            if a_const && b_const && !nested
-                return convert(T, logp0) + convert(T, df_dz) * (zt - convert(T, zp))
-            elseif !nested
+            if (z_const || isfinite(df_dz)) && !nested
+                dz_term = z_const ? zero(T) : (convert(T, df_dz) * (zt - convert(T, zp)))
+                if a_const && b_const
+                    return convert(T, logp0) + dz_term
+                end
                 df_da = 0.0
                 df_db = 0.0
                 ok = true
                 if !a_const
-                    ha = max(1e-5, 1e-5 * sqrt(ap))
-                    p1, _ = SpecialFunctions.beta_inc(ap + ha, bp, zp)
-                    m1, _ = SpecialFunctions.beta_inc(ap - ha, bp, zp)
-                    p2, _ = SpecialFunctions.beta_inc(ap + 2.0 * ha, bp, zp)
-                    m2, _ = SpecialFunctions.beta_inc(ap - 2.0 * ha, bp, zp)
-                    if p1 > 0.0 && m1 > 0.0 && p2 > 0.0 && m2 > 0.0
-                        df_da = (8.0 * (log(p1) - log(m1)) - (log(p2) - log(m2))) / (12.0 * ha)
+                    ha = max(1e-5, 1e-5 * sqrt(ap), 64.0 * eps(ap))
+                    p1, q1 = SpecialFunctions.beta_inc(ap + ha, bp, zp, omzp)
+                    m1, r1 = SpecialFunctions.beta_inc(ap - ha, bp, zp, omzp)
+                    p2, q2 = SpecialFunctions.beta_inc(ap + 2.0 * ha, bp, zp, omzp)
+                    m2, r2 = SpecialFunctions.beta_inc(ap - 2.0 * ha, bp, zp, omzp)
+                    if p1 > 1e-250 && m1 > 1e-250 && p2 > 1e-250 && m2 > 1e-250
+                        lp1 = p1 > 0.5 ? log1p(-q1) : log(p1)
+                        lm1 = m1 > 0.5 ? log1p(-r1) : log(m1)
+                        lp2 = p2 > 0.5 ? log1p(-q2) : log(p2)
+                        lm2 = m2 > 0.5 ? log1p(-r2) : log(m2)
+                        df_da = (8.0 * (lp1 - lm1) - (lp2 - lm2)) / (12.0 * ha)
                     else
                         ok = false
                     end
                 end
                 if ok && !b_const
-                    hb = max(1e-5, 1e-5 * sqrt(bp))
-                    p1, _ = SpecialFunctions.beta_inc(ap, bp + hb, zp)
-                    m1, _ = SpecialFunctions.beta_inc(ap, bp - hb, zp)
-                    p2, _ = SpecialFunctions.beta_inc(ap, bp + 2.0 * hb, zp)
-                    m2, _ = SpecialFunctions.beta_inc(ap, bp - 2.0 * hb, zp)
-                    if p1 > 0.0 && m1 > 0.0 && p2 > 0.0 && m2 > 0.0
-                        df_db = (8.0 * (log(p1) - log(m1)) - (log(p2) - log(m2))) / (12.0 * hb)
+                    hb = max(1e-5, 1e-5 * sqrt(bp), 64.0 * eps(bp))
+                    p1, q1 = SpecialFunctions.beta_inc(ap, bp + hb, zp, omzp)
+                    m1, r1 = SpecialFunctions.beta_inc(ap, bp - hb, zp, omzp)
+                    p2, q2 = SpecialFunctions.beta_inc(ap, bp + 2.0 * hb, zp, omzp)
+                    m2, r2 = SpecialFunctions.beta_inc(ap, bp - 2.0 * hb, zp, omzp)
+                    if p1 > 1e-250 && m1 > 1e-250 && p2 > 1e-250 && m2 > 1e-250
+                        lp1 = p1 > 0.5 ? log1p(-q1) : log(p1)
+                        lm1 = m1 > 0.5 ? log1p(-r1) : log(m1)
+                        lp2 = p2 > 0.5 ? log1p(-q2) : log(p2)
+                        lm2 = m2 > 0.5 ? log1p(-r2) : log(m2)
+                        df_db = (8.0 * (lp1 - lm1) - (lp2 - lm2)) / (12.0 * hb)
                     else
                         ok = false
                     end
                 end
-                if ok
-                    return convert(T, logp0) + convert(T, df_dz) * (zt - convert(T, zp)) +
-                           convert(T, df_da) * (at - convert(T, ap)) + convert(T, df_db) * (bt - convert(T, bp))
+                if ok && isfinite(df_da) && isfinite(df_db)
+                    da_term = a_const ? zero(T) : (convert(T, df_da) * (at - convert(T, ap)))
+                    db_term = b_const ? zero(T) : (convert(T, df_db) * (bt - convert(T, bp)))
+                    return convert(T, logp0) + dz_term + da_term + db_term
                 end
             end
         end
@@ -938,7 +1004,8 @@ end
 
 @inline function _logcdf_strict_ad(d::UnivariateDistribution, x::Real, tol::Float64 = 0.0)
     if Distributions.partype(d) <: AbstractFloat && x isa AbstractFloat
-        return _safe_logcdf_strict(d, Float64(x))
+        x_eff = tol > 0.0 ? _snap_discrete_x(d, Float64(x), tol) : Float64(x)
+        return _safe_logcdf_strict(d, x_eff)
     end
     if !_dist_has_atoms(d)
         return _logcdf_inclusive_ad(d, x, tol)
@@ -1225,16 +1292,16 @@ end
         μ = d.μ
         σ = d.σ
         T = promote_type(typeof(μ), typeof(σ), typeof(float(x)))
+        μp = Float64(_primal_f64(μ))
         σp = Float64(_primal_f64(σ))
         if σp == 0.0
-            μp = Float64(_primal_f64(μ))
             return xp < μp - tol ? zero(T) : T(-Inf)
         elseif σp > 0.0
-            z = (T(x) - T(μ)) / T(σ)
+            z = _affine_discrete_eval_z(d.ρ, x, μ, σ, xp, μp, σp, tol, :gt, T)
             tol_z = tol > 0.0 ? tol / σp : 0.0
             return T(_logccdf_ad(d.ρ, z, tol_z))
         else
-            z = (T(x) - T(μ)) / T(σ)
+            z = _affine_discrete_eval_z(d.ρ, x, μ, σ, xp, μp, σp, tol, :gt, T)
             tol_z = tol > 0.0 ? tol / abs(σp) : 0.0
             return T(_logcdf_strict_ad(d.ρ, z, tol_z))
         end
@@ -1270,12 +1337,12 @@ end
         if λp >= a_f
             return _log1mexp_ad(_gamma_logq_ad(a_f, λt))
         end
-        # Large-shape O(1) path via SpecialFunctions.gamma_inc(a_f, λp) + exact analytical ∂/∂λ
+        # Large-shape O(1) path via SpecialFunctions.gamma_inc(a_f, λp) + cancellation-free exact ∂/∂λ
         if a_f > 400.0
-            p0, _ = SpecialFunctions.gamma_inc(a_f, λp, 0)
-            if p0 > 1e-250 && isfinite(p0)
-                logp0 = log(p0)
-                log_dλ = -λp + (a_f - 1.0) * log(λp) - SpecialFunctions.loggamma(a_f) - logp0
+            p0, q0 = SpecialFunctions.gamma_inc(a_f, λp, 0)
+            if p0 > 1e-250 && isfinite(p0) && (p0 <= 0.5 || q0 > 1e-250)
+                logp0 = p0 > 0.5 ? log1p(-q0) : log(p0)
+                log_dλ = _stirling_log_poisson_pdf_f64(a_f, λp) - logp0
                 df_dλ = log_dλ < -700.0 ? 0.0 : exp(log_dλ)
                 dλ = λt - T(λp)
                 if !_is_nested_dual(λt)
@@ -1334,7 +1401,7 @@ end
         end
         kf = floor(xs)
         isinf(kf) && return T(-Inf)
-        rt = r isa AbstractFloat ? Float64(r) : T(r)
+        rt = r isa Union{AbstractFloat, Integer} ? Float64(r) : T(r)
         pt = T(p)
         return _log_incbeta_ad(one(T) - pt, pt, kf + 1.0, rt)
     elseif d isa DiscreteUnivariateDistribution
@@ -1400,16 +1467,16 @@ end
         μ = d.μ
         σ = d.σ
         T = promote_type(typeof(μ), typeof(σ), typeof(float(x)))
+        μp = Float64(_primal_f64(μ))
         σp = Float64(_primal_f64(σ))
         if σp == 0.0
-            μp = Float64(_primal_f64(μ))
             return xp <= μp + tol ? zero(T) : T(-Inf)
         elseif σp > 0.0
-            z = (T(x) - T(μ)) / T(σ)
+            z = _affine_discrete_eval_z(d.ρ, x, μ, σ, xp, μp, σp, tol, :ge, T)
             tol_z = tol > 0.0 ? tol / σp : 0.0
             return T(_logsurv_ge_ad(d.ρ, z, tol_z))
         else
-            z = (T(x) - T(μ)) / T(σ)
+            z = _affine_discrete_eval_z(d.ρ, x, μ, σ, xp, μp, σp, tol, :ge, T)
             tol_z = tol > 0.0 ? tol / abs(σp) : 0.0
             return T(_logcdf_inclusive_ad(d.ρ, z, tol_z))
         end
@@ -1872,17 +1939,20 @@ end
 
 # Exact IEEE-754 censoring cutoff: largest Float64 `x_cut` such that `t_ent + x_cut <= t_end`.
 # Guarantees `t_ent + D > t_end  <==>  D > x_cut` for every Float64 dwell `D` (exact match to simulator).
-@inline function _censor_cutoff(t_ent::Float64, t_end::Float64, τ_c::Float64)::Float64
+@inline function _censor_cutoff(t_ent::Float64, t_end::Float64, τ_c::Float64,
+                                init_age::Float64 = 0.0, t0_founder::Float64 = NaN)::Float64
     (isfinite(t_ent) && isfinite(t_end) && isfinite(τ_c)) || return τ_c
-    δ = max(4.0 * eps(max(abs(t_ent), abs(t_end), abs(τ_c), 0.0)), floatmin(Float64))
+    use_founder = (init_age > 0.0 && isfinite(t0_founder))
+    @inline _fires_at(x::Float64)::Bool = use_founder ? (t0_founder + (x - init_age) <= t_end) : (t_ent + x <= t_end)
+    δ = max(4.0 * eps(max(abs(t_ent), abs(t_end), abs(τ_c), abs(init_age), 0.0)), floatmin(Float64))
     lo = τ_c
-    while t_ent + lo > t_end
+    while !_fires_at(lo)
         lo -= δ
         δ *= 2.0
         isfinite(lo) || return -Inf
     end
     hi = τ_c + δ
-    while isfinite(hi) && t_ent + hi <= t_end
+    while isfinite(hi) && _fires_at(hi)
         lo = hi
         δ *= 2.0
         hi = lo + δ
@@ -1890,7 +1960,7 @@ end
     for _ in 1:64
         mid = _safe_midpoint(lo, hi)
         (mid == lo || mid == hi) && break
-        if t_ent + mid <= t_end
+        if _fires_at(mid)
             lo = mid
         else
             hi = mid
@@ -1903,13 +1973,14 @@ function _score_autonomous_censored(gspec, τ_c::Float64, init_age::Float64, ::T
                                     conditioned::Bool = false,
                                     t_ent::Float64 = NaN,
                                     t_end::Float64 = NaN,
+                                    t0_founder::Float64 = NaN,
                                     is_maxiters::Bool = false) where {T <: Real}
     cond = conditioned || (init_age > 0.0)
     pol = gspec.policy
-    # Normal horizon termination drains all events with `t_ent + D <= t_end`, so a right-censored
-    # occupant strictly survived `t_ent + D > t_end <==> D > _censor_cutoff(t_ent, t_end, τ_c)`.
+    # Normal horizon termination drains all events with `t_ent + D <= t_end` (or `t0 + (D - init_age) <= t_end`
+    # for pre-aged founders), so a right-censored occupant strictly survived `D > _censor_cutoff(...)`.
     # Use inclusive survival only under `MaxIters` (where an event at `t_end` may remain unpopped).
-    x_eval = is_maxiters ? τ_c : _censor_cutoff(t_ent, t_end, τ_c)
+    x_eval = is_maxiters ? τ_c : _censor_cutoff(t_ent, t_end, τ_c, init_age, t0_founder)
     if pol === :invalid
         return T(-Inf)
     elseif pol === :competing
@@ -2137,7 +2208,6 @@ function loglikelihood_sellke_path(sol::SellkeSolution, pmap = nothing)
                 rgf!(rates, u_T, t_cur)
             end
             if dt > 0.0
-                r_sum = zero(T)
                 @inbounds for r in non_auto_rxs
                     _diag_rx_enabled(adapted.reactions[r], u_cur) || continue
                     rv = rates[r]
@@ -2145,11 +2215,10 @@ function loglikelihood_sellke_path(sol::SellkeSolution, pmap = nothing)
                     if !isfinite(rp) || rp < -1e-12
                         return T(-Inf)
                     elseif rp >= 0.0
-                        # Always accumulate nonnegative rates (incl. zero-primal Duals) to preserve nested AD!
-                        r_sum += rv
+                        # Multiply per-reaction by dt before subtracting to avoid aggregate rate-sum overflow
+                        ll -= rv * dt
                     end
                 end
-                ll -= r_sum * dt
             end
         end
 
@@ -2201,7 +2270,7 @@ function loglikelihood_sellke_path(sol::SellkeSolution, pmap = nothing)
         else
             rgf!(rates, u_T, t_cur)
         end
-        r_sum = zero(T)
+        dt_rem = t_end - t_cur
         @inbounds for r in non_auto_rxs
             _diag_rx_enabled(adapted.reactions[r], u_cur) || continue
             rv = rates[r]
@@ -2209,10 +2278,9 @@ function loglikelihood_sellke_path(sol::SellkeSolution, pmap = nothing)
             if !isfinite(rp) || rp < -1e-12
                 return T(-Inf)
             elseif rp >= 0.0
-                r_sum += rv
+                ll -= rv * dt_rem
             end
         end
-        ll -= r_sum * (t_end - t_cur)
     end
 
     # Infinite-horizon non-absorption check: surviving on [t_end, ∞) with positive exit hazard has probability 0
@@ -2254,6 +2322,7 @@ function loglikelihood_sellke_path(sol::SellkeSolution, pmap = nothing)
             ll += _score_autonomous_censored(gspec, τ_c, init_a, T;
                                              conditioned = is_zero_ih_cens,
                                              t_ent = t_ent, t_end = t_end,
+                                             t0_founder = init_a > 0.0 ? t0_prob : NaN,
                                              is_maxiters = is_maxiters_sol)
         end
     end

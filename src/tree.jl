@@ -18,12 +18,13 @@ mutable struct _FenwickPool
     node_to_slot::Dict{Int, Int}  # active node_id => slot
     free_slots::Vector{Int}
     total::Float64
+    scale_exp::Int
 end
 
 function _FenwickPool(init_cap::Int = 64)
     cap = max(16, nextpow(2, init_cap))
     return _FenwickPool(zeros(Float64, cap), zeros(Float64, cap), zeros(Int, cap),
-                        Dict{Int, Int}(), Int[], 0.0)
+                        Dict{Int, Int}(), Int[], 0.0, 0)
 end
 
 function _fenwick_add!(tree::Vector{Float64}, idx::Int, delta::Float64)
@@ -57,11 +58,17 @@ function _fenwick_grow!(fp::_FenwickPool)
 end
 
 function _fenwick_rebuild_total!(fp::_FenwickPool)::Float64
+    n = length(fp.tree)
+    fill!(fp.tree, 0.0)
     tot = 0.0
-    @inbounds for i in eachindex(fp.weights)
-        if fp.slot_to_node[i] != 0
-            tot += fp.weights[i]
+    @inbounds for i in 1:n
+        wi = fp.slot_to_node[i] != 0 ? fp.weights[i] : 0.0
+        fp.tree[i] += wi
+        p = i + (i & -i)
+        if p <= n
+            fp.tree[p] += fp.tree[i]
         end
+        tot += wi
     end
     fp.total = tot
     return tot
@@ -83,9 +90,24 @@ function _fenwick_insert!(fp::_FenwickPool, node_id::Int, weight::Float64)
     end
     fp.slot_to_node[slot] = node_id
     fp.node_to_slot[node_id] = slot
-    fp.weights[slot] = weight
-    _fenwick_add!(fp.tree, slot, weight)
-    fp.total += weight
+    w_s = fp.scale_exp == 0 ? weight : ldexp(weight, fp.scale_exp)
+    fp.weights[slot] = w_s
+    if !isfinite(fp.total + w_s) || !isfinite(fp.tree[end] + w_s)
+        max_w = maximum(fp.weights)
+        if max_w > 0.0 && isfinite(max_w)
+            sh = -exponent(max_w) - 16
+            fp.scale_exp += sh
+            @inbounds for j in eachindex(fp.weights)
+                if fp.slot_to_node[j] != 0
+                    fp.weights[j] = ldexp(fp.weights[j], sh)
+                end
+            end
+            _fenwick_rebuild_total!(fp)
+        end
+    else
+        _fenwick_add!(fp.tree, slot, w_s)
+        fp.total += w_s
+    end
     return slot
 end
 
@@ -98,7 +120,12 @@ function _fenwick_remove!(fp::_FenwickPool, node_id::Int)
     delete!(fp.node_to_slot, node_id)
     push!(fp.free_slots, slot)
     _fenwick_add!(fp.tree, slot, -old_w)
-    fp.total = isempty(fp.node_to_slot) ? 0.0 : max(0.0, fp.total - old_w)
+    if isempty(fp.node_to_slot)
+        fp.total = 0.0
+        fp.scale_exp = 0
+    else
+        fp.total = max(0.0, fp.total - old_w)
+    end
 end
 
 """
@@ -108,7 +135,19 @@ function _fenwick_sample(fp::_FenwickPool, u::Float64)::Int
     isempty(fp.node_to_slot) && return 0
     n = length(fp.tree)
     tree_tot = fp.tree[n] # exact Fenwick root sum (power-of-two capacity)
-    if tree_tot <= 0.0
+    if !isfinite(tree_tot)
+        max_w = maximum(fp.weights)
+        if max_w > 0.0 && isfinite(max_w)
+            sh = -exponent(max_w) - 16
+            fp.scale_exp += sh
+            @inbounds for j in eachindex(fp.weights)
+                if fp.slot_to_node[j] != 0
+                    fp.weights[j] = ldexp(fp.weights[j], sh)
+                end
+            end
+        end
+        tree_tot = _fenwick_rebuild_total!(fp)
+    elseif tree_tot <= 0.0
         tree_tot = _fenwick_rebuild_total!(fp)
         tree_tot <= 0.0 && return 0
     end

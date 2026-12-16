@@ -1000,7 +1000,7 @@ end
         lo = _bound_lo(d.lower)
         hi = _bound_hi(d.upper)
         if isfinite(lo) && t == lo
-            p += Float64(Distributions.cdf(d.uncensored, lo))
+            p += _safe_cdf(d.uncensored, lo)
         end
         if isfinite(hi) && t == hi
             p += (hi > lo ? _surv_inclusive_comp(d.uncensored, hi) : _safe_ccdf(d.uncensored, hi))
@@ -1147,7 +1147,7 @@ function _collect_discrete_atoms!(atoms::Vector{Float64}, dists::AbstractVector{
         elseif d isa Distributions.Censored
             lo = _bound_lo(d.lower)
             hi = _bound_hi(d.upper)
-            if isfinite(lo) && lo_min <= lo <= t_cap && Float64(Distributions.cdf(d.uncensored, lo)) > 0.0
+            if isfinite(lo) && lo_min <= lo <= t_cap && _safe_cdf(d.uncensored, lo) > 0.0
                 push!(atoms, lo)
             end
             if isfinite(hi) && lo_min <= hi <= t_cap && _surv_inclusive_comp(d.uncensored, hi) > 0.0

@@ -449,13 +449,6 @@ function _system_defaults_dict(sys)
     return Dict{Any, Any}()
 end
 
-"""
-    resolve_parameters(adapted::AdaptedSystem, pmap) -> Dict{Any, Float64}
-
-Resolves a user parameter mapping (vector of `Pair`s, `Dict`, or `Tuple` of `Pair`s)
-using `Catalyst.symmap_to_varmap` and validates that all system parameters are bound
-to finite `Float64` values.
-"""
 function _symmap_to_varmap(sys, mp)
     if (mp isa AbstractDict && !(mp isa AbstractDict{Symbol})) ||
        (mp isa AbstractVector{<:Pair} && !(mp isa AbstractVector{<:Pair{Symbol}})) ||
@@ -485,6 +478,13 @@ function _symmap_to_varmap(sys, mp)
     return Catalyst.symmap_to_varmap(sys, mp)
 end
 
+"""
+    resolve_parameters(adapted::AdaptedSystem, pmap) -> Dict{Any, Float64}
+
+Resolves a user parameter mapping (vector of `Pair`s, `Dict`, or `Tuple` of `Pair`s)
+using `Catalyst.symmap_to_varmap` and validates that all system parameters are bound
+to finite `Float64` values.
+"""
 function resolve_parameters(adapted::AdaptedSystem, pmap)
     vmap = _symmap_to_varmap(adapted.system, pmap)
     pdict = Dict{Any, Float64}()
@@ -557,8 +557,8 @@ function resolve_u0(adapted::AdaptedSystem, u0map)
     vmap = _symmap_to_varmap(adapted.system, u0map)
     udict = Dict{Int, Int}()
     for (k, v) in vmap
-        if !(v isa Real) || !isfinite(Float64(v)) || !isinteger(v) || v < 0
-            throw(AdapterError(["Initial count for `$k` must be a non-negative integer; got `$v`."]))
+        if !(v isa Real) || !isfinite(Float64(v)) || !isinteger(v) || v < 0 || Float64(v) >= ldexp(1.0, 63)
+            throw(AdapterError(["Initial count for `$k` must be a non-negative integer representable as `Int`; got `$v`."]))
         end
         si = _find_species_index(Symbolics.unwrap(k), adapted.species)
         if si === nothing
@@ -573,7 +573,7 @@ function resolve_u0(adapted::AdaptedSystem, u0map)
             for (dk, dv) in defs
                 if isequal(Symbolics.unwrap(dk), Symbolics.unwrap(sp))
                     dv_num = _unwrap_numeric_default(dv)
-                    if dv_num !== nothing && isfinite(Float64(dv_num)) && isinteger(dv_num) && dv_num >= 0
+                    if dv_num !== nothing && isfinite(Float64(dv_num)) && isinteger(dv_num) && dv_num >= 0 && Float64(dv_num) < ldexp(1.0, 63)
                         udict[i] = Int(dv_num)
                     end
                     break

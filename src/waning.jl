@@ -36,7 +36,7 @@ struct ExponentialWaning <: AbstractWaningCurve
 end
 
 @inline (w::ExponentialWaning)(a::Real)::Float64 =
-    a <= 0.0 ? 0.0 : w.max_sus * (-expm1(-w.ω * Float64(a)))
+    (a <= 0.0 || w.ω == 0.0) ? 0.0 : w.max_sus * (-expm1(-w.ω * Float64(a)))
 
 """
     HillWaning(a50::Real, p::Real = 2.0; max_sus::Real = 1.0)
@@ -87,7 +87,7 @@ end
 
 @inline function (w::DelayedExponentialWaning)(a::Real)::Float64
     af = Float64(a)
-    af <= w.delay && return 0.0
+    (af <= w.delay || w.ω == 0.0) && return 0.0
     return w.max_sus * (-expm1(-w.ω * (af - w.delay)))
 end
 
@@ -396,14 +396,41 @@ function simulate_waning(S0::Integer, I0::Integer, β::Real,
             a1 = max(0.0, t_b - rec_t[i]) * sp
             return (λ_const * boost / sp) * _waning_interval_integral(waning_curve, a0, a1)
         else
-            mid = 0.5 * (t_a + t_b)
-            half = 0.5 * dt_ab
-            acc = 0.0
-            @inbounds for q in 1:4
-                tq = mid + half * _GL4_X[q]
-                acc += _GL4_W[q] * sus_at(i, tq) * foi_at(tq)
+            g_inf(tq) = sus_at(i, tq) * foi_at(tq)
+            qb = _QUAD_BACKEND[]
+            if qb !== nothing
+                return Float64(qb(g_inf, t_a, t_b, 1e-12, 1e-9))
             end
-            return half * acc
+            # Adaptive composite 4-point Gauss-Legendre fallback (independent of saveat!)
+            function _gl4_panel(a::Float64, b::Float64)::Float64
+                mid_p = 0.5 * (a + b)
+                half_p = 0.5 * (b - a)
+                s_p = 0.0
+                @inbounds for q in 1:4
+                    s_p += _GL4_W[q] * g_inf(mid_p + half_p * _GL4_X[q])
+                end
+                return half_p * s_p
+            end
+            function _adapt_gl4(a::Float64, b::Float64, i1::Float64, depth::Int)::Float64
+                mid_p = 0.5 * (a + b)
+                il = _gl4_panel(a, mid_p)
+                ir = _gl4_panel(mid_p, b)
+                i2 = il + ir
+                if depth >= 14 || abs(i2 - i1) <= max(1e-12, 1e-9 * abs(i2)) || (b - a) <= 16.0 * eps(max(abs(a), abs(b), 1.0))
+                    return i2
+                end
+                return _adapt_gl4(a, mid_p, il, depth + 1) + _adapt_gl4(mid_p, b, ir, depth + 1)
+            end
+            # Seed with 8 panels so narrow smooth peaks are detected before adaptive refinement
+            n_init = 8
+            h_init = dt_ab / n_init
+            acc = 0.0
+            for p_idx in 1:n_init
+                pa = t_a + (p_idx - 1) * h_init
+                pb = p_idx == n_init ? t_b : (t_a + p_idx * h_init)
+                acc += _adapt_gl4(pa, pb, _gl4_panel(pa, pb), 0)
+            end
+            return acc
         end
     end
 
@@ -474,11 +501,7 @@ function simulate_waning(S0::Integer, I0::Integer, β::Real,
         end
 
         t_next_rec = isempty(rec_heap) ? Inf : first(rec_heap)[1]
-        t_next_save = (save_grid !== nothing && save_idx <= length(save_grid)) ? save_grid[save_idx] : Inf
         t_step_end = min(t + dtf, t_next_rec, t1)
-        if save_grid !== nothing && t_next_save < t_step_end
-            t_step_end = t_next_save
-        end
         if t_step_end <= t && t_next_rec > t
             throw(DomainError(dtf, "simulate_waning time step dt_max=$dtf is below Float64 resolution at t=$t (t + dt_max == t); cannot advance toward t1=$t1."))
         end
@@ -514,6 +537,15 @@ function simulate_waning(S0::Integer, I0::Integer, β::Real,
         end
 
         if earliest_i > 0
+            # Flush any saveat points strictly before the infection event at `earliest_t`
+            if save_grid !== nothing
+                while save_idx <= length(save_grid) && save_grid[save_idx] < earliest_t
+                    tg = save_grid[save_idx]
+                    push!(ts_out, tg); push!(S_out, n_S); push!(I_out, n_I); push!(R_out, n_R)
+                    push!(Seff_out, total_s_eff(tg))
+                    save_idx += 1
+                end
+            end
             # Advance all surviving non-infectious individuals' q_rem to earliest_t
             @inbounds for i in 1:N
                 (state[i] == Int8(1) || i == earliest_i) && continue
@@ -574,6 +606,15 @@ function simulate_waning(S0::Integer, I0::Integer, β::Real,
                 push!(Seff_out, total_s_eff(t))
             end
         else
+            # Flush any saveat points strictly before `t_step_end` before draining recoveries at `t_step_end`
+            if save_grid !== nothing
+                while save_idx <= length(save_grid) && save_grid[save_idx] < t_step_end
+                    tg = save_grid[save_idx]
+                    push!(ts_out, tg); push!(S_out, n_S); push!(I_out, n_I); push!(R_out, n_R)
+                    push!(Seff_out, total_s_eff(tg))
+                    save_idx += 1
+                end
+            end
             # No infection in [t, t_step_end]: advance all q_rem to t_step_end
             @inbounds for i in 1:N
                 state[i] == Int8(1) && continue

@@ -15,6 +15,16 @@ RecipesBase.@recipe function f(sol::SellkeSolution; species = nothing)
         end
     else
         for s in species
+            if s isa Integer
+                (1 <= s <= length(sol.species_names)) || throw(BoundsError(sol.species_names, s))
+                ys = [u[s] for u in sol.u]
+                lbl = string(sol.species_names[s])
+                RecipesBase.@series begin
+                    label --> lbl
+                    sol.t, ys
+                end
+                continue
+            end
             ys = try
                 sol[s]
             catch

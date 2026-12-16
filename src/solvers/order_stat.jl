@@ -197,7 +197,11 @@ function _order_stat_inner_loop!(
                 dt_rem = t_end - t
                 if dt_rem > 0.0
                     @inbounds for g_id in 1:nG
-                        group_Λ[g_id] += group_h[g_id] * dt_rem
+                        hg = group_h[g_id]
+                        if hg > 0.0
+                            hs = group_h_scale[g_id]
+                            group_Λ[g_id] += hs == 1.0 ? (hg * dt_rem) : ((hs * dt_rem) * hg)
+                        end
                     end
                     @inbounds for u_idx in auto_list
                         raw_sev[u_idx] += Float64(u[u_idx]) * dt_rem
@@ -292,10 +296,20 @@ function _order_stat_inner_loop!(
             out_idx = 1
             if n_out > 1
                 rpos = grp_rx_pos[g_star]
+                h_max_o = 0.0
+                for oi in 1:n_out
+                    for local_ri in grp.outcome_rx_groups[oi]
+                        hv = h_buf[rpos[local_ri]]
+                        hv > h_max_o && (h_max_o = hv)
+                    end
+                end
                 for oi in 1:n_out
                     w = 0.0
-                    for local_ri in grp.outcome_rx_groups[oi]
-                        w += max(0.0, h_buf[rpos[local_ri]])
+                    if h_max_o > 0.0
+                        for local_ri in grp.outcome_rx_groups[oi]
+                            hv = h_buf[rpos[local_ri]]
+                            hv > 0.0 && (w += hv / h_max_o)
+                        end
                     end
                     outcome_w[oi] = w
                 end

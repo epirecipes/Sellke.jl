@@ -65,21 +65,12 @@ end
     return (pmf, dp)
 end
 
-"""
-    build_discrete_sir_oracle(S0::Int, I0::Int, β::Real, γ::Real;
-                              N::Int = S0 + I0, dt::Real = 1.0) -> ExactDiscreteOracle
-
-Build an exact synchronous discrete-time binomial SIR transition matrix `P`
-(`p_I = 1 - exp(-β * I * dt / N)`, `p_R = 1 - exp(-γ * dt)`) and exact analytical
-derivative matrices `∂P / ∂β`, `∂P / ∂γ` over all states `(S, I, R)` with
-`S + I + R = N` and `S <= S0`.
-"""
 @inline function _dm_safe_prod3(a::Float64, b::Float64, c::Float64)::Float64
     (a == 0.0 || b == 0.0 || c == 0.0) && return 0.0
     ab = a * b
-    if isfinite(ab) && ab != 0.0
+    if isfinite(ab) && abs(ab) >= floatmin(Float64)
         abc = ab * c
-        if isfinite(abc) && abc != 0.0
+        if isfinite(abc) && abs(abc) >= floatmin(Float64)
             return abc
         end
     end
@@ -89,6 +80,26 @@ derivative matrices `∂P / ∂β`, `∂P / ∂γ` over all states `(S, I, R)` w
     return ldexp((ma * mb) * mc, ea + eb + ec)
 end
 
+@inline function _dm_safe_exp_prod(a::Float64, b::Float64, h::Float64)::Float64
+    (a == 0.0 || b == 0.0) && return 0.0
+    eh = exp(-h)
+    if eh > 0.0
+        return _dm_safe_prod3(a, b, eh)
+    end
+    isfinite(h) || return 0.0
+    sgn = (a < 0.0) ⊻ (b < 0.0) ? -1.0 : 1.0
+    return sgn * exp(log(abs(a)) + log(abs(b)) - h)
+end
+
+"""
+    build_discrete_sir_oracle(S0::Int, I0::Int, β::Real, γ::Real;
+                              N::Int = S0 + I0, dt::Real = 1.0) -> ExactDiscreteOracle
+
+Build an exact synchronous discrete-time binomial SIR transition matrix `P`
+(`p_I = 1 - exp(-β * I * dt / N)`, `p_R = 1 - exp(-γ * dt)`) and exact analytical
+derivative matrices `∂P / ∂β`, `∂P / ∂γ` over all states `(S, I, R)` with
+`S + I + R = N` and `S <= S0`.
+"""
 function build_discrete_sir_oracle(S0::Int, I0::Int, β::Real, γ::Real;
                                    N::Int = S0 + I0, dt::Real = 1.0,
                                    max_states::Int = 5000)::ExactDiscreteOracle
@@ -118,12 +129,12 @@ function build_discrete_sir_oracle(S0::Int, I0::Int, β::Real, γ::Real;
     dP_γ = zeros(Float64, n_st, n_st)
 
     pR = -expm1(-γf * dtf)
-    dpR_dγ = dtf * exp(-γf * dtf)
+    dpR_dγ = _dm_safe_exp_prod(dtf, 1.0, γf * dtf)
 
     for (idx, (s, i, r)) in enumerate(states)
         hI = (N > 0 && i > 0) ? _dm_safe_prod3(βf, dtf, Float64(i) / Float64(N)) : 0.0
         pI = -expm1(-hI)
-        dpI_dβ = (N > 0 && i > 0) ? _dm_safe_prod3(Float64(i) / Float64(N), dtf, exp(-hI)) : 0.0
+        dpI_dβ = (N > 0 && i > 0) ? _dm_safe_exp_prod(Float64(i) / Float64(N), dtf, hI) : 0.0
         for c in 0:s
             pc, dpc_dpI = _binom_pmf_and_dp(s, c, pI)
             dpc_dβ = dpc_dpI * dpI_dβ
@@ -318,7 +329,8 @@ function discrete_score_gradient(S0::Int, I0::Int, β::Real, γ::Real, K::Int;
     grads = Vector{Float64}(undef, n_replicates)
     @inbounds for r in 1:n_replicates
         b_loo = (control_variate && n_replicates >= 2) ? ((sum_vals - vals[r]) / Float64(n_replicates - 1)) : 0.0
-        grads[r] = (vals[r] - b_loo) * scores[r]
+        diff_v = vals[r] - b_loo
+        grads[r] = diff_v == 0.0 ? 0.0 : (diff_v * scores[r])
     end
     return _make_gradient_estimate(param, :discrete_score, vals, grads, t0)
 end
@@ -370,7 +382,7 @@ function discrete_weak_derivative_gradient(S0::Int, I0::Int, β::Real, γ::Real,
     (isfinite(βf) && βf >= 0.0 && isfinite(γf) && γf >= 0.0 && isfinite(dtf) && dtf > 0.0) ||
         throw(ArgumentError("Require finite β >= 0, γ >= 0, and dt > 0."))
     pR = -expm1(-γf * dtf)
-    dpR_dγ = dtf * exp(-γf * dtf)
+    dpR_dγ = _dm_safe_exp_prod(dtf, 1.0, γf * dtf)
     R0_init = N - S0 - I0
 
     vals = Vector{Float64}(undef, n_replicates)
@@ -387,9 +399,9 @@ function discrete_weak_derivative_gradient(S0::Int, I0::Int, β::Real, γ::Real,
             hI = i > 0 ? _dm_safe_prod3(βf, dtf, Float64(i) / Float64(N)) : 0.0
             pI = -expm1(-hI)
             wk = if param === :β
-                (s > 0 && i > 0) ? _dm_safe_prod3(Float64(s) * (Float64(i) / Float64(N)), dtf, exp(-hI)) : 0.0
+                (s > 0 && i > 0) ? _dm_safe_exp_prod(Float64(s) * (Float64(i) / Float64(N)), dtf, hI) : 0.0
             else
-                i > 0 ? Float64(i) * dpR_dγ : 0.0
+                i > 0 ? _dm_safe_exp_prod(Float64(i), dtf, γf * dtf) : 0.0
             end
             w_hist[k] = wk
             W_tot += abs(wk)
@@ -870,7 +882,7 @@ function discrete_fluctuation_covariance(s0::Real, i0::Real, β::Real, γ::Real,
             @inbounds for a in 1:3, c in 1:3
                 acc = 0.0
                 for b in 1:3
-                    Σ[b, c] == 0.0 && continue
+                    (DF[a, b] == 0.0 || Σ[b, c] == 0.0) && continue
                     acc += DF[a, b] * Σ[b, c]
                 end
                 tmp[a, c] = acc
@@ -879,7 +891,7 @@ function discrete_fluctuation_covariance(s0::Real, i0::Real, β::Real, γ::Real,
             @inbounds for a in 1:3, d in 1:3
                 acc = 0.0
                 for c in 1:3
-                    tmp[a, c] == 0.0 && continue
+                    (tmp[a, c] == 0.0 || DF[d, c] == 0.0) && continue
                     acc += tmp[a, c] * DF[d, c]
                 end
                 Σ_new[a, d] += acc

@@ -2772,7 +2772,7 @@ function _hybrid_inner_loop!(
                 end
 
             elseif IA <: QuadratureInversion
-                bps = Float64[bp for bp in inv_alg.breakpoints if t < bp < t_limit]
+                bps = isempty(inv_alg.breakpoints) ? Float64[] : Float64[bp for bp in inv_alg.breakpoints if t < bp < t_limit]
                 best_t = t_limit
                 if !has_het_inf && !has_kernels
                     @inbounds for i in 1:n_sp
@@ -2835,7 +2835,7 @@ function _hybrid_inner_loop!(
                                 abs(acc_hi - acc_lo) <= tol_h)
                                 break
                             end
-                            mid = 0.5 * (lo + hi)
+                            mid = lo + 0.5 * (hi - lo)
                             inc_left = quad_seg(g, lo, mid)
                             val_mid = acc_lo + inc_left
                             if val_mid >= Δ
@@ -2977,14 +2977,6 @@ function _hybrid_inner_loop!(
                 e_pop
             end
             fired_eid = eid
-            if has_het_inf && inf_dists[grp.src_sp] !== nothing && !_has_kernel(kernel_vec, grp.src_sp)
-                w_old = pop!(driven_inf_weights[grp.src_sp], eid, 1.0)
-                _sub_u_eff_exact!(u_eff, grp.src_sp, u[grp.src_sp] - 1, w_old, event_heap, absorbing_occ, driven_inf_weights)
-            end
-            if has_kernels && _has_kernel(kernel_vec, grp.src_sp)
-                _remove_active_infective!(active_inf_pool, eid)
-                pop!(driven_inf_weights[grp.src_sp], eid, 1.0)
-            end
 
             n_out = length(grp.outcome_nets)
             out_idx = 1
@@ -2996,10 +2988,20 @@ function _hybrid_inner_loop!(
                                       inf_dists, has_het_inf, kernel_vec, active_inf_pool)
                 h_eval_done = true
                 rpos = grp_rx_pos[g_star]
+                h_max_o = 0.0
+                for oi in 1:n_out
+                    for local_ri in grp.outcome_rx_groups[oi]
+                        hv = h_buf[rpos[local_ri]]
+                        hv > h_max_o && (h_max_o = hv)
+                    end
+                end
                 for oi in 1:n_out
                     w = 0.0
-                    for local_ri in grp.outcome_rx_groups[oi]
-                        w += max(0.0, h_buf[rpos[local_ri]])
+                    if h_max_o > 0.0
+                        for local_ri in grp.outcome_rx_groups[oi]
+                            hv = h_buf[rpos[local_ri]]
+                            hv > 0.0 && (w += hv / h_max_o)
+                        end
                     end
                     outcome_w[oi] = w
                 end
@@ -3017,6 +3019,14 @@ function _hybrid_inner_loop!(
                 _pick_fired_rx(noise, grp, rxs_oi, rpos, h_buf, eid, out_idx)
             else
                 grp.rx_idxs[rxs_oi[1]]
+            end
+            if has_het_inf && inf_dists[grp.src_sp] !== nothing && !_has_kernel(kernel_vec, grp.src_sp)
+                w_old = pop!(driven_inf_weights[grp.src_sp], eid, 1.0)
+                _sub_u_eff_exact!(u_eff, grp.src_sp, u[grp.src_sp] - 1, w_old, event_heap, absorbing_occ, driven_inf_weights)
+            end
+            if has_kernels && _has_kernel(kernel_vec, grp.src_sp)
+                _remove_active_infective!(active_inf_pool, eid)
+                pop!(driven_inf_weights[grp.src_sp], eid, 1.0)
             end
             net = grp.outcome_nets[out_idx]
             dest = grp.outcome_dests[out_idx]
@@ -3299,44 +3309,6 @@ function _hybrid_inner_loop!(
             if save_grid === nothing
                 push!(ts, t)
                 push!(us, copy(u))
-            end
-            if st.n_events >= maxevents && (t < t_end || (!isempty(event_heap) && first(event_heap).time <= t_end))
-                # Check if the system is already absorbed before flagging MaxIters
-                absorbed_now = false
-                if isempty(event_heap) && st.iv_cursor > length(ivs) && n_xc == 0 && adapted.is_autonomous && !has_kernels
-                    _eval_hybrid_hazards!(gh_tmp, er_tmp, h_buf, h_alt_buf, u_counts, u_eff, u, xc, t,
-                                          driven_h_eval, driven_het_base_eval, het_rx_mode, entry_eval,
-                                          cflow, groups, grp_rx_pos, has_driven_rxs, has_entries,
-                                          inf_dists, has_het_inf, kernel_vec, active_inf_pool)
-                    drv_zero = true
-                    @inbounds for g in 1:nG
-                        if u[groups[g].src_sp] > 0 && gh_tmp[g] > 0.0
-                            drv_zero = false
-                            break
-                        end
-                    end
-                    ent_zero = !has_entries || all(e -> er_tmp[e] <= 0.0, 1:length(entry_rxs))
-                    absorbed_now = drv_zero && ent_zero
-                end
-                if absorbed_now
-                    if save_grid !== nothing
-                        while st.save_cursor <= length(save_grid)
-                            push!(ts, save_grid[st.save_cursor])
-                            push!(us, copy(u))
-                            st.save_cursor += 1
-                        end
-                    end
-                    return false
-                end
-                if save_grid !== nothing
-                    while st.save_cursor <= length(save_grid) && save_grid[st.save_cursor] <= t
-                        push!(ts, save_grid[st.save_cursor])
-                        push!(us, copy(u))
-                        st.save_cursor += 1
-                    end
-                end
-                st.retcode = SciMLBase.ReturnCode.MaxIters
-                return false
             end
         end
     end

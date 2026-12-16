@@ -547,10 +547,14 @@ end
     yp = _primal_val(y)
     ϕp = _primal_val(ϕ)
     lμp = _primal_val(log_μ)
-    if !isfinite(yp) || !isinteger(yp) || yp < 0 || isnan(ϕp) || ϕp <= 0 || isnan(lμp)
+    if !isfinite(yp) || !isinteger(yp) || yp < 0 || isnan(ϕp) || ϕp <= 0 || isnan(lμp) || (isinf(lμp) && lμp > 0)
         return convert(T, -Inf)
     end
     yf, lμ, ϕf = convert(T, y), convert(T, log_μ), convert(T, ϕ)
+    if isinf(ϕp) && ϕp > 0
+        μ_lim = exp(lμ)
+        return _logpmf_poisson(yf, μ_lim)
+    end
     lϕ = log(ϕf)
     diff_l = lμ - lϕ
     # lϕ - log_sum = -log1p(exp(diff_l)) = -(diff_l + log1p(exp(-diff_l))) when diff_l >= 0
@@ -569,10 +573,10 @@ end
         end
         return acc
     elseif yp > 1024 && ϕp > 1e5 * yp
-        # Stirling rising-factorial log(Γ(ϕ+y)/Γ(ϕ)) = y*log(ϕ) + (ϕ+y-1/2)*log1p(y/ϕ) - y + _stirling_corr(ϕ+y) - _stirling_corr(ϕ)
+        # Stirling rising-factorial log(Γ(ϕ+y)/Γ(ϕ)) = y*log(ϕ) + (ϕ+y-1/2)*log1p(y/ϕ) - y + _stirling_B(ϕ+y) - _stirling_B(ϕ)
         r_yϕ = yf / ϕf
         log_rf = yf * lϕ + (ϕf + yf - T(0.5)) * log1p(r_yϕ) - yf +
-                 _stirling_corr(ϕf + yf) - _stirling_corr(ϕf)
+                 _stirling_B(ϕf + yf) - _stirling_B(ϕf)
         return log_rf - SpecialFunctions.loggamma(yf + one(T)) + ϕf * neg_l1p + yf * lμ_minus_sum
     end
     return SpecialFunctions.loggamma(ϕf + yf) - SpecialFunctions.loggamma(ϕf) -

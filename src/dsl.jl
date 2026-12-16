@@ -50,6 +50,12 @@ end
     isfinite(Lp) || return zero(T)
     wp = _primal_f64(w)
     mp = _primal_f64(m)
+    if (w isa Union{AbstractFloat, Integer} && wp == 0.0) ||
+       (m isa Union{AbstractFloat, Integer} && mp == 0.0) ||
+       (wp <= 0.0 && !isfinite(mp)) ||
+       (mp <= 0.0 && !isfinite(wp))
+        return zero(T)
+    end
     e_tot = floor(Int, Lp / log(2.0))
     rem_scale = exp(-(Lp - Float64(e_tot) * log(2.0)))
     ew = (wp > 0.0 && isfinite(wp)) ? clamp(exponent(wp), -1000, 1000) : 0
@@ -79,8 +85,11 @@ Symbolics.@register_derivative _safe_scaled_prod(w, m, L) 3 -_safe_scaled_prod(w
     end
     e_tot = floor(Int, Lp / log(2.0))
     rem_scale = exp(-(Lp - Float64(e_tot) * log(2.0)))
-    q = convert(T, a) / convert(T, b)
-    return convert(T, _safe_ldexp_scale(q, -e_tot) * rem_scale)
+    ap = _primal_f64(a)
+    ea = (ap != 0.0 && isfinite(ap)) ? clamp(exponent(ap), -1074, 1023) : 0
+    a_norm = _safe_ldexp_scale(convert(T, a), -ea)
+    q = a_norm / convert(T, b)
+    return convert(T, _safe_ldexp_scale(q, ea - e_tot) * rem_scale)
 end
 Symbolics.@register_symbolic _safe_scaled_div(a, b, L)
 Symbolics.@register_derivative _safe_scaled_div(a, b, L) 1 _safe_scaled_div(1.0, b, L)

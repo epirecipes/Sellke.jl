@@ -397,7 +397,7 @@ function qmc_ensemble(prob::SellkeProblem, summary_fn, M::Integer;
         # Non-zero shift seed per shift (supports arbitrary signed Integer seeds)
         sh_seed = ((seed % UInt64) * 0x9e3779b97f4a7c15) ⊻ UInt64(s) ⊻ 0x243f6a8885a308d3
         sh_seed == UInt64(0) && (sh_seed = UInt64(s))
-        acc = 0.0
+        m_s = 0.0
         for r in 1:m_per
             noise = QMCSellkeNoise(r, sh_seed, max_qmc_dim, n_founders, dwell_sub, n_classes)
             sol = SciMLBase.solve(prob, resolved_alg; noise = noise, kwargs...)
@@ -407,18 +407,24 @@ function qmc_ensemble(prob::SellkeProblem, summary_fn, M::Integer;
             v = Float64(summary_fn(sol))
             idx += 1
             all_vals[idx] = v
-            acc += v
+            m_s += (v - m_s) / Float64(r)
         end
-        shift_means[s] = acc / m_per
+        shift_means[s] = m_s
     end
 
-    est = sum(shift_means) / ns
-    var_shifts = sum((sm - est)^2 for sm in shift_means) / (ns - 1)
-    se = sqrt(var_shifts / ns)
-    # Plain-MC equivalent SE from overall sample variance
-    grand_mean = sum(all_vals) / total
-    var_all = sum((v - grand_mean)^2 for v in all_vals) / (total - 1)
-    mc_se = sqrt(var_all / total)
+    est = 0.0
+    for (k_s, sm) in enumerate(shift_means)
+        est += (sm - est) / Float64(k_s)
+    end
+    max_ds = maximum(abs(sm - est) for sm in shift_means)
+    se = max_ds > 0.0 ? max_ds * sqrt(sum(((sm - est) / max_ds)^2 for sm in shift_means) / (Float64(ns - 1) * Float64(ns))) : 0.0
+    # Plain-MC equivalent SE from overall sample variance (overflow-free Welford/scaled)
+    grand_mean = 0.0
+    for (k_v, v) in enumerate(all_vals)
+        grand_mean += (v - grand_mean) / Float64(k_v)
+    end
+    max_da = maximum(abs(v - grand_mean) for v in all_vals)
+    mc_se = max_da > 0.0 ? max_da * sqrt(sum(((v - grand_mean) / max_da)^2 for v in all_vals) / (Float64(total - 1) * Float64(total))) : 0.0
     vrf = se > 0.0 ? (mc_se / se)^2 : (mc_se == 0.0 ? 1.0 : Inf)
     t_crit = Float64(Distributions.quantile(Distributions.TDist(ns - 1), 0.975))
     return QMCEnsembleResult(est, se, (est - t_crit * se, est + t_crit * se),

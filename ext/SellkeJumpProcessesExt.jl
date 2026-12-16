@@ -281,11 +281,15 @@ function SciMLBase.solve(prob::Sellke.SellkeProblem,
     end
     save_ev_eff = haskey(kwargs, :save_events) ? kwargs[:save_events] : get(prob.kwargs, :save_events, false)
     save_tt_eff = haskey(kwargs, :save_transmission_tree) ? kwargs[:save_transmission_tree] : get(prob.kwargs, :save_transmission_tree, false)
+    maxev_eff = haskey(kwargs, :maxevents) ? kwargs[:maxevents] : get(prob.kwargs, :maxevents, nothing)
     if save_tt_eff === true
-        throw(ArgumentError("`save_transmission_tree = true` is not supported by `JumpProcesses` aggregators; use `SellkeIndividual()`, `SellkeHybrid()`, `SellkeNetwork()`, or `SellkeDiscrete()`."))
+        throw(ArgumentError("`save_transmission_tree = true` is not supported by `JumpProcesses` aggregators; use `SellkeIndividual()`, `SellkeNetwork()`, or `SellkeDiscrete()`."))
     end
     if save_ev_eff === true
         throw(ArgumentError("`save_events = true` is not supported by `JumpProcesses` aggregators; use `SellkeIndividual()`, `SellkeOrderStat()`, `SellkeHybrid()`, or `SellkeDiscrete()`."))
+    end
+    if maxev_eff !== nothing
+        throw(ArgumentError("`maxevents` is not supported by `JumpProcesses` aggregators; use `SellkeIndividual()`, `SellkeOrderStat()`, `SellkeHybrid()`, or `SellkeDiscrete()`."))
     end
     rep_eff = haskey(kwargs, :replicate) && kwargs[:replicate] !== nothing ? kwargs[:replicate] : nothing
     use_rng = if rng !== nothing

@@ -210,10 +210,12 @@ function dsa_survival_curve(spec::DSASpec, t_grid::AbstractVector{<:Real};
                     i_acc = max(0.0, i2)
                     h_acc = max(H, h2)
                     accepted = true
-                    if err < 0.05 * tol_abs * scale && h < dt_max && h < rem
-                        h_cur = min(dt_max, 1.5 * h)
-                    else
-                        h_cur = min(dt_max, h)
+                    if h < rem
+                        if err < 0.05 * tol_abs * scale && h < dt_max
+                            h_cur = min(dt_max, 1.5 * h)
+                        else
+                            h_cur = min(dt_max, h)
+                        end
                     end
                 else
                     h *= 0.5

@@ -64,8 +64,8 @@ end
 
 function _validate_u0_vec(u0_raw, adapted::AdaptedSystem)::Vector{Int}
     u0 = if u0_raw isa AbstractVector{<:Real}
-        all(x -> isfinite(Float64(x)) && isinteger(x) && x >= 0, u0_raw) ||
-            throw(ArgumentError("Initial species counts must be non-negative integers; got $u0_raw."))
+        all(x -> isfinite(Float64(x)) && isinteger(x) && x >= 0 && Float64(x) < ldexp(1.0, 63), u0_raw) ||
+            throw(ArgumentError("Initial species counts must be non-negative integers representable as `Int`; got $u0_raw."))
         Int.(u0_raw)
     else
         resolve_u0(adapted, u0_raw)
@@ -85,8 +85,8 @@ function _merge_remake_u0(prob::SellkeProblem, u0_update)::Vector{Int}
         vmap = Base.@lock _SYMBOLICS_LOCK _symmap_to_varmap(adapted.system, u0_update)
         merged = copy(prob.u0)
         for (k, v) in vmap
-            if !(v isa Real) || !isfinite(Float64(v)) || !isinteger(v) || v < 0
-                throw(AdapterError(["Initial count for `$k` must be a non-negative integer; got `$v`."]))
+            if !(v isa Real) || !isfinite(Float64(v)) || !isinteger(v) || v < 0 || Float64(v) >= ldexp(1.0, 63)
+                throw(AdapterError(["Initial count for `$k` must be a non-negative integer representable as `Int`; got `$v`."]))
             end
             si = _find_species_index(Symbolics.unwrap(k), adapted.species)
             if si === nothing
@@ -359,6 +359,7 @@ SellkeSolution(t, u, prob, alg, retcode, species_names, events, n_events,
 function (sol::SellkeSolution)(t_query::Real)
     isempty(sol.t) && error("Empty SellkeSolution.")
     tq = Float64(t_query)
+    isnan(tq) && throw(DomainError(tq, "Query time must not be NaN."))
     if tq < sol.t[1]
         throw(DomainError(tq, "Query time $tq precedes simulation start $(sol.t[1])."))
     end
@@ -415,6 +416,7 @@ function _eval_observed_series(sol::SellkeSolution, name::Symbol)
             has_param_ivs = any(iv -> !isempty(iv.updates), ivs)
 
             out = Vector{Float64}(undef, length(sol.t))
+            isempty(sol.t) && return out
             buf = Vector{Float64}(undef, 1)
             u_f = Vector{Float64}(undef, length(adapted.species))
 
@@ -864,6 +866,9 @@ function SciMLBase.solve(prob::SellkeProblem, alg = SellkeAuto();
             throw(ArgumentError("`save_events = true` is not supported on aggregate `SellkeChainBinomial()`; use `SellkeDiscrete()` or `SellkeIndividual()`."))
         save_tree_eff &&
             throw(ArgumentError("`save_transmission_tree = true` is not supported on aggregate `SellkeChainBinomial()`; use `SellkeDiscrete()` or `SellkeIndividual()`."))
+        maxev_explicit = maxevents !== nothing ? maxevents : get(prob.kwargs, :maxevents, nothing)
+        maxev_explicit !== nothing &&
+            throw(ArgumentError("`maxevents` is not supported on aggregate `SellkeChainBinomial()`; use `SellkeDiscrete()` or `SellkeIndividual()`."))
         rng_kw = get(kwargs, :rng, nothing)
         if noise !== nothing && !(noise isa SellkeNoise)
             throw(ArgumentError("Custom Sellke `noise` tape `$(typeof(noise))` cannot be consumed by aggregate `SellkeChainBinomial()`; use `SellkeDiscrete()` or pass `rng` / `seed`."))

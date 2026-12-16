@@ -148,9 +148,9 @@ end
 @inline function _fs_safe_prod3(a::Float64, b::Float64, c::Float64)::Float64
     (a == 0.0 || b == 0.0 || c == 0.0) && return 0.0
     ab = a * b
-    if isfinite(ab) && ab != 0.0
+    if isfinite(ab) && abs(ab) >= floatmin(Float64)
         abc = ab * c
-        if isfinite(abc) && abc != 0.0
+        if isfinite(abc) && abs(abc) >= floatmin(Float64)
             return abc
         end
     end
@@ -164,9 +164,9 @@ end
     (a == 0.0 || b == 0.0 || c == 0.0 || d == 0.0) && return 0.0
     ab = a * b
     cd = c * d
-    if isfinite(ab) && ab != 0.0 && isfinite(cd) && cd != 0.0
+    if isfinite(ab) && abs(ab) >= floatmin(Float64) && isfinite(cd) && abs(cd) >= floatmin(Float64)
         p = ab * cd
-        if isfinite(p) && p != 0.0
+        if isfinite(p) && abs(p) >= floatmin(Float64)
             return p
         end
     end
@@ -1358,7 +1358,8 @@ function _prior_interval_mass_and_sample(prior::UnivariateDistribution, lo::Floa
     elseif prior isa Distributions.Censored
         lo_c = _bound_lo(prior.lower)
         hi_c = _bound_hi(prior.upper)
-        w_lo_at = (isfinite(lo_c) && lo <= lo_c && lo_c < hi) ? Float64(Distributions.cdf(prior.uncensored, lo_c)) : 0.0
+        w_lo_at = (isfinite(lo_c) && lo <= lo_c && lo_c < hi) ?
+                  first(_prior_interval_mass_and_sample(prior.uncensored, -Inf, nextfloat(lo_c), u)) : 0.0
         w_hi_at = (isfinite(hi_c) && lo <= hi_c && hi_c < hi) ?
                   (hi_c > lo_c ? _surv_inclusive_comp(prior.uncensored, hi_c) : _safe_ccdf(prior.uncensored, hi_c)) : 0.0
         int_lo = max(lo, isfinite(lo_c) ? nextfloat(lo_c) : -Inf)
@@ -1446,10 +1447,17 @@ function _prior_interval_mass_and_sample(prior::UnivariateDistribution, lo::Floa
             return (w_tot, μ_ls + σ_ls * Float64(supp[pick_i]))
         elseif σ_ls > 0.0
             a_raw = (lo - μ_ls) / σ_ls
-            b_raw = isinf(hi) ? Inf : (hi - μ_ls) / σ_ls
+            b_raw = isinf(hi) ? (hi > 0.0 ? Inf : -Inf) : (hi - μ_ls) / σ_ls
+            (a_raw == Inf || b_raw == -Inf) && return (0.0, NaN)
             if _is_integer_lattice_dist(prior.ρ)
                 min_s = try Float64(Distributions.minimum(prior.ρ)) catch; -Inf end
                 max_s = try Float64(Distributions.maximum(prior.ρ)) catch; Inf end
+                if isfinite(min_s) && (μ_ls + σ_ls * min_s >= hi)
+                    return (0.0, NaN)
+                end
+                if isfinite(max_s) && (μ_ls + σ_ls * max_s < lo)
+                    return (0.0, NaN)
+                end
                 k_lo = if !isfinite(a_raw)
                     min_s
                 else
@@ -1595,8 +1603,15 @@ function _prior_interval_mass_and_sample(prior::UnivariateDistribution, lo::Floa
             if _is_integer_lattice_dist(prior.ρ)
                 min_s = try Float64(Distributions.minimum(prior.ρ)) catch; -Inf end
                 max_s = try Float64(Distributions.maximum(prior.ρ)) catch; Inf end
-                a_raw = isinf(hi) ? -Inf : (hi - μ_ls) / σ_ls
-                b_raw = (lo - μ_ls) / σ_ls
+                a_raw = isinf(hi) ? (hi > 0.0 ? -Inf : Inf) : (hi - μ_ls) / σ_ls
+                b_raw = isinf(lo) ? (lo > 0.0 ? -Inf : Inf) : (lo - μ_ls) / σ_ls
+                (a_raw == Inf || b_raw == -Inf) && return (0.0, NaN)
+                if isfinite(min_s) && (μ_ls + σ_ls * min_s < lo)
+                    return (0.0, NaN)
+                end
+                if isfinite(max_s) && (μ_ls + σ_ls * max_s >= hi)
+                    return (0.0, NaN)
+                end
                 k_lo = if !isfinite(a_raw)
                     min_s
                 else
@@ -1637,38 +1652,42 @@ function _prior_interval_mass_and_sample(prior::UnivariateDistribution, lo::Floa
                 end
                 isfinite(k_lo) || return (0.0, NaN)
                 lo_sub = k_lo
-                k_est_hi = clamp(floor(b_raw), min_s, max_s)
-                k_hi = if μ_ls + σ_ls * k_est_hi < lo
-                    step_k = 1.0; k_b = k_est_hi; k_a = max(min_s, k_b - step_k)
-                    while isfinite(k_a) && k_a > min_s && (μ_ls + σ_ls * k_a < lo)
-                        k_b = k_a; step_k *= 2.0; k_a = max(min_s, k_b - step_k)
-                        k_a == k_b && break
-                    end
-                    if μ_ls + σ_ls * k_a < lo
-                        -Inf
-                    else
-                        for _ in 1:64
-                            mid = ceil(_safe_midpoint(k_a, k_b))
-                            (mid <= k_a || mid >= k_b) && break
-                            if μ_ls + σ_ls * mid < lo; k_b = mid; else; k_a = mid; end
-                        end
-                        k_a
-                    end
+                k_hi = if !isfinite(b_raw)
+                    max_s
                 else
-                    step_k = 1.0; k_a = k_est_hi; k_b = min(max_s, k_a + step_k)
-                    while isfinite(k_b) && k_b < max_s && (μ_ls + σ_ls * k_b >= lo)
-                        k_a = k_b; step_k *= 2.0; k_b = min(max_s, k_a + step_k)
-                        k_b == k_a && break
-                    end
-                    if isfinite(k_b) && (μ_ls + σ_ls * k_b >= lo)
-                        k_b
-                    else
-                        for _ in 1:64
-                            mid = ceil(_safe_midpoint(k_a, k_b))
-                            (mid <= k_a || mid >= k_b) && break
-                            if μ_ls + σ_ls * mid >= lo; k_a = mid; else; k_b = mid; end
+                    k_est_hi = clamp(floor(b_raw), min_s, max_s)
+                    if μ_ls + σ_ls * k_est_hi < lo
+                        step_k = 1.0; k_b = k_est_hi; k_a = max(min_s, k_b - step_k)
+                        while isfinite(k_a) && k_a > min_s && (μ_ls + σ_ls * k_a < lo)
+                            k_b = k_a; step_k *= 2.0; k_a = max(min_s, k_b - step_k)
+                            k_a == k_b && break
                         end
-                        k_a
+                        if μ_ls + σ_ls * k_a < lo
+                            -Inf
+                        else
+                            for _ in 1:64
+                                mid = ceil(_safe_midpoint(k_a, k_b))
+                                (mid <= k_a || mid >= k_b) && break
+                                if μ_ls + σ_ls * mid < lo; k_b = mid; else; k_a = mid; end
+                            end
+                            k_a
+                        end
+                    else
+                        step_k = 1.0; k_a = k_est_hi; k_b = min(max_s, k_a + step_k)
+                        while isfinite(k_b) && k_b < max_s && (μ_ls + σ_ls * k_b >= lo)
+                            k_a = k_b; step_k *= 2.0; k_b = min(max_s, k_a + step_k)
+                            k_b == k_a && break
+                        end
+                        if isfinite(k_b) && (μ_ls + σ_ls * k_b >= lo)
+                            k_b
+                        else
+                            for _ in 1:64
+                                mid = ceil(_safe_midpoint(k_a, k_b))
+                                (mid <= k_a || mid >= k_b) && break
+                                if μ_ls + σ_ls * mid >= lo; k_a = mid; else; k_b = mid; end
+                            end
+                            k_a
+                        end
                     end
                 end
                 k_hi >= k_lo || return (0.0, NaN)

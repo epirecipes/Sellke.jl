@@ -1,0 +1,44 @@
+# Round 21 Combined Triangulated Code Audit (`HEAD = bb21fd7`)
+
+## Panel & Rotated Slice Coverage
+- **Gemini 4 Carbon** ([code-review-v21-gemini4-carbon.md](code-review-v21-gemini4-carbon.md)): Shared `bb21fd7` diff + Slice B (15 files) — 0C, 5H, 8M, 3L, 1D (4 Slice B files clean).
+- **Codex GPT-6.3 Astra** ([code-review-v21-codex-gpt63astra.md](code-review-v21-codex-gpt63astra.md), live Julia 1.13.4): Shared `bb21fd7` diff + Slice A (16 files) — 0C, 7H, 13M, 12L, 2D (6 Slice A files clean).
+- **Claude Opus 5.5 (`--effort max`)** ([code-review-v21-claude-opus55.md](code-review-v21-claude-opus55.md)): Shared `bb21fd7` diff + Slice C (11 files) — 0C, 1H, 5M, 10L, 2D (5 Slice C files clean + 2 doc-only).
+
+**Important methodological correction verified by both Codex & Claude:** In pinned `ForwardDiff 1.5.0`, `Dual(0.0, 1.0) == 0.0` and `iszero(Dual(0.0, 1.0))` are both **`false`** (ForwardDiff checks both value and partials; only `<` / `<=` are lexicographical). Our `_R20Dual` test mock had `==` checking value-only. Thus `iszero(x)` IS safe for ForwardDiff `Dual`s (it skips only exact constant zeros with zero partials), while `<` / `<=` still require `_primal_f64`.
+
+## Deduplicated Confirmed Inventory (0 Critical, 11 High, 18 Medium, 15 Low, 3 Doc = 47 Confirmed Bugs)
+
+### Batch 1 — Slice C (`observations.jl`, `laplace.jl`, `diagnostics.jl`, `distributions.jl`, `rare_events.jl`, `experimental.jl`, `gradients.jl`, `oracles.jl`)
+1. **`R21-H1`** (`X21-H7`, `G21-M6`, `src/observations.jl`): Undefined `_stirling_corr` (should be `_stirling_B`) in `_logpmf_negbin_logmean` for `y > 1024`; `NaN` at `log_μ = +Inf` / `ϕ = Inf`.
+2. **`R21-H2`** (`G21-H1`, `X21-M10`, `C21-M4`, `C21-L1`, `C21-L2`, `C21-L3`, `X21-L3`, `src/laplace.jl`): `DegreePGF(Binomial)` `NaN` for Dual `p = 1` at `H >= 37` / `H = Inf` / `H >= 745`; `DegreePGF(DiscreteNonParametric)` zero-weight Dual `0 * Inf`; `excess_degree_pgf` throws on every Dual via `Float64` `mean_susceptibility`; `GammaFrailty`/`TweedieFrailty` `NaN` partials at `H = Inf`; `_gamma_eff_hazard` denominator overflow at `k = 1e308, H = 1.5e308`.
+3. **`R21-H3`** (`G21-H2`, `X21-M9`, `C21-M2`, `src/diagnostics.jl`): `_log_incbeta_ad` large-shape shortcut discards `omzp`, loses left tail via `log(p0)`, suffers catastrophic cancellation in `log_dz` (same in `_logccdf_ad(::Poisson)`), overflows `df_dz * 0 = NaN`, under-resolves `ha`, misses `Integer` `r`, and drops `∂/∂z` at `omzp <= 0, bp == 1`. Also `_gamma_logq_ad` left-tail loss.
+4. **`R21-H4`** (`C21-H1`, `C21-M1`, `C21-L8`, `X21-M7`, `src/diagnostics.jl`): Affine discrete dwells (`σ > 0` and `σ < 0`) scored one atom off at censoring/tie boundaries; founder censoring cutoff with `init_age > 0` uses `(t0 - age) + D` instead of `t0 + (D - age)`; `loglikelihood_jump_path` / `loglikelihood_sellke_path` return `-Inf` on overflowing finite rate sums.
+5. **`R21-M1`** (`C21-M5`, `src/distributions.jl`, `src/solvers/final_size.jl`): Censored affine discrete lower-bound atom lost by raw `Distributions.cdf` in `_atom_prob_comp`, `_collect_discrete_atoms!`, and `_prior_interval_mass_and_sample`.
+6. **`R21-L1`** (`C21-L4`, `src/experimental.jl`): `dsa_survival_curve` shrinks `h_cur` when `h == rem`, causing false step underflow on closely spaced timestamps.
+7. **`R21-L2`** (`X21-L10`, `src/rare_events.jl`): `_build_tilted_dwell` forms `exp(tf)` before scaling `θ0`, overflowing to `Inf` when `θ0 = 1e-308, tf = 720`.
+8. **`R21-D1`** (`C21-D2`, `src/gradients.jl`, `src/oracles.jl`): Docstrings for `auxiliary_path_gradient` and `build_ctmc_oracle` describe unused `fd_eps` keyword as active.
+
+### Batch 2 — Slice A (`ext/Sellke{PDMP,JumpProcesses}Ext.jl`, `src/{convert,volterra_limits,lowrank_epn,discrete_methods,waning,deterministic,tree,plotting}.jl`)
+9. **`R21-H5`** (`X21-H3`, `X21-H4`, `C21-L10`, `ext/SellkePDMPExt.jl`): CHV extended `[xc..., t]` state leaked to user flow callbacks; `!issum` `_FlowHazardMult` validation throws on out-of-horizon CHV proposals (`t > prob.tspan[2]`).
+10. **`R21-H6`** (`X21-H2`, `X21-M8`, `src/volterra_limits.jl`): Round 20 boundary snapping routes future `Dirac`/explicit atoms into preceding interval and empties the next; driven flux vanishes on overflowing source-rate sums in FLLN/FCLT.
+11. **`R21-H7`** (`X21-H5`, `G21-D1`, `src/problem.jl`, `src/convert.jl`, `ext/SellkeJumpProcessesExt.jl`): `maxevents` ignored by `SellkeChainBinomial` and silently dropped by `SellkeJumpProcessesExt`; `SellkeJumpProcessesExt` error message wrongly suggests `SellkeHybrid()` for transmission trees.
+12. **`R21-H8`** (`X21-H6`, `X21-M11`, `X21-M12`, `X21-L7`, `X21-L12`, `src/lowrank_epn.jl`): Low-rank `q/w` and `w*V` overflow/underflow; simultaneous threshold crossings lost when tied recovery drains first; EPN and correlated-trait final size multiply large rates before tiny duration; `draw_correlated_traits` `va * vb` overflow; `activity_driven_contact` `β / N` underflow before `sqrt`.
+13. **`R21-M2`** (`X21-M3`, `X21-M4`, `C21-L7`, `G21-M7`, `X21-L1`, `src/convert.jl`): `_chain_binomial_step!` 4-ULP snap at `t0 = 1e15`, upper guard rejecting `FunctionMap(; dt > dt_nom)`, stale `last_t` across solves/`remake`; `_is_exact_erlang` accepts `rate = Inf` for tiny-scale `Gamma`/`Erlang`.
+14. **`R21-M3`** (`X21-M13`, `X21-L8`, `src/waning.jl`): `simulate_waning` infection outcomes depend on `saveat` due to fixed 4-point quadrature sliced at `saveat`; `ExponentialWaning(0.)(Inf)` / `DelayedExponentialWaning(1., 0.)(Inf)` return `NaN`.
+15. **`R21-M4`** (`G21-L1`, `X21-L2`, `X21-L11`, `X21-D2`/`C21-D1`, `src/discrete_methods.jl`): Detached `build_discrete_sir_oracle` docstring; `DF == 0` not skipped in `discrete_fluctuation_covariance`; `exp(-h)` underflow before `dt` multiplication in oracle/weak derivative; `0 * Inf` score in `discrete_score_gradient`.
+16. **`R21-L3`** (`X21-L4`, `X21-L5`, `X21-L6`, `src/plotting.jl`, `src/deterministic.jl`, `src/tree.jl`): Integer `species` selectors in plot recipe return a state vector instead of species trajectory; `qmc_ensemble` unscaled sum overflow; `_FenwickPool` infinite total corrupts prefix sampling.
+
+### Batch 3 — Slice B (`src/{dsl,interventions,adapter,problem}.jl`, `src/solvers/{final_size,individual,order_stat,hybrid,discrete,network,rtc}.jl`)
+17. **`R21-H9`** (`G21-H3`, `X21-H1`, `X21-L9`, `src/solvers/final_size.jl`): `_prior_interval_mass_and_sample` conflates `+Inf` and `-Inf` affine bounds on `LocationScale` discrete lattices (assigning mass `1.0` to impossible intervals); `_fs_safe_prod3`/`_fs_safe_prod4` lose precision on subnormal intermediates.
+18. **`R21-H10`** (`G21-H4`, `C21-L9`, `X21-M6`, `src/dsl.jl`): `_safe_scaled_prod` `0 * Inf = NaN` in `@branch` surrogate rates; `_safe_scaled_div` underflows subnormal numerators (`nextfloat(0.0)`).
+19. **`R21-H11`** (`G21-H5`, `C21-L6`, `src/solvers/{individual,order_stat,hybrid,discrete}.jl`): Missing `group_h_scale` on horizon termination; unscaled multi-outcome/donor weight sums overflow in `draw_categorical`; `use_l1_B` single-term `l1_B * u_eff` overflow.
+20. **`R21-M5`** (`G21-M1`, `X21-M1`, `C21-M3`, `X21-M2`, `G21-M2`, `C21-L5`, `src/solvers/discrete.jl`, `src/convert.jl`): `_discrete_step_time` loses `TwicePrecision` alignment at `t_end = Inf`; `:probability` mode remainder tolerance promotes `prevfloat(1.0)` to a full generation; `SellkeDiscrete` `MaxIters` drops mid-step state in well-mixed, pushes phantom step on `maxevents = 0` in network/households, and aborts eagerly on absorbed runs.
+21. **`R21-M6`** (`G21-M3`, `G21-M4`, `src/solvers/hybrid.jl`): Exiting infective removed from `u_eff`/`active_inf_pool` before multi-outcome hazard evaluation; redundant post-fire eager `MaxIters` aborts when `maxevents`-th event is the final event before `t_end`.
+22. **`R21-M7`** (`G21-M5`, `X21-M5`, `src/interventions.jl`): `_apply_param_atoms_to_value` returns `NaN` (`0 * Inf`) when `v == 0.0` and composed `ScaleEffect` factors overflow.
+23. **`R21-M8`** (`G21-M8`, `src/solvers/network.jl`): `inf_nb_count` underflow leak (`κ > 0 && ι > 0` vs `κ * ι > 0`); `_multilayer_to_prob_network` divides by `length(grp) == 0` on empty groups.
+24. **`R21-L4`** (`G21-L2`, `G21-L3`, `X21-D1`/`C21-D1`, `src/adapter.jl`, `src/problem.jl`, `src/solvers/rtc.jl`): Detached `resolve_parameters` docstring; `sol(NaN)` returns `sol.u[end]` and empty `sol.t` observables throw `BoundsError`; `1e20` initial counts throw uncaught `InexactError`.
+
+## Non-Bug Performance Notes (Tracked Separately)
+- `src/solvers/hybrid.jl:2775, 2838`: Gate `breakpoints` comprehension on `!isempty(inv_alg.breakpoints)` and use `lo + 0.5 * (hi - lo)` (trivial cleanups — will include).
+- `src/volterra_limits.jl`, `src/discrete_methods.jl`, `src/convert.jl`, `src/lowrank_epn.jl`, `src/waning.jl`, `ext/SellkeJumpProcessesExt.jl`: Algorithmic complexity / buffer allocation notes deferred to optimization pass.

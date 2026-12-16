@@ -1400,19 +1400,20 @@ function _individual_inner_loop!(
                         acc += l1_B[a, c_col] * u_eff[l1_inf[c_col]]
                     end
                     if !isfinite(acc)
-                        h_max = 0.0
+                        b_max = 0.0
                         for c_col in 1:n_inf
-                            t_c = l1_B[a, c_col] * u_eff[l1_inf[c_col]]
-                            isfinite(t_c) && t_c > h_max && (h_max = t_c)
+                            u_eff[l1_inf[c_col]] > 0.0 || continue
+                            b_c = l1_B[a, c_col]
+                            b_c > b_max && (b_max = b_c)
                         end
-                        if h_max > 0.0
+                        if b_max > 0.0
                             acc_s = 0.0
                             for c_col in 1:n_inf
-                                t_c = l1_B[a, c_col] * u_eff[l1_inf[c_col]]
-                                t_c > 0.0 && (acc_s += t_c / h_max)
+                                ue_c = u_eff[l1_inf[c_col]]
+                                ue_c > 0.0 && (acc_s += (l1_B[a, c_col] / b_max) * ue_c)
                             end
                             group_h[a] = acc_s
-                            group_h_scale[a] = h_max
+                            group_h_scale[a] = b_max
                         else
                             group_h[a] = acc
                         end
@@ -1520,7 +1521,11 @@ function _individual_inner_loop!(
                 dt_rem = t_end - t
                 if dt_rem > 0.0
                     @inbounds for g_id in 1:nG
-                        Λ[g_id] += group_h[g_id] * dt_rem
+                        hg = group_h[g_id]
+                        if hg > 0.0
+                            hs = group_h_scale[g_id]
+                            Λ[g_id] += hs == 1.0 ? (hg * dt_rem) : ((hs * dt_rem) * hg)
+                        end
                     end
                     @inbounds for u_idx in auto_list
                         raw_sev[u_idx] += Float64(u[u_idx]) * dt_rem
@@ -1632,10 +1637,20 @@ function _individual_inner_loop!(
                     out_idx = found_o === nothing ? 1 : found_o
                 else
                     rpos = grp_rx_pos[g_star]
+                    h_max_o = 0.0
+                    for oi in 1:n_out
+                        for local_ri in grp.outcome_rx_groups[oi]
+                            hv = h_buf[rpos[local_ri]]
+                            hv > h_max_o && (h_max_o = hv)
+                        end
+                    end
                     for oi in 1:n_out
                         w = 0.0
-                        for local_ri in grp.outcome_rx_groups[oi]
-                            w += max(0.0, h_buf[rpos[local_ri]])
+                        if h_max_o > 0.0
+                            for local_ri in grp.outcome_rx_groups[oi]
+                                hv = h_buf[rpos[local_ri]]
+                                hv > 0.0 && (w += hv / h_max_o)
+                            end
                         end
                         outcome_w[oi] = w
                     end
@@ -1671,18 +1686,29 @@ function _individual_inner_loop!(
                     chosen_r = if length(rx_cands) == 1
                         grp.rx_idxs[rx_cands[1]]
                     else
-                        tot_w = 0.0
+                        h_max_d = 0.0
                         for local_ri in rx_cands
-                            tot_w += max(0.0, h_buf[rpos[local_ri]])
+                            hv = h_buf[rpos[local_ri]]
+                            hv > h_max_d && (h_max_d = hv)
+                        end
+                        tot_w = 0.0
+                        if h_max_d > 0.0
+                            for local_ri in rx_cands
+                                hv = h_buf[rpos[local_ri]]
+                                hv > 0.0 && (tot_w += hv / h_max_d)
+                            end
                         end
                         u_r = draw_uniform(noise, LANE_DONOR, n_events + 1, 0, 1) * tot_w
                         acc_w = 0.0
                         picked = grp.rx_idxs[rx_cands[end]]
-                        for local_ri in rx_cands
-                            acc_w += max(0.0, h_buf[rpos[local_ri]])
-                            if u_r <= acc_w
-                                picked = grp.rx_idxs[local_ri]
-                                break
+                        if h_max_d > 0.0
+                            for local_ri in rx_cands
+                                hv = h_buf[rpos[local_ri]]
+                                hv > 0.0 && (acc_w += hv / h_max_d)
+                                if u_r <= acc_w
+                                    picked = grp.rx_idxs[local_ri]
+                                    break
+                                end
                             end
                         end
                         picked

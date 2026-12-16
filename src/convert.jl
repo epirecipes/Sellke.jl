@@ -204,7 +204,10 @@ function _is_exact_erlang(d::UnivariateDistribution)
         k = Int(Distributions.shape(d))
         θ = Float64(Distributions.scale(d))
         if k >= 1 && isfinite(θ) && θ > 0.0
-            return (ok = true, k = k, rate = 1.0 / θ)
+            r = 1.0 / θ
+            if isfinite(r) && r > 0.0
+                return (ok = true, k = k, rate = r)
+            end
         end
         return (ok = false, k = 0, rate = 0.0)
     elseif d isa Gamma
@@ -214,7 +217,10 @@ function _is_exact_erlang(d::UnivariateDistribution)
             kr = round(Int, kf)
             if kr >= 1 && isapprox(kf, Float64(kr); atol = 1e-12, rtol = 0.0) &&
                isfinite(θ) && θ > 0.0
-                return (ok = true, k = kr, rate = 1.0 / θ)
+                r = 1.0 / θ
+                if isfinite(r) && r > 0.0
+                    return (ok = true, k = kr, rate = r)
+                end
             end
         end
         return (ok = false, k = 0, rate = 0.0)
@@ -2078,19 +2084,22 @@ function _chain_binomial_step!(u_next::AbstractVector{Int}, u::AbstractVector{In
     t_f = Float64(t)
     tol_t = max(1e-12 * dt_nom, 8.0 * eps(max(abs(cb.t0), abs(t_f), dt_nom)))
     prev_t = cb.last_t[]
-    t_eval = if t_f > prev_t && (t_f - prev_t) <= dt_nom + tol_t
+    t_eval = if isfinite(prev_t) && t_f > prev_t
         prev_t
-    elseif t_f > cb.t0
-        max(cb.t0, t_f - dt_nom)
     else
-        cb.t0
-    end
-    if abs(t_eval - cb.t0) <= 4.0 * eps(max(abs(cb.t0), dt_nom))
-        t_eval = cb.t0
+        te = t_f - dt_nom
+        if t_f > cb.t0 && te < cb.t0
+            te = cb.t0
+        end
+        snap_tol = min(0.25 * dt_nom, 4.0 * eps(max(abs(cb.t0), dt_nom)))
+        if abs(te - cb.t0) <= snap_tol
+            te = cb.t0
+        end
+        te
     end
     dt = max(0.0, t_f - t_eval)
     cb.last_t[] = t_f
-    if dt <= 0.0 || (cb.hazard_mode === :probability && dt < dt_nom - tol_t)
+    if dt <= 0.0 || (cb.hazard_mode === :probability && dt < dt_nom - min(0.25 * dt_nom, tol_t))
         @inbounds for i in 1:n_sp
             u_next[i] = u[i]
         end
@@ -2419,10 +2428,22 @@ function SciMLBase.DiscreteProblem(prob::SellkeProblem;
         tpl.species_names,
         use_rng,
         ReentrantLock(),
-        Ref(Float64(prob.tspan[1])),
+        Ref(NaN),
     )
 
-    return SciMLBase.DiscreteProblem(_chain_binomial_step!, u0_vec, prob.tspan, cb; dt = dtf, kwargs...)
+    init_cb = SciMLBase.DiscreteCallback(
+        (u, t, integrator) -> false,
+        integrator -> nothing;
+        initialize = (c, u, t, integrator) -> (cb.last_t[] = Float64(t); nothing),
+        save_positions = (false, false),
+    )
+    if haskey(kwargs, :callback) && kwargs[:callback] !== nothing
+        user_cb = kwargs[:callback]
+        merged_cb = SciMLBase.CallbackSet(init_cb, user_cb)
+        kw_rest = Base.structdiff(NamedTuple(kwargs), (callback = nothing,))
+        return SciMLBase.DiscreteProblem(_chain_binomial_step!, u0_vec, prob.tspan, cb; dt = dtf, callback = merged_cb, kw_rest...)
+    end
+    return SciMLBase.DiscreteProblem(_chain_binomial_step!, u0_vec, prob.tspan, cb; dt = dtf, callback = init_cb, kwargs...)
 end
 
 """
@@ -2478,8 +2499,12 @@ function SciMLBase.solve(dprob::SciMLBase.DiscreteProblem, alg::SellkeChainBinom
     dp_kwargs = dprob.kwargs
     save_ev_eff = haskey(kwargs, :save_events) ? kwargs[:save_events] : get(dp_kwargs, :save_events, false)
     save_tt_eff = haskey(kwargs, :save_transmission_tree) ? kwargs[:save_transmission_tree] : get(dp_kwargs, :save_transmission_tree, false)
+    maxev_eff = haskey(kwargs, :maxevents) ? kwargs[:maxevents] : get(dp_kwargs, :maxevents, nothing)
     if save_ev_eff === true || save_tt_eff === true
         throw(ArgumentError("`SellkeChainBinomial` is an aggregate O(1)-in-N chain-binomial solver and does not support `save_events = true` or `save_transmission_tree = true`; use `SellkeDiscrete()` instead."))
+    end
+    if maxev_eff !== nothing
+        throw(ArgumentError("`maxevents` is not supported on aggregate `SellkeChainBinomial()`; use `SellkeDiscrete()` or `SellkeIndividual()`."))
     end
     saveat_use = saveat !== nothing ? saveat : get(dp_kwargs, :saveat, nothing)
     dt_use = if dt !== nothing
@@ -2528,19 +2553,19 @@ function SciMLBase.solve(dprob::SciMLBase.DiscreteProblem, alg::SellkeChainBinom
     (isfinite(t0) && isfinite(t1) && t1 >= t0) ||
         throw(ArgumentError("SellkeChainBinomial requires finite tspan `(t0, t1)` with `t1 >= t0`."))
     ΔT = t1 - t0
-    s_eff = ΔT > 0.0 ? min(dt_use, ΔT) : dt_use
-    tol_rem = min(0.25 * s_eff, max(1e-12 * s_eff, 4.0 * eps(max(abs(t0), abs(t1), s_eff))))
-    tol_sv  = tol_rem
+    step_range_cb = _build_discrete_step_range(t0, dt_use, t1)
     if ΔT == 0.0
         n_full = 0
         has_partial = false
+    elseif step_range_cb !== nothing
+        n_full = max(0, length(step_range_cb) - 1)
+        has_partial = Float64(step_range_cb[end]) < t1
     else
-        n_full = max(0, floor(Int, (ΔT + tol_rem) / dt_use))
-        while Float64(n_full + 1) * dt_use <= ΔT + tol_rem
+        n_full = max(0, floor(Int, ΔT / dt_use))
+        while t0 + Float64(n_full + 1) * dt_use <= t1
             n_full += 1
         end
-        rem_dt = ΔT - Float64(n_full) * dt_use
-        has_partial = rem_dt > tol_rem
+        has_partial = (t0 + Float64(n_full) * dt_use) < t1
     end
     total_steps = n_full + (has_partial ? 1 : 0)
 
@@ -2569,7 +2594,6 @@ function SciMLBase.solve(dprob::SciMLBase.DiscreteProblem, alg::SellkeChainBinom
     end
 
     t_cur = t0
-    step_range_cb = _build_discrete_step_range(t0, dt_use, t1)
     for step in 1:total_steps
         is_last_partial = (step > n_full)
         t_next = is_last_partial ? t1 : _discrete_step_time(step_range_cb, t0, dt_use, step, t1)

@@ -105,22 +105,30 @@ function _to_pdmp_problem_impl(prob::Sellke.SellkeProblem;
         end
     end
 
+    n_xc = length(xc0)
+    @inline _user_xc(v) = length(v) == n_xc ? v : @view(v[1:n_xc])
+
     function F!(dxc, xc, xd, parms, t)
+        dxc_u = _user_xc(dxc)
+        xc_u = _user_xc(xc)
         if eff_cf === nothing
-            fill!(dxc, 0.0)
+            fill!(dxc_u, 0.0)
         elseif is_exp
             xd_o = Vector{eltype(xd)}(undef, n_orig)
             Sellke._project_expanded_state!(xd_o, xd, stage_to_orig)
-            eff_cf.f!(dxc, xc, xd_o, t)
+            eff_cf.f!(dxc_u, xc_u, xd_o, t)
         else
-            eff_cf.f!(dxc, xc, xd, t)
+            eff_cf.f!(dxc_u, xc_u, xd, t)
         end
         return nothing
     end
 
+    t_hi_prob = Float64(prob.tspan[2])
+
     function R(rate, xc, xd, parms, t, issum::Bool)
         # Write directly into caller-provided `rate` slice: zero allocation!
         cp(@view(rate[1:n_rx]), xd, t)
+        xc_u = _user_xc(xc)
         xd_cf = if is_exp && (hm !== nothing || upper_bound !== nothing)
             xd_o = Vector{eltype(xd)}(undef, n_orig)
             Sellke._project_expanded_state!(xd_o, xd, stage_to_orig)
@@ -147,8 +155,11 @@ function _to_pdmp_problem_impl(prob::Sellke.SellkeProblem;
             end
             rv = rv_raw > 0.0 ? rv_raw : 0.0
             if hm !== nothing && rx_gid[r] > 0
-                mv = Float64(hm(xc, xd_cf, rx_gid[r], t))
-                if !isfinite(mv) || ((!(hm isa Sellke._FlowHazardMult) || !issum) && mv < -1e-12)
+                mv = Float64(hm(xc_u, xd_cf, rx_gid[r], t))
+                is_flow_hm = hm isa Sellke._FlowHazardMult
+                neg_tol = is_flow_hm ? 1e-6 : 1e-12
+                in_horizon = Float64(t) <= t_hi_prob
+                if !isfinite(mv) || ((!is_flow_hm || (!issum && in_horizon)) && mv < -neg_tol)
                     throw(DomainError(mv, "ContinuousFlow hazard_multiplier returned invalid value $mv at t=$t for group $(rx_gid[r])."))
                 end
                 rv = mv > 0.0 ? rv * mv : 0.0
@@ -161,7 +172,7 @@ function _to_pdmp_problem_impl(prob::Sellke.SellkeProblem;
             tot += phantom_rate
         end
         if upper_bound !== nothing
-            ub = Float64(upper_bound(xc, xd_cf, t)) + (has_phantom ? phantom_rate : 0.0)
+            ub = Float64(upper_bound(xc_u, xd_cf, t)) + (has_phantom ? phantom_rate : 0.0)
             return issum ? (tot, ub) : (0.0, ub)
         end
         return issum ? tot : 0.0
@@ -176,7 +187,7 @@ function _to_pdmp_problem_impl(prob::Sellke.SellkeProblem;
                 @inbounds for si in 1:n_sp
                     xd[si] += nu[ind_reaction, si]
                 end
-                ja!(xc, xd, ind_reaction, t)
+                ja!(_user_xc(xc), xd, ind_reaction, t)
             end
             return nothing
         end

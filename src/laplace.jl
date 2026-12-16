@@ -312,9 +312,13 @@ end
     kp = _primal_f64(kf)
     if isfinite(up) && up <= kp
         return af / (one(T) + u / kf)
-    else
-        return kf / (kf / af + Hf)
     end
+    r_kh = kf / Hf
+    r_khp = _primal_f64(r_kh)
+    if isfinite(r_khp) && r_khp <= _primal_f64(af)
+        return r_kh / (one(T) + r_kh / af)
+    end
+    return af / (one(T) + (af / kf) * Hf)
 end
 
 @inline function _gamma_d2_factor(mean_a::Real, k::Real, H::Real)
@@ -324,15 +328,19 @@ end
         return zero(T)
     end
     h_eff = _gamma_eff_hazard(af, kf, Hf)
-    u = af * Hf
-    up = _primal_f64(u)
-    kp = _primal_f64(kf)
-    a_over_d = if isfinite(up) && up <= kp
-        (af / kf) / (one(T) + u / kf)
-    else
-        one(T) / (kf / af + Hf)
+    return h_eff * (h_eff + h_eff / kf)
+end
+
+@inline function _binom_pgf_pow(p::Real, Hf::Real, m::Int, ::Type{T}) where {T <: Real}
+    m == 0 && return one(T)
+    pt = convert(T, p)
+    Ht = convert(T, Hf)
+    if _primal_f64(Ht) > 0.693 || _primal_f64(pt) >= 0.5
+        base = (one(T) - pt) + pt * exp(-Ht)
+        m == 1 && return base
+        return _primal_f64(base) > 0.0 ? exp(m * log(base)) : base^m
     end
-    return h_eff * (h_eff + a_over_d)
+    return convert(T, exp(m * log1p(pt * expm1(-Ht))))
 end
 
 """
@@ -341,7 +349,12 @@ end
 Evaluate the generalized Sellke survival probability `S(H) / S₀ = L_A(H)` (or `F̄_Q(H)`).
 """
 survival_laplace(::HomogeneousSusceptibility, H::Real) = exp(-H)
-survival_laplace(m::GammaFrailty, H::Real) = exp(-m.k * _log1p_ratio_safe(m.mean_a * H, m.k))
+function survival_laplace(m::GammaFrailty, H::Real)
+    Hf = float(H)
+    T = promote_type(typeof(Hf), typeof(m.mean_a), typeof(m.k))
+    (isinf(_primal_f64(Hf)) && _primal_f64(Hf) > 0.0) && return zero(T)
+    return convert(T, exp(-m.k * _log1p_ratio_safe(m.mean_a * Hf, m.k)))
+end
 @inline function _ig_log_r(m::InverseGaussianFrailty, Hf::Real)
     log_u = log(2.0) + log(m.σ2) + log(Hf) - log(m.mean_a)
     return 0.5 * (_primal_f64(log_u) > 0.0 ? (log_u + log1p(exp(-log_u))) : log1p(exp(log_u)))
@@ -366,8 +379,12 @@ function survival_laplace(m::InverseGaussianFrailty, H::Real)
     r = sqrt(one(T) + 2 * (m.σ2 / m.mean_a) * Hf)
     return convert(T, exp(-2 * (m.mean_a * Hf) / (one(r) + r)))
 end
-survival_laplace(m::TweedieFrailty, H::Real) =
-    m.p_immune + (one(m.p_immune) - m.p_immune) * exp(-m.k * _log1p_ratio_safe(m.mean_active * H, m.k))
+function survival_laplace(m::TweedieFrailty, H::Real)
+    Hf = float(H)
+    T = promote_type(typeof(Hf), typeof(m.p_immune), typeof(m.k), typeof(m.mean_active))
+    (isinf(_primal_f64(Hf)) && _primal_f64(Hf) > 0.0) && return convert(T, m.p_immune)
+    return convert(T, m.p_immune + (one(m.p_immune) - m.p_immune) * exp(-m.k * _log1p_ratio_safe(m.mean_active * Hf, m.k)))
+end
 function survival_laplace(m::AllOrNothingVaccine, H::Real)
     p0 = m.coverage * m.efficacy
     return p0 + (one(p0) - p0) * exp(-H)
@@ -396,10 +413,7 @@ function survival_laplace(m::DegreePGF, H::Real)
         T = promote_type(typeof(Hf), typeof(float(p)))
         (n == 0 || (p isa AbstractFloat && p == 0.0)) && return one(T)
         (p isa AbstractFloat && p == 1.0) && return convert(T, exp(-n * Hf))
-        if isinf(_primal_f64(Hf)) && _primal_f64(Hf) > 0.0 && _primal_f64(p) == 1.0
-            return zero(T)
-        end
-        return convert(T, exp(n * log1p(p * expm1(-Hf))))
+        return _binom_pgf_pow(p, Hf, n, T)
     elseif d isa Geometric
         p = Distributions.succprob(d)
         q = one(p) - p
@@ -445,8 +459,12 @@ end
 First derivative `L'(H) = d/dH survival_laplace(m, H) <= 0`.
 """
 survival_laplace_deriv(::HomogeneousSusceptibility, H::Real) = -exp(-H)
-survival_laplace_deriv(m::GammaFrailty, H::Real) =
-    -m.mean_a * exp(-(m.k + one(m.k)) * _log1p_ratio_safe(m.mean_a * H, m.k))
+function survival_laplace_deriv(m::GammaFrailty, H::Real)
+    Hf = float(H)
+    T = promote_type(typeof(Hf), typeof(m.mean_a), typeof(m.k))
+    (isinf(_primal_f64(Hf)) && _primal_f64(Hf) > 0.0) && return zero(T)
+    return convert(T, -m.mean_a * exp(-(m.k + one(m.k)) * _log1p_ratio_safe(m.mean_a * Hf, m.k)))
+end
 function survival_laplace_deriv(m::InverseGaussianFrailty, H::Real)
     Hf = float(H)
     T = promote_type(typeof(Hf), typeof(m.mean_a), typeof(m.σ2))
@@ -459,8 +477,12 @@ function survival_laplace_deriv(m::InverseGaussianFrailty, H::Real)
     _primal_f64(L) == 0.0 && return zero(T)
     return convert(T, -effective_hazard(m, Hf) * L)
 end
-survival_laplace_deriv(m::TweedieFrailty, H::Real) =
-    -(one(m.p_immune) - m.p_immune) * m.mean_active * exp(-(m.k + one(m.k)) * _log1p_ratio_safe(m.mean_active * H, m.k))
+function survival_laplace_deriv(m::TweedieFrailty, H::Real)
+    Hf = float(H)
+    T = promote_type(typeof(Hf), typeof(m.p_immune), typeof(m.k), typeof(m.mean_active))
+    (isinf(_primal_f64(Hf)) && _primal_f64(Hf) > 0.0) && return zero(T)
+    return convert(T, -(one(m.p_immune) - m.p_immune) * m.mean_active * exp(-(m.k + one(m.k)) * _log1p_ratio_safe(m.mean_active * Hf, m.k)))
+end
 function survival_laplace_deriv(m::AllOrNothingVaccine, H::Real)
     p0 = m.coverage * m.efficacy
     return -(one(p0) - p0) * exp(-H)
@@ -492,10 +514,11 @@ function survival_laplace_deriv(m::DegreePGF, H::Real)
         T = promote_type(typeof(Hf), typeof(float(p)))
         (n == 0 || (p isa AbstractFloat && p == 0.0)) && return zero(T)
         (p isa AbstractFloat && p == 1.0) && return convert(T, -n * exp(-n * Hf))
-        if isinf(_primal_f64(Hf)) && _primal_f64(Hf) > 0.0 && _primal_f64(p) == 1.0
-            return zero(T)
+        pt = convert(T, p)
+        if _primal_f64(Hf) > 0.693 || _primal_f64(pt) >= 0.5
+            return convert(T, -n) * pt * exp(-convert(T, Hf)) * _binom_pgf_pow(pt, Hf, n - 1, T)
         end
-        return convert(T, -n * p * exp(-Hf + (n - 1) * log1p(p * expm1(-Hf))))
+        return convert(T, -n * pt * exp(-convert(T, Hf) + (n - 1) * log1p(pt * expm1(-convert(T, Hf)))))
     elseif d isa Geometric
         p = Distributions.succprob(d)
         q = one(p) - p
@@ -533,7 +556,10 @@ function _survival_laplace_d2(m::HomogeneousSusceptibility, H::Real)
     return exp(-H)
 end
 function _survival_laplace_d2(m::GammaFrailty, H::Real)
-    return _gamma_d2_factor(m.mean_a, m.k, H) * exp(-m.k * _log1p_ratio_safe(m.mean_a * H, m.k))
+    Hf = float(H)
+    T = promote_type(typeof(Hf), typeof(m.mean_a), typeof(m.k))
+    (isinf(_primal_f64(Hf)) && _primal_f64(Hf) > 0.0) && return zero(T)
+    return convert(T, _gamma_d2_factor(m.mean_a, m.k, Hf) * exp(-m.k * _log1p_ratio_safe(m.mean_a * Hf, m.k)))
 end
 function _survival_laplace_d2(m::InverseGaussianFrailty, H::Real)
     Hf = float(H)
@@ -550,8 +576,11 @@ function _survival_laplace_d2(m::InverseGaussianFrailty, H::Real)
     return convert(T, (heff * heff + v_rem) * L)
 end
 function _survival_laplace_d2(m::TweedieFrailty, H::Real)
-    return (one(m.p_immune) - m.p_immune) * _gamma_d2_factor(m.mean_active, m.k, H) *
-           exp(-m.k * _log1p_ratio_safe(m.mean_active * H, m.k))
+    Hf = float(H)
+    T = promote_type(typeof(Hf), typeof(m.p_immune), typeof(m.k), typeof(m.mean_active))
+    (isinf(_primal_f64(Hf)) && _primal_f64(Hf) > 0.0) && return zero(T)
+    return convert(T, (one(m.p_immune) - m.p_immune) * _gamma_d2_factor(m.mean_active, m.k, Hf) *
+           exp(-m.k * _log1p_ratio_safe(m.mean_active * Hf, m.k)))
 end
 function _survival_laplace_d2(m::AllOrNothingVaccine, H::Real)
     p0 = m.coverage * m.efficacy
@@ -589,10 +618,7 @@ function _survival_laplace_d2(m::DegreePGF, H::Real)
         (n == 0 || (p isa AbstractFloat && p == 0.0)) && return zero(T)
         nf = float(n)
         (p isa AbstractFloat && p == 1.0) && return convert(T, (nf * nf) * exp(-nf * Hf))
-        if isinf(_primal_f64(Hf)) && _primal_f64(Hf) > 0.0 && _primal_f64(p) == 1.0
-            return zero(T)
-        end
-        L = exp(nf * log1p(p * expm1(-Hf)))
+        L = _binom_pgf_pow(p, Hf, n, T)
         heff = effective_hazard(m, Hf)
         var_rem = remaining_susceptibility_var(m, Hf)
         return convert(T, (heff^2 + var_rem) * L)
@@ -682,8 +708,8 @@ Excess-degree generating function `G_1(exp(-H)) = G_0'(exp(-H)) / E[D] = exp(H) 
 governing secondary transmission along an already-traversed edge in a configuration-model network.
 """
 function excess_degree_pgf(m::DegreePGF, H::Real)
-    μ = mean_susceptibility(m)
-    μ > 0.0 || throw(DomainError(μ, "Degree distribution must have positive mean for excess_degree_pgf."))
+    μ = Distributions.mean(m.dist)
+    _primal_f64(μ) > 0.0 || throw(DomainError(μ, "Degree distribution must have positive mean for excess_degree_pgf."))
     Hf = float(H)
     d = m.dist
     if d isa Poisson
@@ -701,10 +727,7 @@ function excess_degree_pgf(m::DegreePGF, H::Real)
         n >= 1 || return zero(T)
         (n == 1 || (p isa AbstractFloat && p == 0.0)) && return one(T)
         (p isa AbstractFloat && p == 1.0) && return convert(T, exp(-(n - 1) * Hf))
-        if isinf(_primal_f64(Hf)) && _primal_f64(Hf) > 0.0 && _primal_f64(p) == 1.0
-            return zero(T)
-        end
-        return convert(T, exp((n - 1) * log1p(p * expm1(-Hf))))
+        return _binom_pgf_pow(p, Hf, n - 1, T)
     elseif d isa Geometric
         p = Distributions.succprob(d)
         q = one(p) - p
@@ -712,14 +735,16 @@ function excess_degree_pgf(m::DegreePGF, H::Real)
     else
         xs = Distributions.support(d)
         ps = Distributions.probs(d)
-        acc = zero(Hf)
+        T = promote_type(typeof(Hf), float(eltype(xs)), float(eltype(ps)), typeof(float(μ)))
+        acc = zero(T)
         @inbounds for i in eachindex(xs)
             k = xs[i]
-            if k >= 1 && ps[i] != 0
-                acc += k == 1 ? ps[i] : (ps[i] * k * exp(-(k - 1) * Hf))
+            if _primal_f64(k) >= 1.0 && !iszero(ps[i])
+                kt = convert(T, k)
+                acc += (k isa Union{AbstractFloat, Integer} && k == 1) ? convert(T, ps[i]) : (convert(T, ps[i]) * kt * exp(-(kt - one(T)) * Hf))
             end
         end
-        return acc / μ
+        return acc / convert(T, μ)
     end
 end
 
@@ -867,10 +892,10 @@ function effective_hazard(m::DegreePGF, H::Real)
         (p isa AbstractFloat && p == 1.0) && return convert(T, n)
         pp = _primal_f64(p)
         if pp <= 0.0 || pp >= 1.0
-            if isinf(_primal_f64(Hf)) && _primal_f64(Hf) > 0.0
+            x = exp(-Hf)
+            if (isinf(_primal_f64(Hf)) && _primal_f64(Hf) > 0.0) || iszero(_primal_f64(x))
                 return pp >= 1.0 ? convert(T, n) : zero(T)
             end
-            x = exp(-Hf)
             w1 = convert(T, p) * x
             w0 = one(T) - convert(T, p)
             return convert(T, n) * (w1 / (w1 + w0))
@@ -919,13 +944,14 @@ function effective_hazard(m::DegreePGF, H::Real)
         for i in eachindex(xs)
             psi = ps[i]
             pi_p = _primal_f64(psi)
-            (psi isa AbstractFloat && pi_p <= 0.0) && continue
+            (iszero(psi) || (psi isa Union{AbstractFloat, Integer} && pi_p <= 0.0)) && continue
             dx_i = convert(T, xs[i]) - convert(T, xmin_p)
             e_i = -dx_i * Hf
             wi = if pi_p > 0.0
                 exp(log(convert(T, psi)) + e_i - convert(T, log_w_max))
             else
-                convert(T, psi) * exp(e_i - convert(T, log_w_max))
+                e_sh = e_i - convert(T, log_w_max)
+                convert(T, psi) * exp(_primal_f64(e_sh) > 700.0 ? convert(T, 700.0) : e_sh)
             end
             den += wi
             num += convert(T, xs[i]) * wi
@@ -1015,8 +1041,11 @@ function remaining_susceptibility_var(m::BivariateTraitLaplace, H::Real)
 end
 remaining_susceptibility_var(::HomogeneousSusceptibility, H::Real) = zero(float(H))
 function remaining_susceptibility_var(m::GammaFrailty, H::Real)
-    a_over_d = m.mean_a / (m.k + m.mean_a * H)
-    return (m.k * a_over_d) * a_over_d
+    Hf = float(H)
+    T = promote_type(typeof(Hf), typeof(m.mean_a), typeof(m.k))
+    (isinf(_primal_f64(Hf)) && _primal_f64(Hf) > 0.0) && return zero(T)
+    h_eff = _gamma_eff_hazard(m.mean_a, m.k, Hf)
+    return convert(T, h_eff * (h_eff / m.k))
 end
 function remaining_susceptibility_var(m::InverseGaussianFrailty, H::Real)
     Hf = float(H)
@@ -1098,10 +1127,10 @@ function remaining_susceptibility_var(m::DegreePGF, H::Real)
         (p isa AbstractFloat && (p == 0.0 || p == 1.0)) && return zero(T)
         pp = _primal_f64(p)
         if pp <= 0.0 || pp >= 1.0
-            if isinf(_primal_f64(Hf)) && _primal_f64(Hf) > 0.0
+            x = exp(-Hf)
+            if (isinf(_primal_f64(Hf)) && _primal_f64(Hf) > 0.0) || iszero(_primal_f64(x))
                 return zero(T)
             end
-            x = exp(-Hf)
             w1 = convert(T, p) * x
             w0 = one(T) - convert(T, p)
             pt = w1 / (w1 + w0)
@@ -1153,7 +1182,7 @@ function remaining_susceptibility_var(m::DegreePGF, H::Real)
         for i in eachindex(xs)
             psi = ps[i]
             pi_p = _primal_f64(psi)
-            if psi isa AbstractFloat && pi_p <= 0.0
+            if iszero(psi) || (psi isa Union{AbstractFloat, Integer} && pi_p <= 0.0)
                 ws[i] = zero(T)
                 continue
             end
@@ -1162,7 +1191,8 @@ function remaining_susceptibility_var(m::DegreePGF, H::Real)
             wi = if pi_p > 0.0
                 exp(log(convert(T, psi)) + e_i - convert(T, log_w_max))
             else
-                convert(T, psi) * exp(e_i - convert(T, log_w_max))
+                e_sh = e_i - convert(T, log_w_max)
+                convert(T, psi) * exp(_primal_f64(e_sh) > 700.0 ? convert(T, 700.0) : e_sh)
             end
             ws[i] = wi
             den += wi
