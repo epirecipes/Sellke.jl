@@ -451,32 +451,34 @@ function _system_defaults_dict(sys)
 end
 
 function _symmap_to_varmap(sys, mp)
-    if (mp isa AbstractDict && !(mp isa AbstractDict{Symbol})) ||
-       (mp isa AbstractVector{<:Pair} && !(mp isa AbstractVector{<:Pair{Symbol}})) ||
-       (mp isa Tuple{Vararg{Pair}} && !(mp isa Tuple{Vararg{Pair{Symbol}}}))
-        sym_pairs = Pair{Symbol, Any}[]
-        other_pairs = Pair{Any, Any}[]
-        for (k, v) in mp
-            if k isa Symbol
-                push!(sym_pairs, k => v)
-            else
-                push!(other_pairs, k => v)
+    return Base.@lock _SYMBOLICS_LOCK begin
+        if (mp isa AbstractDict && !(mp isa AbstractDict{Symbol})) ||
+           (mp isa AbstractVector{<:Pair} && !(mp isa AbstractVector{<:Pair{Symbol}})) ||
+           (mp isa Tuple{Vararg{Pair}} && !(mp isa Tuple{Vararg{Pair{Symbol}}}))
+            sym_pairs = Pair{Symbol, Any}[]
+            other_pairs = Pair{Any, Any}[]
+            for (k, v) in mp
+                if k isa Symbol
+                    push!(sym_pairs, k => v)
+                else
+                    push!(other_pairs, k => v)
+                end
             end
+            isempty(sym_pairs) && return Catalyst.symmap_to_varmap(sys, mp)
+            v_sym = Catalyst.symmap_to_varmap(sys, sym_pairs)
+            isempty(other_pairs) && return v_sym
+            v_other = Catalyst.symmap_to_varmap(sys, other_pairs)
+            out = Pair{Any, Any}[]
+            for (k, v) in v_sym
+                push!(out, k => v)
+            end
+            for (k, v) in v_other
+                push!(out, k => v)
+            end
+            return out
         end
-        isempty(sym_pairs) && return Catalyst.symmap_to_varmap(sys, mp)
-        v_sym = Catalyst.symmap_to_varmap(sys, sym_pairs)
-        isempty(other_pairs) && return v_sym
-        v_other = Catalyst.symmap_to_varmap(sys, other_pairs)
-        out = Pair{Any, Any}[]
-        for (k, v) in v_sym
-            push!(out, k => v)
-        end
-        for (k, v) in v_other
-            push!(out, k => v)
-        end
-        return out
+        return Catalyst.symmap_to_varmap(sys, mp)
     end
-    return Catalyst.symmap_to_varmap(sys, mp)
 end
 
 """
@@ -487,47 +489,49 @@ using `Catalyst.symmap_to_varmap` and validates that all system parameters are b
 to finite `Float64` values.
 """
 function resolve_parameters(adapted::AdaptedSystem, pmap)
-    vmap = _symmap_to_varmap(adapted.system, pmap)
-    pdict = Dict{Any, Float64}()
-    for (k, v) in vmap
-        if !(v isa Real) || !isfinite(Float64(v))
-            throw(AdapterError(["Parameter `$k` must be a finite real number; got `$v`."]))
-        end
-        matched = false
-        for p in adapted.parameters
-            if isequal(Symbolics.unwrap(k), Symbolics.unwrap(p))
-                pdict[p] = Float64(v)
-                matched = true
-                break
+    return Base.@lock _SYMBOLICS_LOCK begin
+        vmap = _symmap_to_varmap(adapted.system, pmap)
+        pdict = Dict{Any, Float64}()
+        for (k, v) in vmap
+            if !(v isa Real) || !isfinite(Float64(v))
+                throw(AdapterError(["Parameter `$k` must be a finite real number; got `$v`."]))
             end
-        end
-        if !matched
-            throw(AdapterError(["Unknown parameter `$k` supplied to `resolve_parameters`."]))
-        end
-    end
-    # Fill omitted parameters from ModelingToolkit/Catalyst defaults when available
-    if length(pdict) < length(adapted.parameters)
-        defs = _system_defaults_dict(adapted.system)
-        for p in adapted.parameters
-            haskey(pdict, p) && continue
-            for (dk, dv) in defs
-                if isequal(Symbolics.unwrap(dk), Symbolics.unwrap(p))
-                    dv_num = _unwrap_numeric_default(dv)
-                    val = dv_num === nothing ? nothing : Float64(dv_num)
-                    if val !== nothing && isfinite(val)
-                        pdict[p] = val
-                    end
+            matched = false
+            for p in adapted.parameters
+                if isequal(Symbolics.unwrap(k), Symbolics.unwrap(p))
+                    pdict[p] = Float64(v)
+                    matched = true
                     break
                 end
             end
+            if !matched
+                throw(AdapterError(["Unknown parameter `$k` supplied to `resolve_parameters`."]))
+            end
         end
+        # Fill omitted parameters from ModelingToolkit/Catalyst defaults when available
+        if length(pdict) < length(adapted.parameters)
+            defs = _system_defaults_dict(adapted.system)
+            for p in adapted.parameters
+                haskey(pdict, p) && continue
+                for (dk, dv) in defs
+                    if isequal(Symbolics.unwrap(dk), Symbolics.unwrap(p))
+                        dv_num = _unwrap_numeric_default(dv)
+                        val = dv_num === nothing ? nothing : Float64(dv_num)
+                        if val !== nothing && isfinite(val)
+                            pdict[p] = val
+                        end
+                        break
+                    end
+                end
+            end
+        end
+        missing_ps = [p for p in adapted.parameters if !haskey(pdict, p)]
+        if !isempty(missing_ps)
+            throw(AdapterError(["Missing parameter value(s): $(join(string.(missing_ps), ", "))."]))
+        end
+        _validate_param_bounds(adapted, pdict)
+        return pdict
     end
-    missing_ps = [p for p in adapted.parameters if !haskey(pdict, p)]
-    if !isempty(missing_ps)
-        throw(AdapterError(["Missing parameter value(s): $(join(string.(missing_ps), ", "))."]))
-    end
-    _validate_param_bounds(adapted, pdict)
-    return pdict
 end
 
 function _validate_param_bounds(adapted::AdaptedSystem, pdict::Dict{Any, Float64})
@@ -593,38 +597,40 @@ validating non-negativity and exact integer values (accepting integral floats su
 `99.0` and falling back to Catalyst defaults for omitted species).
 """
 function resolve_u0(adapted::AdaptedSystem, u0map)
-    vmap = _symmap_to_varmap(adapted.system, u0map)
-    udict = Dict{Int, Int}()
-    for (k, v) in vmap
-        if !_is_valid_nonneg_int(v)
-            throw(AdapterError(["Initial count for `$k` must be a non-negative integer representable as `Int`; got `$v`."]))
+    return Base.@lock _SYMBOLICS_LOCK begin
+        vmap = _symmap_to_varmap(adapted.system, u0map)
+        udict = Dict{Int, Int}()
+        for (k, v) in vmap
+            if !_is_valid_nonneg_int(v)
+                throw(AdapterError(["Initial count for `$k` must be a non-negative integer representable as `Int`; got `$v`."]))
+            end
+            si = _find_species_index(Symbolics.unwrap(k), adapted.species)
+            if si === nothing
+                throw(AdapterError(["Unknown species `$k` supplied in `u0`."]))
+            end
+            udict[si] = Int(v)
         end
-        si = _find_species_index(Symbolics.unwrap(k), adapted.species)
-        if si === nothing
-            throw(AdapterError(["Unknown species `$k` supplied in `u0`."]))
-        end
-        udict[si] = Int(v)
-    end
-    if length(udict) < length(adapted.species)
-        defs = _system_defaults_dict(adapted.system)
-        for (i, sp) in enumerate(adapted.species)
-            haskey(udict, i) && continue
-            for (dk, dv) in defs
-                if isequal(Symbolics.unwrap(dk), Symbolics.unwrap(sp))
-                    dv_num = _unwrap_numeric_default(dv)
-                    if dv_num !== nothing && _is_valid_nonneg_int(dv_num)
-                        udict[i] = Int(dv_num)
+        if length(udict) < length(adapted.species)
+            defs = _system_defaults_dict(adapted.system)
+            for (i, sp) in enumerate(adapted.species)
+                haskey(udict, i) && continue
+                for (dk, dv) in defs
+                    if isequal(Symbolics.unwrap(dk), Symbolics.unwrap(sp))
+                        dv_num = _unwrap_numeric_default(dv)
+                        if dv_num !== nothing && _is_valid_nonneg_int(dv_num)
+                            udict[i] = Int(dv_num)
+                        end
+                        break
                     end
-                    break
                 end
             end
         end
+        missing_sp = [adapted.species[i] for i in eachindex(adapted.species) if !haskey(udict, i)]
+        if !isempty(missing_sp)
+            throw(AdapterError(["Missing initial condition(s) for species: $(join(string.(missing_sp), ", "))."]))
+        end
+        return [udict[i] for i in eachindex(adapted.species)]
     end
-    missing_sp = [adapted.species[i] for i in eachindex(adapted.species) if !haskey(udict, i)]
-    if !isempty(missing_sp)
-        throw(AdapterError(["Missing initial condition(s) for species: $(join(string.(missing_sp), ", "))."]))
-    end
-    return [udict[i] for i in eachindex(adapted.species)]
 end
 
 function _get_param_propensity_rgf(adapted::AdaptedSystem)

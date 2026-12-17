@@ -978,7 +978,7 @@ function waning_endemic_equilibrium(β::Real, dwell_dist::UnivariateDistribution
             0.0
         end
         s_ref = 1.0 / max(λ * max(σ_inf, 1e-12), 1e-300)
-        win_cap = min(1e150, max(1e12, 1e12 * μ_τ, 1e12 * s_ref, 1e12 * w_scale, Float64(a_max)))
+        win_cap = min(1e290, max(1e12, 1e12 * μ_τ, 1e12 * s_ref, 1e12 * w_scale, Float64(a_max)))
         win = min(win_cap, max(40.0 * s_ref, w_scale, 1e-300))
         if !(isfinite(win) && win > 0.0)
             win = max(1.0, μ_τ)
@@ -1026,15 +1026,25 @@ function waning_endemic_equilibrium(β::Real, dwell_dist::UnivariateDistribution
     end
 
     # Fixed point f(λ) = β * μ_τ / (μ_τ + T_R(λ)) - λ = 0 on (0, β)
-    # Note as λ -> 0+, T_R(λ) ≈ 1 / (λ * σ_inf) => f(λ)/λ -> β * μ_τ * σ_inf - 1 = R0_reinf - 1 > 0
-    # At λ = β, f(β) = β * μ_τ / (μ_τ + T_R(β)) - β < 0
-    f(λ) = βf * μ_τ / (μ_τ + mean_wait_R(λ)) - λ
+    # Solve the scale-invariant log-residual g(u) = log(β * μ_τ) - log(μ_τ + T_R(exp(u))) - u = 0
+    # on a tight bracket so ultra-slow waning (λ* ~ 1e-200) achieves full Float64 precision.
+    log_num = log(βf) + log(μ_τ)
+    @inline function log_res(λ::Float64)::Float64
+        tr = mean_wait_R(λ)
+        isfinite(tr) || return -Inf
+        s_den = μ_τ + tr
+        log_den = isfinite(s_den) ? log(s_den) : (log(max(μ_τ, tr)) + log1p(min(μ_τ, tr) / max(μ_τ, tr)))
+        return log_num - log_den - log(λ)
+    end
+    hi = βf
     lo = 1e-9 * βf
-    while lo > 1e-300 && f(lo) <= 0.0
+    while lo > 1e-300 && log_res(lo) <= 0.0
+        hi = lo
         lo *= 0.1
     end
-    f(lo) > 0.0 || throw(ErrorException("waning_endemic_equilibrium: failed to bracket positive endemic root (R0_reinf=$R0_reinf)."))
-    λ_star = Roots.find_zero(f, (lo, βf), Roots.Brent())
+    log_res(lo) > 0.0 || throw(ErrorException("waning_endemic_equilibrium: failed to bracket positive endemic root (R0_reinf=$R0_reinf)."))
+    u_star = Roots.find_zero(u -> log_res(exp(u)), (log(lo), log(hi)), Roots.Brent())
+    λ_star = exp(u_star)
     T_R = mean_wait_R(λ_star)
     I_star = λ_star / βf
     return (R0 = R0, R0_reinf = R0_reinf, endemic = true,

@@ -387,7 +387,7 @@ end
             else
                 u_panels = isfinite(ic.max_age) ? 32 : 0
                 _sample_age_from_density(noise, x -> Float64(ic.source(x)), ic.max_age, dt, entity_id, 0;
-                                         cache_key = (:age_fn, ic.source, ic.max_age, dt, Base.get_world_counter()),
+                                         cache_key = nothing,
                                          uniform_panels = u_panels)
             end
         else

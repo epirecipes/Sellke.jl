@@ -154,8 +154,8 @@ function build_discrete_sir_oracle(S0::Int, I0::Int, β::Real, γ::Real;
      isfinite(γf) && γf >= 0.0 && isfinite(dtf) && dtf > 0.0 && max_states >= 1) ||
         throw(ArgumentError("Invalid parameters for build_discrete_sir_oracle."))
     R0_init = N - S0 - I0
-    est_states = (S0 + 1) * (S0 + 2 * I0 + 2) ÷ 2
-    est_states <= max_states ||
+    est_states = (Int128(S0) + 1) * (Int128(S0) + 2 * Int128(I0) + 2) ÷ 2
+    est_states <= Int128(max_states) ||
         throw(ArgumentError("build_discrete_sir_oracle: state space size $est_states exceeds max_states = $max_states; pass a larger `max_states` if intended."))
 
     states = Tuple{Int, Int, Int}[]

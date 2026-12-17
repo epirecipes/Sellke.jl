@@ -1317,31 +1317,63 @@ function _classify_params_impl(sc::StructuralClassification, pmap;
     shedder_local = [u_pos[u_sh] for (u_sh, _, _) in shed_entry_records if haskey(u_pos, u_sh)]
     check_local = sort!(unique!(vcat(inf_local, shedder_local)))
     if !isempty(check_local)
-        @inline function _dist_support_lo(d::UnivariateDistribution)::Float64
+        function _dist_support_lo_in(d::UnivariateDistribution, lo_b::Float64, hi_b::Float64)::Float64
+            lo_b > hi_b && return Inf
             if d isa Dirac
-                return Float64(d.value)
+                v = Float64(d.value)
+                return (lo_b <= v <= hi_b) ? v : Inf
             elseif d isa LogNormal && Float64(d.σ) == 0.0
-                return exp(Float64(d.μ))
+                v = exp(Float64(d.μ))
+                return (lo_b <= v <= hi_b) ? v : Inf
             elseif d isa LocationScale
                 σ_ls = Float64(d.σ)
                 μ_ls = Float64(d.μ)
-                σ_ls == 0.0 && return μ_ls
-                sub_v = σ_ls > 0.0 ? _dist_support_lo(d.ρ) : _dist_support_hi(d.ρ)
-                v = μ_ls + σ_ls * sub_v
-                return isnan(v) ? 0.0 : v
+                if σ_ls == 0.0
+                    return (lo_b <= μ_ls <= hi_b) ? μ_ls : Inf
+                elseif σ_ls > 0.0
+                    sub_lo = isinf(lo_b) ? -Inf : ((lo_b - μ_ls) / σ_ls)
+                    sub_hi = isinf(hi_b) ? Inf : ((hi_b - μ_ls) / σ_ls)
+                    sub_v = _dist_support_lo_in(d.ρ, sub_lo, sub_hi)
+                    isinf(sub_v) && sub_v > 0.0 && return Inf
+                    v = μ_ls + σ_ls * sub_v
+                    return isnan(v) ? max(0.0, lo_b) : clamp(v, lo_b, hi_b)
+                else
+                    sub_lo = isinf(hi_b) ? -Inf : ((hi_b - μ_ls) / σ_ls)
+                    sub_hi = isinf(lo_b) ? Inf : ((lo_b - μ_ls) / σ_ls)
+                    sub_v = _dist_support_hi_in(d.ρ, sub_lo, sub_hi)
+                    isinf(sub_v) && sub_v < 0.0 && return Inf
+                    v = μ_ls + σ_ls * sub_v
+                    return isnan(v) ? max(0.0, lo_b) : clamp(v, lo_b, hi_b)
+                end
             elseif d isa Distributions.MixtureModel
                 cs = Distributions.components(d)
                 ps = Distributions.probs(d)
                 lo = Inf
                 @inbounds for i in eachindex(cs)
                     if Float64(ps[i]) > 0.0
-                        ci = _dist_support_lo(cs[i])
+                        ci = _dist_support_lo_in(cs[i], lo_b, hi_b)
                         ci < lo && (lo = ci)
                     end
                 end
                 return lo
             elseif d isa Distributions.Truncated
-                return max(_dist_support_lo(d.untruncated), _bound_lo(d.lower))
+                return _dist_support_lo_in(d.untruncated, max(lo_b, _bound_lo(d.lower)), min(hi_b, _bound_hi(d.upper)))
+            elseif d isa Distributions.Censored
+                c_lo = _bound_lo(d.lower)
+                c_hi = _bound_hi(d.upper)
+                (lo_b > c_hi || hi_b < c_lo) && return Inf
+                u_lo = _dist_support_lo_in(d.uncensored, -Inf, Inf)
+                u_hi = _dist_support_hi_in(d.uncensored, -Inf, Inf)
+                best = Inf
+                if isfinite(c_lo) && u_lo <= c_lo && lo_b <= c_lo <= hi_b
+                    best = min(best, c_lo)
+                end
+                mid_lo = _dist_support_lo_in(d.uncensored, max(lo_b, c_lo), min(hi_b, c_hi))
+                mid_lo < best && (best = mid_lo)
+                if isfinite(c_hi) && u_hi >= c_hi && lo_b <= c_hi <= hi_b
+                    best = min(best, c_hi)
+                end
+                return best
             elseif d isa DiscreteNonParametric
                 xs = Distributions.support(d)
                 ps = Distributions.probs(d)
@@ -1349,40 +1381,83 @@ function _classify_params_impl(sc::StructuralClassification, pmap;
                 @inbounds for i in eachindex(xs)
                     if Float64(ps[i]) > 0.0
                         xi = Float64(xs[i])
-                        xi < lo && (lo = xi)
+                        if lo_b <= xi <= hi_b && xi < lo
+                            lo = xi
+                        end
                     end
                 end
                 return lo
             else
-                v = try Float64(Distributions.minimum(d)) catch; 0.0 end
-                return isnan(v) ? 0.0 : v
+                raw_lo = try Float64(Distributions.minimum(d)) catch; 0.0 end
+                raw_hi = try Float64(Distributions.maximum(d)) catch; Inf end
+                isnan(raw_lo) && (raw_lo = 0.0)
+                isnan(raw_hi) && (raw_hi = Inf)
+                eff_lo = max(raw_lo, lo_b)
+                eff_hi = min(raw_hi, hi_b)
+                if d isa DiscreteUnivariateDistribution
+                    eff_lo = ceil(eff_lo)
+                    eff_hi = floor(eff_hi)
+                end
+                return eff_lo <= eff_hi ? eff_lo : Inf
             end
         end
-        @inline function _dist_support_hi(d::UnivariateDistribution)::Float64
+        function _dist_support_hi_in(d::UnivariateDistribution, lo_b::Float64, hi_b::Float64)::Float64
+            lo_b > hi_b && return -Inf
             if d isa Dirac
-                return Float64(d.value)
+                v = Float64(d.value)
+                return (lo_b <= v <= hi_b) ? v : -Inf
             elseif d isa LogNormal && Float64(d.σ) == 0.0
-                return exp(Float64(d.μ))
+                v = exp(Float64(d.μ))
+                return (lo_b <= v <= hi_b) ? v : -Inf
             elseif d isa LocationScale
                 σ_ls = Float64(d.σ)
                 μ_ls = Float64(d.μ)
-                σ_ls == 0.0 && return μ_ls
-                sub_v = σ_ls > 0.0 ? _dist_support_hi(d.ρ) : _dist_support_lo(d.ρ)
-                v = μ_ls + σ_ls * sub_v
-                return isnan(v) ? Inf : v
+                if σ_ls == 0.0
+                    return (lo_b <= μ_ls <= hi_b) ? μ_ls : -Inf
+                elseif σ_ls > 0.0
+                    sub_lo = isinf(lo_b) ? -Inf : ((lo_b - μ_ls) / σ_ls)
+                    sub_hi = isinf(hi_b) ? Inf : ((hi_b - μ_ls) / σ_ls)
+                    sub_v = _dist_support_hi_in(d.ρ, sub_lo, sub_hi)
+                    isinf(sub_v) && sub_v < 0.0 && return -Inf
+                    v = μ_ls + σ_ls * sub_v
+                    return isnan(v) ? hi_b : clamp(v, lo_b, hi_b)
+                else
+                    sub_lo = isinf(hi_b) ? -Inf : ((hi_b - μ_ls) / σ_ls)
+                    sub_hi = isinf(lo_b) ? Inf : ((lo_b - μ_ls) / σ_ls)
+                    sub_v = _dist_support_lo_in(d.ρ, sub_lo, sub_hi)
+                    isinf(sub_v) && sub_v > 0.0 && return -Inf
+                    v = μ_ls + σ_ls * sub_v
+                    return isnan(v) ? hi_b : clamp(v, lo_b, hi_b)
+                end
             elseif d isa Distributions.MixtureModel
                 cs = Distributions.components(d)
                 ps = Distributions.probs(d)
                 hi = -Inf
                 @inbounds for i in eachindex(cs)
                     if Float64(ps[i]) > 0.0
-                        ci = _dist_support_hi(cs[i])
+                        ci = _dist_support_hi_in(cs[i], lo_b, hi_b)
                         ci > hi && (hi = ci)
                     end
                 end
                 return hi
             elseif d isa Distributions.Truncated
-                return min(_dist_support_hi(d.untruncated), _bound_hi(d.upper))
+                return _dist_support_hi_in(d.untruncated, max(lo_b, _bound_lo(d.lower)), min(hi_b, _bound_hi(d.upper)))
+            elseif d isa Distributions.Censored
+                c_lo = _bound_lo(d.lower)
+                c_hi = _bound_hi(d.upper)
+                (lo_b > c_hi || hi_b < c_lo) && return -Inf
+                u_lo = _dist_support_lo_in(d.uncensored, -Inf, Inf)
+                u_hi = _dist_support_hi_in(d.uncensored, -Inf, Inf)
+                best = -Inf
+                if isfinite(c_hi) && u_hi >= c_hi && lo_b <= c_hi <= hi_b
+                    best = max(best, c_hi)
+                end
+                mid_hi = _dist_support_hi_in(d.uncensored, max(lo_b, c_lo), min(hi_b, c_hi))
+                mid_hi > best && (best = mid_hi)
+                if isfinite(c_lo) && u_lo <= c_lo && lo_b <= c_lo <= hi_b
+                    best = max(best, c_lo)
+                end
+                return best
             elseif d isa DiscreteNonParametric
                 xs = Distributions.support(d)
                 ps = Distributions.probs(d)
@@ -1390,15 +1465,28 @@ function _classify_params_impl(sc::StructuralClassification, pmap;
                 @inbounds for i in eachindex(xs)
                     if Float64(ps[i]) > 0.0
                         xi = Float64(xs[i])
-                        xi > hi && (hi = xi)
+                        if lo_b <= xi <= hi_b && xi > hi
+                            hi = xi
+                        end
                     end
                 end
                 return hi
             else
-                v = try Float64(Distributions.maximum(d)) catch; Inf end
-                return isnan(v) ? Inf : v
+                raw_lo = try Float64(Distributions.minimum(d)) catch; 0.0 end
+                raw_hi = try Float64(Distributions.maximum(d)) catch; Inf end
+                isnan(raw_lo) && (raw_lo = 0.0)
+                isnan(raw_hi) && (raw_hi = Inf)
+                eff_lo = max(raw_lo, lo_b)
+                eff_hi = min(raw_hi, hi_b)
+                if d isa DiscreteUnivariateDistribution
+                    eff_lo = ceil(eff_lo)
+                    eff_hi = floor(eff_hi)
+                end
+                return eff_lo <= eff_hi ? eff_hi : -Inf
             end
         end
+        @inline _dist_support_lo(d::UnivariateDistribution)::Float64 = _dist_support_lo_in(d, -Inf, Inf)
+        @inline _dist_support_hi(d::UnivariateDistribution)::Float64 = _dist_support_hi_in(d, -Inf, Inf)
         @inline _dist_atom_prob_at(d::UnivariateDistribution, x::Float64)::Float64 = _atom_prob_comp(d, x)
         @inline function _competing_clock_can_win(dists::Vector{UnivariateDistribution}, idx::Int)::Bool
             d_i = dists[idx]

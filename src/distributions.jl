@@ -583,8 +583,35 @@ function _quad_01(f::Function, n_panels::Int = 8)::Float64
     return acc * h
 end
 
-@inline _bound_lo(x)::Float64 = x === nothing ? -Inf : Float64(x)
-@inline _bound_hi(x)::Float64 = x === nothing ? Inf : Float64(x)
+@inline _bound_lo(x)::Float64 = x === nothing ? -Inf : Float64(_primal_f64(x))
+@inline _bound_hi(x)::Float64 = x === nothing ? Inf : Float64(_primal_f64(x))
+
+@inline function _dist_partype(d::UnivariateDistribution)
+    if d isa Dirac
+        return typeof(float(d.value))
+    elseif d isa Distributions.DiscreteNonParametric
+        return promote_type(float(eltype(Distributions.support(d))), float(eltype(Distributions.probs(d))))
+    elseif d isa Distributions.LocationScale
+        return promote_type(typeof(float(d.μ)), typeof(float(d.σ)), _dist_partype(d.ρ))
+    elseif d isa Distributions.Truncated
+        T = _dist_partype(d.untruncated)
+        d.lower !== nothing && (T = promote_type(T, typeof(float(d.lower))))
+        d.upper !== nothing && (T = promote_type(T, typeof(float(d.upper))))
+        return T
+    elseif d isa Distributions.Censored
+        T = _dist_partype(d.uncensored)
+        d.lower !== nothing && (T = promote_type(T, typeof(float(d.lower))))
+        d.upper !== nothing && (T = promote_type(T, typeof(float(d.upper))))
+        return T
+    elseif d isa Distributions.MixtureModel
+        T = float(eltype(Distributions.probs(d)))
+        for c in Distributions.components(d)
+            T = promote_type(T, _dist_partype(c))
+        end
+        return T
+    end
+    return float(Distributions.partype(d))
+end
 
 @inline function _is_integer_lattice_dist(d::UnivariateDistribution)::Bool
     if d isa Dirac
@@ -671,14 +698,14 @@ function _affine_inv_snap(t::Float64, μ_ls::Float64, σ_ls::Float64, ρ::Univar
         end
         return u
     elseif ρ isa Dirac
-        matched, u_out = _match_or_order(Float64(ρ.value))
+        matched, u_out = _match_or_order(Float64(_primal_f64(ρ.value)))
         return matched ? u_out : u
-    elseif ρ isa LogNormal && Float64(ρ.σ) == 0.0
-        matched, u_out = _match_or_order(exp(Float64(ρ.μ)))
+    elseif ρ isa LogNormal && Float64(_primal_f64(ρ.σ)) == 0.0
+        matched, u_out = _match_or_order(exp(Float64(_primal_f64(ρ.μ))))
         return matched ? u_out : u
     elseif ρ isa Distributions.DiscreteNonParametric
         for xv in Distributions.support(ρ)
-            xvf = Float64(xv)
+            xvf = Float64(_primal_f64(xv))
             matched, u_out = _match_or_order(xvf)
             matched && return u_out
         end
@@ -698,7 +725,7 @@ function _affine_inv_snap(t::Float64, μ_ls::Float64, σ_ls::Float64, ρ::Univar
     elseif ρ isa Distributions.Truncated
         return _affine_inv_snap(t, μ_ls, σ_ls, ρ.untruncated, tol)
     elseif ρ isa Distributions.LocationScale
-        μ2 = Float64(ρ.μ); σ2 = Float64(ρ.σ)
+        μ2 = Float64(_primal_f64(ρ.μ)); σ2 = Float64(_primal_f64(ρ.σ))
         if σ2 == 0.0
             matched, u_out = _match_or_order(μ2)
             return matched ? u_out : u
@@ -1136,17 +1163,12 @@ end
 
 @inline function _safe_log_ad(x::T) where {T <: Real}
     xp = _primal_f64(x)
-    if x isa AbstractFloat || !(0.0 < xp < floatmin(Float64) * 16.0)
+    if x isa AbstractFloat || (1e-150 < xp < 1e150) || !(xp > 0.0) || !isfinite(xp)
         return log(x)
     end
     _, e = frexp(xp)
-    sh = -e
-    xs = if sh <= 1020
-        x * ldexp(1.0, sh)
-    else
-        e1 = sh ÷ 2
-        (x * ldexp(1.0, e1)) * ldexp(1.0, sh - e1)
-    end
+    sh = clamp(-e, -1020, 1020)
+    xs = x * ldexp(1.0, sh)
     return log(xs) - convert(T, Float64(sh) * log(2.0))
 end
 
@@ -1156,20 +1178,16 @@ end
         return a / b
     end
     ap = _primal_f64(a)
-    if isinf(ap / bp)
-        return convert(T, ap / bp)
-    end
+    q = ap / bp
+    isinf(q) && return convert(T, q)
+    num = a - convert(T, q) * b
     _, e = frexp(bp)
-    sh = -e
-    if -1020 <= sh <= 1020
-        s = ldexp(1.0, sh)
-        return (a * s) / (b * s)
+    s = ldexp(1.0, clamp(-e, -1020, 1020))
+    b_s = b * s
+    if _dual_has_inf(b_s)
+        return convert(T, q) + (num * s) / (bp * s)
     end
-    e1 = clamp(sh ÷ 2, -1020, 1020)
-    e2 = sh - e1
-    s1 = ldexp(1.0, e1)
-    s2 = ldexp(1.0, e2)
-    return ((a * s1) * s2) / ((b * s1) * s2)
+    return convert(T, q) + (num * s) / b_s
 end
 
 # R27-M10 / R27-M11: Shared near-unity log-ratio helper preserving adjacent-ULP discrimination
@@ -1601,18 +1619,24 @@ end
 
 @inline function _atom_prob_comp(d::UnivariateDistribution, t::Float64)::Float64
     if d isa Dirac
-        return t == Float64(d.value) ? 1.0 : 0.0
-    elseif d isa LogNormal && Float64(d.σ) == 0.0
-        return t == exp(Float64(d.μ)) ? 1.0 : 0.0
+        return t == Float64(_primal_f64(d.value)) ? 1.0 : 0.0
+    elseif d isa LogNormal && Float64(_primal_f64(d.σ)) == 0.0
+        return t == exp(Float64(_primal_f64(d.μ))) ? 1.0 : 0.0
     elseif d isa Distributions.Censored
         p = 0.0
         lo = _bound_lo(d.lower)
         hi = _bound_hi(d.upper)
         if isfinite(lo) && t == lo
-            p += _safe_cdf(d.uncensored, lo)
+            p += _dist_partype(d.uncensored) <: AbstractFloat ? _safe_cdf(d.uncensored, lo) :
+                 clamp(exp(Float64(_primal_f64(_logcdf_inclusive_ad(d.uncensored, lo, 0.0)))), 0.0, 1.0)
         end
         if isfinite(hi) && t == hi
-            p += (hi > lo ? _surv_inclusive_comp(d.uncensored, hi) : _safe_ccdf(d.uncensored, hi))
+            p += if _dist_partype(d.uncensored) <: AbstractFloat
+                hi > lo ? _surv_inclusive_comp(d.uncensored, hi) : _safe_ccdf(d.uncensored, hi)
+            else
+                ls = hi > lo ? _logsurv_ge_ad(d.uncensored, hi, 0.0) : _logccdf_ad(d.uncensored, hi, 0.0)
+                clamp(exp(Float64(_primal_f64(ls))), 0.0, 1.0)
+            end
         end
         if t > lo && t < hi && _dist_has_atoms(d.uncensored)
             p += _atom_prob_comp(d.uncensored, t)
@@ -1623,7 +1647,7 @@ end
         cs = Distributions.components(d)
         acc = 0.0
         @inbounds for i in eachindex(cs)
-            pi = Float64(ps[i])
+            pi = Float64(_primal_f64(ps[i]))
             pi > 0.0 && (acc += pi * _atom_prob_comp(cs[i], t))
         end
         return clamp(acc, 0.0, 1.0)
@@ -1631,6 +1655,12 @@ end
         lo = _bound_lo(d.lower)
         hi = _bound_hi(d.upper)
         (t >= lo && t <= hi) || return 0.0
+        if !(_dist_partype(d) <: AbstractFloat)
+            p_u = _atom_prob_comp(d.untruncated, t)
+            p_u > 0.0 || return 0.0
+            logZ = Float64(_primal_f64(_trunc_logZ_ad(d.untruncated, lo, hi, 0.0, 0.0)))
+            return isfinite(logZ) ? clamp(exp(log(p_u) - logZ), 0.0, 1.0) : 0.0
+        end
         tp = _trunc_total_mass(d)
         if tp > 1e-200
             p_u = _atom_prob_comp(d.untruncated, t)
@@ -1639,8 +1669,8 @@ end
         lp = _log_atom_prob_comp(d, t)
         return isfinite(lp) ? clamp(exp(lp), 0.0, 1.0) : 0.0
     elseif d isa Distributions.LocationScale
-        μ_ls = Float64(d.μ)
-        σ_ls = Float64(d.σ)
+        μ_ls = Float64(_primal_f64(d.μ))
+        σ_ls = Float64(_primal_f64(d.σ))
         if σ_ls == 0.0
             return t == μ_ls ? 1.0 : 0.0
         end
@@ -1655,9 +1685,9 @@ end
                 ps = Distributions.probs(d.ρ)
                 acc = 0.0
                 @inbounds for i in eachindex(xs)
-                    xi = Float64(xs[i])
+                    xi = Float64(_primal_f64(xs[i]))
                     if isfinite(xi) && (μ_ls + σ_ls * xi == t)
-                        acc += Float64(ps[i])
+                        acc += Float64(_primal_f64(ps[i]))
                     end
                 end
                 return clamp(acc, 0.0, 1.0)
@@ -3945,7 +3975,7 @@ function _dist_scale_hint(d::UnivariateDistribution)::Float64
 end
 
 function _dist_mean_safe(d::UnivariateDistribution)::Float64
-    m = try Float64(Distributions.mean(d)) catch; NaN end
+    m = try Float64(_primal_f64(Distributions.mean(d))) catch; NaN end
     !isnan(m) && return m
     t_cap = _dist_upper_cap(d)
     if isfinite(t_cap) && t_cap <= 0.0
@@ -3963,7 +3993,7 @@ function _dist_mean_safe(d::UnivariateDistribution)::Float64
 end
 
 function _dist_var_safe(d::UnivariateDistribution)::Float64
-    v = try Float64(Distributions.var(d)) catch; NaN end
+    v = try Float64(_primal_f64(Distributions.var(d))) catch; NaN end
     !isnan(v) && return v
     m = _dist_mean_safe(d)
     isfinite(m) || return Inf

@@ -194,13 +194,13 @@ function hybrid_saltation_sensitivity(a::Real, b::Real, β::Real, η::Real,
         # Exact cancellation of rate0 via Q / rate0 == t_star (valid even when rate0 underflows to 0.0)
         dt_star_dβ = -t_star / βf
         dt_star_dη = -(y0f + 0.5 * af * t_star) * t_star
-    elseif isfinite(rate0) && rate0 > 0.0 && (log_abs_k + log(Qf) - log_rate0) < -27.631021115928547
-        t_star = Qf / rate0
-        crossed = t_star < Tf
+    elseif (log_abs_k + log(Qf) - log_rate0) < -27.631021115928547
+        t_star = exp(log(Qf) - log_rate0)
+        crossed = isfinite(t_star) && t_star < Tf
         y_minus = y0f + af * t_star
         u_cross = t_star == 0.0 ? 0.0 : (sgn_k * exp(log_abs_k + log(t_star)))
         log_hdot = log_rate0 + u_cross
-        dt_star_dβ = -t_star / βf
+        dt_star_dβ = -exp(log(Qf) - log_rate0 - log(βf))
         dt_star_dη = -(y0f + 0.5 * af * t_star) * t_star
     else
         # Solve exp(k * t_star) = 1 + k * Q / exp(log_rate0) via overflow-free softplus / log1mexp
@@ -217,7 +217,7 @@ function hybrid_saltation_sensitivity(a::Real, b::Real, β::Real, η::Real,
             u = L < -log(2.0) ? log1p(-exp(L)) : log(-expm1(L))
         end
         u_cross = u
-        t_star = u == 0.0 ? 0.0 : exp(log(abs(u)) - log_abs_k)
+        t_star = u == 0.0 ? exp(log(Qf) - log_rate0) : exp(log(abs(u)) - log_abs_k)
         crossed = isfinite(t_star) && t_star < Tf
         y_minus = y0f + u / ηf
         log_hdot = log_rate0 + u
@@ -254,20 +254,20 @@ function hybrid_saltation_sensitivity(a::Real, b::Real, β::Real, η::Real,
     # R25-M40: Evaluate jump_vel * dt_star_dβ and (-jump_vel)/h_dot in log-domain so tiny jump_vel * huge 1/h_dot never overflows
     dyT_dβ = if jump_vel == 0.0
         0.0
-    elseif isfinite(dt_star_dβ)
+    elseif abs(dt_star_dβ) >= floatmin(Float64) && isfinite(dt_star_dβ) && isfinite(jump_vel * dt_star_dβ)
         jump_vel * dt_star_dβ
     else
         -sign(jump_vel) * exp(log(abs(jump_vel)) + log(Qf) - log_hdot - log(βf))
     end
     dyT_dη = if jump_vel == 0.0
         0.0
-    elseif isfinite(dt_star_dη) && isfinite(jump_vel * dt_star_dη)
+    elseif abs(dt_star_dη) >= floatmin(Float64) && isfinite(dt_star_dη) && isfinite(jump_vel * dt_star_dη)
         jump_vel * dt_star_dη
     else
         # R26-L6: Factor jump_vel into dt_star_dη terms so tiny jump_vel * huge dt_star_dη stays finite
         lj = log(abs(jump_vel))
         sj = sign(jump_vel)
-        if k_zero || (isfinite(rate0) && rate0 > 0.0 && (log_abs_k + log(Qf) - log_rate0) < -27.631021115928547)
+        if k_zero || (log_abs_k + log(Qf) - log_rate0) < -27.631021115928547
             term1 = (y0f == 0.0 || t_star == 0.0) ? 0.0 :
                     (sj * sign(y0f) * exp(lj + log(abs(y0f)) + log(t_star)))
             term2 = (af == 0.0 || t_star == 0.0) ? 0.0 :

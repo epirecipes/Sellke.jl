@@ -475,7 +475,7 @@ function _dopri5_integrate!(ws::_DOPRI5Workspace, rhs!::FR, y0::Vector{Float64},
                             hi, ghi = θ_cur, gm
                         end
                         denom = ghi - glo
-                        θ_next = denom != 0.0 ? lo - glo * (hi - lo) / denom : 0.5 * (lo + hi)
+                        θ_next = (isfinite(denom) && denom != 0.0) ? lo - glo * (hi - lo) / denom : 0.5 * (lo + hi)
                         margin = 0.02 * (hi - lo)
                         if !(lo + margin < θ_next < hi - margin)
                             θ_next = 0.5 * (lo + hi)
@@ -758,7 +758,7 @@ function _sample_inactive_initial_age(noise::AbstractSellkeNoise, ic, sp_name::S
         else
             u_panels = isfinite(ic.max_age) ? 32 : 0
             return _sample_age_from_density(noise, x -> Float64(ic.source(x)), ic.max_age, 1.0, entity_id, 0;
-                                            cache_key = (:age_fn, ic.source, ic.max_age, 1.0, Base.get_world_counter()),
+                                            cache_key = nothing,
                                             uniform_panels = u_panels)
         end
     elseif ic isa GrowthAge
@@ -1779,16 +1779,20 @@ end
         rq = s.rem_Q[g]
         if isfinite(rq)
             yg = y[n_xc + g]
-            v = rq == 0.0 ? (yg > zero(yg) ? yg : convert(eltype(y), -1.0)) : (yg - rq)
+            v = rq == 0.0 ? (yg > zero(yg) ? yg : convert(eltype(y), -1.0)) : (yg / rq - one(yg))
             if v > m
                 m = v
             end
         end
     end
     @inbounds for e in 1:s.nE
-        v = y[n_xc + nG + e] - s.rem_E[e]
-        if v > m
-            m = v
+        re = s.rem_E[e]
+        if isfinite(re)
+            ye = y[n_xc + nG + e]
+            v = re == 0.0 ? (ye > zero(ye) ? ye : convert(eltype(y), -1.0)) : (ye / re - one(ye))
+            if v > m
+                m = v
+            end
         end
     end
     return m
@@ -2094,7 +2098,7 @@ struct _CHVStop
 end
 
 @inline function (s::_CHVStop)(y::AbstractVector, ::Real)
-    m = y[1] - s.t_limit
+    m = s.t_limit > 0.0 ? (y[1] / s.t_limit - one(y[1])) : (y[1] > zero(y[1]) ? y[1] : convert(eltype(y), -1.0))
     if !isempty(s.thresh_gids)
         off = 1 + s.n_xc
         @inbounds for k in eachindex(s.thresh_gids)
@@ -2102,7 +2106,7 @@ end
             rq = s.rem_Q[gk]
             if isfinite(rq)
                 yg = y[off + gk]
-                v = rq == 0.0 ? (yg > zero(yg) ? yg : convert(eltype(y), -1.0)) : (yg - rq)
+                v = rq == 0.0 ? (yg > zero(yg) ? yg : convert(eltype(y), -1.0)) : (yg / rq - one(yg))
                 if v > m
                     m = v
                 end
@@ -2383,8 +2387,8 @@ function _step_calendar_time!(
             rq = rem_Q[g]
             if isfinite(rq)
                 yg = y_end[n_xc + g]
-                (rq == 0.0 && yg <= 0.0) && continue
-                v = yg - rq
+                yg > 0.0 || continue
+                v = rq == 0.0 ? Inf : (yg / rq - 1.0)
                 if v > best_val
                     best_val = v
                     event_kind = :driven
@@ -2394,12 +2398,17 @@ function _step_calendar_time!(
             end
         end
         @inbounds for e in 1:nE
-            v = y_end[n_xc + nG + e] - rem_E[e]
-            if v > best_val
-                best_val = v
-                event_kind = :entry
-                e_star = e
-                g_star = 0
+            re = rem_E[e]
+            if isfinite(re)
+                ye = y_end[n_xc + nG + e]
+                ye > 0.0 || continue
+                v = re == 0.0 ? Inf : (ye / re - 1.0)
+                if v > best_val
+                    best_val = v
+                    event_kind = :entry
+                    e_star = e
+                    g_star = 0
+                end
             end
         end
     elseif t_cross == t_limit
@@ -2660,24 +2669,32 @@ function _step_chv!(
             stopped_before_limit = (t_end_cal < t_limit - tol_t)
             if stopped_before_limit || res_chv.status === :hit
                 best_ratio = -Inf
+                strict_hit_before = stopped_before_limit && res_chv.status === :hit
                 @inbounds for k in 1:n_th
                     gk = thresh_gids[k]
                     rq = rem_Q[gk]
                     if isfinite(rq)
                         yg = y_end[1 + n_xc + gk]
                         yg > 0.0 || continue
-                        v = yg - rq
-                        scale_q = rq > 0.0 ? rq : floatmin(Float64)
-                        tol_g = if rq == 0.0
-                            0.0
-                        elseif stopped_before_limit
-                            min(max(1e-6, inv_alg.reltol) * rq, max(1e-6 * rq, inv_alg.reltol * rq, 64.0 * eps(rq)))
+                        ratio = rq == 0.0 ? Inf : (yg / rq - 1.0)
+                        if strict_hit_before
+                            if ratio > best_ratio
+                                best_ratio = ratio
+                                hit_g = gk
+                            end
                         else
-                            min(max(inv_alg.reltol, 1e-9) * rq, max(inv_alg.reltol * rq, 64.0 * eps(rq)))
-                        end
-                        if v >= -tol_g && (v / scale_q) > best_ratio
-                            best_ratio = v / scale_q
-                            hit_g = gk
+                            v = yg - rq
+                            tol_g = if rq == 0.0
+                                0.0
+                            elseif stopped_before_limit
+                                min(max(1e-6, inv_alg.reltol) * rq, max(1e-6 * rq, inv_alg.reltol * rq, 64.0 * eps(rq)))
+                            else
+                                min(max(inv_alg.reltol, 1e-9) * rq, max(inv_alg.reltol * rq, 64.0 * eps(rq)))
+                            end
+                            if v >= -tol_g && ratio > best_ratio
+                                best_ratio = ratio
+                                hit_g = gk
+                            end
                         end
                     end
                 end
@@ -4567,15 +4584,16 @@ function _carry_event_heap(event_heap::BinaryMinHeap{_AutoEvent},
                 end
             end
             if isfinite(best_τ)
+                t_raw_new = max(t_iv, t_birth + best_τ)
                 t_new = if dt === nothing
-                    t_birth + best_τ
+                    t_raw_new
                 else
                     rem_new = max(0.0, best_τ - a)
                     eff_r = new_sp.policy === :markov ? :ceil : dwell_rounding
                     t_iv + (rem_new == 0.0 ? (new_sp.policy === :markov ? dt : 0.0) : _quantize_dwell_to_grid(rem_new, dt, eff_r))
                 end
                 push!(out, _AutoEvent(t_new, ev.seq, ev.entity_id, ev.src_u, best_dest,
-                                      best_rx, ev.hop_step, ev.infectivity, ev.enter_time, ev.init_age, t_birth + best_τ, cur_epoch))
+                                      best_rx, ev.hop_step, ev.infectivity, ev.enter_time, ev.init_age, t_raw_new, cur_epoch))
             else
                 push!(dropped_occ, (ev.src_u, ev.entity_id, ev.infectivity, ev.enter_time, ev.init_age, ev.hop_step, cur_epoch))
             end
@@ -4675,14 +4693,15 @@ function _carry_event_heap(event_heap::BinaryMinHeap{_AutoEvent},
             end
 
             if isfinite(best_τ)
+                t_raw_new = max(t_iv, t_birth + best_τ)
                 t_new = if dt === nothing
-                    t_birth + best_τ
+                    t_raw_new
                 else
                     rem_new = max(0.0, best_τ - a)
                     t_iv + _quantize_dwell_to_grid(rem_new, dt, dwell_rounding)
                 end
                 push!(out, _AutoEvent(t_new, ev.seq, ev.entity_id, ev.src_u, best_dest,
-                                      best_rx, ev.hop_step, ev.infectivity, ev.enter_time, ev.init_age, t_birth + best_τ, cur_epoch))
+                                      best_rx, ev.hop_step, ev.infectivity, ev.enter_time, ev.init_age, t_raw_new, cur_epoch))
             else
                 push!(dropped_occ, (ev.src_u, ev.entity_id, ev.infectivity, ev.enter_time, ev.init_age, ev.hop_step, cur_epoch))
             end

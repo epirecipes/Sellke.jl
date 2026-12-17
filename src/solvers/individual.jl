@@ -2665,7 +2665,7 @@ function _simulate_individual(report::CompilationReport,
                         u_panels = isfinite(initial_condition.max_age) ? 32 : 0
                         _sample_age_from_density(noise, x -> Float64(initial_condition.source(x)),
                                                  initial_condition.max_age, 1.0, eid, 0;
-                                                 cache_key = (:age_fn, initial_condition.source, initial_condition.max_age, 1.0, Base.get_world_counter()),
+                                                 cache_key = nothing,
                                                  uniform_panels = u_panels)
                     end
                 else

@@ -620,7 +620,28 @@ end
     end
     s_bg = _ldexp_ad(bg_T, -e_scale)
     s_prod = if has_prod
-        _ldexp_ad(_ldexp_ad(ρ_T, -eρ) * _ldexp_ad(sig_T, -es), (eρ + es) - e_scale)
+        sh_ρ = -eρ
+        sh_s = -es
+        sh_rem = (eρ + es) - e_scale # <= 0
+        if sh_rem < 0
+            # Reduce positive shifts symmetrically so neither factor overflows subnormal Dual partials
+            if sh_ρ > 0 && sh_s > 0
+                d_each = min(sh_ρ, sh_s, (-sh_rem) ÷ 2)
+                sh_ρ -= d_each; sh_s -= d_each; sh_rem += 2 * d_each
+            end
+            if sh_rem < 0 && sh_ρ > 0
+                d1 = min(sh_ρ, -sh_rem)
+                sh_ρ -= d1; sh_rem += d1
+            end
+            if sh_rem < 0 && sh_s > 0
+                d2 = min(sh_s, -sh_rem)
+                sh_s -= d2; sh_rem += d2
+            end
+        end
+        sh_ρ = clamp(sh_ρ, -1020, 1020)
+        sh_s = clamp(sh_s, -1020, 1020)
+        sh_rem = -e_scale - sh_ρ - sh_s
+        _ldexp_ad(_ldexp_ad(ρ_T, sh_ρ) * _ldexp_ad(sig_T, sh_s), sh_rem)
     elseif ρp == 0 && sp > 0
         _ldexp_ad(ρ_T, es - e_scale) * _ldexp_ad(sig_T, -es)
     elseif sp == 0 && ρp > 0

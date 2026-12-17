@@ -325,13 +325,15 @@ function loglikelihood_jump_path(sol::SellkeSolution, pmap = nothing; net_jump::
     else
         p_merged = copy(sol.report.param_values)
         p_iter = pmap isa Pair ? (pmap,) : pmap
-        vmap = _symmap_to_varmap(adapted.system, p_iter)
-        for (k, v) in vmap
-            (v isa Real && isfinite(Float64(v))) ||
-                throw(AdapterError(["Parameter `$k` must be a finite real number; got `$v`."]))
-            idx = _find_species_index(Symbolics.unwrap(k), adapted.parameters)
-            idx === nothing && throw(AdapterError(["Unknown parameter `$k` supplied to `loglikelihood_jump_path`."]))
-            p_merged[adapted.parameters[idx]] = Float64(v)
+        Base.@lock _SYMBOLICS_LOCK begin
+            vmap = _symmap_to_varmap(adapted.system, p_iter)
+            for (k, v) in vmap
+                (v isa Real && isfinite(Float64(v))) ||
+                    throw(AdapterError(["Parameter `$k` must be a finite real number; got `$v`."]))
+                idx = _find_species_index(Symbolics.unwrap(k), adapted.parameters)
+                idx === nothing && throw(AdapterError(["Unknown parameter `$k` supplied to `loglikelihood_jump_path`."]))
+                p_merged[adapted.parameters[idx]] = Float64(v)
+            end
         end
         compile_propensities(adapted, p_merged)
     end
@@ -538,6 +540,19 @@ function _gamma_logq_ad(a::Real, z::Real)
         return a_primal == 1.0 ? -zz : zero(T)
     end
     isinf(z_primal) && return convert(T, -Inf)
+
+    if _dual_has_inf(zz) && z_primal > 0.0 && a_primal > 0.0
+        base = _gamma_logq_ad(aa, convert(T, z_primal))
+        logq0 = _primal_f64(base)
+        if isfinite(logq0)
+            log_pdf = a_primal > 100.0 ? _stirling_log_poisson_pdf_f64(a_primal, z_primal) :
+                      ((a_primal - 1.0) * log(z_primal) - z_primal - SpecialFunctions.loggamma(a_primal))
+            log_dz = log_pdf - logq0
+            df_dz = log_dz > 709.782712893384 ? -Inf : (log_dz < -740.0 ? 0.0 : -exp(log_dz))
+            return base + _scale_partials_safe(0.0, zz, df_dz)
+        end
+        return base
+    end
 
     # Large-shape regime (a > 400): O(1) exact primal via SpecialFunctions.gamma_inc + exact ∂/∂z,
     # 4-point Richardson ∂/∂a (skipped when `a` is non-dual), exact 2nd-order Taylor for nested duals,
@@ -905,7 +920,7 @@ end
     if tol == 0.0 && _dist_has_atoms(d_base)
         z_raw = (xp - μp) / σp
         a = _affine_inv_snap(xp, μp, σp, d_base)
-        if a != z_raw || _atom_prob_comp(d_base, a) > 0.0
+        if a != z_raw || _is_atom_at_ad(d_base, a, 0.0)
             y_a = μp + σp * a
             a_eff = if mode === :gt
                 σp > 0.0 ? (y_a <= xp ? a : prevfloat(a)) : (y_a <= xp ? a : nextfloat(a))
@@ -931,7 +946,7 @@ end
         end
         return xp >= vp - tol ? zero(T) : T(-Inf)
     end
-    if Distributions.partype(d) <: AbstractFloat && x isa AbstractFloat
+    if _dist_partype(d) <: AbstractFloat && x isa AbstractFloat
         x_eff = tol > 0.0 ? _snap_discrete_x(d, Float64(x), tol) : Float64(x)
         p = _safe_cdf(d, x_eff)
         if p > 0.0
@@ -952,7 +967,7 @@ end
         xp <= 0.0 && return T(-Inf)
         isinf(xp) && return zero(T)
         # F(x) = 0.5 * erfc(-z), where z = (log(x) - μ) / (σ * sqrt(2))
-        nz = (T(μ) - log(T(x))) / (T(σ) * T(sqrt(2.0)))
+        nz = _safe_div_ad(convert(T, μ) - _safe_log_ad(convert(T, x)), convert(T, σ) * convert(T, sqrt(2.0)))
         if _primal_f64(nz) > 20.0
             inv2z2 = inv(T(2.0) * nz * nz)
             s = one(T)
@@ -1115,7 +1130,7 @@ function _log_incbeta_ad(z::Real, omz::Real, a::Real, b::Real)
 end
 
 @inline function _logcdf_strict_ad(d::UnivariateDistribution, x::Real, tol::Float64 = 0.0)
-    if Distributions.partype(d) <: AbstractFloat && x isa AbstractFloat
+    if _dist_partype(d) <: AbstractFloat && x isa AbstractFloat
         x_eff = tol > 0.0 ? _snap_discrete_x(d, Float64(x), tol) : Float64(x)
         return _safe_logcdf_strict(d, x_eff)
     end
@@ -1214,16 +1229,31 @@ end
         λ = Distributions.scale(d)
         T = promote_type(typeof(k), typeof(λ), typeof(float(x)))
         if xp < 0.0
-            return T(-Inf)
+            return convert(T, -Inf)
         elseif xp == 0.0
             kp = _primal_f64(k)
-            return kp == 1.0 ? -log(T(λ)) : (kp < 1.0 ? T(Inf) : T(-Inf))
+            return kp == 1.0 ? -_safe_log_ad(convert(T, λ)) : (kp < 1.0 ? convert(T, Inf) : convert(T, -Inf))
         end
-        λp = _primal_f64(λ)
-        log_z = (isfinite(xp) && isfinite(λp) && λp > 0.0 && abs(xp - λp) <= 0.25 * λp) ?
-                log1p((T(x) - T(λ)) / T(λ)) : (log(T(x)) - log(T(λ)))
-        zk = exp(T(k) * log_z)
-        return log(T(k)) - log(T(λ)) + (T(k) - one(T)) * log_z - zk
+        kT = convert(T, k)
+        λT = convert(T, λ)
+        xT = convert(T, x)
+        log_λ = _safe_log_ad(λT)
+        if _dual_has_inf(log_λ)
+            kp = _primal_f64(kT)
+            λp = _primal_f64(λT)
+            lrp = log(xp) - log(λp)
+            up = kp * lrp
+            up > 709.782712893384 && return convert(T, -Inf)
+            ez = exp(up)
+            lpp = log(kp) - log(λp) + (kp - 1.0) * lrp - ez
+            dα = 1.0 / kp - lrp * expm1(up)
+            dx = kp == 1.0 ? (-1.0 / λp) : ((kp - 1.0 - kp * ez) / xp)
+            dλ = kp * expm1(up) / λp
+            return _scale_partials_safe(lpp, kT, dα) + _scale_partials_safe(0.0, xT, dx) + _scale_partials_safe(0.0, λT, dλ)
+        end
+        log_z = _log_ratio_near(xT, λT)
+        zk = exp(kT * log_z)
+        return _safe_log_ad(kT) - log_λ + (kT - one(T)) * log_z - zk
     elseif d isa Gamma || d isa Erlang
         k = Distributions.shape(d)
         θ = Distributions.scale(d)
@@ -1241,10 +1271,20 @@ end
         zp = _primal_f64(z)
         if isinf(zp) && zp > 0.0
             return convert(T, -Inf)
-        elseif kp > 100.0 && zp > 0.0 && isfinite(zp)
-            return _stirling_log_poisson_pdf_ad(kT, z) - _safe_log_ad(θT)
         end
-        return (kT - one(T)) * (_safe_log_ad(xT) - _safe_log_ad(θT)) - z - _safe_log_ad(θT) - SpecialFunctions.loggamma(kT)
+        log_θ = _safe_log_ad(θT)
+        if _dual_has_inf(log_θ) && zp > 0.0
+            θp = _primal_f64(θT)
+            lpp = (kp > 100.0 ? _stirling_log_poisson_pdf_f64(kp, zp) :
+                   ((kp - 1.0) * log(zp) - zp - SpecialFunctions.loggamma(kp))) - log(θp)
+            dk = log(zp) - SpecialFunctions.digamma(kp)
+            dx = kp == 1.0 ? (-1.0 / θp) : ((kp - 1.0 - zp) / xp)
+            dθ = (zp - kp) / θp
+            return _scale_partials_safe(lpp, kT, dk) + _scale_partials_safe(0.0, xT, dx) + _scale_partials_safe(0.0, θT, dθ)
+        elseif kp > 100.0 && zp > 0.0 && isfinite(zp)
+            return _stirling_log_poisson_pdf_ad(kT, z) - log_θ
+        end
+        return (kT - one(T)) * (_safe_log_ad(xT) - log_θ) - z - log_θ - SpecialFunctions.loggamma(kT)
     elseif d isa LogNormal
         μ = d.μ
         σ = d.σ
@@ -1258,10 +1298,12 @@ end
             t_use = tol > 0.0 ? tol : 8.0 * eps(max(abs(vp), abs(xp), 0.0))
             return abs(vp - xp) <= t_use ? zero(T) : T(-Inf)
         end
-        xp <= 0.0 && return T(-Inf)
-        lx = log(T(x))
-        z = (lx - T(μ)) / T(σ)
-        return -lx - log(T(σ)) - T(0.5 * log(2π)) - T(0.5) * z * z
+        xp <= 0.0 && return convert(T, -Inf)
+        lx = _safe_log_ad(convert(T, x))
+        σT = convert(T, σ)
+        z = _safe_div_ad(lx - convert(T, μ), σT)
+        z2 = (_primal_f64(z) == 0.0 && _dual_has_inf(z)) ? zero(T) : (z * z)
+        return -lx - _safe_log_ad(σT) - convert(T, 0.5 * log(2π)) - convert(T, 0.5) * z2
     elseif d isa Dirac
         v = d.value
         T = promote_type(typeof(v), typeof(float(x)))
@@ -1318,12 +1360,12 @@ end
     elseif d isa Distributions.LocationScale
         μ = d.μ
         σ = d.σ
-        T = promote_type(typeof(μ), typeof(σ), typeof(float(x)), float(Distributions.partype(d.ρ)))
+        T = promote_type(typeof(μ), typeof(σ), typeof(float(x)), _dist_partype(d.ρ))
         μp = Float64(_primal_f64(μ))
         σp = Float64(_primal_f64(σ))
         if σp == 0.0
             t_use = tol > 0.0 ? tol : 8.0 * eps(max(abs(μp), abs(xp), 0.0))
-            return abs(μp - xp) <= t_use ? zero(T) : T(-Inf)
+            return abs(μp - xp) <= t_use ? zero(T) : convert(T, -Inf)
         end
         z_raw = (xp - μp) / σp
         z = if tol == 0.0 && _dist_has_atoms(d.ρ)
@@ -1340,9 +1382,9 @@ end
         tol_z = tol > 0.0 ? tol / abs(σp) : 0.0
         lp = _logpdf_ad(d.ρ, z, tol_z)
         if _is_atom_at_ad(d.ρ, z, tol_z)
-            return T(lp)
+            return convert(T, lp)
         else
-            return T(lp) - log(abs(T(σ)))
+            return convert(T, lp) - log(abs(convert(T, σ)))
         end
     elseif d isa Distributions.MixtureModel
         cs = Distributions.components(d)
@@ -1397,11 +1439,9 @@ end
         λ = Distributions.scale(d)
         T = promote_type(typeof(k), typeof(λ), typeof(float(x)))
         xp <= 0.0 && return zero(T)
-        isinf(xp) && return T(-Inf)
-        λp = _primal_f64(λ)
-        log_z = (isfinite(xp) && isfinite(λp) && λp > 0.0 && abs(xp - λp) <= 0.25 * λp) ?
-                log1p((T(x) - T(λ)) / T(λ)) : (log(T(x)) - log(T(λ)))
-        return -exp(T(k) * log_z)
+        isinf(xp) && return convert(T, -Inf)
+        log_z = _log_ratio_near(convert(T, x), convert(T, λ))
+        return -exp(convert(T, k) * log_z)
     elseif d isa Gamma || d isa Erlang
         k = Distributions.shape(d)
         θ = Distributions.scale(d)
@@ -1426,7 +1466,7 @@ end
                 s3 = exp(lp_p / 3.0)
                 return convert(T, -(((exp(log_P - convert(T, lp_p)) * s3) * s3) * s3))
             end
-            return -exp(log_P)
+            return _log1mexp_ad(log_P)
         end
         return _gamma_logq_ad(kT, z)
     elseif d isa LogNormal
@@ -1447,7 +1487,7 @@ end
         if μ isa Float64 && σ isa Float64 && x isa AbstractFloat
             return Distributions.logccdf(d, xp)
         end
-        z = (log(T(x)) - T(μ)) / (T(σ) * T(sqrt(2.0)))
+        z = _safe_div_ad(_safe_log_ad(convert(T, x)) - convert(T, μ), convert(T, σ) * convert(T, sqrt(2.0)))
         if _primal_f64(z) > 20.0
             # Asymptotic expansion of log(0.5 * erfc(z)) for z > 20: accurate to < 1e-17
             # in both value and ForwardDiff derivatives, with zero Float64 underflow!
@@ -1500,19 +1540,19 @@ end
     elseif d isa Distributions.LocationScale
         μ = d.μ
         σ = d.σ
-        T = promote_type(typeof(μ), typeof(σ), typeof(float(x)), float(Distributions.partype(d.ρ)))
+        T = promote_type(typeof(μ), typeof(σ), typeof(float(x)), _dist_partype(d.ρ))
         μp = Float64(_primal_f64(μ))
         σp = Float64(_primal_f64(σ))
         if σp == 0.0
-            return xp < μp - tol ? zero(T) : T(-Inf)
+            return xp < μp - tol ? zero(T) : convert(T, -Inf)
         elseif σp > 0.0
             z = _affine_discrete_eval_z(d.ρ, x, μ, σ, xp, μp, σp, tol, :gt, T)
             tol_z = tol > 0.0 ? tol / σp : 0.0
-            return T(_logccdf_ad(d.ρ, z, tol_z))
+            return convert(T, _logccdf_ad(d.ρ, z, tol_z))
         else
             z = _affine_discrete_eval_z(d.ρ, x, μ, σ, xp, μp, σp, tol, :gt, T)
             tol_z = tol > 0.0 ? tol / abs(σp) : 0.0
-            return T(_logcdf_strict_ad(d.ρ, z, tol_z))
+            return convert(T, _logcdf_strict_ad(d.ρ, z, tol_z))
         end
     elseif d isa Distributions.MixtureModel
         cs = Distributions.components(d)
@@ -1534,7 +1574,7 @@ end
         T = promote_type(typeof(float(λ)), typeof(float(x)))
         xs = _snap_discrete_x(d, xp, tol)
         xs < 0.0 && return zero(T)
-        if Distributions.partype(d) <: AbstractFloat && x isa AbstractFloat
+        if _dist_partype(d) <: AbstractFloat && x isa AbstractFloat
             return _safe_logccdf(d, xs)
         end
         kf = floor(xs)
@@ -1594,7 +1634,7 @@ end
         xs = _snap_discrete_x(d, xp, tol)
         xs < 0.0 && return zero(T)
         xs >= Float64(n) && return T(-Inf)
-        if Distributions.partype(d) <: AbstractFloat && x isa AbstractFloat
+        if _dist_partype(d) <: AbstractFloat && x isa AbstractFloat
             return _safe_logccdf(d, xs)
         end
         kf = floor(xs)
@@ -1605,7 +1645,7 @@ end
         T = promote_type(typeof(float(r)), typeof(float(p)), typeof(float(x)))
         xs = _snap_discrete_x(d, xp, tol)
         xs < 0.0 && return zero(T)
-        if Distributions.partype(d) <: AbstractFloat && x isa AbstractFloat
+        if _dist_partype(d) <: AbstractFloat && x isa AbstractFloat
             return _safe_logccdf(d, xs)
         end
         kf = floor(xs)
@@ -1615,9 +1655,9 @@ end
         return _log_incbeta_ad(one(T) - pt, pt, kf + 1.0, rt)
     elseif d isa DiscreteUnivariateDistribution
         xs = _snap_discrete_x(d, xp, tol)
-        return (Distributions.partype(d) <: AbstractFloat && x isa AbstractFloat) ? _safe_logccdf(d, xs) : Distributions.logccdf(d, x isa AbstractFloat ? xs : x)
+        return (_dist_partype(d) <: AbstractFloat && x isa AbstractFloat) ? _safe_logccdf(d, xs) : Distributions.logccdf(d, x isa AbstractFloat ? xs : x)
     else
-        return (Distributions.partype(d) <: AbstractFloat && x isa AbstractFloat) ? _safe_logccdf(d, xp) : Distributions.logccdf(d, x)
+        return (_dist_partype(d) <: AbstractFloat && x isa AbstractFloat) ? _safe_logccdf(d, xp) : Distributions.logccdf(d, x)
     end
 end
 
@@ -1678,19 +1718,19 @@ end
     elseif d isa Distributions.LocationScale
         μ = d.μ
         σ = d.σ
-        T = promote_type(typeof(μ), typeof(σ), typeof(float(x)), float(Distributions.partype(d.ρ)))
+        T = promote_type(typeof(μ), typeof(σ), typeof(float(x)), _dist_partype(d.ρ))
         μp = Float64(_primal_f64(μ))
         σp = Float64(_primal_f64(σ))
         if σp == 0.0
-            return xp <= μp + tol ? zero(T) : T(-Inf)
+            return xp <= μp + tol ? zero(T) : convert(T, -Inf)
         elseif σp > 0.0
             z = _affine_discrete_eval_z(d.ρ, x, μ, σ, xp, μp, σp, tol, :ge, T)
             tol_z = tol > 0.0 ? tol / σp : 0.0
-            return T(_logsurv_ge_ad(d.ρ, z, tol_z))
+            return convert(T, _logsurv_ge_ad(d.ρ, z, tol_z))
         else
             z = _affine_discrete_eval_z(d.ρ, x, μ, σ, xp, μp, σp, tol, :ge, T)
             tol_z = tol > 0.0 ? tol / abs(σp) : 0.0
-            return T(_logcdf_inclusive_ad(d.ρ, z, tol_z))
+            return convert(T, _logcdf_inclusive_ad(d.ρ, z, tol_z))
         end
     elseif d isa Distributions.MixtureModel
         cs = Distributions.components(d)

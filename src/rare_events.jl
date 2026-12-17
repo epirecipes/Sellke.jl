@@ -225,12 +225,13 @@ function _build_tilted_dwell(d::UnivariateDistribution, μ_target::Float64,
             (isfinite(θ_t) && θ_t > 0.0) || throw(ArgumentError("Gamma/Erlang tilt=$tf overflows tilted scale (scale=$θ0)."))
             return (d_tilt = Gamma(α, θ_t), tilt_param = tf, tilted = true)
         elseif d isa LogNormal
-            return (d_tilt = LogNormal(d.μ + tf, d.σ), tilt_param = tf, tilted = true)
+            d_t = LogNormal(d.μ + tf, d.σ)
+            return d_t == d ? (d_tilt = d, tilt_param = 0.0, tilted = false) : (d_tilt = d_t, tilt_param = tf, tilted = true)
         elseif d isa Weibull
             α, θ0 = Float64(Distributions.shape(d)), Float64(Distributions.scale(d))
-            θ_t = exp(log(θ0) + tf)
+            θ_t = tf < 1e-4 ? (θ0 + θ0 * expm1(tf)) : exp(log(θ0) + tf)
             (isfinite(θ_t) && θ_t > 0.0) || throw(ArgumentError("Weibull tilt=$tf overflows scale (scale=$θ0)."))
-            return (d_tilt = Weibull(α, θ_t), tilt_param = tf, tilted = true)
+            return θ_t == θ0 ? (d_tilt = d, tilt_param = 0.0, tilted = false) : (d_tilt = Weibull(α, θ_t), tilt_param = tf, tilted = true)
         else
             return (d_tilt = d, tilt_param = 0.0, tilted = false)
         end
@@ -301,6 +302,7 @@ end
         α = Float64(Distributions.shape(d_orig))
         θ0 = Float64(Distributions.scale(d_orig))
         θ1 = Float64(Distributions.scale(d_tilt))
+        θ0 == θ1 && return 0.0
         # R25-M14: Near-unity log1p ratio preserves adjacent-ULP scale differences (e.g. θ1 = nextfloat(θ0))
         @inline _lr_ratio(a::Float64, b::Float64)::Float64 =
             (0.5 * b <= a <= 2.0 * b) ? log1p((a - b) / b) : (log(a) - log(b))
@@ -313,6 +315,15 @@ end
             -(exp(α * _lr_ratio(x, θ1)) * (-expm1(-α * log_θ_ratio)))
         end
         return -α * log_θ_ratio - diff
+    elseif d_orig isa LogNormal && d_tilt isa LogNormal &&
+           Float64(d_orig.σ) == Float64(d_tilt.σ) && Float64(d_orig.σ) > 0.0
+        μ0 = Float64(d_orig.μ)
+        μ1 = Float64(d_tilt.μ)
+        σ = Float64(d_orig.σ)
+        μ0 == μ1 && return 0.0
+        isinf(x) && return (μ1 > μ0 ? -Inf : Inf)
+        x <= 0.0 && return (μ1 > μ0 ? Inf : -Inf)
+        return -(log(x) - 0.5 * (μ0 + μ1)) * (μ1 - μ0) / (σ * σ)
     else
         return Float64(Distributions.logpdf(d_orig, x)) - Float64(Distributions.logpdf(d_tilt, x))
     end
@@ -1052,6 +1063,8 @@ function rare_event_exceedance_posterior(S0::Integer, I0::Integer,
                 if req > β_crit
                     β_crit = req
                     strict_zero = false
+                elseif req == 0.0 && Q_m > 0.0 && β_crit == 0.0
+                    strict_zero = true
                 end
             end
             Q_prev = Q_m
