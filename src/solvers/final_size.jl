@@ -9,8 +9,9 @@
 Time-free Level-1 Sellke least-closure final-size engine (ADR-002).
 Uses lazy `O(Z)` Rényi order-statistic spacings (`LANE_Q_ORD`) for homogeneous classes
 and sorted `LANE_Q_IND` thresholds for heterogeneous susceptibility classes.
-Guaranteed pathwise identical to `SellkeIndividual()` run to extinction on all Level-1
-models (`T1`–`T7a`, `T8`, `T9`, `T21`) under the same `SellkeNoise` (ADR-004).
+Guaranteed pathwise identical to `SellkeIndividual()` run to extinction on all single-role
+Level-1 models (`T1`–`T7a`, `T8`, `T9`, `T21`) under the same `SellkeNoise` (ADR-004);
+on multi-role Level-1 models, both engines agree in distribution (`:counts` equivalence).
 """
 struct SellkeFinalSize <: AbstractSellkeAlgorithm end
 
@@ -1040,6 +1041,10 @@ function beta_interval(unit_report::CompilationReport, u0map, z_obs::Int, noise:
 
     sc = unit_report.structural
     adapted = sc.adapted
+    meta_bi = adapted.system_metadata
+    if meta_bi !== nothing && meta_bi.interventions !== nothing
+        throw(ArgumentError("`beta_interval` does not support embedded `@interventions`; simulate with `SellkeHybrid()`."))
+    end
     l1 = unit_report.level1
     u0 = u0map isa AbstractVector{<:Integer} ? Int.(u0map) :
          (Base.@lock _SYMBOLICS_LOCK resolve_u0(adapted, u0map))
@@ -2159,6 +2164,10 @@ function rao_blackwell_posterior(rn::ReactionSystem, u0map, pmap, z_obs::Int,
     _get_cached_het_dists(unit_rep)
     _get_cached_l1_inf_pos(unit_rep)
     adapted_rb = unit_rep.structural.adapted
+    meta_rb = adapted_rb.system_metadata
+    if meta_rb !== nothing && meta_rb.interventions !== nothing
+        throw(ArgumentError("`rao_blackwell_posterior` does not support embedded `@interventions`; simulate with `SellkeHybrid()`."))
+    end
     u0_vec = u0map isa AbstractVector{<:Integer} ? Int.(u0map) :
              (Base.@lock _SYMBOLICS_LOCK resolve_u0(adapted_rb, u0map))
     length(u0_vec) == length(adapted_rb.species) ||

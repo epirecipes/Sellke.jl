@@ -300,7 +300,8 @@ Exact CTMC jump-path log-likelihood for an autonomous Markov model:
 Requires `sol` to have been simulated with `save_events = true` (or `net_jump = true`,
 in which case compatible reactions sharing identical net stoichiometry are summed).
 Rejects models carrying non-exponential Sellke dwell metadata, heterogeneity,
-non-well-mixed engines, or `saveat`-coarsened trajectories.
+non-well-mixed engines, or (when `net_jump = true`) `saveat`-coarsened trajectories
+without an event ledger.
 """
 function loglikelihood_jump_path(sol::SellkeSolution, pmap = nothing; net_jump::Bool = false)::Float64
     _validate_wellmixed_continuous_solution(sol, "loglikelihood_jump_path")
@@ -761,6 +762,11 @@ end
     xp = Float64(_primal_f64(x))
     if d isa DiscreteUnivariateDistribution
         return true
+    elseif d isa LogNormal && _primal_f64(d.σ) == 0.0
+        vp = exp(Float64(_primal_f64(d.μ)))
+        isfinite(vp) || return (isinf(vp) && isinf(xp) && sign(vp) == sign(xp))
+        t_use = tol > 0.0 ? tol : 8.0 * eps(max(abs(vp), abs(xp), 0.0))
+        return abs(vp - xp) <= t_use
     elseif d isa Dirac
         vp = Float64(_primal_f64(d.value))
         isfinite(vp) || return (isinf(vp) && isinf(xp) && sign(vp) == sign(xp))
@@ -1050,7 +1056,7 @@ end
         x_eff = tol > 0.0 ? _snap_discrete_x(d, Float64(x), tol) : Float64(x)
         return _safe_logcdf_strict(d, x_eff)
     end
-    if !_dist_has_atoms(d)
+    if !_is_atom_at_ad(d, x, tol)
         return _logcdf_inclusive_ad(d, x, tol)
     end
     lc = _logcdf_inclusive_ad(d, x, tol)
@@ -1062,66 +1068,76 @@ end
     return lc + log(-expm1(lp - lc))
 end
 
-@inline function _trunc_logZ_ad(u::UnivariateDistribution, lo::Float64, hi::Float64, tol_lo::Float64, tol_hi::Float64)
-    if !isfinite(lo) && !isfinite(hi)
+# R25-H13 (C-H9 / B-L3): Unified AD-safe log-probability of an interval with strict/inclusive lower bound
+# and inclusive upper bound `hi`, using logccdf-space, logcdf-space, and bounded discrete log-PMF fallback.
+@inline function _trunc_interval_logmass_ad(u::UnivariateDistribution, lo::Real, hi::Float64,
+                                            include_lo::Bool, tol_lo::Float64, tol_hi::Float64)
+    lo_p = Float64(_primal_f64(lo))
+    if !isfinite(lo_p) && !isfinite(hi)
         return 0.0
     elseif !isfinite(hi)
-        return _logsurv_ge_ad(u, lo, tol_lo)
-    elseif !isfinite(lo)
+        return include_lo ? _logsurv_ge_ad(u, lo, tol_lo) : _logccdf_ad(u, lo, tol_lo)
+    elseif !isfinite(lo_p)
         return _logcdf_inclusive_ad(u, hi, tol_hi)
     else
-        la = _logsurv_ge_ad(u, lo, tol_lo)
+        la = include_lo ? _logsurv_ge_ad(u, lo, tol_lo) : _logccdf_ad(u, lo, tol_lo)
         lb = _logccdf_ad(u, hi, tol_hi)
+        T = promote_type(typeof(la), typeof(lb), typeof(float(lo)), Float64)
         lap, lbp = _primal_f64(la), _primal_f64(lb)
         if !isfinite(lap)
-            return la
+            return convert(T, la)
         elseif !isfinite(lbp)
-            return la
+            return convert(T, la)
         elseif lbp >= lap || lap > -1e-6
-            # R24-M29: Deep left-tail truncation (where logccdf(lo) ≈ logccdf(hi) ≈ 0) —
-            # compute log Z in logcdf-space (AD-safe) and fall back to bounded discrete log-PMF sum.
             lf_hi = _logcdf_inclusive_ad(u, hi, tol_hi)
-            lf_lo = _logcdf_strict_ad(u, lo, tol_lo)
+            lf_lo = include_lo ? _logcdf_strict_ad(u, lo, tol_lo) : _logcdf_inclusive_ad(u, lo, tol_lo)
+            Tf = promote_type(T, typeof(lf_hi), typeof(lf_lo))
             lf_hip, lf_lop = _primal_f64(lf_hi), _primal_f64(lf_lo)
             if isfinite(lf_hip)
                 if !isfinite(lf_lop)
-                    return oftype(la, lf_hi)
+                    return convert(Tf, lf_hi)
                 elseif lf_lop < lf_hip
-                    return oftype(la, lf_hi + log(-expm1(lf_lo - lf_hi)))
+                    return convert(Tf, lf_hi + log(-expm1(lf_lo - lf_hi)))
                 end
             end
             if _is_integer_lattice_dist(u)
                 d_lo = try Float64(Distributions.minimum(u)) catch; -Inf end
                 d_hi = try Float64(Distributions.maximum(u)) catch; Inf end
-                k_lo_f = ceil(max(lo, d_lo))
+                k_lo_raw = include_lo ? ceil(lo_p) : (floor(lo_p) + 1.0)
+                k_lo_f = max(k_lo_raw, ceil(d_lo))
                 k_hi_f = floor(min(hi, d_hi))
                 if isfinite(k_lo_f) && isfinite(k_hi_f) && k_lo_f <= k_hi_f &&
                    (k_hi_f - k_lo_f) <= 10_000.0 &&
                    abs(k_lo_f) < Float64(typemax(Int) - 1024) && abs(k_hi_f) < Float64(typemax(Int) - 1024)
                     k_lo_i, k_hi_i = Int(k_lo_f), Int(k_hi_f)
                     lps = [_logpdf_ad(u, Float64(k), 0.0) for k in k_lo_i:k_hi_i]
+                    Td = promote_type(Tf, eltype(lps))
                     m_p = -Inf
                     for lp in lps
                         v = _primal_f64(lp)
                         v > m_p && (m_p = v)
                     end
                     if isfinite(m_p)
-                        z_sum = zero(la)
+                        z_sum = zero(Td)
                         for lp in lps
-                            isfinite(_primal_f64(lp)) && (z_sum += exp(lp - m_p))
+                            isfinite(_primal_f64(lp)) && (z_sum += exp(convert(Td, lp) - m_p))
                         end
                         if _primal_f64(z_sum) > 0.0
-                            return oftype(la, m_p + log(z_sum))
+                            return convert(Td, m_p + log(z_sum))
                         end
                     end
                 end
             end
             if lbp >= lap
-                return oftype(la, -Inf)
+                return convert(Tf, -Inf)
             end
         end
-        return la + log(-expm1(lb - la))
+        return convert(T, la) + log(-expm1(convert(T, lb) - convert(T, la)))
     end
+end
+
+@inline function _trunc_logZ_ad(u::UnivariateDistribution, lo::Float64, hi::Float64, tol_lo::Float64, tol_hi::Float64)
+    return _trunc_interval_logmass_ad(u, lo, hi, true, tol_lo, tol_hi)
 end
 
 @inline function _logpdf_ad(d::UnivariateDistribution, x::Real, tol::Float64 = 0.0)
@@ -1140,8 +1156,9 @@ end
             kp = _primal_f64(k)
             return kp == 1.0 ? -log(T(λ)) : (kp < 1.0 ? T(Inf) : T(-Inf))
         end
-        z = T(x) / T(λ)
-        return log(T(k)) - log(T(λ)) + (T(k) - one(T)) * log(z) - z^T(k)
+        log_z = log(T(x)) - log(T(λ))
+        zk = exp(T(k) * log_z)
+        return log(T(k)) - log(T(λ)) + (T(k) - one(T)) * log_z - zk
     elseif d isa Gamma || d isa Erlang
         k = Distributions.shape(d)
         θ = Distributions.scale(d)
@@ -1157,10 +1174,24 @@ end
         μ = d.μ
         σ = d.σ
         T = promote_type(typeof(μ), typeof(σ), typeof(float(x)))
+        if _primal_f64(σ) == 0.0
+            v = exp(T(μ))
+            vp = Float64(_primal_f64(v))
+            if !isfinite(vp)
+                return (isinf(vp) && isinf(xp) && sign(vp) == sign(xp)) ? zero(T) : T(-Inf)
+            end
+            t_use = tol > 0.0 ? tol : 8.0 * eps(max(abs(vp), abs(xp), 0.0))
+            return abs(vp - xp) <= t_use ? zero(T) : T(-Inf)
+        end
         xp <= 0.0 && return T(-Inf)
         lx = log(T(x))
         z = (lx - T(μ)) / T(σ)
         return -lx - log(T(σ)) - T(0.5 * log(2π)) - T(0.5) * z * z
+    elseif d isa LogNormal && _primal_f64(d.σ) == 0.0
+        vp = exp(Float64(_primal_f64(d.μ)))
+        isfinite(vp) || return (isinf(vp) && isinf(xp) && sign(vp) == sign(xp))
+        t_use = tol > 0.0 ? tol : 8.0 * eps(max(abs(vp), abs(xp), 0.0))
+        return abs(vp - xp) <= t_use
     elseif d isa Dirac
         v = d.value
         T = promote_type(typeof(v), typeof(float(x)))
@@ -1297,7 +1328,7 @@ end
         T = promote_type(typeof(k), typeof(λ), typeof(float(x)))
         xp <= 0.0 && return zero(T)
         isinf(xp) && return T(-Inf)
-        return -(T(x) / T(λ))^T(k)
+        return -exp(T(k) * (log(T(x)) - log(T(λ))))
     elseif d isa Gamma || d isa Erlang
         k = Distributions.shape(d)
         θ = Distributions.scale(d)
@@ -1312,6 +1343,10 @@ end
         μ = d.μ
         σ = d.σ
         T = promote_type(typeof(μ), typeof(σ), typeof(float(x)))
+        if _primal_f64(σ) == 0.0
+            vp = exp(Float64(_primal_f64(μ)))
+            return xp < vp - tol ? zero(T) : T(-Inf)
+        end
         xp <= 0.0 && return zero(T)
         isinf(xp) && return T(-Inf)
         if μ isa Float64 && σ isa Float64 && x isa AbstractFloat
@@ -1365,16 +1400,8 @@ end
         x_eff = (isfinite(lo) && abs(xp - lo) <= tol_lo) ? lo : xp
         logZ = _trunc_logZ_ad(d.untruncated, lo, hi, tol_lo, tol_hi)
         isfinite(_primal_f64(logZ)) || return oftype(logZ, -Inf)
-        lx = _logccdf_ad(d.untruncated, (x isa AbstractFloat ? x_eff : x), tol)
-        if !isfinite(hi)
-            return lx - logZ
-        end
-        lb = _logccdf_ad(d.untruncated, hi, tol_hi)
-        lxp, lbp = _primal_f64(lx), _primal_f64(lb)
-        !isfinite(lxp) && return oftype(lx - logZ, -Inf)
-        !isfinite(lbp) && return lx - logZ
-        lbp >= lxp && return oftype(lx - logZ, -Inf)
-        return lx + log(-expm1(lb - lx)) - logZ
+        lnum = _trunc_interval_logmass_ad(d.untruncated, (x isa AbstractFloat ? x_eff : x), hi, false, tol, tol_hi)
+        return lnum - logZ
     elseif d isa Distributions.LocationScale
         μ = d.μ
         σ = d.σ
@@ -1540,16 +1567,8 @@ end
         x_eff = (isfinite(hi) && abs(xp - hi) <= tol_hi) ? hi : xp
         logZ = _trunc_logZ_ad(d.untruncated, lo, hi, tol_lo, tol_hi)
         isfinite(_primal_f64(logZ)) || return oftype(logZ, -Inf)
-        lx = _logsurv_ge_ad(d.untruncated, (x isa AbstractFloat ? x_eff : x), tol)
-        if !isfinite(hi)
-            return lx - logZ
-        end
-        lb = _logccdf_ad(d.untruncated, hi, tol_hi)
-        lxp, lbp = _primal_f64(lx), _primal_f64(lb)
-        !isfinite(lxp) && return oftype(lx - logZ, -Inf)
-        !isfinite(lbp) && return lx - logZ
-        lbp >= lxp && return oftype(lx - logZ, -Inf)
-        return lx + log(-expm1(lb - lx)) - logZ
+        lnum = _trunc_interval_logmass_ad(d.untruncated, (x isa AbstractFloat ? x_eff : x), hi, true, tol, tol_hi)
+        return lnum - logZ
     elseif d isa Distributions.LocationScale
         μ = d.μ
         σ = d.σ
@@ -1855,8 +1874,7 @@ function _eval_auto_spec_generic(adapted::AdaptedSystem, sc::StructuralClassific
         elseif mspec.dwell === :weibull
             Weibull(mspec.shape, mean_d / SpecialFunctions.gamma(1.0 + 1.0 / mspec.shape))
         elseif mspec.dwell === :lognormal
-            s2 = log1p(mspec.cv * mspec.cv)
-            LogNormal(log(mean_d) - 0.5 * s2, sqrt(s2))
+            lognormal_mean_cv(mean_d, mspec.cv)
         elseif mspec.dwell === :fixed
             Dirac(mean_d)
         else
@@ -1893,8 +1911,13 @@ end
     return false
 end
 
+@inline function _is_memoryless_exit_dist(d)::Bool
+    return d isa _ExpRateExit || d isa Exponential || (d isa Weibull && _primal_f64(Distributions.shape(d)) == 1.0)
+end
+
 function _score_autonomous_exit(gspec, rx_idx::Int, τ::Float64, init_age::Float64, ::Type{T};
-                                τ_tol::Float64 = 0.0, conditioned::Bool = false) where {T <: Real}
+                                τ_tol::Float64 = 0.0, conditioned::Bool = false,
+                                Δτ_obs::Float64 = NaN) where {T <: Real}
     cond = conditioned || (init_age > 0.0)
     if cond && (τ < init_age - τ_tol || (init_age == 0.0 && τ <= 0.0) ||
                 (τ <= init_age && _gspec_has_atom_at(gspec, init_age, τ_tol)))
@@ -1906,6 +1929,17 @@ function _score_autonomous_exit(gspec, rx_idx::Int, τ::Float64, init_age::Float
     elseif pol === :competing
         m = findfirst(==(rx_idx), gspec.rx_idxs)
         m === nothing && return T(-Inf)
+        # R25-M22: For pre-aged memoryless competing clocks, score directly with observed residual Δτ_obs
+        # to avoid catastrophic cancellation `(t0 + Δτ) - (t0 - init_age) ≈ init_age` at huge founder ages.
+        if cond && init_age > 0.0 && isfinite(Δτ_obs) && Δτ_obs >= 0.0 &&
+           all(_is_memoryless_exit_dist, gspec.dists)
+            ll_m = T(_logpdf_ad(gspec.dists[m], Δτ_obs, 0.0))
+            for j in eachindex(gspec.dists)
+                j == m && continue
+                ll_m += T(_logccdf_ad(gspec.dists[j], Δτ_obs, 0.0))
+            end
+            return ll_m
+        end
         if cond
             lc_init = zero(T)
             for j in eachindex(gspec.dists)
@@ -1988,6 +2022,11 @@ end
         return zero(T)
     elseif d isa _ExpRateExit
         return _primal_f64(d.rate) > 0.0 ? T(-Inf) : zero(T)
+    elseif d isa LogNormal && _primal_f64(d.σ) == 0.0
+        vp = exp(Float64(_primal_f64(d.μ)))
+        isfinite(vp) || return (isinf(vp) && isinf(xp) && sign(vp) == sign(xp))
+        t_use = tol > 0.0 ? tol : 8.0 * eps(max(abs(vp), abs(xp), 0.0))
+        return abs(vp - xp) <= t_use
     elseif d isa Dirac
         vp = _primal_f64(d.value)
         return (isinf(vp) && vp > 0.0) ? zero(T) : T(-Inf)
@@ -2071,6 +2110,15 @@ function _score_autonomous_censored(gspec, τ_c::Float64, init_age::Float64, ::T
     if pol === :invalid
         return T(-Inf)
     elseif pol === :competing
+        if cond && init_age > 0.0 && isfinite(t0_founder) && isfinite(t_end) && !isinf(τ_c) &&
+           all(_is_memoryless_exit_dist, gspec.dists)
+            Δτ_c = max(0.0, t_end - t0_founder)
+            ll_m = zero(T)
+            for j in eachindex(gspec.dists)
+                ll_m += T(_logccdf_ad(gspec.dists[j], Δτ_c, 0.0))
+            end
+            return ll_m
+        end
         lc_init = zero(T)
         if cond
             for j in eachindex(gspec.dists)
@@ -2332,7 +2380,9 @@ function loglikelihood_sellke_path(sol::SellkeSolution, pmap = nothing)
             else
                 generic_auto_specs[src]
             end
-            ll += _score_autonomous_exit(gspec, rk, τ, init_a, T; τ_tol = τ_tol, conditioned = is_zero_ih_founder)
+            Δτ_obs = init_a > 0.0 ? max(0.0, tk - t0_prob) : NaN
+            ll += _score_autonomous_exit(gspec, rk, τ, init_a, T; τ_tol = τ_tol,
+                                         conditioned = is_zero_ih_founder, Δτ_obs = Δτ_obs)
         end
 
         if tk == t0_prob

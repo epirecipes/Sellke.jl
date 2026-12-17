@@ -535,6 +535,7 @@ function Base.getindex(sol::SellkeSolution, name::Symbol)
 end
 
 function Base.getindex(sol::SellkeSolution, syms::AbstractVector)
+    syms isa AbstractVector{<:Integer} && return sol.u[syms]
     if all(s -> (s isa Symbol && findfirst(==(s), sol.species_names) !== nothing) || !(s isa Symbol), syms)
         try
             idxs = Int[_resolve_sol_species_index(sol, s) for s in syms]

@@ -222,12 +222,18 @@ end
 # R24-H6/H7/H8: Mantissa-exponent arithmetic for overflow/underflow-free loadings V and hazards H
 @inline function _lr_me_norm(v::Float64, e::Int)::Tuple{Float64, Int}
     v == 0.0 && return (0.0, 0)
+    !isfinite(v) && return (v, 0)
     m, ex = frexp(v)
     return (m, e + ex)
 end
 @inline function _lr_me_add(v1::Float64, e1::Int, v2::Float64, e2::Int)::Tuple{Float64, Int}
     v1 == 0.0 && return _lr_me_norm(v2, e2)
     v2 == 0.0 && return _lr_me_norm(v1, e1)
+    if !isfinite(v1) || !isfinite(v2)
+        return (v1 + v2, 0)
+    end
+    v1, e1 = _lr_me_norm(v1, e1)
+    v2, e2 = _lr_me_norm(v2, e2)
     if e1 >= e2
         de = e2 - e1
         s = de < -60 ? v1 : (v1 + ldexp(v2, de))
@@ -240,7 +246,13 @@ end
 end
 @inline function _lr_me_sub_nonneg(v1::Float64, e1::Int, v2::Float64, e2::Int)::Tuple{Float64, Int}
     v1 <= 0.0 && return (0.0, 0)
-    v2 <= 0.0 && return (v1, e1)
+    v2 <= 0.0 && return _lr_me_norm(v1, e1)
+    if !isfinite(v1) || !isfinite(v2)
+        s = v1 - v2
+        return (s > 0.0 ? s : 0.0, 0)
+    end
+    v1, e1 = _lr_me_norm(v1, e1)
+    v2, e2 = _lr_me_norm(v2, e2)
     if e2 > e1
         return (0.0, 0)
     end
@@ -250,14 +262,18 @@ end
 end
 @inline function _lr_me_mul(v1::Float64, e1::Int, v2::Float64, e2::Int)::Tuple{Float64, Int}
     (v1 == 0.0 || v2 == 0.0) && return (0.0, 0)
+    if !isfinite(v1) || !isfinite(v2)
+        return (v1 * v2, 0)
+    end
     m1, x1 = frexp(v1); m2, x2 = frexp(v2)
     return _lr_me_norm(m1 * m2, e1 + e2 + x1 + x2)
 end
-@inline _lr_me_to_f64(v::Float64, e::Int)::Float64 = v == 0.0 ? 0.0 : ldexp(v, e)
+@inline _lr_me_to_f64(v::Float64, e::Int)::Float64 = v == 0.0 ? 0.0 : (!isfinite(v) ? v : ldexp(v, e))
 @inline function _lr_me_ge_f64(v::Float64, e::Int, q::Float64)::Bool
     q <= 0.0 && return true
     v <= 0.0 && return false
     isinf(q) && return false
+    !isfinite(v) && return v > 0.0
     mv, ev = frexp(v); mq, eq = frexp(q)
     ev_tot = e + ev
     return ev_tot != eq ? (ev_tot > eq) : (mv >= mq)
@@ -265,11 +281,21 @@ end
 @inline function _lr_me_gt(v1::Float64, e1::Int, v2::Float64, e2::Int)::Bool
     v1 <= 0.0 && return false
     v2 <= 0.0 && return true
+    if !isfinite(v1) || !isfinite(v2)
+        return v1 > v2
+    end
+    v1, e1 = _lr_me_norm(v1, e1)
+    v2, e2 = _lr_me_norm(v2, e2)
     return e1 != e2 ? (e1 > e2) : (v1 > v2)
 end
 @inline function _lr_me_small_ratio(v::Float64, e::Int, vp::Float64, ep::Int)::Bool
     vp <= 0.0 && return false
     v <= 0.0 && return true
+    if !isfinite(v) || !isfinite(vp)
+        return isfinite(v) && isinf(vp)
+    end
+    v, e = _lr_me_norm(v, e)
+    vp, ep = _lr_me_norm(vp, ep)
     return (e - ep) < -40 || ((e - ep) <= -39 && ldexp(v, e - ep) <= 1e-12 * vp)
 end
 @inline function _lr_me_q_rem(q::Float64, av::Float64, ae::Int)::Float64
@@ -1192,14 +1218,14 @@ function build_epn(contact::MultiLayer, dwell_dist::UnivariateDistribution;
     if βf > 0.0
         for (l_idx, layer) in enumerate(contact.layers)
             layer.β > 0.0 || continue
-            for grp in layer.groups
+            for (g_idx, grp) in enumerate(layer.groups)
                 m = length(grp)
                 m <= 1 && continue
                 inv_denom = layer.freq_dep ? (1.0 / Float64(m)) : 1.0
                 for a in 1:m, b in 1:m
                     a == b && continue
                     j = grp[a]; i = grp[b]
-                    e_thresh = draw_exp(noise, LANE_Q_IND, pack_entity_id(l_idx + 2, j), i, 1)
+                    e_thresh = draw_exp(noise, LANE_Q_IND, pack_entity_id(l_idx + 2, j), i, g_idx)
                     if _lr_safe_prod4(βf, layer.β, inv_denom, dwells[j]) >= e_thresh
                         push!(src, j); push!(dst, i)
                     end

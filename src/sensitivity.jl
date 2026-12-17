@@ -57,16 +57,25 @@ end
 
 @inline function _janon_s1(y_share::AbstractVector{Float64}, y_ab::AbstractVector{Float64})::Float64
     n = length(y_share)
+    # R25-M37: Scale inputs by max_abs so large constant/finite responses never overflow sums or squares
+    s_max = 0.0
+    @inbounds for i in 1:n
+        a = abs(y_share[i]); b = abs(y_ab[i])
+        a > s_max && (s_max = a)
+        b > s_max && (s_max = b)
+    end
+    (s_max == 0.0 || !isfinite(s_max)) && return isfinite(s_max) ? 0.0 : NaN
+    inv_s = 1.0 / s_max
     m = 0.0
     @inbounds for i in 1:n
-        m += y_share[i] + y_ab[i]
+        m += y_share[i] * inv_s + y_ab[i] * inv_s
     end
     m /= (2.0 * n)
     num = 0.0
     den = 0.0
     @inbounds for i in 1:n
-        a = y_share[i] - m
-        b = y_ab[i] - m
+        a = y_share[i] * inv_s - m
+        b = y_ab[i] * inv_s - m
         num += a * b
         den += 0.5 * (a * a + b * b)
     end
@@ -271,22 +280,43 @@ function sellke_sobol(prob::SellkeProblem,
         end
     end
 
-    # Pooled sample mean & variance across yA and yB
-    y_all = vcat(yA, yB)
-    t_mean = sum(y_all) / length(y_all)
-    t_var = sum((v - t_mean)^2 for v in y_all) / (length(y_all) - 1)
+    # R25-M37: Normalize all responses by common finite scale before pooled moments, Sobol indices & bootstrap
+    y_scale = 0.0
+    for v in yA; av = abs(v); av > y_scale && (y_scale = av); end
+    for v in yB; av = abs(v); av > y_scale && (y_scale = av); end
+    for v in y_swap; av = abs(v); av > y_scale && (y_scale = av); end
+    for k in 1:n_factors
+        for v in yAB[k]; av = abs(v); av > y_scale && (y_scale = av); end
+    end
+    if y_scale > 0.0 && isfinite(y_scale)
+        inv_ys = 1.0 / y_scale
+        yA_s = Float64[v * inv_ys for v in yA]
+        yB_s = Float64[v * inv_ys for v in yB]
+        y_swap_s = Float64[v * inv_ys for v in y_swap]
+        yAB_s = [Float64[v * inv_ys for v in yAB[k]] for k in 1:n_factors]
+    else
+        y_scale = 1.0
+        yA_s = yA; yB_s = yB; y_swap_s = y_swap; yAB_s = yAB
+    end
+
+    # Pooled sample mean & variance across scaled yA_s and yB_s
+    y_all_s = vcat(yA_s, yB_s)
+    t_mean_s = _exact_sum_f64(y_all_s) / length(y_all_s)
+    t_var_s = sum((v - t_mean_s)^2 for v in y_all_s) / (length(y_all_s) - 1)
+    t_mean = t_mean_s * y_scale
+    t_var = t_var_s == 0.0 ? 0.0 : (t_var_s * y_scale) * y_scale
 
     factors = vcat(p_names, lane_list)
     kinds = vcat(fill(:epistemic, n_p), fill(:aleatoric, n_l))
     S1 = Vector{Float64}(undef, n_factors)
     ST = Vector{Float64}(undef, n_factors)
     for k in 1:n_factors
-        S1[k] = _janon_s1(yB, yAB[k])
-        ST[k] = _jansen_st(yA, yAB[k], t_var)
+        S1[k] = _janon_s1(yB_s, yAB_s[k])
+        ST[k] = _jansen_st(yA_s, yAB_s[k], t_var_s)
     end
 
-    epistemic_share = n_p > 0 ? _janon_s1(yB, y_swap) : 0.0
-    aleatoric_share = n_p > 0 ? _jansen_st(yB, y_swap, t_var) : 1.0
+    epistemic_share = n_p > 0 ? _janon_s1(yB_s, y_swap_s) : 0.0
+    aleatoric_share = n_p > 0 ? _jansen_st(yB_s, y_swap_s, t_var_s) : 1.0
 
     # Bootstrap 95% confidence intervals
     S1_ci = [(S1[k], S1[k]) for k in 1:n_factors]
@@ -294,7 +324,7 @@ function sellke_sobol(prob::SellkeProblem,
     epi_ci = (epistemic_share, epistemic_share)
     ale_ci = (aleatoric_share, aleatoric_share)
 
-    if n_boot >= 20 && t_var > 0.0
+    if n_boot >= 20 && t_var_s > 0.0
         rng = Random.Xoshiro(seed_a ⊻ 0x7f4a7c159e3779b9)
         s1_b = Matrix{Float64}(undef, n_boot, n_factors)
         st_b = Matrix{Float64}(undef, n_boot, n_factors)
@@ -308,15 +338,15 @@ function sellke_sobol(prob::SellkeProblem,
         for b in 1:n_boot
             for i in 1:Nb
                 idx_b[i] = rand(rng, 1:Nb)
-                ya_b[i] = yA[idx_b[i]]
-                yb_b[i] = yB[idx_b[i]]
-                ys_b[i] = y_swap[idx_b[i]]
+                ya_b[i] = yA_s[idx_b[i]]
+                yb_b[i] = yB_s[idx_b[i]]
+                ys_b[i] = y_swap_s[idx_b[i]]
             end
             mb = (sum(ya_b) + sum(yb_b)) / (2.0 * Nb)
             vb = (sum((v - mb)^2 for v in ya_b) + sum((v - mb)^2 for v in yb_b)) / (2.0 * Nb - 1.0)
             for k in 1:n_factors
                 for i in 1:Nb
-                    yab_b[i] = yAB[k][idx_b[i]]
+                    yab_b[i] = yAB_s[k][idx_b[i]]
                 end
                 s1_b[b, k] = _janon_s1(yb_b, yab_b)
                 st_b[b, k] = _jansen_st(ya_b, yab_b, vb)
@@ -391,8 +421,10 @@ function _summarize_counterfactual(base_vals::Vector{Float64}, alt_vals::Vector{
         end
         max_a = maximum(abs, xs)
         max_a == 0.0 && return (m = 0.0, m_s = 0.0, scale = 0.0, sd_norm = 0.0, finite = true)
-        m_s = sum(x / max_a for x in xs) / Float64(n)
-        m = m_s * max_a
+        # R25-M38: Exact Shewchuk summation preserves small cancellation residuals
+        s_ex = _exact_sum_f64(xs)
+        m = isfinite(s_ex) ? (s_ex / Float64(n)) : ldexp(_exact_sum_f64(Float64[ldexp(x, -64) for x in xs]) / Float64(n), 64)
+        m_s = m / max_a
         n <= 1 && return (m = m, m_s = m_s, scale = max_a, sd_norm = 0.0, finite = true)
         max_d = maximum(abs(x / max_a - m_s) for x in xs)
         max_d == 0.0 && return (m = m, m_s = m_s, scale = max_a, sd_norm = 0.0, finite = true)

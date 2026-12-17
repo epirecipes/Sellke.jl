@@ -322,8 +322,17 @@ function SpatialKernel(coords::AbstractMatrix{<:Real}, kernel::Function;
         c_max[m] = hi_m
     end
 
-    # Slightly inflate cell width by (1 + 1e-12) so points at distance <= cut never land >1 cell apart
-    cell_w = (isfinite(cut) && cut > 0.0) ? (cut * (1.0 + 1e-12)) : NaN
+    # R25-H6: Inflate cell width by coordinate-span subtraction ULP + division rounding bound
+    # so any two points at distance <= cut are guaranteed to lie within +-1 cell in every axis.
+    max_span_ulp = 0.0
+    @inbounds for m in 1:d
+        span_m = c_max[m] - c_min[m]
+        if isfinite(span_m) && span_m > 0.0
+            u_m = eps(span_m)
+            u_m > max_span_ulp && (max_span_ulp = u_m)
+        end
+    end
+    cell_w = (isfinite(cut) && cut > 0.0) ? (cut * (1.0 + 1e-6) + 4.0 * max_span_ulp) : NaN
     inv_c = (isfinite(cell_w) && cell_w > 0.0) ? (1.0 / cell_w) : NaN
     use_cell_list = isfinite(inv_c) && d <= 3 && N > 64 &&
                     all(m -> begin

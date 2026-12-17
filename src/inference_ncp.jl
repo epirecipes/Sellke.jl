@@ -195,7 +195,7 @@ next_replicate(noise::GaussianSellkeNoise, rep::Integer) =
 
 @inline function _std_norm_cdf(z::Float64)::Float64
     u = 0.5 * SpecialFunctions.erfc(-z * 0.7071067811865475)  # 1 / sqrt(2)
-    return clamp(u, 2.220446049250313e-16, 1.0 - 2.220446049250313e-16)
+    return clamp(u, nextfloat(0.0), prevfloat(1.0))
 end
 
 @inline function _std_norm_neglogccdf(z::Float64)::Float64
@@ -273,6 +273,8 @@ end
             # Legacy 3-arg interleaving: keep sub_idx/stage_idx disjoint from interleaved agent_slot
             stride = max(noise.n_agents, 2 * noise.class_stride)
         end
+        # R25-H12: Require agent_slot <= stride so legacy founders never alias into higher sub-clock slots
+        agent_slot <= stride || return 0
         k = agent_slot + stride * (stage_idx + noise.n_stages * sub_idx)
         if 1 <= k <= noise.n_dwell
             pos = noise.n_thresh + k
@@ -284,7 +286,7 @@ end
         sub_b = (sub == 0) ? 0 : (sub == 1 ? 1 : (sub == 2 ? 2 : -1))
         sub_b >= 0 || return 0
         agent_slot = _gaussian_agent_slot(noise, cls, lo)
-        (agent_slot > 0 && s <= noise.n_stages) || return 0
+        (1 <= agent_slot <= noise.n_agents && s <= noise.n_stages) || return 0
         k = agent_slot + noise.n_agents * ((s - 1) + noise.n_stages * sub_b)
         if 1 <= k <= noise.n_branch
             pos = noise.n_thresh + noise.n_dwell + k
@@ -545,8 +547,22 @@ end
 function _mcmc_ess(x::AbstractVector{Float64})::Float64
     n = length(x)
     n < 4 && return Float64(n)
-    m = sum(x) / n
-    v = sum((xi - m)^2 for xi in x) / n
+    # R25-M55: Scale chain by max_abs before computing scale-invariant variance & autocorrelations
+    max_x = maximum(abs, x)
+    max_x == 0.0 && return 0.0
+    isfinite(max_x) || return NaN
+    inv_sx = 1.0 / max_x
+    m = sum(xi * inv_sx for xi in x) / n
+    z = Float64[xi * inv_sx - m for xi in x]
+    max_z = maximum(abs, z)
+    max_z == 0.0 && return 0.0
+    if max_z != 1.0
+        inv_sz = 1.0 / max_z
+        @inbounds for i in 1:n
+            z[i] *= inv_sz
+        end
+    end
+    v = sum(zi * zi for zi in z) / n
     v <= 0.0 && return 0.0
     max_pairs = (n - 2) ÷ 4
     max_pairs < 1 && return Float64(n)
@@ -554,7 +570,7 @@ function _mcmc_ess(x::AbstractVector{Float64})::Float64
         lag == 0 && return 1.0
         acc = 0.0
         @inbounds for i in 1:(n - lag)
-            acc += (x[i] - m) * (x[i + lag] - m)
+            acc += z[i] * z[i + lag]
         end
         return (acc / n) / v
     end
@@ -704,14 +720,25 @@ end
             e = exp(-η)
             w_lo = e / (1.0 + e)
             w_hi = 1.0 / (1.0 + e)
-            x = isfinite(span) ? (b.hi - span * w_lo) : (w_lo * b.lo + w_hi * b.hi)
+            # R25-M21: Avoid logistic-weight underflow before multiplying wide span (e.g. [0, 1e308])
+            x = if isfinite(span)
+                dx = e < 1e-100 ? exp(log_span - η - log1p(e)) : (span * w_lo)
+                b.hi - dx
+            else
+                w_lo * b.lo + w_hi * b.hi
+            end
             log_jac = log_span - η - 2.0 * log1p(e)
             return (x, log_jac)
         else
             e = exp(η)
             w_hi = e / (1.0 + e)
             w_lo = 1.0 / (1.0 + e)
-            x = isfinite(span) ? (b.lo + span * w_hi) : (w_lo * b.lo + w_hi * b.hi)
+            x = if isfinite(span)
+                dx = e < 1e-100 ? exp(log_span + η - log1p(e)) : (span * w_hi)
+                b.lo + dx
+            else
+                w_lo * b.lo + w_hi * b.hi
+            end
             log_jac = log_span + η - 2.0 * log1p(e)
             return (x, log_jac)
         end
@@ -756,7 +783,8 @@ function _ess_step!(z::Vector{Float64}, cur_ll::Float64, eval_ll_z::Function,
                     rng::AbstractRNG; max_shrink::Int = 60)::Tuple{Float64, Int}
     D = length(z)
     ν = randn(rng, D)
-    logy = cur_ll + log(rand(rng))
+    # R25-H11: Compare (ll_prop - cur_ll) > log_u directly so huge constant likelihood shifts never round cur_ll + log_u == cur_ll
+    log_u = log(rand(rng))
     α = 2.0 * π * rand(rng)
     α_min = α - 2.0 * π
     α_max = α
@@ -769,7 +797,7 @@ function _ess_step!(z::Vector{Float64}, cur_ll::Float64, eval_ll_z::Function,
         end
         ll_prop = Float64(eval_ll_z(z_prop))
         evals += 1
-        if isfinite(ll_prop) && ll_prop > logy
+        if isfinite(ll_prop) && (ll_prop - cur_ll) > log_u
             copyto!(z, z_prop)
             return (ll_prop, evals)
         end
@@ -940,7 +968,7 @@ function ncp_elliptical_slice(prob::SellkeProblem,
         accepted = false
         if isfinite(lp_prop)
             ll_prop = eval_ll(θ_prop, z_cur)
-            log_α = (ll_prop + lp_prop + lj_prop) - (ll_cur + lp_cur + lj_cur)
+            log_α = (ll_prop - ll_cur) + (lp_prop - lp_cur) + (lj_prop - lj_cur)
             if isfinite(log_α) && log(rand(rng)) < log_α
                 η_cur = η_prop
                 θ_cur = θ_prop
@@ -1327,8 +1355,7 @@ function ncp_smc(prob::SellkeProblem,
                 n_prop += 1
                 if isfinite(lp_prop)
                     ll_prop = eval_ll(θ_prop, zs[p])
-                    log_α = (γ_cur * ll_prop + lp_prop + lj_prop) -
-                            (γ_cur * lls[p] + lps[p] + ljs[p])
+                    log_α = γ_cur * (ll_prop - lls[p]) + (lp_prop - lps[p]) + (lj_prop - ljs[p])
                     if isfinite(log_α) && log(rand(rng)) < log_α
                         ηs[p] = η_prop
                         θs[p] = θ_prop
@@ -1686,7 +1713,7 @@ function _centered_or_asis_mcmc(prob::SellkeProblem,
                                            sol_cur.transmission_tree, sol_cur.hybrid_metadata, sol_cur.observation_mode)
             obs_ll_prop = Float64(loglik_fn(sol_prop_view))
             log_α = isfinite(obs_ll_prop) ?
-                    ((obs_ll_prop + path_ll_prop + lp_prop + lj_prop) - (ll_cur + path_ll_cur + lp_cur + lj_cur)) :
+                    ((obs_ll_prop - ll_cur) + (path_ll_prop - path_ll_cur) + (lp_prop - lp_cur) + (lj_prop - lj_cur)) :
                     -Inf
             if isfinite(log_α) && log(rand(rng)) < log_α
                 η_cur = η_prop
@@ -1730,7 +1757,7 @@ function _centered_or_asis_mcmc(prob::SellkeProblem,
             acc_nc = false
             if isfinite(lp_prop2)
                 sol_prop2, ll_prop2 = sim_and_ll(θ_prop2, z_cur)
-                log_α2 = (ll_prop2 + lp_prop2 + lj_prop2) - (ll_cur + lp_cur + lj_cur)
+                log_α2 = (ll_prop2 - ll_cur) + (lp_prop2 - lp_cur) + (lj_prop2 - lj_cur)
                 if isfinite(log_α2) && log(rand(rng)) < log_α2
                     η_cur = η_prop2
                     θ_cur = θ_prop2

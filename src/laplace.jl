@@ -244,6 +244,10 @@ function is_completely_monotone(m::MultiHitThreshold)
         return Distributions.shape(d) <= 1.0
     elseif d isa Weibull
         return Distributions.shape(d) <= 1.0
+    elseif d isa Distributions.MixtureModel
+        ps = Distributions.probs(d)
+        cs = Distributions.components(d)
+        return all(i -> Float64(ps[i]) <= 0.0 || is_completely_monotone(MultiHitThreshold(cs[i])), eachindex(cs))
     end
     return false
 end
@@ -496,13 +500,12 @@ function survival_laplace_deriv(m::GammaFrailty, H::Real)
     Hf = float(H)
     T = promote_type(typeof(Hf), typeof(m.mean_a), typeof(m.k))
     (isinf(_primal_f64(Hf)) && _primal_f64(Hf) > 0.0) && return zero(T)
-    lp = _log1p_prod_ratio_safe(m.mean_a, Hf, m.k)
-    # R24-M14: Only fold log(mean_a) into exp when mean_a > 1 (overflow guard); for mean_a <= 1
-    # (including subnormals), multiply directly so Dual AD never differentiates log(subnormal).
     if _primal_f64(m.mean_a) > 1.0
+        lp = _log1p_prod_ratio_safe(m.mean_a, Hf, m.k)
         return convert(T, -exp(log(convert(T, m.mean_a)) - (m.k + one(m.k)) * lp))
     end
-    return convert(T, -m.mean_a * exp(-(m.k + one(m.k)) * lp))
+    # R25-M16: Factor as -h_eff(H) * L(H) so Dual AD on tiny mean_a * huge H avoids -(k+1)*H overflow
+    return convert(T, -_gamma_eff_hazard(m.mean_a, m.k, Hf) * survival_laplace(m, Hf))
 end
 function survival_laplace_deriv(m::InverseGaussianFrailty, H::Real)
     Hf = float(H)
@@ -524,7 +527,7 @@ function survival_laplace_deriv(m::TweedieFrailty, H::Real)
     if _primal_f64(m.mean_active) > 1.0
         return convert(T, -(one(m.p_immune) - m.p_immune) * exp(log(convert(T, m.mean_active)) - (m.k + one(m.k)) * lp))
     end
-    return convert(T, -(one(m.p_immune) - m.p_immune) * m.mean_active * exp(-(m.k + one(m.k)) * lp))
+    return convert(T, -(one(m.p_immune) - m.p_immune) * _gamma_eff_hazard(m.mean_active, m.k, Hf) * exp(-m.k * lp))
 end
 function survival_laplace_deriv(m::AllOrNothingVaccine, H::Real)
     p0 = m.coverage * m.efficacy
@@ -863,7 +866,7 @@ function effective_hazard(m::MultiHitThreshold, H::Real)
                 return convert(T, Inf)
             end
         end
-        return convert(T, (α / θ) * (Hf / θ)^(α - one(α)))
+        return convert(T, exp(log(convert(T, α)) - log(convert(T, θ)) + (convert(T, α) - one(T)) * (log(convert(T, Hf)) - log(convert(T, θ)))))
     end
     if Hf isa AbstractFloat && Distributions.partype(d) <: AbstractFloat
         # Log-domain hazard pdf / ccdf avoids underflow in deep survival tails (e.g. H = 800)
@@ -1016,14 +1019,24 @@ function effective_hazard(m::BivariateTraitLaplace, H::Real)
         lws = [m.probs[i] > 0.0 ? ((m.sus_vals[i] == amin) ? convert(typeof(Hf), log(m.probs[i])) : (log(m.probs[i]) - (m.sus_vals[i] - amin) * Hf)) : convert(typeof(Hf), -Inf) for i in eachindex(m.probs)]
         m_max = lws[argmax(_primal_f64.(lws))]
         isfinite(_primal_f64(m_max)) || return zero(Hf)
-        num = zero(Hf); den = zero(Hf)
+        # R25-M52: Normalize weights before multiplying by sus_vals so large equal sus_vals never overflow num
+        ws = Vector{typeof(Hf)}(undef, length(m.probs))
+        den = zero(Hf)
+        for i in eachindex(m.probs)
+            if isfinite(_primal_f64(lws[i]))
+                wi = exp(lws[i] - m_max)
+                ws[i] = wi
+                den += wi
+            else
+                ws[i] = zero(Hf)
+            end
+        end
+        num = zero(Hf)
         for i in eachindex(m.probs)
             isfinite(_primal_f64(lws[i])) || continue
-            wi = exp(lws[i] - m_max)
-            den += wi
-            num += m.sus_vals[i] * wi
+            num += m.sus_vals[i] * (ws[i] / den)
         end
-        return num / den
+        return num
     end
     return m.sus_shape / (m.sus_shape + Hf)
 end
@@ -1057,26 +1070,29 @@ function remaining_susceptibility_var(m::BivariateTraitLaplace, H::Real)
         lws = [m.probs[i] > 0.0 ? ((m.sus_vals[i] == amin) ? convert(typeof(Hf), log(m.probs[i])) : (log(m.probs[i]) - (m.sus_vals[i] - amin) * Hf)) : convert(typeof(Hf), -Inf) for i in eachindex(m.probs)]
         m_max = lws[argmax(_primal_f64.(lws))]
         isfinite(_primal_f64(m_max)) || return zero(Hf)
-        den = zero(Hf); num = zero(Hf)
+        den = zero(Hf)
         ws = Vector{typeof(Hf)}(undef, length(m.probs))
         for i in eachindex(m.probs)
             if isfinite(_primal_f64(lws[i]))
                 wi = exp(lws[i] - m_max)
                 ws[i] = wi
                 den += wi
-                num += m.sus_vals[i] * wi
             else
                 ws[i] = zero(Hf)
             end
         end
-        μ_a = num / den
+        μ_a = zero(Hf)
+        for i in eachindex(m.probs)
+            isfinite(_primal_f64(lws[i])) || continue
+            μ_a += m.sus_vals[i] * (ws[i] / den)
+        end
         v_num = zero(Hf)
         for i in eachindex(m.probs)
             isfinite(_primal_f64(lws[i])) || continue
             da = m.sus_vals[i] - μ_a
-            v_num += ws[i] * da * da
+            v_num += (ws[i] / den) * da * da
         end
-        return v_num / den
+        return v_num
     end
     inv_d = inv(m.sus_shape + Hf)
     return (m.sus_shape * inv_d) * inv_d
@@ -1135,8 +1151,7 @@ function remaining_susceptibility_var(m::LeakyVaccine, H::Real)
     end
     den = w1 + w2
     _primal_f64(den) == 0.0 && return zero(T)
-    q = w1 / den
-    return q * (one(q) - q) * ε^2
+    return (w1 / den) * (w2 / den) * ε^2
 end
 function remaining_susceptibility_var(m::AllOrNothingVaccine, H::Real)
     Hf = float(H)
@@ -1154,8 +1169,7 @@ function remaining_susceptibility_var(m::AllOrNothingVaccine, H::Real)
     end
     den = w1 + w2
     _primal_f64(den) == 0.0 && return zero(T)
-    q = w1 / den
-    return q * (one(q) - q)
+    return (w1 / den) * (w2 / den)
 end
 function remaining_susceptibility_var(m::DegreePGF, H::Real)
     Hf = float(H)
@@ -1272,14 +1286,49 @@ function remaining_susceptibility_var(m::MultiHitThreshold, H::Real)
         # h(H) = (α / θ) * (H / θ)^(α - 1) => -h'(H) = -(α (α - 1) / θ^2) * (H / θ)^(α - 2)
         return convert(T, -(α * (α - one(α)) / (θ * θ)) * (Hf / θ)^(α - 2))
     elseif d isa Gamma || d isa Erlang
-        # R24-M31: Exact analytic -h'(H) for Gamma/Erlang without finite-difference scale distortion
+        # R24-M31 / R25-M17: Exact cancellation-free -h'(H) for Gamma/Erlang
+        # Using R(z) = Γ(α, z) / (z^(α-1) e^(-z)) so h(H) = 1/(θ R(z)) and -h'(H) = R'(z) / (θ^2 R(z)^2).
         α, θ = Distributions.shape(d), Distributions.scale(d)
         αp = _primal_f64(α)
+        θp = _primal_f64(θ)
         if Hp <= 0.0
             αp == 1.0 && return zero(T)
             αp == 2.0 && return convert(T, -one(T) / (θ * θ))
             αp > 2.0 && return zero(T)
             return convert(T, αp > 1.0 ? -Inf : Inf)
+        end
+        αp == 1.0 && return zero(T)
+        z = convert(T, Hf) / convert(T, θ)
+        zp = _primal_f64(z)
+        if isinteger(αp) && 2.0 <= αp <= 25.0 && α isa Union{AbstractFloat, Integer}
+            k_int = Int(αp)
+            inv_z = inv(z)
+            # Exact finite polynomial R(z) = ∑_{m=0}^{k-1} c_m z^{-m} and R'(z) = -∑_{m=1}^{k-1} m c_m z^{-(m+1)}
+            R_val = one(T)
+            Rp_val = zero(T)
+            term = one(T)
+            for m_i in 1:(k_int - 1)
+                term *= convert(T, k_int - m_i) * inv_z
+                R_val += term
+                Rp_val -= convert(T, m_i) * term * inv_z
+            end
+            return convert(T, Rp_val / (convert(T, θ) * convert(T, θ) * R_val * R_val))
+        elseif zp > max(50.0, 15.0 * abs(αp))
+            inv_z = inv(z)
+            R_val = one(T)
+            Rp_val = zero(T)
+            term = one(T)
+            for m_i in 1:18
+                nxt = term * (convert(T, α) - convert(T, m_i)) * inv_z
+                if m_i > 1 && abs(_primal_f64(nxt)) > abs(_primal_f64(term))
+                    break
+                end
+                term = nxt
+                R_val += term
+                Rp_val -= convert(T, m_i) * term * inv_z
+                abs(_primal_f64(term)) <= 1e-16 * abs(_primal_f64(R_val)) && break
+            end
+            return convert(T, Rp_val / (convert(T, θ) * convert(T, θ) * R_val * R_val))
         end
         hval = convert(T, effective_hazard(m, Hf))
         return convert(T, -hval * (hval + (α - one(α)) / Hf - one(θ) / θ))
@@ -1345,14 +1394,29 @@ function _solve_laplace_fixed_point(m::AbstractSusceptibilityMap, scale_β::Floa
     end
     g(h) = scale_β * (s0f * delta_phi(h) + i0f * eb) - h
     h_bound = scale_β * (s0f + i0f) * eb
-    if !(isfinite(h_bound) && h_bound > 0.0)
+    if isnan(h_bound) || h_bound <= 0.0
         s_fin0 = s0f * Float64(survival_laplace(m, 0.0))
-        z_fin0 = m isa MultiHitThreshold ? (s0f * _safe_cdf(m.dist, 0.0)) : 0.0
+        z_fin0 = m isa MultiHitThreshold ? (s0f * _safe_cdf(m.dist, 0.0)) : (s0f * _laplace_surv_drop(m, 0.0))
         return (final_size = z_fin0, total_hazard = 0.0, susceptible_final = s_fin0)
+    elseif isinf(h_bound)
+        # R25-H2: Unrepresentably large upper hazard bound -> check if positive branch diverges to Inf
+        if i0f > 0.0 || (is_completely_monotone(m) && (let eab = mean_sus_inf_product(m); !isfinite(eab) || scale_β * s0f * eab > 1.0 end))
+            s_fin_inf = s0f * Float64(survival_laplace(m, Inf))
+            z_fin_inf = m isa MultiHitThreshold ? (s0f * _safe_cdf(m.dist, Inf)) : (s0f * _laplace_surv_drop(m, Inf))
+            return (final_size = z_fin_inf, total_hazard = Inf, susceptible_final = s_fin_inf)
+        end
+        h_bound = floatmax(Float64)
     end
-    h_max = max(floatmin(Float64), h_bound * 1.01 + 4.0 * eps(h_bound))
+    h_max_raw = h_bound * 1.01 + 4.0 * eps(h_bound)
+    h_max = isfinite(h_max_raw) ? max(floatmin(Float64), h_max_raw) : floatmax(Float64)
     while g(h_max) > 0.0 && h_max < 1e300
         h_max *= 2.0
+    end
+    if g(h_max) > 0.0
+        # Root exceeds Float64 range
+        s_fin_inf = s0f * Float64(survival_laplace(m, Inf))
+        z_fin_inf = m isa MultiHitThreshold ? (s0f * _safe_cdf(m.dist, Inf)) : (s0f * _laplace_surv_drop(m, Inf))
+        return (final_size = z_fin_inf, total_hazard = Inf, susceptible_final = s_fin_inf)
     end
 
     h = 0.0
@@ -1443,10 +1507,12 @@ function _solve_laplace_fixed_point(m::AbstractSusceptibilityMap, scale_β::Floa
         slope0 = isfinite(eab) ? (scale_β * s0f * eab - 1.0) : Inf
         if slope0 > 0.0
             lo = min(h_max * 0.25, isfinite(slope0) ? max(1e-12 * h_max, 0.25 * slope0) : 1e-8 * h_max)
-            while lo > 1e-300 && g(lo) <= 0.0
-                lo *= 0.25
+            while lo > 1e-300 && isfinite(lo) && g(lo) <= 0.0
+                lo_nxt = lo * 0.25
+                lo_nxt < lo || break
+                lo = lo_nxt
             end
-            if g(lo) > 0.0
+            if isfinite(lo) && g(lo) > 0.0
                 h = Roots.find_zero(g, (lo, h_max), Roots.Brent(); xatol = 0.0, xrtol = 1e-13)
             end
         end
@@ -1539,7 +1605,6 @@ function laplace_final_size_by_scale(m::AbstractSusceptibilityMap, scale_β::Rea
     (isfinite(sb) && sb >= 0.0) || throw(ArgumentError("scale_β must be finite and >= 0."))
     (isfinite(s0f) && 0.0 <= s0f <= 1.0 && isfinite(i0f) && i0f >= 0.0) ||
         throw(ArgumentError("Require 0 <= s0 <= 1 and i0 >= 0."))
-    sb == 0.0 && return (final_size = 0.0, total_hazard = 0.0, susceptible_final = s0f)
     return _solve_laplace_fixed_point(m, sb, s0f, i0f)
 end
 
@@ -1569,7 +1634,9 @@ function laplace_final_size(m::AbstractSusceptibilityMap, R0::Real;
     end
     scale_β = r0 / eab
     if r0 == 0.0 || (i0f == 0.0 && r0 * s0f <= 1.0 && is_completely_monotone(m))
-        return (final_size = 0.0, total_hazard = 0.0, susceptible_final = s0f,
+        s_fin0 = s0f * Float64(survival_laplace(m, 0.0))
+        z_fin0 = m isa MultiHitThreshold ? (s0f * _safe_cdf(m.dist, 0.0)) : (s0f * _laplace_surv_drop(m, 0.0))
+        return (final_size = z_fin0, total_hazard = 0.0, susceptible_final = s_fin0,
                 hit = herd_immunity_threshold(m, r0))
     end
     sol = _solve_laplace_fixed_point(m, scale_β, s0f, i0f)
@@ -1746,12 +1813,15 @@ function laplace_sellke_ode(m::AbstractSusceptibilityMap, β::Real, γ::Real,
         n == n_steps && break
         for _ in 1:sub
             k1H, k1Wc, k1We = rhs(H, W_c, W_e)
-            k2H, k2Wc, k2We = rhs(max(0.0, H + 0.5 * hs * k1H), W_c + 0.5 * hs * k1Wc, W_e + 0.5 * hs * k1We)
-            k3H, k3Wc, k3We = rhs(max(0.0, H + 0.5 * hs * k2H), W_c + 0.5 * hs * k2Wc, W_e + 0.5 * hs * k2We)
+            k2H, k2Wc, k2We = rhs(max(0.0, H + 0.5 * (hs * k1H)), W_c + 0.5 * (hs * k1Wc), W_e + 0.5 * (hs * k1We))
+            k3H, k3Wc, k3We = rhs(max(0.0, H + 0.5 * (hs * k2H)), W_c + 0.5 * (hs * k2Wc), W_e + 0.5 * (hs * k2We))
             k4H, k4Wc, k4We = rhs(max(0.0, H + hs * k3H), W_c + hs * k3Wc, W_e + hs * k3We)
-            H = max(H, H + (hs / 6.0) * (k1H + 2k2H + 2k3H + k4H))
-            W_c = W_c + (hs / 6.0) * (k1Wc + 2k2Wc + 2k3Wc + k4Wc)
-            W_e = W_e + (hs / 6.0) * (k1We + 2k2We + 2k3We + k4We)
+            # R25-M42: Scale each RK4 stage by hs/6 (or hs/3) BEFORE summing to prevent stage-sum overflow
+            hs6 = hs / 6.0
+            hs3 = hs / 3.0
+            H = max(H, H + (hs6 * k1H + hs3 * k2H + hs3 * k3H + hs6 * k4H))
+            W_c = W_c + (hs6 * k1Wc + hs3 * k2Wc + hs3 * k3Wc + hs6 * k4Wc)
+            W_e = W_e + (hs6 * k1We + hs3 * k2We + hs3 * k3We + hs6 * k4We)
         end
     end
     return (t = ts, S = S_vec, I = I_vec, I_eff = Ieff_vec, R = R_vec, H = H_vec, h_eff = heff_vec)
@@ -1808,10 +1878,9 @@ function laplace_renewal_trajectory(m::AbstractSusceptibilityMap, β::Real,
         return sv * Float64(infectivity(a))
     end
 
-    # R24-M24: Compute midpoints directly from a_grid so n_steps == 1 with tiny subnormal
-    # (t1 - t0 == nextfloat(0.0)) never fails range(0.5*h, (t1-t0)-0.5*h; length=1).
+    # R24-M24 / R25-M19: Overflow-safe midpoints directly from a_grid
     a_grid = range(0.0, t1 - t0; length = n_steps + 1)
-    a_mid = Float64[0.5 * (a_grid[k] + a_grid[k + 1]) for k in 1:n_steps]
+    a_mid = Float64[_safe_midpoint(Float64(a_grid[k]), Float64(a_grid[k + 1])) for k in 1:n_steps]
     S_kern_half = Float64[surv_at(a) for a in a_mid]
     K_kern_half = Float64[inf_kern(a) for a in a_mid]
     S_init = Float64[surv_at(a) for a in a_grid]
@@ -1855,12 +1924,15 @@ function laplace_renewal_trajectory(m::AbstractSusceptibilityMap, β::Real,
 
         H_prev = H_vec[n]
         Ieff_prev = Ieff_vec[n]
-        # Predictor-corrector fixed-point iteration for H_n
-        H_cur = H_prev + h * βf * Ieff_prev
+        # R25-M20: Combine h * βf in exponent-safe product before halving so subnormal h * huge β doesn't underflow
+        hβ = _lr_safe_prod2(h, βf)
+        # Predictor-corrector fixed-point iteration for H_n with certified scalar-root fallback (R25-H16)
+        H_cur = H_prev + hβ * Ieff_prev
         I_cur = hist_I
         Ieff_cur = hist_Ieff
         dCc = 0.0
         dCe = 0.0
+        fp_converged = false
         for _ in 1:30
             C_count_cur = s0f * _laplace_surv_drop(m, H_cur)
             C_eff_cur = s0f * _laplace_inf_drop(m, H_cur)
@@ -1868,12 +1940,25 @@ function laplace_renewal_trajectory(m::AbstractSusceptibilityMap, β::Real,
             dCe = max(0.0, C_eff_cur - C_eff_prev)
             I_cur = hist_I + dCc * S_kern_half[1]
             Ieff_cur = hist_Ieff + dCe * K_kern_half[1]
-            H_next = H_prev + 0.5 * h * βf * (Ieff_prev + Ieff_cur)
+            H_next = H_prev + 0.5 * hβ * (Ieff_prev + Ieff_cur)
             if abs(H_next - H_cur) <= 1e-12 * max(H_next, floatmin(Float64))
                 H_cur = H_next
+                fp_converged = true
                 break
             end
             H_cur = H_next
+        end
+        if !fp_converged && isfinite(hβ) && hβ > 0.0
+            @inline function _ren_step_res(Hv::Float64)::Float64
+                Ce = s0f * _laplace_inf_drop(m, Hv)
+                Ie = hist_Ieff + max(0.0, Ce - C_eff_prev) * K_kern_half[1]
+                return (H_prev + 0.5 * hβ * (Ieff_prev + Ie)) - Hv
+            end
+            H_lo_b = H_prev
+            H_hi_b = H_prev + 0.5 * hβ * (Ieff_prev + hist_Ieff + max(0.0, s0f * eb - C_eff_prev) * K_kern_half[1])
+            if isfinite(H_hi_b) && H_hi_b > H_lo_b && _ren_step_res(H_lo_b) >= 0.0 && _ren_step_res(H_hi_b) <= 0.0
+                H_cur = Roots.find_zero(_ren_step_res, (H_lo_b, H_hi_b), Roots.Brent(); xatol = 0.0, xrtol = 1e-13)
+            end
         end
         C_count_cur = s0f * _laplace_surv_drop(m, H_cur)
         C_eff_cur = s0f * _laplace_inf_drop(m, H_cur)
@@ -1911,6 +1996,10 @@ function dwell_laplace(d::UnivariateDistribution, s::Real)::Float64
     sf == 0.0 && return 1.0
     if d isa Exponential
         θ = Float64(Distributions.scale(d))
+        if sf > 0.0
+            log_sθ = log(sf) + log(θ)
+            return log_sθ > 40.0 ? exp(-log_sθ) : (1.0 / (1.0 + exp(log_sθ)))
+        end
         (1.0 + sf * θ) > 0.0 || return Inf
         return 1.0 / (1.0 + sf * θ)
     elseif d isa Gamma || d isa Erlang
@@ -2062,9 +2151,10 @@ function dwell_laplace(d::UnivariateDistribution, s::Real)::Float64
             # Exact asymptotic upper bracket: at z_guess = min(0, -α * max(0, log_sθ_α)), dϕ(z_guess) <= 0
             z_guess = min(0.0, -α * max(0.0, log_sθ_α))
             z_hi = z_guess
-            step_lo = max(1.0, α)
+            # R25-M50: Start with O(1) bracket width so huge α (e.g. 1e100) never starts with 1e100-wide bracket
+            step_lo = 1.0
             z_lo = z_guess - step_lo
-            while dϕ(z_lo) <= 0.0 && step_lo < 1e6
+            while dϕ(z_lo) <= 0.0 && step_lo < max(1e6, 4.0 * α)
                 step_lo *= 2.0
                 z_lo = z_guess - step_lo
             end
@@ -2279,27 +2369,36 @@ function dwell_laplace(d::UnivariateDistribution, s::Real)::Float64
         if d.untruncated isa Exponential
             θ = Float64(Distributions.scale(d.untruncated))
             lo_eff = max(0.0, lo)
-            s_theta = sf * θ
-            one_p_st = 1.0 + s_theta
             if !isfinite(hi)
-                if one_p_st <= 0.0
-                    return Inf
+                if sf > 0.0
+                    log_sθ = log(sf) + log(θ)
+                    l1p = log_sθ > 40.0 ? log_sθ : log1p(exp(log_sθ))
+                    return exp(-l1p - sf * lo_eff)
                 end
+                one_p_st = 1.0 + sf * θ
+                one_p_st <= 0.0 && return Inf
                 return (1.0 / one_p_st) * exp(-sf * lo_eff)
             else
                 Δ = hi - lo_eff
                 Δ <= 0.0 && return exp(-sf * lo_eff)
                 λΔ = Δ / θ
                 αΔ = λΔ + sf * Δ
-                denom_norm = -expm1(-λΔ)
-                if abs(αΔ) < 1e-8
-                    ratio = λΔ * (1.0 - 0.5 * αΔ + (αΔ)^2 / 6.0)
-                    return (ratio / denom_norm) * exp(-sf * lo_eff)
-                elseif one_p_st > 0.0
-                    return (1.0 / one_p_st) * (-expm1(-αΔ) / denom_norm) * exp(-sf * lo_eff)
-                else
-                    return (1.0 / (-one_p_st)) * (expm1(-αΔ) / denom_norm) * exp(-sf * lo_eff)
+                # R25-M49: Cancellation- and overflow-free ratio exp(-sf*lo) * [(1-exp(-αΔ))/αΔ] / [(1-exp(-λΔ))/λΔ]
+                @inline function _phi_expm1(x::Float64)::Float64
+                    abs(x) < 1e-7 && return 1.0 - 0.5 * x + (x * x) / 6.0
+                    return x > 0.0 ? (-expm1(-x) / x) : (expm1(-x) / (-x))
                 end
+                if isfinite(αΔ) && αΔ >= -700.0 && isfinite(λΔ)
+                    num_r = _phi_expm1(αΔ)
+                    den_r = _phi_expm1(λΔ)
+                    if isfinite(num_r) && isfinite(den_r) && den_r > 0.0
+                        return exp(-sf * lo_eff) * (num_r / den_r)
+                    end
+                end
+                # Large negative αΔ overflow guard in log space
+                log_num = αΔ < -40.0 ? (-αΔ - log(-αΔ)) : log(_phi_expm1(αΔ))
+                log_den = λΔ > 40.0 ? (-log(λΔ)) : log(_phi_expm1(λΔ))
+                return exp(-sf * lo_eff + log_num - log_den)
             end
         end
         return _dwell_laplace_generic(d, sf)
@@ -2460,14 +2559,50 @@ function branching_extinction_prob(dwell_dist::UnivariateDistribution, β::Real)
     isfinite(m_d) || throw(DomainError(m_d, "branching_extinction_prob requires finite mean dwell; got $m_d."))
     R0 = βf * m_d
     R0 <= 1.0 && return 1.0
-    f(q) = dwell_laplace(dwell_dist, βf * (1.0 - q)) - q
-    # Note f(0) = L_τ(β) > 0 and f'(1) = R0 > 1 => f(1 - ε) < 0
-    hi = 1.0 - 1e-12
-    while hi > 1e-12 && f(hi) >= 0.0
-        hi = 1.0 - 2.0 * (1.0 - hi)
+    # R25-M51: Closed-form for Exponential & cancellation-free survival-probability root p = 1 - q
+    if dwell_dist isa Exponential
+        return 1.0 / R0
     end
-    f(hi) >= 0.0 && return 1.0
-    return Roots.find_zero(f, (0.0, hi), Roots.Brent())
+    var_d = try Float64(Distributions.var(dwell_dist)) catch; NaN end
+    m2_d = isfinite(var_d) ? (var_d + m_d * m_d) : NaN
+    @inline function _g_surv(p::Float64)::Float64
+        s = βf * p
+        if dwell_dist isa Dirac
+            return (-expm1(-s * m_d)) / p - 1.0
+        elseif dwell_dist isa Gamma || dwell_dist isa Erlang
+            α_g = Float64(Distributions.shape(dwell_dist))
+            θ_g = Float64(Distributions.scale(dwell_dist))
+            return (-expm1(-α_g * log1p(s * θ_g))) / p - 1.0
+        elseif isfinite(m2_d) && s * m_d < 1e-6 && (s * s * m2_d) < 1e-10
+            return (R0 - 1.0) - 0.5 * (βf * βf * m2_d) * p
+        end
+        return (1.0 - dwell_laplace(dwell_dist, s)) / p - 1.0
+    end
+    p_lo = min(0.5, max(1e-15, 0.25 * (R0 - 1.0) / max(R0, 1.0)))
+    while p_lo > 1e-300 && _g_surv(p_lo) <= 0.0
+        p_lo *= 0.25
+    end
+    _g_surv(p_lo) <= 0.0 && return 1.0
+    p_star = Roots.find_zero(_g_surv, (p_lo, 1.0), Roots.Brent(); xatol = 0.0, xrtol = 1e-14)
+    return clamp(1.0 - p_star, 0.0, 1.0)
+end
+
+function _has_zero_mgf_radius(d::UnivariateDistribution)::Bool
+    if d isa LogNormal || d isa Pareto || d isa Cauchy
+        return true
+    elseif d isa Weibull
+        return Float64(Distributions.shape(d)) < 1.0
+    elseif d isa Distributions.Truncated
+        return isinf(_bound_hi(d.upper)) && _has_zero_mgf_radius(d.untruncated)
+    elseif d isa Distributions.Censored
+        return isinf(_bound_hi(d.upper)) && _has_zero_mgf_radius(d.uncensored)
+    elseif d isa Distributions.LocationScale
+        return Float64(d.σ) > 0.0 && _has_zero_mgf_radius(d.ρ)
+    elseif d isa Distributions.MixtureModel
+        ps = Distributions.probs(d); cs = Distributions.components(d)
+        return any(i -> Float64(ps[i]) > 0.0 && _has_zero_mgf_radius(cs[i]), eachindex(cs))
+    end
+    return false
 end
 
 """
@@ -2522,7 +2657,8 @@ function euler_lotka_r(dwell_dist::UnivariateDistribution, R0::Real)::Float64
                 (1.0 + u) >= 0.0 || return Inf
                 return -expm1(-2.0 * x / (1.0 + sqrt(1.0 + u))) / x
             end
-        elseif isfinite(cv2_opt) && abs(x) * (1.0 + cv2_opt) < 1e-6
+        elseif isfinite(cv2_opt) && abs(x) * (1.0 + cv2_opt) < 1e-6 &&
+               (x > 0.0 || isfinite(dwell_laplace(dwell_dist, x / μ)))
             return 1.0 - 0.5 * (1.0 + cv2_opt) * x
         end
         return (1.0 - dwell_laplace(dwell_dist, x / μ)) / x
@@ -2535,6 +2671,10 @@ function euler_lotka_r(dwell_dist::UnivariateDistribution, R0::Real)::Float64
         end
         return Roots.find_zero(fx, (0.0, hi), Roots.Brent()) / μ
     else
+        # R25-H15: Reject distributions with zero negative-MGF radius (e.g. LogNormal, Pareto, Weibull(α < 1))
+        if _has_zero_mgf_radius(dwell_dist)
+            throw(DomainError(r0, "Euler–Lotka equation has no real root in the MGF domain of `dwell_dist` for R0=$r0."))
+        end
         # x < 0; lower bound limited by MGF domain of dwell_dist
         lo = -0.5
         while lo > -1e10
@@ -2544,7 +2684,10 @@ function euler_lotka_r(dwell_dist::UnivariateDistribution, R0::Real)::Float64
                 NaN
             end
             if isfinite(val) && val > 0.0
-                return Roots.find_zero(fx, (lo, 0.0), Roots.Brent()) / μ
+                r_sol = Roots.find_zero(fx, (lo, 0.0), Roots.Brent()) / μ
+                isfinite(dwell_laplace(dwell_dist, r_sol)) ||
+                    throw(DomainError(r0, "Euler–Lotka equation has no real root in the MGF domain of `dwell_dist` for R0=$r0."))
+                return r_sol
             end
             if !isfinite(val)
                 # Shrink back into finite domain
@@ -2559,7 +2702,10 @@ function euler_lotka_r(dwell_dist::UnivariateDistribution, R0::Real)::Float64
                     if isfinite(vm)
                         lo_ok = mid
                         if vm > 0.0
-                            return Roots.find_zero(fx, (lo_ok, 0.0), Roots.Brent()) / μ
+                            r_sol = Roots.find_zero(fx, (lo_ok, 0.0), Roots.Brent()) / μ
+                            isfinite(dwell_laplace(dwell_dist, r_sol)) ||
+                                throw(DomainError(r0, "Euler–Lotka equation has no real root in the MGF domain of `dwell_dist` for R0=$r0."))
+                            return r_sol
                         end
                     else
                         lo = mid

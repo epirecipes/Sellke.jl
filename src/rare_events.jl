@@ -49,15 +49,15 @@ end
 @inline function _logbinom_tail(m::Int, d_min::Int, p::Float64, logp::Float64, logq::Float64)::Float64
     d_min <= 0 && return 0.0
     d_min > m && return -Inf
-    p <= 0.0 && return -Inf
-    p >= 1.0 && return 0.0
+    (p <= 0.0 && !isfinite(logp)) && return -Inf
+    # R25-L5: Evaluate exact log-tail branches BEFORE p >= 1.0 check so large dH (where p rounds to 1.0) preserves log1p(-exp(-dH))
     if d_min == m
         return m * logp
     elseif d_min == 1
-        # 1 - q^m = -expm1(m * logq)
         mlq = m * logq
-        return mlq < -700.0 ? 0.0 : log(-expm1(mlq))
+        return mlq < -700.0 ? 0.0 : (mlq < -1.0 ? log1p(-exp(mlq)) : log(-expm1(mlq)))
     end
+    p >= 1.0 && return 0.0
     # Exact regularized incomplete beta in log-space via Distributions.logccdf
     val = Float64(Distributions.logccdf(Binomial(m, p), d_min - 1))
     if isfinite(val) && val <= 0.0
@@ -160,7 +160,7 @@ function rb_order_stat_logprob(H::AbstractVector{<:Real}, n::Integer;
             end
         else
             p = -expm1(-dH)
-            logp = log(p)
+            logp = dH > 1.0 ? log1p(-exp(-dH)) : log(p)
             logq = -dH
             @inbounds for r_prev in (j - 1):(k - 1)
                 base_lp = lp[r_prev + 1]
@@ -201,7 +201,7 @@ rb_order_stat_prob(H::AbstractVector{<:Real}, n::Integer; input::Symbol = :hazar
 
 function _build_tilted_dwell(d::UnivariateDistribution, μ_target::Float64,
                              explicit_tilt::Union{Symbol, Real})
-    if d isa Dirac
+    if d isa Dirac || (d isa LogNormal && Float64(d.σ) == 0.0)
         return (d_tilt = d, tilt_param = 0.0, tilted = false)
     end
     μ0 = _dist_mean_safe(d)
@@ -285,13 +285,16 @@ end
         α = Float64(Distributions.shape(d_orig))
         θ0 = Float64(Distributions.scale(d_orig))
         θ1 = Float64(Distributions.scale(d_tilt))
-        log_θ_ratio = log(θ0) - log(θ1)
+        # R25-M14: Near-unity log1p ratio preserves adjacent-ULP scale differences (e.g. θ1 = nextfloat(θ0))
+        @inline _lr_ratio(a::Float64, b::Float64)::Float64 =
+            (0.5 * b <= a <= 2.0 * b) ? log1p((a - b) / b) : (log(a) - log(b))
+        log_θ_ratio = _lr_ratio(θ0, θ1)
         x == 0.0 && return -α * log_θ_ratio
         # R24-M18: Evaluate (x/θ)^α in log-space so fractional α < 1 never overflows x/θ before exponentiation
         diff = if θ0 <= θ1
-            exp(α * (log(x) - log(θ0))) * (-expm1(α * log_θ_ratio))
+            exp(α * _lr_ratio(x, θ0)) * (-expm1(α * log_θ_ratio))
         else
-            -(exp(α * (log(x) - log(θ1))) * (-expm1(-α * log_θ_ratio)))
+            -(exp(α * _lr_ratio(x, θ1)) * (-expm1(-α * log_θ_ratio)))
         end
         return -α * log_θ_ratio - diff
     else
@@ -739,7 +742,19 @@ function rare_event_final_size(S0::Integer, I0::Integer, β::Real,
     (kf > s0 || i0 == 0 || βf == 0.0) &&
         return RareEventResult(0.0, 0.0, (0.0, 0.0), 0.0, Float64(M), 1, method, 0.0, 1.0, kf)
 
-    β_over_N = βf / Nf
+    # R25-H14: Canonicalize degenerate point-mass LogNormal(μ, 0) to Dirac(exp(μ))
+    if dwell_dist isa LogNormal && Float64(dwell_dist.σ) == 0.0
+        dwell_dist = Dirac(exp(Float64(dwell_dist.μ)))
+    end
+    # R25-M36: Exponent-safe β * τ / N helper prevents subnormal β/N underflow across all rare-event methods
+    mβ_re, eβ_re = frexp(βf)
+    mN_re, eN_re = frexp(Nf)
+    @inline function _scaled_β_tau_over_N(τ_val::Float64)::Float64
+        τ_val <= 0.0 && return 0.0
+        isinf(τ_val) && return Inf
+        mτ, eτ = frexp(τ_val)
+        return ldexp((mβ_re * mτ) / mN_re, eβ_re + eτ - eN_re)
+    end
     n_dwells = i0 + kf - 1
 
     # Exact 1-evaluation fast path when dwell_dist is Dirac under RB methods
@@ -775,7 +790,7 @@ function rare_event_final_size(S0::Integer, I0::Integer, β::Real,
         μ0 = _dist_mean_safe(dwell_dist)
         v0 = _dist_var_safe(dwell_dist)
         s_avg = max(1.0, Float64(s0) - 0.5 * Float64(kf - 1))
-        R_eff = β_over_N * s_avg * μ0
+        R_eff = _scaled_β_tau_over_N(μ0) * s_avg
         μ_target = if R_eff < 1.0 && isfinite(v0) && v0 > 0.0
             α_eff = (μ0 * μ0) / v0
             μ0 * (α_eff + 1.0) / (α_eff + max(1e-6, R_eff))
@@ -795,7 +810,7 @@ function rare_event_final_size(S0::Integer, I0::Integer, β::Real,
             log_w = 0.0
             for j in 1:i0
                 τ = draw_dwell(noise, d_prop, UInt64(j), 0, 1)
-                cum_H += β_over_N * τ
+                cum_H += _scaled_β_tau_over_N(τ)
                 if tilted
                     log_w += _log_dwell_lr(dwell_dist, d_prop, τ)
                 end
@@ -803,7 +818,7 @@ function rare_event_final_size(S0::Integer, I0::Integer, β::Real,
             H_buf[1] = cum_H
             for m in 2:kf
                 τ = draw_dwell(noise, d_prop, UInt64(i0 + m - 1), 0, 1)
-                cum_H += β_over_N * τ
+                cum_H += _scaled_β_tau_over_N(τ)
                 if tilted
                     log_w += _log_dwell_lr(dwell_dist, d_prop, τ)
                 end
@@ -816,7 +831,7 @@ function rare_event_final_size(S0::Integer, I0::Integer, β::Real,
     elseif method === :stopping_is
         # Stopping-time Rényi order-statistic IS with 1-step lookahead RB at step k
         μ0 = _dist_mean_safe(dwell_dist)
-        R0_eff = β_over_N * Float64(s0) * μ0
+        R0_eff = _scaled_β_tau_over_N(μ0) * Float64(s0)
         λ = if tilt isa Real
             tf = Float64(tilt)
             (isfinite(tf) && tf > 0.0) || throw(ArgumentError("stopping_is tilt λ must be > 0; got $tf."))
@@ -830,7 +845,7 @@ function rare_event_final_size(S0::Integer, I0::Integer, β::Real,
             noise = SellkeNoise(seed, rep)
             cum_H = 0.0
             for j in 1:i0
-                cum_H += β_over_N * draw_dwell(noise, dwell_dist, UInt64(j), 0, 1)
+                cum_H += _scaled_β_tau_over_N(draw_dwell(noise, dwell_dist, UInt64(j), 0, 1))
             end
             Q_prev = 0.0
             log_w = 0.0
@@ -850,7 +865,7 @@ function rare_event_final_size(S0::Integer, I0::Integer, β::Real,
                 # Exact Radon–Nikodym ratio for D_m: exp(-D_m) / (λ exp(-λ D_m)) = exp((λ - 1) D_m) / λ
                 log_w += (λ - 1.0) * D_m - log(λ)
                 Q_prev = Q_m
-                cum_H += β_over_N * draw_dwell(noise, dwell_dist, UInt64(i0 + m), 0, 1)
+                cum_H += _scaled_β_tau_over_N(draw_dwell(noise, dwell_dist, UInt64(i0 + m), 0, 1))
             end
             if survived
                 # 1-step lookahead RB on the final crossing Q_(k) <= H_k:
@@ -876,7 +891,7 @@ function rare_event_final_size(S0::Integer, I0::Integer, β::Real,
             noise = SellkeNoise(seed, rep)
             cum_H = 0.0
             for j in 1:i0
-                cum_H += β_over_N * draw_dwell(noise, dwell_dist, UInt64(j), 0, 1)
+                cum_H += _scaled_β_tau_over_N(draw_dwell(noise, dwell_dist, UInt64(j), 0, 1))
             end
             Q_prev = 0.0
             reached = true
@@ -891,7 +906,7 @@ function rare_event_final_size(S0::Integer, I0::Integer, β::Real,
                 end
                 Q_prev = Q_m
                 if m < kf
-                    cum_H += β_over_N * draw_dwell(noise, dwell_dist, UInt64(i0 + m), 0, 1)
+                    cum_H += _scaled_β_tau_over_N(draw_dwell(noise, dwell_dist, UInt64(i0 + m), 0, 1))
                 end
             end
             log_est[rep] = reached ? 0.0 : -Inf
@@ -923,8 +938,11 @@ end
 
 Exact parameter-space Rao–Blackwellization for predictive exceedance probability
 `P(Z >= k) = E_{β ~ beta_prior}[P_β(Z >= k)]`. For each Sellke tape `(Q_(1:k), τ)`,
-`{β : Z(β) >= k} = [β_crit, ∞)` where `β_crit = max_{1<=m<=k} N * Q_(m) / ∑_{j<m} τ_j`,
-so `β` is integrated out analytically via `ccdf(beta_prior, β_crit)`.
+`{β : Z(β) >= k} = [β_crit, ∞)` where
+`β_crit = max_{1 <= m <= k} N * Q_(m) / ∑_{j=1}^{I0 + m - 1} τ_j` (summing over all `I0`
+infectious founders plus the first `m - 1` secondary infectives), so `β` is integrated out
+analytically via inclusive survival `P(β >= β_crit)` for finite positive `β_crit` (and strict
+`P(β > 0)` in the infinite-dwell limit `∑ τ_j = ∞`).
 """
 function rare_event_exceedance_posterior(S0::Integer, I0::Integer,
                                          dwell_dist::UnivariateDistribution,

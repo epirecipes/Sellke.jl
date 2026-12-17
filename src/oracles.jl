@@ -9,7 +9,7 @@
 Independent finite-state continuous-time Markov chain (CTMC) oracle storing:
 - `states::Vector{Vector{Int}}`: reachable discrete states (count vectors or node-state vectors)
 - `state_index::Dict{Vector{Int}, Int}`: inverse lookup `state => row_index`
-- `Q::Matrix{Float64}`: dense row-stochastic CTMC generator (`Q[i, j] >= 0` for `i != j`, row sums 0)
+- `Q::Matrix{Float64}`: dense CTMC infinitesimal generator in row-vector convention (`Q[i, j] >= 0` for `i != j`, row sums 0)
 - `dQ::Dict{Symbol, Matrix{Float64}}`: parameter derivative matrices `∂Q / ∂θ_k`
 - `initial_index::Int`: index of the initial state `u0`
 - `species_names::Vector{Symbol}`: species (or node) labels
@@ -409,13 +409,47 @@ function build_network_sir_ctmc_oracle(W::AbstractMatrix{<:Real},
                 rec_sum += γf[j]
             end
         end
-        Q[idx, idx] = -(inf_sum + rec_sum)
+        row_tot = inf_sum + rec_sum
+        (isfinite(inf_sum) && isfinite(rec_sum) && isfinite(row_tot)) ||
+            throw(ArgumentError("build_network_sir_ctmc_oracle: total outgoing rate overflowed Float64 at state $st (inf_sum=$inf_sum, rec_sum=$rec_sum)."))
+        Q[idx, idx] = -row_tot
         dQ_β[idx, idx] = -inf_sum
         dQ_γ[idx, idx] = -rec_sum
     end
 
     sp_names = [Symbol("node_", i) for i in 1:N]
     return ExactCTMCOracle(states, state_index, Q, Dict(:β_scale => dQ_β, :γ_scale => dQ_γ), 1, sp_names)
+end
+
+# R25-M45: High-precision scaling-and-squaring BigFloat matrix exponential fallback for stiff CTMC generators
+function _expm_row_bigfloat(A::Matrix{Float64}, t::Float64, init_idx::Int; bits::Int = 256)::Vector{Float64}
+    n = size(A, 1)
+    return setprecision(BigFloat, bits) do
+        B = BigFloat(t) .* BigFloat.(A)
+        norm1 = zero(BigFloat)
+        for j in 1:n
+            cs = zero(BigFloat)
+            for i in 1:n
+                cs += abs(B[i, j])
+            end
+            cs > norm1 && (norm1 = cs)
+        end
+        s = norm1 > BigFloat(0.25) ? max(0, ceil(Int, log2(Float64(norm1))) + 2) : 0
+        S = s > 0 ? ldexp.(B, -s) : B
+        E = Matrix{BigFloat}(LinearAlgebra.I, n, n)
+        term = copy(E)
+        eps_bf = eps(BigFloat)
+        for k in 1:128
+            term = (term * S) ./ BigFloat(k)
+            E .+= term
+            max_t = maximum(abs, term)
+            max_t <= eps_bf && break
+        end
+        for _ in 1:s
+            E = E * E
+        end
+        return Float64[Float64(E[init_idx, j]) for j in 1:n]
+    end
 end
 
 """
@@ -439,6 +473,9 @@ function ctmc_transient(oracle::ExactCTMCOracle, t::Real;
     if method === :expm
         P = exp(tf * oracle.Q)
         p = vec(p0' * P)
+        if any(x -> !isfinite(x), p) || minimum(p) < -1e-6 || abs(sum(p) - 1.0) > 1e-6
+            p = _expm_row_bigfloat(oracle.Q, tf, oracle.initial_index; bits = 256)
+        end
         return clamp.(p, 0.0, 1.0)
     elseif method === :uniformization
         q = 0.0
@@ -624,6 +661,12 @@ function ctmc_sensitivity(oracle::ExactCTMCOracle, t::Real, param::Symbol; f = n
     v0 = zeros(Float64, 2n)
     v0[oracle.initial_index] = 1.0
     res = tf == 0.0 ? v0 : vec(v0' * exp(tf * M))
+    if tf > 0.0 && (any(x -> !isfinite(x), res) ||
+                    minimum(view(res, 1:n)) < -1e-6 ||
+                    abs(sum(view(res, 1:n)) - 1.0) > 1e-6 ||
+                    abs(sum(view(res, (n + 1):2n))) > 1e-5)
+        res = _expm_row_bigfloat(M, tf, oracle.initial_index; bits = 256)
+    end
     pmf = clamp.(res[1:n], 0.0, 1.0)
     dpmf = res[(n + 1):2n]
 
@@ -758,7 +801,17 @@ function ball_final_size_exact(n::Int, m::Int, β::Real, N::Real,
         p0[1] = 1.0
         return p0
     end
-    return setprecision(BigFloat, bits) do
+    # R25-M46: Auto-increase BigFloat precision when β * E[D] / N is so tiny that 1 - ϕ(θ) cancels in `bits`
+    eff_bits = bits
+    if n >= 1
+        μ_est = _dist_mean_safe(dwell)
+        μ_scale = (isfinite(μ_est) && μ_est > 0.0) ? μ_est : 1.0
+        log2_prob = (log(Float64(β)) + log(μ_scale) - log(Float64(N))) / log(2.0)
+        if isfinite(log2_prob) && log2_prob < -64.0
+            eff_bits = max(bits, min(4096, ceil(Int, -log2_prob) + 256))
+        end
+    end
+    return setprecision(BigFloat, eff_bits) do
         βb = BigFloat(β)
         Nb = BigFloat(N)
         ϕ, is_exact_bf = _ball_laplace_bigfloat(dwell)

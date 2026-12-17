@@ -126,11 +126,13 @@ as reported by [`convertible_types`](@ref).
 
 When `allow_approximate = true` (default), returns `true` for `:exact`,
 `:exact_erlang`, and `:approximate` targets (such as fluid `ODEProblem`/`SDEProblem`
-or Erlang-expanded `DiscreteProblem` via `expand_erlang = true`). Non-Erlang
-distributions that require an explicit `approximate = :erlang` or
-`approximate = :markov_surrogate` override in `convert(...)` are reported as
-`:unsupported` by default. Set `allow_approximate = false` to require an exact
-(`:exact` or `:exact_erlang`) conversion.
+— including non-Erlang models whose fluid ODE/SDE approximation uses moment-matched
+mean exit rates — or Erlang-expanded `DiscreteProblem` via `expand_erlang = true`).
+Stochastic targets (e.g. `JumpProblem`, `:PDMPProblem`) for non-Erlang distributions
+that require an explicit `approximate = :erlang` or `approximate = :markov_surrogate`
+override in `convert(...)` are reported as `:unsupported` by default. Set
+`allow_approximate = false` to require an exact (`:exact` or `:exact_erlang`)
+conversion.
 """
 function can_convert(prob::SellkeProblem, target::Union{Symbol, Type};
                      continuous_flow = nothing,
@@ -1361,23 +1363,48 @@ function _lower_to_markov_system_impl(prob::SellkeProblem;
             syms = Any[]
             nms = Symbol[]
             ebr = Tuple{Float64, Any}[]
-            # R24-M2: Max-normalize branch & competing exponential exit rates to avoid r_b + μ_ext overflow
-            m_rate_mb = isempty(pl.exp_exit_rates) ? 0.0 : maximum(pl.exp_exit_rates)
-            for br in pl.branches
-                br.rate > m_rate_mb && (m_rate_mb = br.rate)
+            # R25-M4: Compute exact stationary stage weights per branch b and stage j in log-space:
+            # log w_{b, j} = log(p_b) - log(r_b + μ_ext) + (j - 1) * (log(r_b) - log(r_b + μ_ext))
+            # subtracting max_log_w before exponentiating avoids overflow/underflow/inversion on
+            # widely separated branch rates.
+            log_μ_ext = if isempty(pl.exp_exit_rates)
+                -Inf
+            else
+                μ_ext_tot = sum(pl.exp_exit_rates)
+                if isfinite(μ_ext_tot) && μ_ext_tot > 0.0
+                    log(μ_ext_tot)
+                else
+                    m_ext = maximum(pl.exp_exit_rates)
+                    m_ext > 0.0 ? (log(m_ext) + log(sum(x / m_ext for x in pl.exp_exit_rates))) : -Inf
+                end
             end
-            μ_ext_n = (m_rate_mb > 0.0 && !isempty(pl.exp_exit_rates)) ?
-                      sum(x / m_rate_mb for x in pl.exp_exit_rates) : 0.0
-            # Exact stationary stage weights per branch b and stage j:
-            # w_{b, j} ∝ (p_b / (r_b + μ_ext)) * (r_b / (r_b + μ_ext))^(j - 1)
+            branch_stage_logws = Vector{Vector{Float64}}(undef, length(pl.branches))
+            max_log_w = -Inf
+            for (b_idx, br) in enumerate(pl.branches)
+                log_r = br.rate > 0.0 ? log(br.rate) : -Inf
+                log_denom = if isinf(log_μ_ext)
+                    log_r
+                elseif isinf(log_r)
+                    log_μ_ext
+                else
+                    hi_l = max(log_r, log_μ_ext)
+                    lo_l = min(log_r, log_μ_ext)
+                    hi_l + log1p(exp(lo_l - hi_l))
+                end
+                log_base = (br.prob > 0.0 && isfinite(log_denom)) ? (log(br.prob) - log_denom) : -Inf
+                log_ρ = (isfinite(log_r) && isfinite(log_denom)) ? (log_r - log_denom) : -Inf
+                lws_b = Vector{Float64}(undef, br.k)
+                for j in 1:br.k
+                    lw = j == 1 ? log_base : (log_base + Float64(j - 1) * log_ρ)
+                    lws_b[j] = lw
+                    lw > max_log_w && (max_log_w = lw)
+                end
+                branch_stage_logws[b_idx] = lws_b
+            end
             branch_stage_ws = Vector{Vector{Float64}}(undef, length(pl.branches))
             eq_tot = 0.0
-            for (b_idx, br) in enumerate(pl.branches)
-                r_bn = m_rate_mb > 0.0 ? (br.rate / m_rate_mb) : 0.0
-                denom_b = r_bn + μ_ext_n
-                ρ_b = denom_b > 0.0 ? (r_bn / denom_b) : 1.0
-                base_b = denom_b > 0.0 ? (br.prob / denom_b) : 0.0
-                ws_b = Float64[base_b * (ρ_b^(j - 1)) for j in 1:br.k]
+            for (b_idx, lws_b) in enumerate(branch_stage_logws)
+                ws_b = Float64[(isfinite(max_log_w) && isfinite(lw)) ? exp(lw - max_log_w) : 0.0 for lw in lws_b]
                 branch_stage_ws[b_idx] = ws_b
                 eq_tot += sum(ws_b)
             end
@@ -1954,17 +1981,18 @@ function SciMLBase.ODEProblem(prob::SellkeProblem;
         dxd = @view du[1:n_sp]
         dxc = @view du[(n_sp + 1):(n_sp + n_xc)]
         fill!(dxd, zero(eltype(du)))
-        rates_local = Vector{eltype(u)}(undef, n_rx)
+        Tr = promote_type(eltype(u), eltype(du), typeof(t))
+        rates_local = Vector{Tr}(undef, n_rx)
         ode_rates!(rates_local, xd, t)
         xd_cf = if is_exp
-            xd_o = Vector{eltype(u)}(undef, n_orig)
+            xd_o = Vector{Tr}(undef, n_orig)
             _project_expanded_state!(xd_o, xd, stage_to_orig)
             xd_o
         else
             xd
         end
         xd_cf_eff = if has_nonunit_cf_inf
-            eltype(u)[xd_cf[i] * cf_inf_means[i] for i in 1:n_orig]
+            Tr[xd_cf[i] * cf_inf_means[i] for i in 1:n_orig]
         else
             xd_cf
         end

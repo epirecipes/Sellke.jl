@@ -107,13 +107,16 @@ end
 
 # R24-M11: Mantissa-exponent representation of a * b * exp(-h) for overflow-free fork weights
 @inline function _dm_me_norm(v::Float64, e::Int)::Tuple{Float64, Int}
-    v == 0.0 && return (0.0, 0)
+    (v == 0.0 || !isfinite(v)) && return (v, 0)
     m, ex = frexp(v)
     return (m, e + ex)
 end
 @inline function _dm_me_add(v1::Float64, e1::Int, v2::Float64, e2::Int)::Tuple{Float64, Int}
     v1 == 0.0 && return _dm_me_norm(v2, e2)
     v2 == 0.0 && return _dm_me_norm(v1, e1)
+    v1, e1 = _dm_me_norm(v1, e1)
+    v2, e2 = _dm_me_norm(v2, e2)
+    (!isfinite(v1) || !isfinite(v2)) && return (v1 + v2, 0)
     if e1 >= e2
         de = e2 - e1
         s = de < -60 ? v1 : (v1 + ldexp(v2, de))
@@ -126,6 +129,8 @@ end
 end
 @inline function _dm_me_exp_prod(a::Float64, b::Float64, h::Float64)::Tuple{Float64, Int}
     (a == 0.0 || b == 0.0 || !isfinite(h)) && return (0.0, 0)
+    # R25-H1: exp(-h) for h > 2500 is < 2^-3600, strictly below Float64 range even against floatmax^2
+    h > 2500.0 && return (0.0, 0)
     ma, ea = frexp(a); mb, eb = frexp(b)
     eh = floor(Int, -h / log(2.0))
     mh = exp(-h - Float64(eh) * log(2.0))
@@ -308,7 +313,15 @@ function discrete_boundary_gradient(p_vec::AbstractVector{<:Real},
     val = sum(probs[k] * Float64(L_vec[k]) for k in 1:(K + 1))
     bterms = Vector{Float64}(undef, K)
     for k in 1:K
-        bterms[k] = neg_dS[k + 1] * (Float64(L_vec[k]) - Float64(L_vec[k + 1]))
+        w_k = neg_dS[k + 1]
+        if w_k == 0.0
+            bterms[k] = 0.0
+        else
+            lk = Float64(L_vec[k])
+            lk1 = Float64(L_vec[k + 1])
+            dL_k = lk - lk1
+            bterms[k] = isfinite(dL_k) ? (w_k * dL_k) : ldexp(w_k * (0.5 * lk - 0.5 * lk1), 1)
+        end
     end
     grad = sum(probs[k] * dL[k] for k in 1:(K + 1)) + sum(bterms)
     return (value = val, gradient = grad, probs = probs,
@@ -447,7 +460,6 @@ function discrete_weak_derivative_gradient(S0::Int, I0::Int, β::Real, γ::Real,
     (isfinite(βf) && βf >= 0.0 && isfinite(γf) && γf >= 0.0 && isfinite(dtf) && dtf > 0.0) ||
         throw(ArgumentError("Require finite β >= 0, γ >= 0, and dt > 0."))
     pR = -expm1(-γf * dtf)
-    dpR_dγ = _dm_safe_exp_prod(dtf, 1.0, γf * dtf)
     R0_init = N - S0 - I0
 
     vals = Vector{Float64}(undef, n_replicates)

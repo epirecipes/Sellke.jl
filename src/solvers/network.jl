@@ -394,6 +394,10 @@ function _simulate_network_graph(report::CompilationReport,
     A = zeros(Float64, N)              # local accumulated hazard (plus global when !has_global)
     t_last = fill(t0, N)
     λ_in = zeros(Float64, N)
+    λ_in_v = zeros(Float64, N)
+    λ_in_e = zeros(Int, N)
+    λ_in_peak_v = zeros(Float64, N)
+    λ_in_peak_e = zeros(Int, N)
     inf_nb_count = zeros(Int, N)       # exact count of active infectious in-neighbors (eliminates 1e-15 clamp!)
     node_ι = ones(Float64, N)
     node_eid = Vector{UInt64}(undef, N)
@@ -444,15 +448,16 @@ function _simulate_network_graph(report::CompilationReport,
     I_glob_peak_e_ref = Ref(0)
     inf_nodes = Int[]
     inf_node_pos = zeros(Int, N)
-    inf_node_w = zeros(Float64, N)
+    inf_node_wv = zeros(Float64, N)
+    inf_node_we = zeros(Int, N)
     glob_fenwick = has_global ? _FenwickPool(max(16, min(N, 256))) : nothing
 
     @inline function _rebuild_glob_tot!()
         tv, te = 0.0, 0
         @inbounds for j_g in inf_nodes
-            wj = inf_node_w[j_g]
-            if wj > 0.0
-                tv, te = _lr_me_add(tv, te, wj, 0)
+            wv_j = inf_node_wv[j_g]
+            if wv_j > 0.0
+                tv, te = _lr_me_add(tv, te, wv_j, inf_node_we[j_g])
             end
         end
         I_glob_v_ref[] = tv
@@ -462,17 +467,20 @@ function _simulate_network_graph(report::CompilationReport,
         return nothing
     end
 
-    @inline function _set_glob_inf!(j::Int, w_new::Float64)
+    @inline function _set_glob_inf!(j::Int, wv_new::Float64, we_new::Int)
         has_global || return
-        w_old = inf_node_w[j]
-        inf_node_w[j] = w_new
+        wv_old = inf_node_wv[j]
+        we_old = inf_node_we[j]
+        inf_node_wv[j] = wv_new
+        inf_node_we[j] = we_new
         pos = inf_node_pos[j]
-        if w_new > 0.0
+        if wv_new > 0.0
             if pos == 0
                 push!(inf_nodes, j)
                 inf_node_pos[j] = length(inf_nodes)
             end
-            _fenwick_insert!(glob_fenwick::_FenwickPool, j, w_new)
+            w_f = _lr_me_to_f64(wv_new, we_new)
+            _fenwick_insert!(glob_fenwick::_FenwickPool, j, isfinite(w_f) ? w_f : Inf)
         elseif pos > 0
             last_j = inf_nodes[end]
             if pos != length(inf_nodes)
@@ -488,16 +496,16 @@ function _simulate_network_graph(report::CompilationReport,
             I_glob_peak_v_ref[] = 0.0; I_glob_peak_e_ref[] = 0
         else
             tv, te = I_glob_v_ref[], I_glob_e_ref[]
-            if w_old > 0.0
-                tv, te = _lr_me_sub_nonneg(tv, te, w_old, 0)
+            if wv_old > 0.0
+                tv, te = _lr_me_sub_nonneg(tv, te, wv_old, we_old)
             end
-            if w_new > 0.0
-                tv, te = _lr_me_add(tv, te, w_new, 0)
+            if wv_new > 0.0
+                tv, te = _lr_me_add(tv, te, wv_new, we_new)
             end
             I_glob_v_ref[] = tv; I_glob_e_ref[] = te
             if _lr_me_gt(tv, te, I_glob_peak_v_ref[], I_glob_peak_e_ref[])
                 I_glob_peak_v_ref[] = tv; I_glob_peak_e_ref[] = te
-            elseif w_old > 0.0 && _lr_me_small_ratio(tv, te, I_glob_peak_v_ref[], I_glob_peak_e_ref[])
+            elseif wv_old > 0.0 && _lr_me_small_ratio(tv, te, I_glob_peak_v_ref[], I_glob_peak_e_ref[])
                 _rebuild_glob_tot!()
             end
         end
@@ -588,10 +596,17 @@ function _simulate_network_graph(report::CompilationReport,
         node_ι[j] = ι
         κ_c = κ_vec[c]
         if κ_c > 0.0 && ι > 0.0
-            _set_glob_inf!(j, κ_c * ι)
+            gwv, gwe = _lr_me_mul(κ_c, 0, ι, 0)
+            _set_glob_inf!(j, gwv, gwe)
             for (i, w) in net.out_neighbors[j]
                 if node_comp[i] == s_sp && w > 0.0
-                    λ_in[i] += _fs_safe_prod3(κ_c, w, ι)
+                    ewv, ewe = _lr_me_mul(gwv, gwe, w, 0)
+                    lv, le = _lr_me_add(λ_in_v[i], λ_in_e[i], ewv, ewe)
+                    λ_in_v[i] = lv; λ_in_e[i] = le
+                    λ_in[i] = _lr_me_to_f64(lv, le)
+                    if _lr_me_gt(lv, le, λ_in_peak_v[i], λ_in_peak_e[i])
+                        λ_in_peak_v[i] = lv; λ_in_peak_e[i] = le
+                    end
                     inf_nb_count[i] += 1
                 end
             end
@@ -621,15 +636,15 @@ function _simulate_network_graph(report::CompilationReport,
     # Populate initial heap / active_local_nodes
     if !has_global
         for i in 1:N
-            if node_comp[i] == s_sp && λ_in[i] > 0.0 && (isfinite(Q[i]) || (node_α[i] > 0.0 && isfinite(node_e[i])))
-                dt_i = _node_dt_from_hazard(i, λ_in[i], 0, false)
+            if node_comp[i] == s_sp && λ_in_v[i] > 0.0 && (isfinite(Q[i]) || (node_α[i] > 0.0 && isfinite(node_e[i])))
+                dt_i = _node_dt_from_hazard(i, λ_in_v[i], λ_in_e[i], false)
                 update!(heap, handles[i], t0 + dt_i)
             end
         end
     else
         for i in 1:N
             if node_comp[i] == s_sp && (isfinite(Q[i]) || (node_α[i] > 0.0 && isfinite(node_e[i])))
-                if inf_nb_count[i] > 0 && λ_in[i] > 0.0
+                if inf_nb_count[i] > 0 && λ_in_v[i] > 0.0
                     _add_active_local!(i)
                 elseif isfinite(Q[i])
                     update!(heap, handles[i], Q[i])
@@ -640,58 +655,77 @@ function _simulate_network_graph(report::CompilationReport,
         end
     end
 
-    @inline function _recompute_λ_in(i::Int)::Float64
-        s = 0.0
+    @inline function _recompute_λ_in_me(i::Int)::Tuple{Float64, Int}
+        sv, se = 0.0, 0
         @inbounds for (nb, w) in net.in_neighbors[i]
             c_nb = node_comp[nb]
             if c_nb > 0
                 κ_nb = κ_vec[c_nb]
                 ι_nb = node_ι[nb]
                 if κ_nb > 0.0 && ι_nb > 0.0 && w > 0.0
-                    s += _fs_safe_prod3(κ_nb, w, ι_nb)
+                    ev, ee = _lr_me_mul(κ_nb, 0, ι_nb, 0)
+                    ev, ee = _lr_me_mul(ev, ee, w, 0)
+                    sv, se = _lr_me_add(sv, se, ev, ee)
                 end
             end
         end
-        return s
+        return (sv, se)
     end
 
-    # Helper: update all susceptible neighbors of node `j` using scaled 3-factor products (no κ * ι underflow!)
+    # Helper: update all susceptible neighbors of node `j` using mantissa-exponent arithmetic (no overflow/underflow!)
     @inline function update_neighbors!(j::Int, κ_old::Float64, ι_old::Float64,
                                        κ_new::Float64, ι_new::Float64, Δcnt::Int, t_now::Float64)
         has_old = (κ_old > 0.0 && ι_old > 0.0)
         has_new = (κ_new > 0.0 && ι_new > 0.0)
         (!has_old && !has_new && Δcnt == 0) && return
+        ov_base, oe_base = has_old ? _lr_me_mul(κ_old, 0, ι_old, 0) : (0.0, 0)
+        nv_base, ne_base = has_new ? _lr_me_mul(κ_new, 0, ι_new, 0) : (0.0, 0)
         for (i, w) in net.out_neighbors[j]
             node_comp[i] == s_sp || continue
             if !has_global
                 dt_i = t_now - t_last[i]
-                if dt_i > 0.0 && λ_in[i] > 0.0
-                    A[i] += κ_scale == 1.0 ? (λ_in[i] * dt_i) : ((κ_scale * dt_i) * λ_in[i])
-                    _fs_add_prod4!(A_val, A_exp, i, λ_in[i], κ_scale, dt_i, 1.0)
+                if dt_i > 0.0 && λ_in_v[i] > 0.0
+                    dav, dae = _lr_me_mul(λ_in_v[i], λ_in_e[i], κ_scale, 0)
+                    dav, dae = _lr_me_mul(dav, dae, dt_i, 0)
+                    A_val[i], A_exp[i] = _lr_me_add(A_val[i], A_exp[i], dav, dae)
+                    A[i] = _lr_me_to_f64(A_val[i], A_exp[i])
                 end
                 t_last[i] = t_now
             end
             inf_nb_count[i] += Δcnt
             if inf_nb_count[i] <= 0
                 inf_nb_count[i] = 0
+                λ_in_v[i] = 0.0; λ_in_e[i] = 0
+                λ_in_peak_v[i] = 0.0; λ_in_peak_e[i] = 0
                 λ_in[i] = 0.0
             else
-                w_old = has_old && w > 0.0 ? _fs_safe_prod3(κ_old, w, ι_old) : 0.0
-                w_new = has_new && w > 0.0 ? _fs_safe_prod3(κ_new, w, ι_new) : 0.0
-                Δw = w_new - w_old
-                λ_new = λ_in[i] + Δw
-                # R24-H15: Trigger exact rebuild on non-finite λ_new as well as cancellation drift
-                λ_in[i] = (isfinite(λ_new) && λ_new > 0.0 && !(Δw < 0.0 && λ_new <= 1e-12 * max(1.0, -Δw))) ? λ_new : _recompute_λ_in(i)
+                lv, le = λ_in_v[i], λ_in_e[i]
+                if has_old && w > 0.0
+                    wov, woe = _lr_me_mul(ov_base, oe_base, w, 0)
+                    lv, le = _lr_me_sub_nonneg(lv, le, wov, woe)
+                end
+                if has_new && w > 0.0
+                    wnv, wne = _lr_me_mul(nv_base, ne_base, w, 0)
+                    lv, le = _lr_me_add(lv, le, wnv, wne)
+                end
+                if _lr_me_gt(lv, le, λ_in_peak_v[i], λ_in_peak_e[i])
+                    λ_in_peak_v[i] = lv; λ_in_peak_e[i] = le
+                elseif has_old && _lr_me_small_ratio(lv, le, λ_in_peak_v[i], λ_in_peak_e[i])
+                    lv, le = _recompute_λ_in_me(i)
+                    λ_in_peak_v[i] = lv; λ_in_peak_e[i] = le
+                end
+                λ_in_v[i] = lv; λ_in_e[i] = le
+                λ_in[i] = _lr_me_to_f64(lv, le)
             end
             if !has_global
-                t_proj = if λ_in[i] > 0.0 && (isfinite(Q[i]) || (node_α[i] > 0.0 && isfinite(node_e[i])))
-                    t_now + _node_dt_from_hazard(i, λ_in[i], 0, false)
+                t_proj = if λ_in_v[i] > 0.0 && (isfinite(Q[i]) || (node_α[i] > 0.0 && isfinite(node_e[i])))
+                    t_now + _node_dt_from_hazard(i, λ_in_v[i], λ_in_e[i], false)
                 else
                     Inf
                 end
                 update!(heap, handles[i], t_proj)
             else
-                if inf_nb_count[i] > 0 && λ_in[i] > 0.0
+                if inf_nb_count[i] > 0 && λ_in_v[i] > 0.0
                     _add_active_local!(i)
                 else
                     _rem_active_local!(i)
@@ -760,7 +794,7 @@ function _simulate_network_graph(report::CompilationReport,
             # 2. Earliest crossing among active-local susceptibles in O(|active_local_nodes|)
             @inbounds for idx_l in eachindex(active_local_nodes)
                 i_l = active_local_nodes[idx_l]
-                λ_iv, λ_ie = _lr_me_add(λ_glob_v, λ_glob_e, λ_in[i_l], 0)
+                λ_iv, λ_ie = _lr_me_add(λ_glob_v, λ_glob_e, λ_in_v[i_l], λ_in_e[i_l])
                 if λ_iv > 0.0 && (isfinite(Q[i_l]) || (node_α[i_l] > 0.0 && isfinite(node_e[i_l])))
                     t_l = t + _node_dt_from_hazard(i_l, λ_iv, λ_ie, true)
                     if t_l < t_inf
@@ -801,6 +835,10 @@ function _simulate_network_graph(report::CompilationReport,
                     push!(us, copy(u))
                     save_cursor += 1
                 end
+                if isempty(ts) || ts[end] < t
+                    push!(ts, t)
+                    push!(us, copy(u))
+                end
             end
             retcode = SciMLBase.ReturnCode.MaxIters
             break
@@ -825,8 +863,12 @@ function _simulate_network_graph(report::CompilationReport,
                 end
                 @inbounds for idx_l in eachindex(active_local_nodes)
                     i_l = active_local_nodes[idx_l]
-                    A[i_l] += κ_scale == 1.0 ? (λ_in[i_l] * dt_step) : ((κ_scale * dt_step) * λ_in[i_l])
-                    _fs_add_prod4!(A_val, A_exp, i_l, λ_in[i_l], κ_scale, dt_step, 1.0)
+                    if λ_in_v[i_l] > 0.0
+                        dav, dae = _lr_me_mul(λ_in_v[i_l], λ_in_e[i_l], κ_scale, 0)
+                        dav, dae = _lr_me_mul(dav, dae, dt_step, 0)
+                        A_val[i_l], A_exp[i_l] = _lr_me_add(A_val[i_l], A_exp[i_l], dav, dae)
+                        A[i_l] = _lr_me_to_f64(A_val[i_l], A_exp[i_l])
+                    end
                 end
             end
         end
@@ -842,43 +884,72 @@ function _simulate_network_graph(report::CompilationReport,
                 _rem_active_local!(i_star)
             end
             λ_in[i_star] = 0.0
+            λ_in_v[i_star] = 0.0
+            λ_in_e[i_star] = 0
+            λ_in_peak_v[i_star] = 0.0
+            λ_in_peak_e[i_star] = 0
             inf_nb_count[i_star] = 0
 
             # Pick infectious donor j and specific reaction proportionally to local + global hazard
-            tot_local = 0.0
+            # R25-H5: Mantissa-exponent local/global split prevents Float64 overflow bias.
+            loc_v, loc_e = 0.0, 0
             @inbounds for (j, w) in net.in_neighbors[i_star]
                 c_j = node_comp[j]
                 κ_j = c_j > 0 ? κ_vec[c_j] : 0.0
                 ι_j = node_ι[j]
                 if κ_j > 0.0 && ι_j > 0.0 && w > 0.0
-                    tot_local += _fs_safe_prod3(κ_j, w, ι_j)
+                    ev, ee = _lr_me_mul(κ_j, 0, ι_j, 0)
+                    ev, ee = _lr_me_mul(ev, ee, w, 0)
+                    loc_v, loc_e = _lr_me_add(loc_v, loc_e, ev, ee)
                 end
             end
-            tot_w = tot_local + λ_glob
+            tot_v, tot_e = _lr_me_add(loc_v, loc_e, λ_glob_v, λ_glob_e)
             donor_j = 0
             donor_c = 0
-            if tot_w > 0.0
-                u_pick = draw_uniform(noise, LANE_DONOR, n_events + 1, 0, 1) * tot_w
-                if u_pick <= tot_local
+            if tot_v > 0.0
+                u_raw = draw_uniform(noise, LANE_DONOR, n_events + 1, 0, 1)
+                p_loc = loc_v > 0.0 ? clamp(ldexp(loc_v / tot_v, loc_e - tot_e), 0.0, 1.0) : 0.0
+                if u_raw < p_loc && loc_v > 0.0
+                    u_loc = (u_raw / p_loc) * loc_v
                     acc = 0.0
                     @inbounds for (j, w) in net.in_neighbors[i_star]
                         c_j = node_comp[j]
                         κ_j = c_j > 0 ? κ_vec[c_j] : 0.0
                         ι_j = node_ι[j]
                         (κ_j > 0.0 && ι_j > 0.0 && w > 0.0) || continue
-                        acc += _fs_safe_prod3(κ_j, w, ι_j)
-                        if u_pick <= acc
+                        ev, ee = _lr_me_mul(κ_j, 0, ι_j, 0)
+                        ev, ee = _lr_me_mul(ev, ee, w, 0)
+                        acc += ldexp(ev, ee - loc_e)
+                        if u_loc <= acc
                             donor_j = j
                             donor_c = c_j
                             break
                         end
                     end
-                elseif has_global && !isempty(inf_nodes) && λ_glob > 0.0
-                    u_g = clamp((u_pick - tot_local) / λ_glob, 0.0, prevfloat(1.0))
-                    j_g = _fenwick_sample(glob_fenwick::_FenwickPool, u_g)
-                    if j_g > 0
-                        donor_j = j_g
-                        donor_c = node_comp[j_g]
+                elseif has_global && !isempty(inf_nodes) && λ_glob_v > 0.0
+                    u_g = p_loc < 1.0 ? clamp((u_raw - p_loc) / (1.0 - p_loc), 0.0, prevfloat(1.0)) : 0.0
+                    gf = glob_fenwick::_FenwickPool
+                    if isfinite(gf.total) && gf.total > 0.0
+                        j_g = _fenwick_sample(gf, u_g)
+                        if j_g > 0
+                            donor_j = j_g
+                            donor_c = node_comp[j_g]
+                        end
+                    else
+                        # Mantissa-exponent fallback when Fenwick pool weights overflowed Float64
+                        ig_v, ig_e = I_glob_v_ref[], I_glob_e_ref[]
+                        target_g = u_g * ig_v
+                        acc_g = 0.0
+                        @inbounds for j_g in inf_nodes
+                            wv_j = inf_node_wv[j_g]
+                            wv_j > 0.0 || continue
+                            acc_g += ldexp(wv_j, inf_node_we[j_g] - ig_e)
+                            if target_g <= acc_g
+                                donor_j = j_g
+                                donor_c = node_comp[j_g]
+                                break
+                            end
+                        end
                     end
                 end
             end
@@ -914,7 +985,8 @@ function _simulate_network_graph(report::CompilationReport,
                 node_ι[i_star] = ι_new
                 κ_new = κ_vec[dest]
                 if κ_new > 0.0 && ι_new > 0.0
-                    _set_glob_inf!(i_star, κ_new * ι_new)
+                    nwv, nwe = _lr_me_mul(κ_new, 0, ι_new, 0)
+                    _set_glob_inf!(i_star, nwv, nwe)
                     update_neighbors!(i_star, 0.0, 0.0, κ_new, ι_new, 1, t)
                 end
                 spec = auto_exits_vec[dest]
@@ -953,7 +1025,7 @@ function _simulate_network_graph(report::CompilationReport,
             if dest == 0
                 node_comp[j] = 0
                 if was_inf
-                    _set_glob_inf!(j, 0.0)
+                    _set_glob_inf!(j, 0.0, 0)
                     update_neighbors!(j, κ_old, ev.infectivity, 0.0, 0.0, -1, t)
                 end
                 if save_transmission_tree && active_tree_nid[j] > 0
@@ -964,7 +1036,7 @@ function _simulate_network_graph(report::CompilationReport,
                 # Re-entry into S (SIRS on network!)
                 node_comp[j] = s_sp
                 if was_inf
-                    _set_glob_inf!(j, 0.0)
+                    _set_glob_inf!(j, 0.0, 0)
                     update_neighbors!(j, κ_old, ev.infectivity, 0.0, 0.0, -1, t)
                 end
                 if save_transmission_tree && active_tree_nid[j] > 0
@@ -987,24 +1059,28 @@ function _simulate_network_graph(report::CompilationReport,
                 end
                 t_last[j] = t
                 # Recompute incoming neighbor hazard & active infectious neighbor count on node j
-                λ_j = 0.0
+                λ_jv, λ_je = 0.0, 0
                 cnt_j = 0
                 @inbounds for (nb, w) in net.in_neighbors[j]
                     c_nb = node_comp[nb]
                     κ_nb = c_nb > 0 ? κ_vec[c_nb] : 0.0
                     ι_nb = node_ι[nb]
                     if κ_nb > 0.0 && w > 0.0 && ι_nb > 0.0
-                        λ_j += _fs_safe_prod3(κ_nb, w, ι_nb)
+                        ev, ee = _lr_me_mul(κ_nb, 0, ι_nb, 0)
+                        ev, ee = _lr_me_mul(ev, ee, w, 0)
+                        λ_jv, λ_je = _lr_me_add(λ_jv, λ_je, ev, ee)
                         cnt_j += 1
                     end
                 end
-                λ_in[j] = λ_j
+                λ_in_v[j] = λ_jv; λ_in_e[j] = λ_je
+                λ_in_peak_v[j] = λ_jv; λ_in_peak_e[j] = λ_je
+                λ_in[j] = _lr_me_to_f64(λ_jv, λ_je)
                 inf_nb_count[j] = cnt_j
                 if !has_global
-                    t_re = (λ_j > 0.0 && (isfinite(Q[j]) || (α > 0.0 && isfinite(e)))) ? (t + _node_dt_from_hazard(j, λ_j, 0, false)) : Inf
+                    t_re = (λ_jv > 0.0 && (isfinite(Q[j]) || (α > 0.0 && isfinite(e)))) ? (t + _node_dt_from_hazard(j, λ_jv, λ_je, false)) : Inf
                     update!(heap, handles[j], t_re)
                 else
-                    if cnt_j > 0 && λ_j > 0.0 && (isfinite(Q[j]) || (α > 0.0 && isfinite(e)))
+                    if cnt_j > 0 && λ_jv > 0.0 && (isfinite(Q[j]) || (α > 0.0 && isfinite(e)))
                         _add_active_local!(j)
                     else
                         _rem_active_local!(j)
@@ -1028,11 +1104,11 @@ function _simulate_network_graph(report::CompilationReport,
                 ι_new = d_inf === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_INF, d_inf, eid, dest, 1)
                 node_ι[j] = ι_new
                 κ_new = κ_vec[dest]
-                new_out = κ_new * ι_new
                 now_inf = (κ_new > 0.0 && ι_new > 0.0)
                 Δcnt = (now_inf ? 1 : 0) - (was_inf ? 1 : 0)
                 if was_inf || now_inf
-                    _set_glob_inf!(j, new_out)
+                    nwv, nwe = now_inf ? _lr_me_mul(κ_new, 0, ι_new, 0) : (0.0, 0)
+                    _set_glob_inf!(j, nwv, nwe)
                     update_neighbors!(j, κ_old, ev.infectivity, κ_new, ι_new, Δcnt, t)
                 end
 
@@ -1150,12 +1226,18 @@ function _simulate_households(report::CompilationReport,
     A_glob_v = 0.0; A_glob_e = 0
     I_eff_tot_v = 0.0; I_eff_tot_e = 0
     I_eff_tot_peak_v = 0.0; I_eff_tot_peak_e = 0
-    I_eff_tot_by_c = zeros(Float64, n_inf_c)
+    I_eff_tot_by_c_v = zeros(Float64, n_inf_c)
+    I_eff_tot_by_c_e = zeros(Int, n_inf_c)
+    I_eff_tot_by_c_pv = zeros(Float64, n_inf_c)
+    I_eff_tot_by_c_pe = zeros(Int, n_inf_c)
     A_hh = zeros(Float64, H)
     A_hh_v = zeros(Float64, H); A_hh_e = zeros(Int, H)
     I_eff_hh_v = zeros(Float64, H); I_eff_hh_e = zeros(Int, H)
     I_eff_hh_peak_v = zeros(Float64, H); I_eff_hh_peak_e = zeros(Int, H)
-    I_eff_hh_by_c = zeros(Float64, n_inf_c, H)
+    I_eff_hh_by_c_v = zeros(Float64, n_inf_c, H)
+    I_eff_hh_by_c_e = zeros(Int, n_inf_c, H)
+    I_eff_hh_by_c_pv = zeros(Float64, n_inf_c, H)
+    I_eff_hh_by_c_pe = zeros(Int, n_inf_c, H)
     inf_cnt_hh = zeros(Int, H)
     hh_susc_lists = [Int[] for _ in 1:H]
     hh_cursor = ones(Int, H)
@@ -1296,14 +1378,22 @@ function _simulate_households(report::CompilationReport,
         if rk > 0.0
             h = hh.household_of[j]
             ci = comp_to_inf_idx[c]
-            w_add = rk * ι
-            I_eff_hh_by_c[ci, h] += w_add
-            I_eff_tot_by_c[ci] += w_add
-            I_eff_hh_v[h], I_eff_hh_e[h] = _lr_me_add(I_eff_hh_v[h], I_eff_hh_e[h], w_add, 0)
+            wv, we = _lr_me_mul(rk, 0, ι, 0)
+            hcv, hce = _lr_me_add(I_eff_hh_by_c_v[ci, h], I_eff_hh_by_c_e[ci, h], wv, we)
+            I_eff_hh_by_c_v[ci, h] = hcv; I_eff_hh_by_c_e[ci, h] = hce
+            if _lr_me_gt(hcv, hce, I_eff_hh_by_c_pv[ci, h], I_eff_hh_by_c_pe[ci, h])
+                I_eff_hh_by_c_pv[ci, h] = hcv; I_eff_hh_by_c_pe[ci, h] = hce
+            end
+            tcv, tce = _lr_me_add(I_eff_tot_by_c_v[ci], I_eff_tot_by_c_e[ci], wv, we)
+            I_eff_tot_by_c_v[ci] = tcv; I_eff_tot_by_c_e[ci] = tce
+            if _lr_me_gt(tcv, tce, I_eff_tot_by_c_pv[ci], I_eff_tot_by_c_pe[ci])
+                I_eff_tot_by_c_pv[ci] = tcv; I_eff_tot_by_c_pe[ci] = tce
+            end
+            I_eff_hh_v[h], I_eff_hh_e[h] = _lr_me_add(I_eff_hh_v[h], I_eff_hh_e[h], wv, we)
             if _lr_me_gt(I_eff_hh_v[h], I_eff_hh_e[h], I_eff_hh_peak_v[h], I_eff_hh_peak_e[h])
                 I_eff_hh_peak_v[h] = I_eff_hh_v[h]; I_eff_hh_peak_e[h] = I_eff_hh_e[h]
             end
-            I_eff_tot_v, I_eff_tot_e = _lr_me_add(I_eff_tot_v, I_eff_tot_e, w_add, 0)
+            I_eff_tot_v, I_eff_tot_e = _lr_me_add(I_eff_tot_v, I_eff_tot_e, wv, we)
             if _lr_me_gt(I_eff_tot_v, I_eff_tot_e, I_eff_tot_peak_v, I_eff_tot_peak_e)
                 I_eff_tot_peak_v = I_eff_tot_v; I_eff_tot_peak_e = I_eff_tot_e
             end
@@ -1332,17 +1422,28 @@ function _simulate_households(report::CompilationReport,
         else
             bg_N = hh.β_global / Float64(N)
             bl_h = hh.β_local / hh_denom[h]
-            w_max = 0.0
+            max_exp = typemin(Int)
             @inbounds for ci in 1:n_inf_c
-                w = bg_N * I_eff_tot_by_c[ci] + bl_h * I_eff_hh_by_c[ci, h]
-                comp_w_buf[ci] = (isfinite(w) && w > 0.0) ? w : (isinf(w) && w > 0.0 ? floatmax(Float64) : 0.0)
-                comp_w_buf[ci] > w_max && (w_max = comp_w_buf[ci])
+                wg_v, wg_e = (bg_N > 0.0 && I_eff_tot_by_c_v[ci] > 0.0) ?
+                             _lr_me_mul(bg_N, 0, I_eff_tot_by_c_v[ci], I_eff_tot_by_c_e[ci]) : (0.0, 0)
+                wl_v, wl_e = (bl_h > 0.0 && I_eff_hh_by_c_v[ci, h] > 0.0) ?
+                             _lr_me_mul(bl_h, 0, I_eff_hh_by_c_v[ci, h], I_eff_hh_by_c_e[ci, h]) : (0.0, 0)
+                wv, we = _lr_me_add(wg_v, wg_e, wl_v, wl_e)
+                if wv > 0.0 && we > max_exp
+                    max_exp = we
+                end
             end
-            if w_max > 0.0
+            if max_exp > typemin(Int)
                 tot_w = 0.0
                 @inbounds for ci in 1:n_inf_c
-                    comp_w_buf[ci] /= w_max
-                    tot_w += comp_w_buf[ci]
+                    wg_v, wg_e = (bg_N > 0.0 && I_eff_tot_by_c_v[ci] > 0.0) ?
+                                 _lr_me_mul(bg_N, 0, I_eff_tot_by_c_v[ci], I_eff_tot_by_c_e[ci]) : (0.0, 0)
+                    wl_v, wl_e = (bl_h > 0.0 && I_eff_hh_by_c_v[ci, h] > 0.0) ?
+                                 _lr_me_mul(bl_h, 0, I_eff_hh_by_c_v[ci, h], I_eff_hh_by_c_e[ci, h]) : (0.0, 0)
+                    wv, we = _lr_me_add(wg_v, wg_e, wl_v, wl_e)
+                    ws = wv > 0.0 ? ldexp(wv, we - max_exp) : 0.0
+                    comp_w_buf[ci] = ws
+                    tot_w += ws
                 end
                 u_p = draw_uniform(noise, LANE_DONOR, ev_num, 0, 1) * tot_w
                 acc = 0.0
@@ -1473,6 +1574,10 @@ function _simulate_households(report::CompilationReport,
                     push!(us, copy(u))
                     save_cursor += 1
                 end
+                if isempty(ts) || ts[end] < t
+                    push!(ts, t)
+                    push!(us, copy(u))
+                end
             end
             retcode = SciMLBase.ReturnCode.MaxIters
             break
@@ -1526,14 +1631,22 @@ function _simulate_households(report::CompilationReport,
                 rk = rel_κ_vec[dest]
                 if rk > 0.0
                     ci = comp_to_inf_idx[dest]
-                    w_add = rk * ι_new
-                    I_eff_hh_by_c[ci, h] += w_add
-                    I_eff_tot_by_c[ci] += w_add
-                    I_eff_hh_v[h], I_eff_hh_e[h] = _lr_me_add(I_eff_hh_v[h], I_eff_hh_e[h], w_add, 0)
+                    wv, we = _lr_me_mul(rk, 0, ι_new, 0)
+                    hcv, hce = _lr_me_add(I_eff_hh_by_c_v[ci, h], I_eff_hh_by_c_e[ci, h], wv, we)
+                    I_eff_hh_by_c_v[ci, h] = hcv; I_eff_hh_by_c_e[ci, h] = hce
+                    if _lr_me_gt(hcv, hce, I_eff_hh_by_c_pv[ci, h], I_eff_hh_by_c_pe[ci, h])
+                        I_eff_hh_by_c_pv[ci, h] = hcv; I_eff_hh_by_c_pe[ci, h] = hce
+                    end
+                    tcv, tce = _lr_me_add(I_eff_tot_by_c_v[ci], I_eff_tot_by_c_e[ci], wv, we)
+                    I_eff_tot_by_c_v[ci] = tcv; I_eff_tot_by_c_e[ci] = tce
+                    if _lr_me_gt(tcv, tce, I_eff_tot_by_c_pv[ci], I_eff_tot_by_c_pe[ci])
+                        I_eff_tot_by_c_pv[ci] = tcv; I_eff_tot_by_c_pe[ci] = tce
+                    end
+                    I_eff_hh_v[h], I_eff_hh_e[h] = _lr_me_add(I_eff_hh_v[h], I_eff_hh_e[h], wv, we)
                     if _lr_me_gt(I_eff_hh_v[h], I_eff_hh_e[h], I_eff_hh_peak_v[h], I_eff_hh_peak_e[h])
                         I_eff_hh_peak_v[h] = I_eff_hh_v[h]; I_eff_hh_peak_e[h] = I_eff_hh_e[h]
                     end
-                    I_eff_tot_v, I_eff_tot_e = _lr_me_add(I_eff_tot_v, I_eff_tot_e, w_add, 0)
+                    I_eff_tot_v, I_eff_tot_e = _lr_me_add(I_eff_tot_v, I_eff_tot_e, wv, we)
                     if _lr_me_gt(I_eff_tot_v, I_eff_tot_e, I_eff_tot_peak_v, I_eff_tot_peak_e)
                         I_eff_tot_peak_v = I_eff_tot_v; I_eff_tot_peak_e = I_eff_tot_e
                     end
@@ -1563,33 +1676,45 @@ function _simulate_households(report::CompilationReport,
             rk_old = rel_κ_vec[ev.src_u]
             if rk_old > 0.0
                 ci_old = comp_to_inf_idx[ev.src_u]
-                w_sub = rk_old * ev.infectivity
-                I_eff_hh_by_c[ci_old, h] = max(0.0, I_eff_hh_by_c[ci_old, h] - w_sub)
-                if !isfinite(I_eff_hh_by_c[ci_old, h]) || I_eff_hh_by_c[ci_old, h] <= 1e-12 * max(1.0, w_sub)
-                    acc_hc = 0.0
+                wsv, wse = _lr_me_mul(rk_old, 0, ev.infectivity, 0)
+                hcv, hce = _lr_me_sub_nonneg(I_eff_hh_by_c_v[ci_old, h], I_eff_hh_by_c_e[ci_old, h], wsv, wse)
+                if _lr_me_small_ratio(hcv, hce, I_eff_hh_by_c_pv[ci_old, h], I_eff_hh_by_c_pe[ci_old, h])
+                    hcv, hce = 0.0, 0
                     for j_m in hh.members[h]
-                        (j_m != j && node_comp[j_m] == ev.src_u) && (acc_hc += rk_old * node_ι[j_m])
+                        if j_m != j && node_comp[j_m] == ev.src_u
+                            mv, me = _lr_me_mul(rk_old, 0, node_ι[j_m], 0)
+                            hcv, hce = _lr_me_add(hcv, hce, mv, me)
+                        end
                     end
-                    I_eff_hh_by_c[ci_old, h] = acc_hc
+                    I_eff_hh_by_c_pv[ci_old, h] = hcv; I_eff_hh_by_c_pe[ci_old, h] = hce
                 end
-                I_eff_tot_by_c[ci_old] = max(0.0, I_eff_tot_by_c[ci_old] - w_sub)
-                if !isfinite(I_eff_tot_by_c[ci_old]) || I_eff_tot_by_c[ci_old] <= 1e-12 * max(1.0, w_sub)
-                    I_eff_tot_by_c[ci_old] = sum(I_eff_hh_by_c[ci_old, ha] for ha in active_hhs_vec; init = 0.0)
+                I_eff_hh_by_c_v[ci_old, h] = hcv; I_eff_hh_by_c_e[ci_old, h] = hce
+                tcv, tce = _lr_me_sub_nonneg(I_eff_tot_by_c_v[ci_old], I_eff_tot_by_c_e[ci_old], wsv, wse)
+                if _lr_me_small_ratio(tcv, tce, I_eff_tot_by_c_pv[ci_old], I_eff_tot_by_c_pe[ci_old])
+                    tcv, tce = 0.0, 0
+                    for ha in active_hhs_vec
+                        if I_eff_hh_by_c_v[ci_old, ha] > 0.0
+                            tcv, tce = _lr_me_add(tcv, tce, I_eff_hh_by_c_v[ci_old, ha], I_eff_hh_by_c_e[ci_old, ha])
+                        end
+                    end
+                    I_eff_tot_by_c_pv[ci_old] = tcv; I_eff_tot_by_c_pe[ci_old] = tce
                 end
-                I_eff_hh_v[h], I_eff_hh_e[h] = _lr_me_sub_nonneg(I_eff_hh_v[h], I_eff_hh_e[h], w_sub, 0)
+                I_eff_tot_by_c_v[ci_old] = tcv; I_eff_tot_by_c_e[ci_old] = tce
+                I_eff_hh_v[h], I_eff_hh_e[h] = _lr_me_sub_nonneg(I_eff_hh_v[h], I_eff_hh_e[h], wsv, wse)
                 if _lr_me_small_ratio(I_eff_hh_v[h], I_eff_hh_e[h], I_eff_hh_peak_v[h], I_eff_hh_peak_e[h])
                     hv, he = 0.0, 0
                     for j_m in hh.members[h]
                         j_m == j && continue
                         cm = node_comp[j_m]
                         if cm > 0 && rel_κ_vec[cm] > 0.0
-                            hv, he = _lr_me_add(hv, he, rel_κ_vec[cm] * node_ι[j_m], 0)
+                            mv, me = _lr_me_mul(rel_κ_vec[cm], 0, node_ι[j_m], 0)
+                            hv, he = _lr_me_add(hv, he, mv, me)
                         end
                     end
                     I_eff_hh_v[h] = hv; I_eff_hh_e[h] = he
                     I_eff_hh_peak_v[h] = hv; I_eff_hh_peak_e[h] = he
                 end
-                I_eff_tot_v, I_eff_tot_e = _lr_me_sub_nonneg(I_eff_tot_v, I_eff_tot_e, w_sub, 0)
+                I_eff_tot_v, I_eff_tot_e = _lr_me_sub_nonneg(I_eff_tot_v, I_eff_tot_e, wsv, wse)
                 if _lr_me_small_ratio(I_eff_tot_v, I_eff_tot_e, I_eff_tot_peak_v, I_eff_tot_peak_e)
                     tv, te = 0.0, 0
                     for ha in active_hhs_vec
@@ -1612,14 +1737,22 @@ function _simulate_households(report::CompilationReport,
                 rk_new = rel_κ_vec[dest]
                 if rk_new > 0.0
                     ci_new = comp_to_inf_idx[dest]
-                    w_add = rk_new * ι_new
-                    I_eff_hh_by_c[ci_new, h] += w_add
-                    I_eff_tot_by_c[ci_new] += w_add
-                    I_eff_hh_v[h], I_eff_hh_e[h] = _lr_me_add(I_eff_hh_v[h], I_eff_hh_e[h], w_add, 0)
+                    wv, we = _lr_me_mul(rk_new, 0, ι_new, 0)
+                    hcv, hce = _lr_me_add(I_eff_hh_by_c_v[ci_new, h], I_eff_hh_by_c_e[ci_new, h], wv, we)
+                    I_eff_hh_by_c_v[ci_new, h] = hcv; I_eff_hh_by_c_e[ci_new, h] = hce
+                    if _lr_me_gt(hcv, hce, I_eff_hh_by_c_pv[ci_new, h], I_eff_hh_by_c_pe[ci_new, h])
+                        I_eff_hh_by_c_pv[ci_new, h] = hcv; I_eff_hh_by_c_pe[ci_new, h] = hce
+                    end
+                    tcv, tce = _lr_me_add(I_eff_tot_by_c_v[ci_new], I_eff_tot_by_c_e[ci_new], wv, we)
+                    I_eff_tot_by_c_v[ci_new] = tcv; I_eff_tot_by_c_e[ci_new] = tce
+                    if _lr_me_gt(tcv, tce, I_eff_tot_by_c_pv[ci_new], I_eff_tot_by_c_pe[ci_new])
+                        I_eff_tot_by_c_pv[ci_new] = tcv; I_eff_tot_by_c_pe[ci_new] = tce
+                    end
+                    I_eff_hh_v[h], I_eff_hh_e[h] = _lr_me_add(I_eff_hh_v[h], I_eff_hh_e[h], wv, we)
                     if _lr_me_gt(I_eff_hh_v[h], I_eff_hh_e[h], I_eff_hh_peak_v[h], I_eff_hh_peak_e[h])
                         I_eff_hh_peak_v[h] = I_eff_hh_v[h]; I_eff_hh_peak_e[h] = I_eff_hh_e[h]
                     end
-                    I_eff_tot_v, I_eff_tot_e = _lr_me_add(I_eff_tot_v, I_eff_tot_e, w_add, 0)
+                    I_eff_tot_v, I_eff_tot_e = _lr_me_add(I_eff_tot_v, I_eff_tot_e, wv, we)
                     if _lr_me_gt(I_eff_tot_v, I_eff_tot_e, I_eff_tot_peak_v, I_eff_tot_peak_e)
                         I_eff_tot_peak_v = I_eff_tot_v; I_eff_tot_peak_e = I_eff_tot_e
                     end
@@ -1668,13 +1801,16 @@ function _simulate_households(report::CompilationReport,
                 I_eff_hh_v[h] = 0.0; I_eff_hh_e[h] = 0
                 I_eff_hh_peak_v[h] = 0.0; I_eff_hh_peak_e[h] = 0
                 @inbounds for ci in 1:n_inf_c
-                    I_eff_hh_by_c[ci, h] = 0.0
+                    I_eff_hh_by_c_v[ci, h] = 0.0; I_eff_hh_by_c_e[ci, h] = 0
+                    I_eff_hh_by_c_pv[ci, h] = 0.0; I_eff_hh_by_c_pe[ci, h] = 0
                 end
                 _deactivate_hh!(h)
             end
             if isempty(active_hhs_vec)
-                I_eff_tot = 0.0
-                fill!(I_eff_tot_by_c, 0.0)
+                I_eff_tot_v = 0.0; I_eff_tot_e = 0
+                I_eff_tot_peak_v = 0.0; I_eff_tot_peak_e = 0
+                fill!(I_eff_tot_by_c_v, 0.0); fill!(I_eff_tot_by_c_e, 0)
+                fill!(I_eff_tot_by_c_pv, 0.0); fill!(I_eff_tot_by_c_pe, 0)
             end
         end
 

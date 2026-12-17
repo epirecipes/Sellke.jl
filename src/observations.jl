@@ -447,34 +447,39 @@ function _interventions_touch_species(ivs, s_nm::Symbol)::Bool
     return false
 end
 
-@inline function _logpmf_binomial(y::Real, n::Real, p::Real)
-    T = promote_type(typeof(y), typeof(n), typeof(p), Float64)
+@inline function _logpmf_binomial(y::Real, n::Real, p::Real; q = nothing)
+    T = q === nothing ? promote_type(typeof(y), typeof(n), typeof(p), Float64) :
+                        promote_type(typeof(y), typeof(n), typeof(p), typeof(q), Float64)
     yp = _primal_val(y)
     np = _primal_val(n)
     pp = _primal_val(p)
+    qp = q === nothing ? (one(pp) - pp) : _primal_val(q)
     if !isfinite(yp) || !isinteger(yp) || !isfinite(np) || !isinteger(np) ||
-       yp < 0 || np < 0 || yp > np || !(pp >= 0 && pp <= 1)
+       yp < 0 || np < 0 || yp > np || !(pp >= 0 && pp <= 1) || !(qp >= 0 && qp <= 1)
         return convert(T, -Inf)
     end
     yf, nf, pf = convert(T, y), convert(T, n), convert(T, p)
+    qf = q === nothing ? (one(T) - pf) : convert(T, q)
+    # R25-M33: Compute exact integer complement n - y before Float64 conversion (fixes n >= 2^53)
+    ny_exact = (y isa Integer && n isa Integer) ? (n - y) : nothing
+    nyf = ny_exact !== nothing ? convert(T, ny_exact) : (nf - yf)
+    nyp = ny_exact !== nothing ? Float64(ny_exact) : _primal_val(nyf)
+    @inline _log_q_val() = (q !== nothing && qp < 0.5) ? log(qf) : log1p(-pf)
     if yp == 0
-        if pp >= 1
+        if qp <= 0
             return np == 0 ? zero(T) : convert(T, -Inf)
         end
-        return nf * log1p(-pf)
-    elseif yp == np
+        return nf * _log_q_val()
+    elseif nyp == 0
         if pp <= 0
             return convert(T, -Inf)
         end
         return nf * log(pf)
     end
-    if pp <= 0 || pp >= 1
+    if pp <= 0 || qp <= 0
         return convert(T, -Inf)
     end
-    nyf = nf - yf
-    nyp = _primal_val(nyf)
     if yp > 1024 && nyp > 1024
-        qf = one(T) - pf
         δ = nf * pf - yf
         t1 = _primal_f64(δ) > -0.5 * yp ? yf * _l1mx(δ / yf) : (yf * (log(nf * pf) - log(yf)) - δ)
         t2 = _primal_f64(-δ) > -0.5 * nyp ? nyf * _l1mx(-δ / nyf) : (nyf * (log(nf * qf) - log(nyf)) + δ)
@@ -488,12 +493,12 @@ end
         for j in 0:(ki - 1)
             log_bc += log(nf - T(j)) - log(T(j + 1))
         end
-        return log_bc + yf * log(pf) + nyf * log1p(-pf)
+        return log_bc + yf * log(pf) + nyf * _log_q_val()
     end
     return SpecialFunctions.loggamma(nf + one(T)) -
            SpecialFunctions.loggamma(yf + one(T)) -
            SpecialFunctions.loggamma(nyf + one(T)) +
-           yf * log(pf) + nyf * log1p(-pf)
+           yf * log(pf) + nyf * _log_q_val()
 end
 
 @inline function _logpmf_poisson(y::Real, λ::Real)
@@ -550,6 +555,18 @@ end
     end
     d_log = log(μf) - log(ϕf)
     return d_log + log1p(exp(-d_log))
+end
+
+@inline function _phi_log1p_ratio(μf::T, ϕf::T) where {T <: Real}
+    μp = _primal_val(μf)
+    ϕp = _primal_val(ϕf)
+    r_p = μp / ϕp
+    if r_p < 1e-6
+        # R25-M35: Exact Poisson-limit expansion avoids μ/ϕ underflow to 0 before * ϕ
+        r = μf / ϕf
+        return μf * (one(T) - r * (convert(T, 0.5) - r / convert(T, 3.0)))
+    end
+    return ϕf * _log1p_ratio(μf, ϕf)
 end
 
 @inline function _logpmf_negbin_logmean(y::Real, log_μ::Real, ϕ::Real)
@@ -616,7 +633,7 @@ end
         return _logpmf_poisson(yf, μf)
     end
     if yp == 0
-        return μp < 0 ? convert(T, -Inf) : (isinf(μp) ? convert(T, -Inf) : (-ϕf * _log1p_ratio(μf, ϕf)))
+        return μp < 0 ? convert(T, -Inf) : (isinf(μp) ? convert(T, -Inf) : (-_phi_log1p_ratio(μf, ϕf)))
     end
     (μp <= 0 || isinf(μp)) && return convert(T, -Inf)
     # NB(r = ϕ, p = ϕ / (ϕ + μ))
@@ -831,9 +848,10 @@ function _loglik_from_base(obs::PoissonReporting, sig::AbstractVector{<:Real},
         sig_T = convert(T, sig[k])
         prod_k = ρ_T * sig_T
         λ_k = prod_k + bg_T
-        if _primal_val(λ_k) == 0 && _primal_val(obs.background) == 0 &&
+        if _primal_val(λ_k) <= floatmin(Float64) * 1e6 && _primal_val(obs.background) == 0 &&
            _primal_val(obs.ρ) > 0 && _primal_val(sig[k]) > 0
-            # Underflowing positive mean ρ * sig -> evaluate directly in log-mean space
+            # R25-M34: Underflowing or subnormal positive mean ρ * sig -> evaluate directly in log-mean space
+            # so ForwardDiff never forms 1/λ_k overflow on positive subnormals.
             yp = _primal_val(y_obs[k])
             if !isfinite(yp) || !isinteger(yp) || yp < 0
                 return convert(T, -Inf)
@@ -913,7 +931,8 @@ function observation_loglikelihood(obs::AbstractObservationModel,
                 return convert(T, -Inf)
             end
             p_pos = obs.sensitivity * prev_k + (one(T) - obs.specificity) * (one(T) - prev_k)
-            ll += _logpmf_binomial(y_obs[k], nt_k, p_pos)
+            p_neg = (one(T) - obs.sensitivity) * prev_k + obs.specificity * (one(T) - prev_k)
+            ll += _logpmf_binomial(y_obs[k], nt_k, p_pos; q = p_neg)
         end
         return ll
     elseif obs isa DelayedReporting

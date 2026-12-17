@@ -265,13 +265,15 @@ function weibull_mean_cv(μ::Real, cv::Real)
     end
     T = promote_type(typeof(μ), typeof(cv), Float64)
     if T === Float64
-        λ0 = μ0 / exp(SpecialFunctions.loggamma(1.0 + 1.0 / k0))
+        lg0 = SpecialFunctions.loggamma(1.0 + 1.0 / k0)
+        λ0 = lg0 > 650.0 ? exp(log(μ0) - lg0) : (μ0 / exp(lg0))
         return Weibull(k0, λ0)
     end
-    # Generic Real / Dual path: propagate exact implicit derivative ∂k/∂cv via 2 Newton steps
+    # Generic Real / Dual path: propagate exact implicit derivative ∂k/∂cv via small-CV series or 2 Newton steps
     μT = convert(T, μ)
     cvT = convert(T, cv)
     kT = convert(T, k0)
+    inv_kT = one(T)
     if cv0 < 1e-4
         ζ2 = π * π / 6.0
         ζ3 = 1.2020569031595942
@@ -279,11 +281,11 @@ function weibull_mean_cv(μ::Real, cv::Real)
         c1 = ζ3 / ζ2
         c2 = 2.5 * c1 * c1 - 1.75 * ζ4 / ζ2
         x0T = (cvT / sqrt(convert(T, ζ2))) * (one(T) - convert(T, 0.25) * (cvT * cvT))
-        # Scale x0T to O(1) before inversion so Dual inv never underflows x0^2 to 0/0 = NaN
-        x0_p = _primal_f64(x0T)
+        # R25-M15: Retain inv_kT directly so scale Dual derivative never suffers from overflowing ∂k/∂cv
+        inv_kT = x0T * (one(T) + x0T * (convert(T, c1) + convert(T, c2) * x0T))
+        x0_p = _primal_f64(inv_kT)
         _, e_x = frexp(x0_p)
-        x0_s = ldexp(x0T, -e_x)
-        kT = ldexp(one(T) / (x0_s * (one(T) + x0T * (convert(T, c1) + convert(T, c2) * x0T))), -e_x)
+        kT = ldexp(one(T) / ldexp(inv_kT, -e_x), -e_x)
     else
         targetT = log1p(cvT * cvT)
         oneT = one(T)
@@ -296,11 +298,12 @@ function weibull_mean_cv(μ::Real, cv::Real)
             df = (twoT * invk * invk) * (SpecialFunctions.digamma(u1) - SpecialFunctions.digamma(u2))
             kT = kT - fv / df
         end
+        k_p = _primal_f64(kT)
+        _, e_k = frexp(k_p)
+        inv_kT = abs(e_k) > 400 ? ldexp(one(T) / ldexp(kT, -e_k), -e_k) : (one(T) / kT)
     end
-    k_p = _primal_f64(kT)
-    _, e_k = frexp(k_p)
-    inv_kT = abs(e_k) > 400 ? ldexp(one(T) / ldexp(kT, -e_k), -e_k) : (one(T) / kT)
-    λT = μT / exp(SpecialFunctions.loggamma(one(T) + inv_kT))
+    lgT = SpecialFunctions.loggamma(one(T) + inv_kT)
+    λT = _primal_f64(lgT) > 650.0 ? exp(log(μT) - lgT) : (μT / exp(lgT))
     return Weibull(kT, λT)
 end
 
@@ -953,6 +956,8 @@ end
 function _log_atom_prob_comp(d::UnivariateDistribution, t::Float64)::Float64
     if d isa Dirac
         return t == Float64(d.value) ? 0.0 : -Inf
+    elseif d isa LogNormal && Float64(d.σ) == 0.0
+        return t == exp(Float64(d.μ)) ? 0.0 : -Inf
     elseif d isa Distributions.DiscreteNonParametric
         xs = Distributions.support(d)
         ps = Distributions.probs(d)
@@ -1162,9 +1167,37 @@ end
         else
             return t >= μ_ls ? 1.0 : 0.0
         end
+    elseif d isa Distributions.Truncated
+        lo = _bound_lo(d.lower)
+        hi = _bound_hi(d.upper)
+        t < lo && return 0.0
+        t >= hi && return 1.0
+        s = _safe_ccdf(d, t)
+        if s >= 0.5
+            # R25-M18: Avoid 1 - s cancellation on small lower-tail truncated CDFs
+            tp = _trunc_total_mass(d)
+            if tp > 1e-12
+                c_t = _safe_cdf(d.untruncated, t)
+                c_lo = if isfinite(lo)
+                    lc_lo = _safe_logcdf_strict(d.untruncated, lo)
+                    isfinite(lc_lo) ? exp(lc_lo) : 0.0
+                else
+                    0.0
+                end
+                if isfinite(c_t) && isfinite(c_lo) && c_t >= c_lo
+                    return clamp((c_t - c_lo) / tp, 0.0, 1.0)
+                end
+            else
+                lc_t = _safe_logcdf(d, t)
+                if isfinite(lc_t)
+                    return clamp(exp(lc_t), 0.0, 1.0)
+                end
+            end
+        end
+        return clamp(1.0 - s, 0.0, 1.0)
     end
     s = _safe_ccdf(d, t)
-    if s >= 0.5 && !(d isa Distributions.Truncated)
+    if s >= 0.5
         c = try Float64(Distributions.cdf(d, t)) catch; NaN end
         if isfinite(c) && 0.0 <= c <= 1.0
             return c
@@ -1355,6 +1388,12 @@ end
         else
             return t < μ_ls ? 0.0 : -Inf
         end
+    elseif d isa Weibull
+        t <= 0.0 && return 0.0
+        isinf(t) && return -Inf
+        α = Float64(Distributions.shape(d))
+        θ = Float64(Distributions.scale(d))
+        return -exp(α * (log(t) - log(θ)))
     elseif d isa DiscreteUnivariateDistribution && !(d isa Distributions.DiscreteNonParametric) && t >= Float64(typemax(Int) - 1024)
         if d isa Geometric
             p = Float64(Distributions.succprob(d))
@@ -1423,6 +1462,8 @@ end
 @inline function _atom_prob_comp(d::UnivariateDistribution, t::Float64)::Float64
     if d isa Dirac
         return t == Float64(d.value) ? 1.0 : 0.0
+    elseif d isa LogNormal && Float64(d.σ) == 0.0
+        return t == exp(Float64(d.μ)) ? 1.0 : 0.0
     elseif d isa Distributions.Censored
         p = 0.0
         lo = _bound_lo(d.lower)
@@ -1497,6 +1538,8 @@ end
 @inline function _dist_has_atoms(d::UnivariateDistribution)::Bool
     if d isa Dirac || d isa DiscreteUnivariateDistribution || d isa Distributions.Censored
         return true
+    elseif d isa LogNormal
+        return Float64(d.σ) == 0.0
     elseif d isa Distributions.LocationScale
         return Float64(d.σ) == 0.0 || _dist_has_atoms(d.ρ)
     elseif d isa Distributions.Truncated
@@ -1510,6 +1553,8 @@ end
 @inline function _dist_has_continuous_part(d::UnivariateDistribution)::Bool
     if d isa Dirac || d isa DiscreteUnivariateDistribution
         return false
+    elseif d isa LogNormal
+        return Float64(d.σ) != 0.0
     elseif d isa Distributions.Censored
         return _dist_has_continuous_part(d.uncensored)
     elseif d isa Distributions.Truncated
@@ -1565,6 +1610,11 @@ function _collect_discrete_atoms!(atoms::Vector{Float64}, dists::AbstractVector{
     for d in dists
         if d isa Dirac
             v = Float64(d.value)
+            if isfinite(v) && lo_min <= v <= t_cap
+                push!(atoms, v)
+            end
+        elseif d isa LogNormal && Float64(d.σ) == 0.0
+            v = exp(Float64(d.μ))
             if isfinite(v) && lo_min <= v <= t_cap
                 push!(atoms, v)
             end
@@ -1798,6 +1848,77 @@ function surrogate_rates_competing(dists::AbstractVector{<:UnivariateDistributio
         probs[1] = 1.0
         return (rates = zeros(Float64, K), probs = probs, mean_min = Inf)
     end
+    # R25-H14: Canonicalize degenerate point-mass LogNormal(μ, 0) to Dirac(exp(μ))
+    if any(d -> d isa LogNormal && Float64(d.σ) == 0.0, dists)
+        canon = UnivariateDistribution[
+            (d isa LogNormal && Float64(d.σ) == 0.0) ? Dirac(exp(Float64(d.μ))) : d for d in dists
+        ]
+        return surrogate_rates_competing(canon)
+    end
+    # R25-H7: Exact analytical piecewise power-law solution for competing Pareto (+ optional Dirac(Inf)) clocks
+    if any(d -> d isa Pareto, dists) &&
+       all(d -> d isa Pareto || (d isa Dirac && isinf(Float64(d.value)) && Float64(d.value) > 0.0), dists)
+        p_idxs = Int[k for k in 1:K if dists[k] isa Pareto]
+        αs = Float64[dists[k] isa Pareto ? Float64(Distributions.shape(dists[k])) : 0.0 for k in 1:K]
+        θs = Float64[dists[k] isa Pareto ? Float64(Distributions.scale(dists[k])) : Inf for k in 1:K]
+        log_θs = Float64[isfinite(θs[k]) ? log(θs[k]) : Inf for k in 1:K]
+        pts = Float64[0.0]
+        for k in p_idxs
+            push!(pts, θs[k])
+        end
+        sort!(pts)
+        unique!(pts)
+        probs_p = zeros(Float64, K)
+        mean_p = pts[2]  # S(t) = 1 on [0, min θ]
+        for idx_p in 2:(length(pts) - 1)
+            a = pts[idx_p]
+            b = pts[idx_p + 1]
+            b <= a && continue
+            la = log(a); lb = log(b)
+            α_act = 0.0
+            log_sa = 0.0
+            for k in p_idxs
+                if θs[k] <= a
+                    α_act += αs[k]
+                    log_sa += αs[k] * (log_θs[k] - la)
+                end
+            end
+            sa = exp(log_sa)
+            dl = lb - la
+            ΔS = -sa * expm1(-α_act * dl)
+            for k in p_idxs
+                if θs[k] <= a
+                    probs_p[k] += (αs[k] / α_act) * ΔS
+                end
+            end
+            if abs(α_act - 1.0) < 1e-12
+                mean_p += a * sa * dl
+            else
+                mean_p += a * sa * (-expm1((1.0 - α_act) * dl)) / (α_act - 1.0)
+            end
+        end
+        t_last = pts[end]
+        lt_last = log(t_last)
+        α_tot = 0.0
+        log_slast = 0.0
+        for k in p_idxs
+            α_tot += αs[k]
+            log_slast += αs[k] * (log_θs[k] - lt_last)
+        end
+        s_last = exp(log_slast)
+        for k in p_idxs
+            probs_p[k] += (αs[k] / α_tot) * s_last
+        end
+        if α_tot <= 1.0
+            mean_p = Inf
+        else
+            mean_p += (t_last * s_last) / (α_tot - 1.0)
+        end
+        ps_p = sum(probs_p)
+        ps_p > 0.0 && (probs_p ./= ps_p)
+        rates_p = isinf(mean_p) ? zeros(Float64, K) : (probs_p ./ mean_p)
+        return (rates = rates_p, probs = probs_p, mean_min = mean_p)
+    end
 
     p_all_inf = 1.0
     for d in dists
@@ -1928,12 +2049,36 @@ function surrogate_rates_competing(dists::AbstractVector{<:UnivariateDistributio
         push!(knots, t_cap)
     end
     sort!(knots)
-    # Deduplicate knots within tiny relative spacing (no unit-scale absolute floor!)
+    # R25-H9: Retain distinct representable knots (no 1e-13 relative collapsing that erases narrow peaks!)
     uniq_knots = Float64[knots[1]]
     for x in knots
-        prev_x = uniq_knots[end]
-        if (prev_x == 0.0 && x > 0.0) || (prev_x > 0.0 && x > prev_x * (1.0 + 1e-13))
+        if x > uniq_knots[end]
             push!(uniq_knots, x)
+        end
+    end
+
+    # Detect ultra-narrow continuous distributions whose winning probability should be integrated
+    # in quantile coordinates q ∈ (0, 1) to avoid catastrophic pdf-resolution loss (e.g. LogNormal(0, 1e-15)).
+    narrow_cont = falses(K)
+    for k in cont_idxs
+        dk = dists[k]
+        q_lo = try Float64(Distributions.quantile(dk, 1e-6)) catch; NaN end
+        q_md = try Float64(Distributions.quantile(dk, 0.5)) catch; NaN end
+        q_hi = try Float64(Distributions.quantile(dk, 1.0 - 1e-6)) catch; NaN end
+        if isfinite(q_lo) && isfinite(q_md) && isfinite(q_hi) && q_hi >= q_lo &&
+           (q_hi - q_lo) < 1e-6 * max(abs(q_md), 1e-300)
+            narrow_cont[k] = true
+            probs[k] += _adapt_gl_quad(q -> begin
+                xq = _safe_quantile(dk, q)
+                (isfinite(xq) && xq >= 0.0 && xq <= t_cap) || return 0.0
+                s_other = 1.0
+                @inbounds for j in 1:K
+                    j == k && continue
+                    s_other *= _surv_strict_comp(dists[j], xq)
+                    s_other == 0.0 && return 0.0
+                end
+                s_other
+            end, 0.0, 1.0)
         end
     end
 
@@ -1961,6 +2106,7 @@ function surrogate_rates_competing(dists::AbstractVector{<:UnivariateDistributio
         end, a, b)
 
         for k in cont_idxs
+            narrow_cont[k] && continue
             dk = dists[k]
             probs[k] += disc_surv * _adapt_gl_quad(t -> begin
                 val = if dk isa Distributions.Censored
@@ -2556,10 +2702,25 @@ function carry_conditional_residual(d_old::UnivariateDistribution, d_new::Univar
         return max(a, τ_new)
     end
     # General continuous / exponential old -> new
+    # R25-M27: Scaled memoryless rescaling for Exponential -> Exponential avoids tiny rem/scale_old underflow
+    if d_old isa Exponential && d_new isa Exponential
+        rem_old = max(0.0, τ_old - a)
+        rem_old == 0.0 && return a
+        s_old = Float64(Distributions.scale(d_old))
+        s_new = Float64(Distributions.scale(d_new))
+        (isfinite(s_old) && s_old > 0.0 && isfinite(s_new)) || return max(a, τ_old)
+        mr, er = frexp(rem_old); mn, en = frexp(s_new); mo, eo = frexp(s_old)
+        return a + ldexp((mr * mn) / mo, er + en - eo)
+    end
     lc_old_a = _safe_logccdf(d_old, a)
     lc_old_t = _safe_logccdf(d_old, τ_old)
-    if !isfinite(lc_old_a) || !isfinite(lc_old_t)
+    if !isfinite(lc_old_a)
         return max(a, τ_old)
+    end
+    if !isfinite(lc_old_t)
+        # Genuine zero survival at τ_old (quantile = 1): map to upper support of d_new
+        hi_new = try Float64(Distributions.maximum(d_new)) catch; Inf end
+        return max(a, hi_new)
     end
     e_rem = max(0.0, lc_old_a - lc_old_t)
     if d_new isa Exponential
@@ -2654,7 +2815,10 @@ function _inv_logccdf_safe(d::UnivariateDistribution, target_lc::Float64)::Float
     elseif d isa Exponential
         return -Float64(Distributions.scale(d)) * target_lc
     elseif d isa Weibull
-        return Float64(Distributions.scale(d)) * (-target_lc)^(1.0 / Float64(Distributions.shape(d)))
+        e_w = -target_lc
+        θ_w = Float64(Distributions.scale(d))
+        (e_w <= 0.0 || θ_w == 0.0) && return 0.0
+        return exp(log(θ_w) + log(e_w) / Float64(Distributions.shape(d)))
     elseif d isa Distributions.Censored
         lo = _bound_lo(d.lower)
         hi = _bound_hi(d.upper)
@@ -2911,7 +3075,9 @@ function _safe_quantile(d::UnivariateDistribution, u::Float64; e::Float64 = NaN)
     elseif d isa Exponential
         return Float64(Distributions.scale(d)) * e_use
     elseif d isa Weibull
-        return Float64(Distributions.scale(d)) * e_use^(1.0 / Float64(Distributions.shape(d)))
+        θ_w = Float64(Distributions.scale(d))
+        (e_use <= 0.0 || θ_w == 0.0) && return 0.0
+        return exp(log(θ_w) + log(e_use) / Float64(Distributions.shape(d)))
     elseif d isa Distributions.Censored
         return clamp(_safe_quantile(d.uncensored, uc; e = e_use), _bound_lo(d.lower), _bound_hi(d.upper))
     elseif d isa Distributions.LocationScale
@@ -2987,6 +3153,26 @@ function sample_conditional_residual(noise::AbstractSellkeNoise, d::UnivariateDi
         end
         return draw_from_dist(noise, lane, d, entity_id, sub_id, step)
     end
+    if d isa Weibull
+        α_w = Float64(Distributions.shape(d))
+        θ_w = Float64(Distributions.scale(d))
+        if α_w == 1.0
+            return sample_conditional_residual(noise, Exponential(θ_w), age, lane, entity_id, sub_id, step;
+                                               inclusive = inclusive, _allow_neg_age = _allow_neg_age)
+        elseif age > 0.0 && isfinite(α_w) && isfinite(θ_w) && θ_w > 0.0
+            # R25-M28: Cancellation-free relative Weibull residual avoids (a + res) - a = 0 at huge age
+            e = draw_exp(noise, lane, entity_id, sub_id, step)
+            e == 0.0 && return 0.0
+            log_H = α_w * (log(age) - log(θ_w))
+            log_r = log(e) - log_H
+            if log_r < 200.0
+                r = exp(log_r)
+                return age * expm1(log1p(r) / α_w)
+            else
+                return max(0.0, exp(log(θ_w) + log(e) / α_w) - age)
+            end
+        end
+    end
     if d isa Distributions.Censored
         lo_c = _bound_lo(d.lower)
         hi_c = _bound_hi(d.upper)
@@ -3002,7 +3188,7 @@ function sample_conditional_residual(noise::AbstractSellkeNoise, d::UnivariateDi
             throw(DomainError(age, "Impossible initial age $age for distribution $d: P(D $cmp_str a) = 0."))
         end
         if isfinite(hi_c) && age == hi_c && inclusive
-            if _surv_inclusive_comp(d.uncensored, hi_c) > 0.0
+            if isfinite(_safe_logsurv_inclusive(d.uncensored, hi_c))
                 return 0.0
             end
             throw(DomainError(age, "Impossible initial age $age for distribution $d: P(D >= a) = 0."))
@@ -3640,12 +3826,30 @@ function _sample_euler_lotka_single(noise::AbstractSellkeNoise, d::UnivariateDis
             return draw_exp(noise, LANE_INIT, entity_id, sub_id, 1) / r
         end
         u = draw_uniform(noise, LANE_INIT, entity_id, sub_id, 1)
+        rt = r * tau
         age = if r == 0.0
             u * tau
+        elseif rt < 1e-8
+            # R25-M30: Avoid r * tau underflow to 0 in small-rate limit
+            u * tau * (1.0 - 0.5 * (1.0 - u) * rt)
         else
-            -log1p(-u * (-expm1(-r * tau))) / r
+            -log1p(-u * (-expm1(-rt))) / r
         end
         return age >= tau ? prevfloat(tau) : age
+    elseif d isa Pareto && r == 0.0
+        # R25-H8: Exact closed-form equilibrium-age sampler for finite-mean Pareto(α, θ) (α > 1)
+        α_p = Float64(Distributions.shape(d))
+        θ_p = Float64(Distributions.scale(d))
+        (isfinite(α_p) && α_p > 1.0 && isfinite(θ_p) && θ_p > 0.0) ||
+            throw(ArgumentError("`:equilibrium` initial condition requires finite positive mean sojourn E[D]; got Inf for $d."))
+        u = draw_uniform(noise, LANE_INIT, entity_id, sub_id, 1)
+        p_lo = (α_p - 1.0) / α_p
+        if u <= p_lo
+            return min(prevfloat(θ_p), u * (θ_p * (α_p / (α_p - 1.0))))
+        else
+            rem_u = max(nextfloat(0.0), 1.0 - u)
+            return θ_p * exp(-log(α_p * rem_u) / (α_p - 1.0))
+        end
     elseif d isa Distributions.DiscreteNonParametric
         # Exact piecewise-exponential density f_A(a) ∝ exp(-r*a) * P(D > a) across sorted support atoms
         xs_raw = Distributions.support(d)
@@ -3747,7 +3951,9 @@ function _integrate_exp_surv(d::UnivariateDistribution, r::Float64)::Float64
         sc_d = Float64(scale(d))
         return isinf(sc_d) ? (1.0 / r) : ((r * sc_d > 1.0) ? (1.0 / (r + 1.0 / sc_d)) : (sc_d / (1.0 + r * sc_d)))
     elseif d isa Dirac
-        return -expm1(-r * Float64(d.value)) / r
+        tau_d = Float64(d.value)
+        rt_d = r * tau_d
+        return rt_d < 1e-8 ? (tau_d * (1.0 - 0.5 * rt_d)) : (-expm1(-rt_d) / r)
     elseif d isa DiscreteNonParametric
         xs = Distributions.support(d)
         ps = Distributions.probs(d)
@@ -4077,10 +4283,7 @@ function _build_misc_dwell_dist(mspec::NamedTuple, total_rate::Float64)::Univari
         scale_w = mean_d / SpecialFunctions.gamma(1.0 + 1.0 / k)
         return Weibull(k, scale_w)
     elseif dtag === :lognormal
-        cv = mspec.cv
-        σ = sqrt(log1p(cv * cv))
-        μ = log(mean_d) - 0.5 * σ * σ
-        return LogNormal(μ, σ)
+        return lognormal_mean_cv(mean_d, mspec.cv)
     else
         error("Unsupported misc dwell tag `:$dtag`.")
     end
@@ -4184,7 +4387,12 @@ function _compile_autonomous_exits_impl(report::CompilationReport)::Dict{Int, Co
             if v isa PassageSpec
                 passage_by_tag[v.rx_tag] = v
                 if v.source !== :_ && !(v.rx_tag in all_rx_tags)
-                    passage_by_rx_pair[(v.source, v.dest)] = v
+                    pair_key = (v.source, v.dest)
+                    if haskey(passage_by_rx_pair, pair_key)
+                        dst_str = v.dest === nothing ? "∅" : string(v.dest)
+                        throw(ArgumentError("Duplicate unresolved exit specification for `$(v.source) --> $dst_str`."))
+                    end
+                    passage_by_rx_pair[pair_key] = v
                 end
             elseif v isa BranchSpec
                 if haskey(branch_by_source, v.source)
@@ -4788,6 +4996,14 @@ function with_sellke(rn::ReactionSystem;
                         throw(ArgumentError("`with_sellke`: reaction tag `:$k` not found on any reaction in `rn` (available tags: $(sort!(collect(rn_rx_tags)))). Use `(:Src => :Dest) => dist` for untagged Catalyst systems."))
                     elseif !_has_matching_single_src_rx(val.source, val.dest)
                         throw(ArgumentError("`with_sellke`: reaction tag `:$k` not found and no matching reaction `$(val.source) --> $(val.dest === nothing ? :∅ : val.dest)` exists in `rn`."))
+                    end
+                    # R25-H10: Reject duplicate unresolved (source, dest) keys across different symbolic tags
+                    for (_, prev_v) in rx_specs
+                        if prev_v isa PassageSpec && !(prev_v.rx_tag in rn_rx_tags) &&
+                           prev_v.source === val.source && prev_v.dest === val.dest
+                            dst_str = val.dest === nothing ? "∅" : string(val.dest)
+                            throw(ArgumentError("Duplicate unresolved exit specification for `$(val.source) --> $dst_str`."))
+                        end
                     end
                 end
                 eff_src = val.source !== :_ ? val.source : (tag_src === nothing ? :_ : tag_src)

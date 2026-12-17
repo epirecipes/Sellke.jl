@@ -242,6 +242,10 @@ function _order_stat_inner_loop!(
                     push!(us, copy(u))
                     save_cursor += 1
                 end
+                if isempty(ts) || ts[end] < t
+                    push!(ts, t)
+                    push!(us, copy(u))
+                end
             end
             retcode = SciMLBase.ReturnCode.MaxIters
             break

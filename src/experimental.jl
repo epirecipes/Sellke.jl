@@ -187,12 +187,21 @@ function _dsa_survival_curve_internal(spec::DSASpec, t_grid::AbstractVector{<:Re
     S_out = Vector{Float64}(undef, length(ts))
     I_out = Vector{Float64}(undef, length(ts))
     H_out = Vector{Float64}(undef, length(ts))
+    logH_out = Vector{Float64}(undef, length(ts))
     f_out = Vector{Float64}(undef, length(ts))
     logf_out = Vector{Float64}(undef, length(ts))
 
-    # Propagate (H, logI) directly: S(t) = exp(-H(t)), dH/dt = β*exp(logI), d(logI)/dt = β*exp(-H) - γ.
-    # Eliminates both S underflow and subnormal S stalling when H >> 709.
-    @inline function rk4_log(h_cum, li, h)
+    @inline function _dsa_logaddexp(a::Float64, b::Float64)::Float64
+        a == -Inf && return b
+        b == -Inf && return a
+        return a >= b ? (a + log1p(exp(b - a))) : (b + log1p(exp(a - b)))
+    end
+    log_β = β > 0.0 ? log(β) : -Inf
+    logH = -Inf
+
+    # Propagate (H, logI, logH) directly: S(t) = exp(-H(t)), dH/dt = β*exp(logI), d(logI)/dt = β*exp(-H) - γ.
+    # R25-M31: Parallel log-space logH accumulation preserves finite conditional densities when β*I underflows Float64.
+    @inline function rk4_log(h_cum, li, lH, h)
         i1 = exp(li);                 s1 = exp(-h_cum)
         k1h = β * i1;                 k1li = β * s1 - γ
         h2 = h_cum + 0.5 * h * k1h;   li2 = li + 0.5 * h * k1li
@@ -204,8 +213,17 @@ function _dsa_survival_curve_internal(spec::DSASpec, t_grid::AbstractVector{<:Re
         h4 = h_cum + h * k3h;         li4 = li + h * k3li
         i4 = exp(li4);                s4 = exp(-h4)
         k4h = β * i4;                 k4li = β * s4 - γ
-        return (h_cum + (h / 6.0) * (k1h + 2k2h + 2k3h + k4h),
-                li + (h / 6.0) * (k1li + 2k2li + 2k3li + k4li))
+        h_new = h_cum + (h / 6.0) * (k1h + 2k2h + 2k3h + k4h)
+        li_new = li + (h / 6.0) * (k1li + 2k2li + 2k3li + k4li)
+        lH_new = if β > 0.0 && h > 0.0
+            l2 = log(2.0)
+            l_sum = _dsa_logaddexp(_dsa_logaddexp(li, li2 + l2), _dsa_logaddexp(li3 + l2, li4))
+            log_dH = log(h / 6.0) + log_β + l_sum
+            _dsa_logaddexp(lH, log_dH)
+        else
+            lH
+        end
+        return (h_new, li_new, lH_new)
     end
 
     # Adaptive RK4 with step-doubling error & physical-bounds rejection
@@ -222,24 +240,26 @@ function _dsa_survival_curve_internal(spec::DSASpec, t_grid::AbstractVector{<:Re
                 h = min(h, 0.25 / rate_scale)
             end
             accepted = false
-            h_acc = H; li_acc = logI
+            h_acc = H; li_acc = logI; lH_acc = logH
             while !accepted
                 if !(isfinite(h) && h > 0.0) || (t + h <= t)
                     throw(ArgumentError("dsa_survival_curve step size underflowed at t=$t (dt_max=$dt_max, t_target=$t_target); use a smaller time range or larger dt_max."))
                 end
-                h1, li1 = rk4_log(H, logI, h)
-                hm, lim = rk4_log(H, logI, 0.5 * h)
-                h2, li2 = rk4_log(hm, lim, 0.5 * h)
+                h1, li1, lH1 = rk4_log(H, logI, logH, h)
+                hm, lim, lHm = rk4_log(H, logI, logH, 0.5 * h)
+                h2, li2, lH2 = rk4_log(hm, lim, lHm, 0.5 * h)
                 valid_phys = isfinite(h1) && isfinite(li1) &&
                              isfinite(h2) && isfinite(li2) &&
                              h2 >= H - 1e-9
                 err = valid_phys ? max(abs(h2 - h1) / max(1.0, abs(h2)),
                                        abs(exp(-h2) - exp(-h1)),
                                        abs(li2 - li1) / max(1.0, abs(li2)),
-                                       abs(exp(li2) - exp(li1)) / max(1.0, I_now)) : Inf
+                                       abs(exp(li2) - exp(li1)) / max(1.0, I_now),
+                                       (isfinite(lH1) && isfinite(lH2)) ? abs(lH2 - lH1) / max(1.0, abs(lH2)) : 0.0) : Inf
                 if valid_phys && err <= tol_abs
                     h_acc = max(H, h2)
                     li_acc = li2
+                    lH_acc = lH2
                     accepted = true
                     if h < rem
                         if err < 0.05 * tol_abs && h < dt_max
@@ -252,7 +272,7 @@ function _dsa_survival_curve_internal(spec::DSASpec, t_grid::AbstractVector{<:Re
                     h *= 0.5
                 end
             end
-            H, logI = h_acc, li_acc
+            H, logI, logH = h_acc, li_acc, lH_acc
             t = (h == rem) ? t_target : (t + h)
         end
         S_cur = exp(-H)
@@ -260,12 +280,14 @@ function _dsa_survival_curve_internal(spec::DSASpec, t_grid::AbstractVector{<:Re
         S_out[idx] = S_cur
         I_out[idx] = I_cur
         H_out[idx] = H
-        logf_val = β > 0.0 ? (log(β) - H + logI) : -Inf
+        logH_out[idx] = logH
+        logf_val = β > 0.0 ? (log_β - H + logI) : -Inf
         logf_out[idx] = logf_val
         f_out[idx] = β > 0.0 ? exp(logf_val) : 0.0
     end
 
-    return (t = ts, S = S_out, I = I_out, cum_hazard = H_out, infection_density = f_out, log_infection_density = logf_out)
+    return (t = ts, S = S_out, I = I_out, cum_hazard = H_out, log_cum_hazard = logH_out,
+            infection_density = f_out, log_infection_density = logf_out)
 end
 
 """
@@ -301,10 +323,15 @@ function dsa_loglikelihood(spec::DSASpec,
     isempty(times) && return 0.0
     grid = vcat(times, Float64[T])
     res = _dsa_survival_curve_internal(spec, grid)
-    # Use -expm1(-H(T)) to avoid catastrophic cancellation in 1 - S(T) at small T
-    τ_T = -expm1(-res.cum_hazard[end])
-    τ_T > 0.0 || return -Inf
-    log_τ_T = log(τ_T)
+    # Use -expm1(-H(T)) for normal H(T), falling back to log_cum_hazard when H(T) underflows Float64
+    H_end = res.cum_hazard[end]
+    log_τ_T = if H_end > 1e-12
+        log(-expm1(-H_end))
+    else
+        lH_end = res.log_cum_hazard[end]
+        isfinite(lH_end) ? lH_end : -Inf
+    end
+    isfinite(log_τ_T) || return -Inf
     ll = 0.0
     for i in eachindex(times)
         lfi = res.log_infection_density[i]

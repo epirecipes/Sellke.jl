@@ -428,7 +428,7 @@ function qmc_ensemble(prob::SellkeProblem, summary_fn, M::Integer;
             max_dh = maximum(abs(0.5 * x - 0.5 * m) for x in xs)
             max_dh == 0.0 && return (m, 0.0)
             ss = sum(((0.5 * x - 0.5 * m) / max_dh)^2 for x in xs)
-            return (m, 2.0 * max_dh * sqrt(ss / (Float64(n_x - 1) * Float64(n_x))))
+            return (m, ldexp(max_dh * sqrt(ss / (Float64(n_x - 1) * Float64(n_x))), 1))
         end
         max_d == 0.0 && return (m, 0.0)
         ss = sum(((x - m) / max_d)^2 for x in xs)

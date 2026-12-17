@@ -188,8 +188,15 @@ function hybrid_saltation_sensitivity(a::Real, b::Real, β::Real, η::Real,
 
     # Saltation update at fixed t*+: δy(t*+) = c*δy(t*-) + (c*a - b)*δt* (here δy(t*-) = 0 wrt β, η)
     jump_vel = cf * af - bf
-    dyT_dβ = jump_vel * dt_star_dβ
-    dyT_dη = jump_vel * dt_star_dη
+    # R25-M40: Evaluate jump_vel * dt_star_dβ and (-jump_vel)/h_dot in log-domain so tiny jump_vel * huge 1/h_dot never overflows
+    dyT_dβ = if jump_vel == 0.0
+        0.0
+    elseif isfinite(dt_star_dβ)
+        jump_vel * dt_star_dβ
+    else
+        -sign(jump_vel) * exp(log(abs(jump_vel)) + log(Qf) - log_hdot - log(βf))
+    end
+    dyT_dη = jump_vel == 0.0 ? 0.0 : (jump_vel * dt_star_dη)
     dyT_dc = y_minus
     dyT_dd = 1.0
 
@@ -197,7 +204,7 @@ function hybrid_saltation_sensitivity(a::Real, b::Real, β::Real, η::Real,
     # f^- = [a; h_dot], f^+ = [b; 0], R(y, H) = [c*y + d; H], ∇g = [0, 1]
     # Ξ = D_x R + ((f^+ - D_x R * f^-) * ∇g') / (∇g' * f^-)
     #   = [c   (b - c*a)/h_dot;  0   0]
-    sal_12 = jump_vel == 0.0 ? 0.0 : (-jump_vel) * exp(-log_hdot)
+    sal_12 = jump_vel == 0.0 ? 0.0 : (-sign(jump_vel) * exp(log(abs(jump_vel)) - log_hdot))
     saltation_mat = [cf sal_12; 0.0 0.0]
 
     return (crossed = true, t_star = t_star, y_minus = y_minus, y_plus = y_plus, y_T = y_T,
@@ -252,9 +259,11 @@ function _make_gradient_estimate(param::Symbol, method::Symbol,
         any(x -> !isfinite(x), xs) && return (sum(xs) / Float64(n), NaN)
         max_a = maximum(abs, xs)
         max_a == 0.0 && return (0.0, 0.0)
-        m_s = sum(x / max_a for x in xs) / Float64(n)
-        m = m_s * max_a
+        # R25-M38: Exact Shewchuk summation preserves small cancellation residuals (e.g. [1e20, 1, -1e20])
+        s_ex = _exact_sum_f64(xs)
+        m = isfinite(s_ex) ? (s_ex / Float64(n)) : ldexp(_exact_sum_f64(Float64[ldexp(x, -64) for x in xs]) / Float64(n), 64)
         n <= 1 && return (m, 0.0)
+        m_s = m / max_a
         max_d = maximum(abs(x / max_a - m_s) for x in xs)
         max_d == 0.0 && return (m, 0.0)
         ss = sum(((x / max_a - m_s) / max_d)^2 for x in xs)
@@ -530,12 +539,39 @@ function score_function_gradient(prob::SellkeProblem, param::Symbol, f;
         end
     end
 
-    # Exact unbiased leave-one-out control variate baseline (zero finite-sample bias)
-    sum_vals = sum(vals)
+    # R25-M39: Origin-shifted leave-one-out control variate baseline (overflow-free for large constant vals)
     grads = Vector{Float64}(undef, n_replicates)
-    @inbounds for r in 1:n_replicates
-        b_loo = (control_variate && n_replicates >= 2) ? ((sum_vals - vals[r]) / Float64(n_replicates - 1)) : 0.0
-        grads[r] = (vals[r] - b_loo) * scores[r]
+    if control_variate && n_replicates >= 2
+        v_ref = isfinite(vals[1]) ? vals[1] : 0.0
+        dvals = Float64[v - v_ref for v in vals]
+        if all(isfinite, dvals)
+            s_d = _exact_sum_f64(dvals)
+            if isfinite(s_d)
+                inv_nm1 = 1.0 / Float64(n_replicates - 1)
+                @inbounds for r in 1:n_replicates
+                    diff_r = dvals[r] - (s_d - dvals[r]) * inv_nm1
+                    grads[r] = diff_r == 0.0 ? 0.0 : (diff_r * scores[r])
+                end
+            else
+                s_d_sh = _exact_sum_f64(Float64[ldexp(dv, -64) for dv in dvals])
+                inv_nm1 = 1.0 / Float64(n_replicates - 1)
+                @inbounds for r in 1:n_replicates
+                    dr_sh = ldexp(dvals[r], -64)
+                    diff_r = ldexp(dr_sh - (s_d_sh - dr_sh) * inv_nm1, 64)
+                    grads[r] = diff_r == 0.0 ? 0.0 : (diff_r * scores[r])
+                end
+            end
+        else
+            sum_vals = sum(vals)
+            @inbounds for r in 1:n_replicates
+                b_loo = (sum_vals - vals[r]) / Float64(n_replicates - 1)
+                grads[r] = (vals[r] - b_loo) * scores[r]
+            end
+        end
+    else
+        @inbounds for r in 1:n_replicates
+            grads[r] = vals[r] * scores[r]
+        end
     end
     return _make_gradient_estimate(param, :score_function, vals, grads, t0)
 end
@@ -697,7 +733,7 @@ function coupled_fd_gradient(prob::SellkeProblem, param::Symbol, f;
                                                  reactions = ad.reactions)
             v_hi = Float64(f(u_hi))
             v_lo = Float64(f(u_lo))
-            vals[r] = 0.5 * (v_hi + v_lo)
+            vals[r] = _safe_midpoint(v_lo, v_hi)
             grads[r] = (v_hi - v_lo) / (2.0 * h)
         end
         return _make_gradient_estimate(param, :coupled_fd_split, vals, grads, t0)
@@ -712,7 +748,7 @@ function coupled_fd_gradient(prob::SellkeProblem, param::Symbol, f;
             end
             v_hi = Float64(f(sol_hi))
             v_lo = Float64(f(sol_lo))
-            vals[r] = 0.5 * (v_hi + v_lo)
+            vals[r] = _safe_midpoint(v_lo, v_hi)
             grads[r] = (v_hi - v_lo) / (2.0 * h)
         end
         meth = coupling === :sellke ? :coupled_fd_sellke : :coupled_fd_independent
@@ -918,7 +954,11 @@ function _sim_network_sir_markov(W::Matrix{Float64}, γ::Vector{Float64},
     inf_time = fill(Inf, N)
     rec_time = fill(Inf, N)
     H = zeros(Float64, N)
-    λ = zeros(Float64, N)
+    # R25-M41: Mantissa-exponent incoming rate accumulators prevent W-row-sum overflow before * dt
+    λ_v = zeros(Float64, N)
+    λ_e = zeros(Int, N)
+    λ_pv = zeros(Float64, N)
+    λ_pe = zeros(Int, N)
 
     for j in init_infected
         j == clamped_node && continue
@@ -926,8 +966,12 @@ function _sim_network_sir_markov(W::Matrix{Float64}, γ::Vector{Float64},
         inf_time[j] = 0.0
         rec_time[j] = γ[j] > 0.0 ? (D_vec[j] / γ[j]) : Inf
         @inbounds for i in 1:N
-            if i != j
-                λ[i] += W[i, j]
+            if i != j && W[i, j] > 0.0
+                lv, le = _lr_me_add(λ_v[i], λ_e[i], W[i, j], 0)
+                λ_v[i] = lv; λ_e[i] = le
+                if _lr_me_gt(lv, le, λ_pv[i], λ_pe[i])
+                    λ_pv[i] = lv; λ_pe[i] = le
+                end
             end
         end
     end
@@ -944,9 +988,9 @@ function _sim_network_sir_markov(W::Matrix{Float64}, γ::Vector{Float64},
         ev_node = 0
 
         @inbounds for i in 1:N
-            if state[i] == 0 && i != clamped_node && λ[i] > 0.0
+            if state[i] == 0 && i != clamped_node && λ_v[i] > 0.0
                 rem_q = Q_vec[i] - H[i]
-                cand = rem_q <= 0.0 ? t : (t + rem_q / λ[i])
+                cand = rem_q <= 0.0 ? t : (t + _lr_me_div_rate(rem_q, λ_v[i], λ_e[i]))
                 if cand <= T && cand < t_next
                     t_next = cand
                     ev_type = 1
@@ -968,10 +1012,12 @@ function _sim_network_sir_markov(W::Matrix{Float64}, γ::Vector{Float64},
         dt = t_next - t
         if dt > 0.0
             @inbounds for i in 1:N
-                if state[i] == 0
-                    H[i] += λ[i] * dt
+                if state[i] == 0 && λ_v[i] > 0.0
+                    dhv, dhe = _lr_me_mul(λ_v[i], λ_e[i], dt, 0)
+                    dh = _lr_me_to_f64(dhv, dhe)
+                    H[i] += dh
                     if i != clamped_node
-                        int_inf_rate += λ[i] * dt
+                        int_inf_rate += dh
                     end
                 elseif state[i] == 1
                     int_rec_rate += γ[i] * dt
@@ -987,8 +1033,12 @@ function _sim_network_sir_markov(W::Matrix{Float64}, γ::Vector{Float64},
             rec_time[ev_node] = γ[ev_node] > 0.0 ? (t + D_vec[ev_node] / γ[ev_node]) : Inf
             n_inf_events += 1
             @inbounds for i in 1:N
-                if i != ev_node
-                    λ[i] += W[i, ev_node]
+                if i != ev_node && W[i, ev_node] > 0.0
+                    lv, le = _lr_me_add(λ_v[i], λ_e[i], W[i, ev_node], 0)
+                    λ_v[i] = lv; λ_e[i] = le
+                    if _lr_me_gt(lv, le, λ_pv[i], λ_pe[i])
+                        λ_pv[i] = lv; λ_pe[i] = le
+                    end
                 end
             end
         else
@@ -998,18 +1048,17 @@ function _sim_network_sir_markov(W::Matrix{Float64}, γ::Vector{Float64},
                 if i != ev_node
                     w_sub = W[i, ev_node]
                     if w_sub > 0.0
-                        λ_new = max(0.0, λ[i] - w_sub)
-                        if λ_new <= 1e-12 * max(1.0, w_sub)
-                            acc_λ = 0.0
+                        lv, le = _lr_me_sub_nonneg(λ_v[i], λ_e[i], w_sub, 0)
+                        if _lr_me_small_ratio(lv, le, λ_pv[i], λ_pe[i])
+                            lv, le = 0.0, 0
                             for j in 1:N
-                                if j != i && j != clamped_node && state[j] == 1
-                                    acc_λ += W[i, j]
+                                if j != i && j != clamped_node && state[j] == 1 && W[i, j] > 0.0
+                                    lv, le = _lr_me_add(lv, le, W[i, j], 0)
                                 end
                             end
-                            λ[i] = acc_λ
-                        else
-                            λ[i] = λ_new
+                            λ_pv[i] = lv; λ_pe[i] = le
                         end
+                        λ_v[i] = lv; λ_e[i] = le
                     end
                 end
             end
@@ -1321,27 +1370,26 @@ function network_sir_message_passing(W::AbstractMatrix{<:Real},
     end
     E = length(edges)
 
-    # State vector y = [θ_1..θ_E, φ_1..φ_E]
+    # R25-M43: Integrate decrement q_e = 1 - θ_e directly (preserving tiny infection probabilities <= 1e-20)
+    # State vector y = [q_1..q_E, φ_1..φ_E] with θ_e = 1 - q_e.
     y = zeros(Float64, 2E)
     for e in 1:E
         j, _, _ = edges[e]
-        y[e] = 1.0                              # θ_{i <- j}(0) = 1
+        y[e] = 0.0                              # q_{i <- j}(0) = 1 - θ_{i <- j}(0) = 0
         y[E + e] = (j in init_set) ? 1.0 : 0.0  # φ_{i <- j}(0)
     end
 
     function rhs!(dy::Vector{Float64}, yv::Vector{Float64})
-        # First compute dθ_e = -W_{ij} φ_e
+        # First compute dq_e = +W_{ij} φ_e (= -dθ_e)
         @inbounds for e in 1:E
             _, _, wij = edges[e]
-            dy[e] = -wij * yv[E + e]
+            dy[e] = wij * yv[E + e]
         end
-        # Then compute dφ_e = -(W_{ij} + γ_j) φ_e - ds_{j <- i}/dt
+        # Then compute dφ_e = -(W_{ij} + γ_j) φ_e + ∑_{ea} dq_{ea} * ∏_{eb != ea} (1 - q_{eb})
         @inbounds for e in 1:E
             j, i, wij = edges[e]
-            ds_cav = 0.0
+            neg_ds_cav = 0.0
             if s0[j] > 0.0
-                # s_{j <- i} = ∏_{e' = (k -> j), k != i} θ_{e'}
-                # ds_{j <- i}/dt = ∑_{e' = (k -> j), k != i} dθ_{e'} * ∏_{e'' != e', src != i} θ_{e''}
                 inc = in_edges[j]
                 for a in eachindex(inc)
                     ea = inc[a]
@@ -1353,12 +1401,12 @@ function network_sir_message_passing(W::AbstractMatrix{<:Real},
                         eb = inc[b]
                         kb = edges[eb][1]
                         kb == i && continue
-                        prod_other *= yv[eb]
+                        prod_other *= (1.0 - yv[eb])
                     end
-                    ds_cav += dy[ea] * prod_other
+                    neg_ds_cav += dy[ea] * prod_other
                 end
             end
-            dy[E + e] = -(wij + γf[j]) * yv[E + e] - ds_cav
+            dy[E + e] = -(wij + γf[j]) * yv[E + e] + neg_ds_cav
         end
         return dy
     end
@@ -1375,19 +1423,25 @@ function network_sir_message_passing(W::AbstractMatrix{<:Real},
             if s0[i] == 0.0
                 S_mat[row, i] = 0.0
             else
-                prod_θ = 1.0
+                log_S = 0.0
                 for e in in_edges[i]
-                    prod_θ *= clamp(yv[e], 0.0, 1.0)
+                    qe = clamp(yv[e], 0.0, 1.0)
+                    if qe >= 1.0
+                        log_S = -Inf
+                        break
+                    elseif qe > 0.0
+                        log_S += log1p(-qe)
+                    end
                 end
-                S_mat[row, i] = prod_θ
-                c_sum += (1.0 - prod_θ)
+                S_mat[row, i] = isfinite(log_S) ? exp(log_S) : 0.0
+                c_sum += isfinite(log_S) ? (-expm1(log_S)) : 1.0
             end
         end
         exp_inf[row] = c_sum
     end
 
     record_row!(1, y)
-    # Subdivide RK4 steps whenever stiffness rate * h exceeds safe stability region (h_sub * max_rate <= 0.5)
+    # Subdivide RK4 steps whenever stiffness rate * h exceeds safe stability region (h_sub * max_rate <= 0.2)
     max_rate = 0.0
     for e in 1:E
         j, i, wij = edges[e]
@@ -1399,21 +1453,32 @@ function network_sir_message_passing(W::AbstractMatrix{<:Real},
         r_e = wij + γf[j] + in_sum
         r_e > max_rate && (max_rate = r_e)
     end
-    n_sub = max_rate > 0.0 ? max(1, ceil(Int, h * max_rate / 0.2)) : 1
+    n_sub = max_rate > 0.0 ? max(1, ceil(Int, _lr_safe_prod2(h, max_rate) / 0.2)) : 1
     n_sub <= 1_000_000 ||
         throw(ArgumentError("network_sir_message_passing: step size dt=$dt requires $n_sub RK4 substeps per output step (max_rate=$max_rate); pass a smaller dt."))
     h_sub = h / n_sub
+    hs6 = h_sub / 6.0
+    hs3 = h_sub / 3.0
     k1 = similar(y); k2 = similar(y); k3 = similar(y); k4 = similar(y); yt = similar(y)
     for step in 1:n_steps
         for _ in 1:n_sub
             rhs!(k1, y)
-            @. yt = y + 0.5 * h_sub * k1
+            # R25-M42: Scale each RK4 stage by h_sub before summing to prevent stage-sum overflow
+            @inbounds for idx_y in eachindex(y)
+                yt[idx_y] = y[idx_y] + 0.5 * (h_sub * k1[idx_y])
+            end
             rhs!(k2, yt)
-            @. yt = y + 0.5 * h_sub * k2
+            @inbounds for idx_y in eachindex(y)
+                yt[idx_y] = y[idx_y] + 0.5 * (h_sub * k2[idx_y])
+            end
             rhs!(k3, yt)
-            @. yt = y + h_sub * k3
+            @inbounds for idx_y in eachindex(y)
+                yt[idx_y] = y[idx_y] + h_sub * k3[idx_y]
+            end
             rhs!(k4, yt)
-            @. y = y + (h_sub / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
+            @inbounds for idx_y in eachindex(y)
+                y[idx_y] += hs6 * k1[idx_y] + hs3 * k2[idx_y] + hs3 * k3[idx_y] + hs6 * k4[idx_y]
+            end
         end
         record_row!(step + 1, y)
     end

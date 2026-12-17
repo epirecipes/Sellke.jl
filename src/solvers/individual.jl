@@ -12,7 +12,7 @@ Supports:
 - Role-based driven exit grouping (infection vs. vaccination / mortality, ADR-003)
 - Individual susceptibility and infectivity heterogeneity
 - Re-entrant driven compartments (SIRS, births/deaths)
-- Exact shared-noise pathwise replay with `SellkeFinalSize` on all Level-1 models
+- Exact shared-noise pathwise replay with `SellkeFinalSize` on single-role Level-1 models (and distributional `:counts` equivalence on multi-role Level-1 models)
 - Deterministic event-count rebasing (`rebase_interval`, ADR-002)
 """
 struct SellkeIndividual <: AbstractSellkeAlgorithm
@@ -1827,6 +1827,10 @@ function _individual_inner_loop!(
                     push!(ts, save_grid[save_cursor])
                     push!(us, copy(u))
                     save_cursor += 1
+                end
+                if isempty(ts) || ts[end] < t
+                    push!(ts, t)
+                    push!(us, copy(u))
                 end
             end
             retcode = SciMLBase.ReturnCode.MaxIters

@@ -11,8 +11,9 @@
 """
     AbstractInterventionSupport
 
-Temporal support of an `InterventionAtom`: either `TimeSpan(lo, hi)` (half-open `[lo, hi)`)
-or `TimeInstant(t)` (instantaneous state pulse or permanent parameter step at `t`).
+Temporal support of an `InterventionAtom`: either `TimeSpan(lo, hi)` (half-open `[lo, hi)`,
+including permanent parameter steps via `TimeSpan(t, Inf)`) or `TimeInstant(t)` (instantaneous
+state pulse at `t`).
 """
 abstract type AbstractInterventionSupport end
 

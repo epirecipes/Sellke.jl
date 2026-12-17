@@ -1340,7 +1340,55 @@ end
 # Core `SellkeHybrid` Engine (M3a CalendarTime/Analytic + M3b CHV/Thinning/Quadrature)
 # ---------------------------------------------------------------------------
 
-@inline function _eval_hybrid_hazards!(
+@inline function _eval_flow_hm_scaled(hm, xc_cur, u_counts, u_eff, u,
+                                      u_eff_exp::Union{Nothing, Vector{Int}},
+                                      g_id::Int, t_cur, has_het_inf::Bool, has_k::Bool)
+    use_raw = (hm isa _FlowHazardMult && hm.use_raw_xd[g_id])
+    if use_raw
+        return hm(xc_cur, u_counts, g_id, t_cur)
+    elseif !(has_het_inf || has_k)
+        return hm(xc_cur, u, g_id, t_cur)
+    elseif u_eff_exp === nothing || !any(!=(0), u_eff_exp)
+        return hm(xc_cur, u_eff, g_id, t_cur)
+    else
+        # Scale u_eff with u_eff_exp; if scaling overflows for a linear single-species @flow multiplier
+        # (e.g. β * exp(-W) * I with I_eff = 2e308 and β = 1e-308), evaluate on unscaled u_eff and ldexp!
+        T = eltype(u_eff)
+        n_sp = length(u_eff)
+        xd_sc = Vector{T}(undef, n_sp)
+        any_ov = false
+        @inbounds for i in 1:n_sp
+            ei = u_eff_exp[i]
+            vi = ei == 0 ? u_eff[i] : _safe_ldexp_scale(u_eff[i], ei)
+            xd_sc[i] = vi
+            if ei != 0 && !isfinite(_primal_f64(vi))
+                any_ov = true
+            end
+        end
+        m = hm(xc_cur, xd_sc, g_id, t_cur)
+        if any_ov && !isfinite(_primal_f64(m)) && hm isa _FlowHazardMult
+            sp_idxs = @inbounds hm.mult_sp_idxs[g_id]
+            if !isempty(sp_idxs)
+                e_shared = u_eff_exp[sp_idxs[1]]
+                if e_shared != 0 && all(si -> u_eff_exp[si] == e_shared, sp_idxs)
+                    m1 = hm(xc_cur, u_eff, g_id, t_cur)
+                    m1p = _primal_f64(m1)
+                    if isfinite(m1p) && m1p != 0.0
+                        xd_half = T[0.5 * u_eff[i] for i in 1:n_sp]
+                        m2 = hm(xc_cur, xd_half, g_id, t_cur)
+                        m2p = _primal_f64(m2)
+                        if isfinite(m2p) && abs(m1p - 2.0 * m2p) <= 1e-9 * abs(m1p)
+                            return _safe_ldexp_scale(m1, e_shared)
+                        end
+                    end
+                end
+            end
+        end
+        return m
+    end
+end
+
+function _eval_hybrid_hazards!(
     gh::Vector{Float64}, er::Vector{Float64}, h_buf::Vector{Float64}, h_alt_buf::Vector{Float64},
     u_counts::Vector{Float64}, u_eff::Vector{Float64}, u::Vector{Int},
     xc_cur::AbstractVector{Float64}, t_cur::Float64,
@@ -1399,9 +1447,7 @@ end
             end
             if CF !== Nothing && cflow.hazard_multiplier !== nothing
                 hm = cflow.hazard_multiplier
-                xd_hm = (hm isa _FlowHazardMult && hm.use_raw_xd[g_id]) ? u_counts :
-                        ((has_het_inf || K !== Nothing) ? u_eff : u)
-                m = Float64(hm(xc_cur, xd_hm, g_id, t_cur))
+                m = Float64(_eval_flow_hm_scaled(hm, xc_cur, u_counts, u_eff, u, u_eff_exp, g_id, t_cur, has_het_inf, K !== Nothing))
                 if !isfinite(m) || m < -const_tol
                     if trial_stage
                         gh[g_id] = NaN
@@ -1642,8 +1688,7 @@ function (f::_CalTimeRHS{FH, FB, FE, CF, K, AM})(dy::AbstractVector, y::Abstract
             end
         end
         if hm !== nothing && s > zero(T)
-            xd_g = (hm isa _FlowHazardMult && hm.use_raw_xd[g]) ? uc_T : xd_hm
-            mv = hm(xc_v, xd_g, g, tau)
+            mv = _eval_flow_hm_scaled(hm, xc_v, uc_T, ue_T, f.u, f.u_eff_exp, g, tau, f.has_het_inf, K !== Nothing)
             s = mv > zero(T) ? s * mv : zero(T)
         end
         dy[n_xc + g] = (ovs !== nothing && ovs[g] != 1.0) ? (s * convert(T, ovs[g])) : s
@@ -1728,7 +1773,24 @@ struct _CHVRHS{FH, FB, FE, CF, K, AM}
     kernel_vec::K
     active_inf_pool::AM
     u_eff_exp::Union{Nothing, Vector{Int}}
+    ov_scale::Union{Nothing, Vector{Float64}}
 end
+
+# 28-argument compatibility constructor defaulting `ov_scale = nothing`
+_CHVRHS(t0_cal::Float64, t_limit::Float64, n_xc::Int, thresh_gids::Vector{Int}, pr_eff::Float64, ε_floor::Float64,
+        dxc_buf::Vector{Float64}, gh_tmp::Vector{Float64}, er_tmp::Vector{Float64},
+        h_buf::Vector{Float64}, h_alt_buf::Vector{Float64}, u_counts::Vector{Float64},
+        u_eff::Vector{Float64}, u::Vector{Int},
+        driven_h_eval::_CompiledHazards{FH}, driven_het_base_eval::_CompiledHazards{FB},
+        het_rx_mode::Vector{Int}, entry_eval::_CompiledHazards{FE},
+        cflow::CF, groups::Vector{_DrivenExitGroup}, grp_rx_pos::Vector{Vector{Int}},
+        has_driven_rxs::Bool, has_entries::Bool,
+        inf_dists::Vector{Union{Nothing, UnivariateDistribution}}, has_het_inf::Bool,
+        kernel_vec::K, active_inf_pool::AM, u_eff_exp::Union{Nothing, Vector{Int}}) where {FH, FB, FE, CF, K, AM} =
+    _CHVRHS(t0_cal, t_limit, n_xc, thresh_gids, pr_eff, ε_floor, dxc_buf, gh_tmp, er_tmp, h_buf, h_alt_buf,
+            u_counts, u_eff, u, driven_h_eval, driven_het_base_eval, het_rx_mode, entry_eval,
+            cflow, groups, grp_rx_pos, has_driven_rxs, has_entries, inf_dists, has_het_inf,
+            kernel_vec, active_inf_pool, u_eff_exp, nothing)
 
 # 27-argument compatibility constructor defaulting `u_eff_exp = nothing`
 _CHVRHS(t0_cal::Float64, t_limit::Float64, n_xc::Int, thresh_gids::Vector{Int}, pr_eff::Float64, ε_floor::Float64,
@@ -1799,13 +1861,17 @@ function (f::_CHVRHS{FH, FB, FE, CF, K, AM})(dy::Vector{Float64}, y::Vector{Floa
         end
     end
     nG = length(f.groups)
+    ovs = f.ov_scale
     if length(dy) >= 1 + n_xc + nG
         @inbounds for g in 1:nG
-            dy[1 + n_xc + g] = f.gh_tmp[g] * inv_λ
+            r_g = f.gh_tmp[g] * inv_λ
+            dy[1 + n_xc + g] = (ovs !== nothing && ovs[g] != 1.0) ? _lr_safe_prod2(r_g, ovs[g]) : r_g
         end
     elseif !isempty(f.thresh_gids) && length(dy) >= 1 + n_xc + length(f.thresh_gids)
         @inbounds for k in eachindex(f.thresh_gids)
-            dy[1 + n_xc + k] = f.gh_tmp[f.thresh_gids[k]] * inv_λ
+            gk = f.thresh_gids[k]
+            r_g = f.gh_tmp[gk] * inv_λ
+            dy[1 + n_xc + k] = (ovs !== nothing && ovs[gk] != 1.0) ? _lr_safe_prod2(r_g, ovs[gk]) : r_g
         end
     end
     return nothing
@@ -1923,8 +1989,7 @@ function (f::_CHVRHS{FH, FB, FE, CF, K, AM})(dy::AbstractVector, y::AbstractVect
             end
         end
         if hm !== nothing && s > zero(T)
-            xd_g = (hm isa _FlowHazardMult && hm.use_raw_xd[g]) ? uc_T : xd_hm
-            mv = hm(xc_v, xd_g, g, t_cal)
+            mv = _eval_flow_hm_scaled(hm, xc_v, uc_T, ue_T, f.u, f.u_eff_exp, g, t_cal, f.has_het_inf, K !== Nothing)
             s = mv > zero(T) ? s * mv : zero(T)
         end
         gh_T[g] = s
@@ -1955,13 +2020,17 @@ function (f::_CHVRHS{FH, FB, FE, CF, K, AM})(dy::AbstractVector, y::AbstractVect
             dy[1 + i] = dxc[i] * inv_λ
         end
     end
+    ovs = f.ov_scale
     if length(dy) >= 1 + n_xc + nG
         @inbounds for g in 1:nG
-            dy[1 + n_xc + g] = gh_T[g] * inv_λ
+            r_g = gh_T[g] * inv_λ
+            dy[1 + n_xc + g] = (ovs !== nothing && ovs[g] != 1.0) ? (r_g * ovs[g]) : r_g
         end
     elseif !isempty(f.thresh_gids) && length(dy) >= 1 + n_xc + length(f.thresh_gids)
         @inbounds for k in eachindex(f.thresh_gids)
-            dy[1 + n_xc + k] = gh_T[f.thresh_gids[k]] * inv_λ
+            gk = f.thresh_gids[k]
+            r_g = gh_T[gk] * inv_λ
+            dy[1 + n_xc + k] = (ovs !== nothing && ovs[gk] != 1.0) ? (r_g * ovs[gk]) : r_g
         end
     end
     return nothing
@@ -2274,7 +2343,9 @@ function _step_chv!(
     has_het_inf::Bool,
     kernel_vec::K,
     active_inf_pool::AM,
-    u_eff_exp::Union{Nothing, Vector{Int}} = nothing
+    u_eff_exp::Union{Nothing, Vector{Int}} = nothing,
+    Λ_val::Union{Nothing, Vector{Float64}} = nothing,
+    Λ_exp::Union{Nothing, Vector{Int}} = nothing
 ) where {A, FH, FB, FE, CF, K, AM}
     n_xc = length(xc)
     nG = length(groups)
@@ -2290,16 +2361,17 @@ function _step_chv!(
 
     # Zero-rate fast path ONLY when hazard is provably time-invariant zero on [t, t_limit]
     if λ0 <= 0.0 && pr == 0.0 && CF === Nothing && !has_time_dep && K === Nothing && n_th == 0
-        return (t_cross = t_limit, event_kind = :limit, g_star = 0, e_star = 0,
+        return (t_cross = t_limit, event_kind = :limit, g_star = 0, e_star = 0, g_star_is_ov = false,
                 chv_budget = chv_budget, chv_budget_seq = chv_budget_seq,
                 null_draw_seq = null_draw_seq)
     end
 
-    # Exact dynamic phantom-rate regularization whenever λ0 ≈ 0 on time-varying/kernel/PDMP/threshold hazard
-    # (exact by Poisson thinning / Veltz CHV theorem; prevents 1/0 singularity at λ(t0) = 0)
+    # R25-M9: Exact dynamic phantom-rate regularization on time-varying/kernel/PDMP/threshold hazards
+    # even when λ0 > 1e-12 so zero-hazard interior gaps never trigger h_floor * 1e14 calendar jumps.
     pr_eff = pr
-    if pr_eff == 0.0 && (has_time_dep || K !== Nothing || CF !== Nothing || n_th > 0) && λ0 <= 1e-12
-        pr_eff = max(1e-2, 1.0 / max(1.0, t_limit - t))
+    if pr_eff == 0.0 && (has_time_dep || K !== Nothing || CF !== Nothing || n_th > 0)
+        span_t = max(1e-6, t_limit - t)
+        pr_eff = λ0 <= 1e-12 ? max(1e-2, 1.0 / max(1.0, span_t)) : clamp(1.0 / span_t, 1e-6, 1.0)
     end
 
     y0[1] = 0.0
@@ -2311,15 +2383,31 @@ function _step_chv!(
     @inbounds for g in 1:nG
         y0[1 + n_xc + g] = 0.0
     end
+    ov_scale = ones(Float64, nG)
+    group_is_ov = falses(nG)
+    any_ov_scale = false
     if n_th > 0
         @inbounds for k in 1:n_th
             gk = thresh_gids[k]
             grp = groups[gk]
-            q_next = _peek_group_threshold(pools[grp.class_idx], grp.group_local)
+            pool_k = pools[grp.class_idx]
+            q_next = _peek_group_threshold(pool_k, grp.group_local)
             rq = isfinite(q_next) ? max(0.0, q_next - Λ[gk]) : Inf
+            if !isfinite(rq) && !isempty(pool_k.overflow_heaps)
+                ag_ov, e_ov, α_ov = _peek_overflow_agent(pool_k, grp.group_local)
+                if ag_ov != 0
+                    acc_dose = (Λ_val !== nothing && Λ_exp !== nothing && Λ_val[gk] > 0.0) ?
+                               _fs_safe_prod3_exp(α_ov, Λ_val[gk], 1.0, Λ_exp[gk]) :
+                               _lr_safe_prod2(α_ov, Λ[gk])
+                    rq = max(0.0, e_ov - acc_dose)
+                    ov_scale[gk] = α_ov
+                    group_is_ov[gk] = true
+                    any_ov_scale = true
+                end
+            end
             rem_Q[gk] = rq
             if rq == 0.0 && gh_tmp[gk] > 0.0
-                return (t_cross = t, event_kind = :driven, g_star = gk, e_star = 0,
+                return (t_cross = t, event_kind = :driven, g_star = gk, e_star = 0, g_star_is_ov = group_is_ov[gk],
                         chv_budget = chv_budget, chv_budget_seq = chv_budget_seq,
                         null_draw_seq = null_draw_seq)
             end
@@ -2331,7 +2419,8 @@ function _step_chv!(
         t, t_limit, n_xc, thresh_gids, pr_eff, ε_floor, dxc_buf, gh_tmp, er_tmp, h_buf, h_alt_buf, u_counts, u_eff, u,
         driven_h_eval, driven_het_base_eval, het_rx_mode, entry_eval,
         cflow, groups, grp_rx_pos, has_driven_rxs, has_entries,
-        inf_dists, has_het_inf, kernel_vec, active_inf_pool, u_eff_exp
+        inf_dists, has_het_inf, kernel_vec, active_inf_pool, u_eff_exp,
+        any_ov_scale ? ov_scale : nothing
     )
     chv_stop = _CHVStop(t_limit - t, n_xc, thresh_gids, rem_Q)
 
@@ -2345,7 +2434,7 @@ function _step_chv!(
                               driven_h_eval, driven_het_base_eval, het_rx_mode, entry_eval,
                               cflow, groups, grp_rx_pos, has_driven_rxs, has_entries,
                               inf_dists, has_het_inf, kernel_vec, active_inf_pool, u_eff_exp; trial_stage = false)
-        return (t_cross = clamp(t_end_cal, t, t_limit), event_kind = :failed, g_star = 0, e_star = 0,
+        return (t_cross = clamp(t_end_cal, t, t_limit), event_kind = :failed, g_star = 0, e_star = 0, g_star_is_ov = false,
                 chv_budget = chv_budget, chv_budget_seq = chv_budget_seq,
                 null_draw_seq = null_draw_seq)
     end
@@ -2355,7 +2444,23 @@ function _step_chv!(
         end
     end
     @inbounds for g in 1:nG
-        Λ[g] += y_end[1 + n_xc + g]
+        yg = y_end[1 + n_xc + g]
+        if yg > 0.0
+            if group_is_ov[g]
+                my, ey = frexp(yg); mα, eα = frexp(ov_scale[g])
+                if Λ_val !== nothing && Λ_exp !== nothing
+                    Λ_val[g], Λ_exp[g] = _lr_me_add(Λ_val[g], Λ_exp[g], my / mα, ey - eα)
+                    Λ[g] = _lr_me_to_f64(Λ_val[g], Λ_exp[g])
+                else
+                    Λ[g] += ldexp(my / mα, ey - eα)
+                end
+            else
+                Λ[g] += yg
+                if Λ_val !== nothing && Λ_exp !== nothing
+                    Λ_val[g], Λ_exp[g] = _lr_me_add(Λ_val[g], Λ_exp[g], yg, 0)
+                end
+            end
+        end
     end
     if res_chv.status === :hit || t_end_cal > t_limit
         chv_budget_new = max(0.0, chv_budget - res_chv.t)
@@ -2398,15 +2503,18 @@ function _step_chv!(
         end
         if hit_g > 0
             grp_h = groups[hit_g]
-            q_h = _peek_group_threshold(pools[grp_h.class_idx], grp_h.group_local)
-            if isfinite(q_h) && Λ[hit_g] < q_h
-                Λ[hit_g] = q_h
+            if !group_is_ov[hit_g]
+                q_h = _peek_group_threshold(pools[grp_h.class_idx], grp_h.group_local)
+                if isfinite(q_h) && Λ[hit_g] < q_h
+                    Λ[hit_g] = q_h
+                end
             end
             return (t_cross = clamp(t_end_cal, t, t_limit), event_kind = :driven, g_star = hit_g, e_star = 0,
+                    g_star_is_ov = group_is_ov[hit_g],
                     chv_budget = chv_budget_new, chv_budget_seq = chv_budget_seq,
                     null_draw_seq = null_draw_seq)
         end
-        return (t_cross = t_limit, event_kind = :limit, g_star = 0, e_star = 0,
+        return (t_cross = t_limit, event_kind = :limit, g_star = 0, e_star = 0, g_star_is_ov = false,
                 chv_budget = chv_budget_new, chv_budget_seq = chv_budget_seq,
                 null_draw_seq = null_draw_seq)
     else
@@ -2449,6 +2557,7 @@ function _step_chv!(
             end
         end
         return (t_cross = t_cross, event_kind = event_kind, g_star = g_star, e_star = e_star,
+                g_star_is_ov = false,
                 chv_budget = chv_budget_new, chv_budget_seq = chv_budget_seq,
                 null_draw_seq = null_draw_seq)
     end
@@ -2521,9 +2630,7 @@ end
     if CF !== Nothing && acc > 0.0
         hm = qi.cflow.hazard_multiplier
         if hm !== nothing
-            xd_hm = (hm isa _FlowHazardMult && hm.use_raw_xd[qi.g]) ? qi.u_counts :
-                    ((qi.has_het_inf || K !== Nothing) ? qi.u_eff : qi.u)
-            mv = Float64(hm(qi.xc, xd_hm, qi.g, s))
+            mv = Float64(_eval_flow_hm_scaled(hm, qi.xc, qi.u_counts, qi.u_eff, qi.u, qi.u_eff_exp, qi.g, s, qi.has_het_inf, K !== Nothing))
             if !isfinite(mv) || mv < -1e-12
                 throw(DomainError(mv, "ContinuousFlow hazard_multiplier returned invalid value $mv at t=$s for group $(qi.g)."))
             end
@@ -2545,7 +2652,9 @@ end
     has_driven_rxs::Bool, has_entries::Bool,
     inf_dists::Vector{Union{Nothing, UnivariateDistribution}}, has_het_inf::Bool,
     kernel_vec::K, active_inf_pool::AM,
-    u_eff_exp::Union{Nothing, Vector{Int}} = nothing
+    u_eff_exp::Union{Nothing, Vector{Int}} = nothing,
+    Λ_val::Union{Nothing, Vector{Float64}} = nothing,
+    Λ_exp::Union{Nothing, Vector{Int}} = nothing
 ) where {FH, FB, FE, CF, K, AM}
     dt_ab = t_b - t_a
     dt_ab > 0.0 || return nothing
@@ -2561,14 +2670,22 @@ end
                               cflow, groups, grp_rx_pos, has_driven_rxs, has_entries,
                               inf_dists, has_het_inf, kernel_vec, active_inf_pool, u_eff_exp)
         @inbounds for g in 1:nG
-            Λ[g] += half * gh_tmp[g]
+            inc = half * gh_tmp[g]
+            Λ[g] += inc
+            if Λ_val !== nothing && Λ_exp !== nothing && inc > 0.0
+                Λ_val[g], Λ_exp[g] = _lr_me_add(Λ_val[g], Λ_exp[g], inc, 0)
+            end
         end
         _eval_hybrid_hazards!(gh_tmp, er_tmp, h_buf, h_alt_buf, u_counts, u_eff, u, xc, mid + off,
                               driven_h_eval, driven_het_base_eval, het_rx_mode, entry_eval,
                               cflow, groups, grp_rx_pos, has_driven_rxs, has_entries,
                               inf_dists, has_het_inf, kernel_vec, active_inf_pool, u_eff_exp)
         @inbounds for g in 1:nG
-            Λ[g] += half * gh_tmp[g]
+            inc = half * gh_tmp[g]
+            Λ[g] += inc
+            if Λ_val !== nothing && Λ_exp !== nothing && inc > 0.0
+                Λ_val[g], Λ_exp[g] = _lr_me_add(Λ_val[g], Λ_exp[g], inc, 0)
+            end
         end
     else
         # Trapezoidal rule using pre-step `gh_a` and post-step `gh_tmp` at `xc(t_b)`
@@ -2578,7 +2695,11 @@ end
                               inf_dists, has_het_inf, kernel_vec, active_inf_pool, u_eff_exp)
         half = 0.5 * dt_ab
         @inbounds for g in 1:nG
-            Λ[g] += half * (gh_a[g] + gh_tmp[g])
+            inc = half * (gh_a[g] + gh_tmp[g])
+            Λ[g] += inc
+            if Λ_val !== nothing && Λ_exp !== nothing && inc > 0.0
+                Λ_val[g], Λ_exp[g] = _lr_me_add(Λ_val[g], Λ_exp[g], inc, 0)
+            end
         end
     end
     return nothing
@@ -2614,7 +2735,9 @@ function _step_thinning!(
     has_het_inf::Bool,
     kernel_vec::K,
     active_inf_pool::AM,
-    u_eff_exp::Union{Nothing, Vector{Int}} = nothing
+    u_eff_exp::Union{Nothing, Vector{Int}} = nothing,
+    Λ_val::Union{Nothing, Vector{Float64}} = nothing,
+    Λ_exp::Union{Nothing, Vector{Int}} = nothing
 ) where {B, A, FH, FB, FE, CF, K, AM}
     n_xc = length(xc)
     nG = length(groups)
@@ -2682,7 +2805,7 @@ function _step_thinning!(
                                h_buf, h_alt_buf, u_counts, u_eff, u, xc,
                                driven_h_eval, driven_het_base_eval, het_rx_mode, entry_eval,
                                cflow, groups, grp_rx_pos, has_driven_rxs, has_entries,
-                               inf_dists, has_het_inf, kernel_vec, active_inf_pool, u_eff_exp)
+                               inf_dists, has_het_inf, kernel_vec, active_inf_pool, u_eff_exp, Λ_val, Λ_exp)
             if λ_bar == 0.0
                 if !has_xc
                     t_mid = 0.5 * (t_win_start + t_seg_cap)
@@ -2732,7 +2855,7 @@ function _step_thinning!(
                            h_buf, h_alt_buf, u_counts, u_eff, u, xc,
                            driven_h_eval, driven_het_base_eval, het_rx_mode, entry_eval,
                            cflow, groups, grp_rx_pos, has_driven_rxs, has_entries,
-                           inf_dists, has_het_inf, kernel_vec, active_inf_pool, u_eff_exp)
+                           inf_dists, has_het_inf, kernel_vec, active_inf_pool, u_eff_exp, Λ_val, Λ_exp)
         _eval_hybrid_hazards!(gh_tmp, er_tmp, h_buf, h_alt_buf, u_counts, u_eff, u, xc, t_cand,
                               driven_h_eval, driven_het_base_eval, het_rx_mode, entry_eval,
                               cflow, groups, grp_rx_pos, has_driven_rxs, has_entries,
@@ -3205,12 +3328,13 @@ function _hybrid_inner_loop!(
                     gh_tmp, er_tmp, h_buf, h_alt_buf, u_counts, u_eff, u,
                     driven_h_eval, driven_het_base_eval, het_rx_mode, entry_eval,
                     cflow, groups, grp_rx_pos, has_driven_rxs, has_entries, has_time_dep,
-                    inf_dists, has_het_inf, kernel_vec, active_inf_pool, u_eff_exp
+                    inf_dists, has_het_inf, kernel_vec, active_inf_pool, u_eff_exp, Λ_val, Λ_exp
                 )
                 t_cross = step_r.t_cross
                 event_kind = step_r.event_kind
                 g_star = step_r.g_star
                 e_star = step_r.e_star
+                g_star_is_ov = step_r.g_star_is_ov
                 st.chv_budget = step_r.chv_budget
                 st.chv_budget_seq = step_r.chv_budget_seq
                 st.null_draw_seq = step_r.null_draw_seq
@@ -3222,12 +3346,13 @@ function _hybrid_inner_loop!(
                     gh_tmp, er_tmp, h_buf, h_alt_buf, u_counts, u_eff, u,
                     driven_h_eval, driven_het_base_eval, het_rx_mode, entry_eval,
                     cflow, groups, grp_rx_pos, has_driven_rxs, has_entries,
-                    inf_dists, has_het_inf, kernel_vec, active_inf_pool, u_eff_exp
+                    inf_dists, has_het_inf, kernel_vec, active_inf_pool, u_eff_exp, Λ_val, Λ_exp
                 )
                 t_cross = step_r.t_cross
                 event_kind = step_r.event_kind
                 g_star = step_r.g_star
                 e_star = step_r.e_star
+                g_star_is_ov = false
             else
                 error("Unsupported hazard inversion backend `$(typeof(inv_alg))`.")
             end
@@ -3305,6 +3430,17 @@ function _hybrid_inner_loop!(
         end
 
         if event_kind === :failed
+            if save_grid !== nothing
+                while st.save_cursor <= length(save_grid) && save_grid[st.save_cursor] <= t_cross
+                    push!(ts, save_grid[st.save_cursor])
+                    push!(us, copy(u))
+                    st.save_cursor += 1
+                end
+                if isempty(ts) || ts[end] < t_cross
+                    push!(ts, t_cross)
+                    push!(us, copy(u))
+                end
+            end
             st.t = t_cross
             st.retcode = SciMLBase.ReturnCode.Failure
             return false
@@ -3344,6 +3480,10 @@ function _hybrid_inner_loop!(
                     push!(us, copy(u))
                     st.save_cursor += 1
                 end
+                if isempty(ts) || ts[end] < t
+                    push!(ts, t)
+                    push!(us, copy(u))
+                end
             end
             st.retcode = SciMLBase.ReturnCode.MaxIters
             return false
@@ -3361,8 +3501,12 @@ function _hybrid_inner_loop!(
                 if !isempty(pools)
                     pool_c = pools[grp.class_idx]
                     if has_thresh && grp.threshold_dist !== nothing
-                        _, e_pop = _pop_group_individual!(pool_c, grp.group_local, noise)
-                        e_pop
+                        if g_star_is_ov
+                            _pop_overflow_individual!(pool_c, grp.group_local)
+                        else
+                            _, e_pop = _pop_group_individual!(pool_c, grp.group_local, noise)
+                            e_pop
+                        end
                     elseif pool_c.track_active_list
                         _pop_random_active!(pool_c, noise, st.n_events + 1, 2)
                     else
@@ -3583,6 +3727,10 @@ function _hybrid_inner_loop!(
                             push!(ts, save_grid[st.save_cursor])
                             push!(us, copy(u))
                             st.save_cursor += 1
+                        end
+                        if isempty(ts) || ts[end] < t
+                            push!(ts, t)
+                            push!(us, copy(u))
                         end
                     end
                     st.retcode = SciMLBase.ReturnCode.MaxIters
@@ -5093,7 +5241,7 @@ function _simulate_hybrid(report::CompilationReport,
         end
     end
 
-    # Ensure final saveat points flushed ONLY on Success (never fabricate future states on Failure or MaxIters)
+    # Ensure final saveat points flushed ONLY on Success; on MaxIters/Failure record last valid (st.t, u)
     if save_grid !== nothing
         if st.retcode === SciMLBase.ReturnCode.Success
             while st.save_cursor <= length(save_grid)
@@ -5101,6 +5249,9 @@ function _simulate_hybrid(report::CompilationReport,
                 push!(us, copy(u))
                 st.save_cursor += 1
             end
+        elseif isempty(ts) || ts[end] < st.t
+            push!(ts, st.t)
+            push!(us, copy(u))
         end
     elseif ts[end] < t_end && st.retcode === SciMLBase.ReturnCode.Success
         push!(ts, t_end)

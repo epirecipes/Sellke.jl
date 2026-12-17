@@ -224,7 +224,13 @@ end
 end
 
 @inline function _inv_dwell(d::Weibull{<:Real}, e::Float64, u::Float64)::Float64
-    val = Float64(Distributions.invlogccdf(d, -e))
+    α = Float64(Distributions.shape(d))
+    θ = Float64(Distributions.scale(d))
+    if e <= 0.0 || θ == 0.0
+        return 0.0
+    end
+    # R25-M24: Log-domain inverse exp(log(θ) + log(e) / α) prevents e^(1/α) overflow/underflow before * θ
+    val = exp(log(θ) + log(e) / α)
     if isfinite(val) && val >= 0.0
         return val
     end
@@ -338,21 +344,24 @@ with positive sum.
 function draw_categorical(noise::AbstractSellkeNoise, probs::AbstractVector{<:Real},
                           entity_id::Integer, sub_id::Integer, step::Integer)::Int
     n = length(probs)
-    n == 1 && return 1
+    n >= 1 || throw(ArgumentError("draw_categorical requires a non-empty weight vector."))
     if eltype(probs) <: Float64
         max_w = 0.0
         @inbounds for k in 1:n
             pk = probs[k]
+            (isfinite(pk) && pk >= 0.0) ||
+                throw(ArgumentError("draw_categorical requires finite non-negative weights; got $pk."))
             pk > max_w && (max_w = pk)
         end
-        max_w > 0.0 || error("draw_categorical requires strictly positive weight sum.")
+        max_w > 0.0 || throw(ArgumentError("draw_categorical requires strictly positive weight sum."))
+        n == 1 && return 1
         need_scale = (max_w > 1e150 || max_w < 1e-150)
         tot = 0.0
         @inbounds for k in 1:n
             pk = probs[k]
             pk > 0.0 && (tot += need_scale ? (pk / max_w) : pk)
         end
-        tot > 0.0 || error("draw_categorical requires strictly positive weight sum.")
+        tot > 0.0 || throw(ArgumentError("draw_categorical requires strictly positive weight sum."))
         u = draw_uniform(noise, LANE_BRANCH, entity_id, sub_id, step) * tot
         acc = 0.0
         last_pos = 1
@@ -373,9 +382,12 @@ function draw_categorical(noise::AbstractSellkeNoise, probs::AbstractVector{<:Re
     max_w = zero(T)
     @inbounds for k in 1:n
         pk = convert(T, probs[k])
+        (isfinite(pk) && pk >= zero(T)) ||
+            throw(ArgumentError("draw_categorical requires finite non-negative weights; got $(probs[k])."))
         pk > max_w && (max_w = pk)
     end
-    max_w > zero(T) || error("draw_categorical requires strictly positive weight sum.")
+    max_w > zero(T) || throw(ArgumentError("draw_categorical requires strictly positive weight sum."))
+    n == 1 && return 1
     tot = 0.0
     @inbounds for k in 1:n
         pk = convert(T, probs[k])
@@ -383,7 +395,7 @@ function draw_categorical(noise::AbstractSellkeNoise, probs::AbstractVector{<:Re
             tot += Float64(pk / max_w)
         end
     end
-    tot > 0.0 || error("draw_categorical requires strictly positive weight sum.")
+    tot > 0.0 || throw(ArgumentError("draw_categorical requires strictly positive weight sum."))
     u = draw_uniform(noise, LANE_BRANCH, entity_id, sub_id, step) * tot
     acc = 0.0
     last_pos = 1
@@ -565,7 +577,7 @@ and integer `base >= 2`. Every prefix `n = 1:k` is stratified over `(0, 1)` with
         r += f * (k % b)
         k ÷= b
     end
-    return clamp(r, 2.220446049250313e-16, 1.0 - 2.220446049250313e-16)
+    return clamp(r, nextfloat(0.0), prevfloat(1.0))
 end
 
 """
@@ -744,31 +756,32 @@ end
     dim = 1
     shift = 0.0
     use_vdc2 = false
+    sub_key = reinterpret(UInt64, Int64(sub))
     if lane == LANE_DWELL
         seq_idx = lo >= 1 ? lo : max(1, s)
         dim = 1 + ((sub_slot + 5 * stage_idx) % 32)
-        use_vdc2 = (dim == 1)
-        shift = _det_cp_shift(UInt64(cls), UInt64(sub_slot), UInt64(stage_idx), noise.seed_offset)
+        use_vdc2 = (dim == 1 && sub == 0)
+        shift = _det_cp_shift(UInt64(cls), sub_key, UInt64(stage_idx), noise.seed_offset)
     elseif lane == LANE_BRANCH
         seq_idx = lo >= 1 ? lo : max(1, s)
         dim = 33 + ((sub_slot + 3 * stage_idx) % 8)
-        shift = _det_cp_shift(UInt64(cls), UInt64(sub_slot), UInt64(stage_idx), noise.seed_offset ⊻ UInt64(1))
+        shift = _det_cp_shift(UInt64(cls), sub_key, UInt64(stage_idx), noise.seed_offset ⊻ UInt64(1))
     elseif lane == LANE_HET_INF
         seq_idx = lo >= 1 ? lo : max(1, s)
         dim = 41 + ((sub_slot + stage_idx) % 4)
-        shift = _det_cp_shift(UInt64(cls), UInt64(sub_slot), UInt64(stage_idx), noise.seed_offset ⊻ UInt64(2))
+        shift = _det_cp_shift(UInt64(cls), sub_key, UInt64(stage_idx), noise.seed_offset ⊻ UInt64(2))
     elseif lane == LANE_INIT
         seq_idx = lo >= 1 ? lo : max(1, s)
         dim = 45 + ((sub_slot + stage_idx) % 4)
-        shift = _det_cp_shift(UInt64(cls), UInt64(sub_slot), UInt64(stage_idx), noise.seed_offset ⊻ UInt64(3))
+        shift = _det_cp_shift(UInt64(cls), sub_key, UInt64(stage_idx), noise.seed_offset ⊻ UInt64(3))
     elseif lane == LANE_THRESH
         seq_idx = lo >= 1 ? lo : max(1, s)
         dim = 49 + ((sub_slot + stage_idx) % 4)
-        shift = _det_cp_shift(UInt64(cls), UInt64(sub_slot), UInt64(stage_idx), noise.seed_offset ⊻ UInt64(4))
+        shift = _det_cp_shift(UInt64(cls), sub_key, UInt64(stage_idx), noise.seed_offset ⊻ UInt64(4))
     elseif lane == LANE_DONOR
         seq_idx = lo >= 1 ? lo : max(1, s)
         dim = 53 + ((sub_slot + stage_idx) % 4)
-        shift = _det_cp_shift(UInt64(cls), UInt64(sub_slot), UInt64(stage_idx), noise.seed_offset ⊻ UInt64(5))
+        shift = _det_cp_shift(UInt64(cls), sub_key, UInt64(stage_idx), noise.seed_offset ⊻ UInt64(5))
     elseif lane == LANE_Q_IND
         # Single-population callers (waning/lowrank) pass agent index in `lo >= 1` with `s == 1`
         # and empty `class_n_sus`; per-agent multi-class pools supply non-empty `class_n_sus`.
@@ -776,43 +789,43 @@ end
         seq_idx = is_legacy_lo ? lo : max(1, s)
         dim = 1 + ((8 + sub_slot) % n_a)
         shift_tag = is_legacy_lo ? UInt64(cls) : u_eid
-        shift = _det_cp_shift(shift_tag, UInt64(sub_slot), lane, noise.seed_offset)
+        shift = _det_cp_shift(shift_tag, sub_key, lane, noise.seed_offset)
     elseif lane == LANE_Q_ORD
         seq_idx = max(1, s)
         dim = 1 + ((16 + sub_slot) % n_a)
-        shift = _det_cp_shift(u_eid, UInt64(sub_slot), lane, noise.seed_offset)
+        shift = _det_cp_shift(u_eid, sub_key, lane, noise.seed_offset)
     elseif lane == LANE_HET_SUS
         is_legacy_lo = isempty(noise.class_n_sus) && sub == 0 && s == 1 && lo >= 1
         seq_idx = is_legacy_lo ? lo : max(1, s)
         dim = 57 + (sub_slot % 2)
         shift_tag = is_legacy_lo ? UInt64(cls) : u_eid
-        shift = _det_cp_shift(shift_tag, UInt64(sub_slot), lane, noise.seed_offset)
+        shift = _det_cp_shift(shift_tag, sub_key, lane, noise.seed_offset)
     elseif lane == LANE_PERM
         seq_idx = max(1, s)
         dim = 59
-        shift = _det_cp_shift(u_eid, UInt64(sub_slot), lane, noise.seed_offset)
+        shift = _det_cp_shift(u_eid, sub_key, lane, noise.seed_offset)
     elseif lane == LANE_REENTRY
         is_legacy_lo = isempty(noise.class_n_sus) && s == 1 && lo >= 1
         seq_idx = is_legacy_lo ? lo : max(1, s)
         dim = 60
         shift_tag = is_legacy_lo ? UInt64(cls) : u_eid
-        shift = _det_cp_shift(shift_tag, UInt64(sub_slot), lane, noise.seed_offset)
+        shift = _det_cp_shift(shift_tag, sub_key, lane, noise.seed_offset)
     elseif lane == LANE_CHANNEL
         seq_idx = max(1, s)
         dim = 61
-        shift = _det_cp_shift(u_eid, UInt64(sub_slot), lane, noise.seed_offset)
+        shift = _det_cp_shift(u_eid, sub_key, lane, noise.seed_offset)
     elseif lane == LANE_CARRY
         seq_idx = max(1, s)
         dim = 62
-        shift = _det_cp_shift(u_eid, UInt64(sub_slot), lane, noise.seed_offset)
+        shift = _det_cp_shift(u_eid, sub_key, lane, noise.seed_offset)
     elseif lane == LANE_PULSE
         seq_idx = max(1, s)
         dim = 63
-        shift = _det_cp_shift(u_eid, UInt64(sub_slot), lane, noise.seed_offset)
+        shift = _det_cp_shift(u_eid, sub_key, lane, noise.seed_offset)
     else
         seq_idx = max(1, s)
         dim = 64
-        shift = _det_cp_shift(u_eid, UInt64(sub_slot), lane, noise.seed_offset)
+        shift = _det_cp_shift(u_eid, sub_key, lane, noise.seed_offset)
     end
     u = if use_vdc2
         van_der_corput(seq_idx, 2)
@@ -845,7 +858,7 @@ end
                 if k <= 1
                     dq = -log1p(-0.5 / Float64(S0))
                 else
-                    dq = log((Float64(S0 - k) + 1.5) / (Float64(S0 - k) + 0.5))
+                    dq = log1p(1.0 / (Float64(S0 - k) + 0.5))
                 end
                 return Float64(S0 - k + 1) * dq
             end
@@ -883,8 +896,13 @@ end
                 elseif noise.threshold_mode === :median
                     return 0.6931471805599453 * _harmonic_threshold(k, S0)
                 else # :midpoint
-                    u = (Float64(k) - 0.5) / Float64(S0)
-                    return -log1p(-u)
+                    rem_k = Float64(S0 - k) + 0.5
+                    if 2 * k > S0
+                        return log(Float64(S0)) - log(rem_k)
+                    else
+                        u = (Float64(k) - 0.5) / Float64(S0)
+                        return -log1p(-u)
+                    end
                 end
             end
         end

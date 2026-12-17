@@ -38,6 +38,7 @@ end
 @inline function (w::ExponentialWaning)(a::Real)::Float64
     af = Float64(a)
     (af <= 0.0 || w.ω == 0.0 || w.max_sus == 0.0) && return 0.0
+    isinf(af) && return w.max_sus
     # R24-M23: Exponent-aware product prevents ω*a or max_sus*(ω*a) underflow/overflow
     wa = w.ω * af
     if wa == 0.0 || isinf(wa)
@@ -78,8 +79,10 @@ end
 @inline function (w::HillWaning)(a::Real)::Float64
     af = Float64(a)
     (af <= 0.0 || w.max_sus == 0.0) && return 0.0
-    # R24-M23: Log-domain evaluation prevents (a / a50)^p overflow/underflow for extreme ratios
-    lp = w.p * (log(af) - log(w.a50))
+    isinf(af) && return w.max_sus
+    # R24-M23 / R25-M13: Log-domain evaluation with near-threshold log1p preserves adjacent-ULP discrimination
+    log_ratio = (0.5 * w.a50 <= af <= 2.0 * w.a50) ? log1p((af - w.a50) / w.a50) : (log(af) - log(w.a50))
+    lp = w.p * log_ratio
     if lp >= 0.0
         return w.max_sus / (1.0 + exp(-lp))
     end
@@ -110,8 +113,8 @@ end
 
 @inline function (w::DelayedExponentialWaning)(a::Real)::Float64
     af = Float64(a)
-    (af <= w.delay || w.ω == 0.0) && return 0.0
-    return w.max_sus * (-expm1(-w.ω * (af - w.delay)))
+    (af <= w.delay || w.ω == 0.0 || w.max_sus == 0.0) && return 0.0
+    return ExponentialWaning(w.ω; max_sus = w.max_sus)(af - w.delay)
 end
 
 """
@@ -179,9 +182,25 @@ const _GL4_W = (0.3478548451374538, 0.6521451548625461, 0.6521451548625461, 0.34
     e0 = exp(-wu0)
     avg_fac = if wdu < 1e-4
         if wu0 == 0.0 && wdu == 0.0
-            # Pure subnormal quadratic regime: max_sus * du * (0.5 * ω * du)
+            # Pure subnormal small-argument regime: max_sus * ω * du * (u0 + 0.5 * du)
             ms, es = frexp(max_sus)
-            return ldexp(0.5 * ms * mω * (mdu * mdu), es + eω + 2 * edu)
+            # Compute u_mid = u0 + 0.5 * du without underflowing 0.5 * du on subnormal du
+            if u0 <= 0.0
+                return ldexp(ms * mω * (mdu * mdu), es + eω + 2 * edu - 1)
+            else
+                u_mid = 0.5 * u0 + 0.5 * u1
+                if u_mid > 0.0
+                    mm, em = frexp(u_mid)
+                    return ldexp(ms * mω * mdu * mm, es + eω + edu + em)
+                else
+                    # Both u0 and u1 are tiny subnormals: scale up via ldexp before averaging
+                    mu0, eu0 = frexp(u0); mu1, eu1 = frexp(u1)
+                    eh = max(eu0, eu1)
+                    u_mid_s = 0.5 * (ldexp(mu0, eu0 - eh) + ldexp(mu1, eu1 - eh))
+                    mm, em = frexp(u_mid_s)
+                    return ldexp(ms * mω * mdu * mm, es + eω + edu + eh + em)
+                end
+            end
         end
         (-expm1(-wu0)) + e0 * (0.5 * wdu - (wdu * wdu) / 6.0 + (wdu * wdu * wdu) / 24.0)
     else
@@ -453,12 +472,22 @@ function simulate_waning(S0::Integer, I0::Integer, β::Real,
                 ω_eff = ldexp(mω * msp, eω + esp)
                 if ω_eff > 0.0 && isfinite(ω_eff)
                     _exp_waning_span(waning_curve.max_sus, ω_eff, u0, u1)
+                elseif isinf(ω_eff)
+                    waning_curve.max_sus * (u1 - u0)
                 else
-                    # Exact subnormal small-argument integral: max_sus * ω * sp * (u1^2 - u0^2) / 2
+                    # Exact subnormal small-argument integral: max_sus * ω * sp * (u1 - u0) * (u0 + u1) / 2
                     ms, es = frexp(waning_curve.max_sus)
                     m_du, e_du = frexp(u1 - u0)
-                    m_su, e_su = frexp(0.5 * (u0 + u1))
-                    ldexp(ms * mω * msp * m_du * m_su, es + eω + esp + e_du + e_su)
+                    u_mid = 0.5 * u0 + 0.5 * u1
+                    if u_mid > 0.0
+                        m_su, e_su = frexp(u_mid)
+                        ldexp(ms * mω * msp * m_du * m_su, es + eω + esp + e_du + e_su)
+                    else
+                        mu0, eu0 = frexp(u0); mu1, eu1 = frexp(u1)
+                        eh = max(eu0, eu1)
+                        m_su, e_su = frexp(0.5 * (ldexp(mu0, eu0 - eh) + ldexp(mu1, eu1 - eh)))
+                        ldexp(ms * mω * msp * m_du * m_su, es + eω + esp + e_du + eh + e_su)
+                    end
                 end
             else
                 a0 = u0 * sp
