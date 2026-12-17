@@ -238,6 +238,9 @@ function _waning_adapt_gl4(fn, a0::Float64, a1::Float64)::Float64
         il = _waning_gl4_panel(fn, a, mid)
         ir = _waning_gl4_panel(fn, mid, b)
         i2 = il + ir
+        if i2 == 0.0 && max(fa, fb, fm) * (b - a) < floatmin(Float64)
+            return 0.0
+        end
         tol = 1e-11 * abs(i2)
         # Bisect across zero-to-nonzero support boundaries (e.g., delayed ramps) to isolate kinks exactly
         has_onset_kink = ((fa == 0.0) != (fb == 0.0)) ||
@@ -285,7 +288,7 @@ end
         vk = try Float64(w(ak)) catch; NaN end
         isfinite(vk) || break
         v_best = vk
-        if k >= 3 && isfinite(v_prev) && abs(vk - v_prev) <= 1e-12 * max(1.0, abs(vk))
+        if k >= 3 && isfinite(v_prev) && abs(vk - v_prev) <= 1e-12 * max(abs(vk), abs(v_prev))
             # If still 0 at small scale, keep probing further in case of a long refractory delay
             if vk > 0.0 || k >= 18
                 return vk
@@ -971,13 +974,21 @@ function waning_endemic_equilibrium(β::Real, dwell_dist::UnivariateDistribution
             win = max(1.0, μ_τ)
         end
         win_cap = max(1e12, 1e12 * μ_τ, Float64(a_max))
+        win_floor = 1e-15 * max(s_ref, μ_τ)
+        win_lo = 0.0
+        win_hi = Inf
         for _ in 1:80
             val_int = λ * _waning_interval_integral(waning_curve, a_start, a_start + win)
             if val_int < 35.0 && win < win_cap
-                win *= 2.0
-            elseif val_int > 120.0 && win > 1e-15 * max(s_ref, μ_τ)
-                win *= 0.5
+                win_lo = win
+                win = isfinite(win_hi) ? 0.5 * (win_lo + win_hi) : min(win_cap, win * 2.0)
+            elseif val_int > 120.0 && win > win_floor
+                win_hi = win
+                win = win_lo > 0.0 ? 0.5 * (win_lo + win_hi) : max(win_floor, win * 0.5)
             else
+                break
+            end
+            if win_lo > 0.0 && isfinite(win_hi) && (win_hi - win_lo) <= 1e-12 * max(win_hi, 1.0)
                 break
             end
         end

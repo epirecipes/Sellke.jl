@@ -2982,25 +2982,41 @@ function _simulate_discrete_network_graph(report::CompilationReport,
             else
                 cands = cands_by_comp[c_sp]
                 if length(cands) == 1
-                    p_base = local_w_exp == 0 ? (cands[1][2] * w) : _lr_me_to_f64(_lr_me_mul(cands[1][2], 0, w, local_w_exp)...)
-                    (0.0 <= p_base <= 1.0) ||
-                        throw(DomainError(p_base, "SellkeDiscrete(hazard_mode=:probability): edge transmission probability must lie in [0, 1]; got $p_base."))
-                    p_base == 1.0 && return (Inf, 0)
-                    return _lr_me_mul(ι, 0, -log1p(-p_base), 0)
-                end
-                h_tot = 0.0
-                has_one = false
-                @inbounds for (_, coeff_r, _) in cands
-                    p_r = local_w_exp == 0 ? (coeff_r * w) : _lr_me_to_f64(_lr_me_mul(coeff_r, 0, w, local_w_exp)...)
-                    (0.0 <= p_r <= 1.0) ||
-                        throw(DomainError(p_r, "SellkeDiscrete(hazard_mode=:probability): edge transmission probability must lie in [0, 1]; got $p_r."))
-                    if p_r == 1.0
-                        has_one = true
-                    elseif p_r > 0.0 && !has_one
-                        h_tot += -log1p(-p_r)
+                    pv, pe = _lr_me_mul(cands[1][2], 0, w, local_w_exp)
+                    if pv == 0.0
+                        return (0.0, 0)
+                    elseif pv > 0.0 && isfinite(pv) && pe < -100
+                        return _lr_me_mul(ι, 0, pv, pe)
+                    else
+                        p_base = _lr_me_to_f64(pv, pe)
+                        (0.0 <= p_base <= 1.0) ||
+                            throw(DomainError(p_base, "SellkeDiscrete(hazard_mode=:probability): edge transmission probability must lie in [0, 1]; got $p_base."))
+                        p_base == 1.0 && return (Inf, 0)
+                        return _lr_me_mul(ι, 0, -log1p(-p_base), 0)
                     end
                 end
-                return has_one ? (Inf, 0) : _lr_me_mul(ι, 0, h_tot, 0)
+                hv, he = 0.0, 0
+                has_one = false
+                @inbounds for (_, coeff_r, _) in cands
+                    pv, pe = _lr_me_mul(coeff_r, 0, w, local_w_exp)
+                    if pv == 0.0
+                        continue
+                    elseif pv > 0.0 && isfinite(pv) && pe < -100
+                        if !has_one
+                            hv, he = _lr_me_add(hv, he, pv, pe)
+                        end
+                    else
+                        p_r = _lr_me_to_f64(pv, pe)
+                        (0.0 <= p_r <= 1.0) ||
+                            throw(DomainError(p_r, "SellkeDiscrete(hazard_mode=:probability): edge transmission probability must lie in [0, 1]; got $p_r."))
+                        if p_r == 1.0
+                            has_one = true
+                        elseif p_r > 0.0 && !has_one
+                            hv, he = _lr_me_add(hv, he, -log1p(-p_r), 0)
+                        end
+                    end
+                end
+                return has_one ? (Inf, 0) : _lr_me_mul(ι, 0, hv, he)
             end
         else
             ev, ee = _lr_me_mul(κ_c, 0, w, local_w_exp)
@@ -3175,7 +3191,8 @@ function _simulate_discrete_network_graph(report::CompilationReport,
         if force_inf
             return isfinite(Q[i]) || (node_α[i] > 0.0 && isfinite(node_e[i]))
         end
-        if isfinite(Q[i]) && isfinite(A[i]) && (!has_glob || isfinite(A_glob))
+        q_underflowed = (Q[i] == 0.0 && node_e[i] > 0.0 && isfinite(node_α[i]))
+        if !q_underflowed && isfinite(Q[i]) && isfinite(A[i]) && (!has_glob || isfinite(A_glob))
             return (has_glob ? A_glob : 0.0) + A[i] >= Q[i]
         elseif node_α[i] > 0.0 && isfinite(node_e[i])
             dgv, dge = has_glob ? _lr_me_sub_nonneg(A_glob_v_ref[], A_glob_e_ref[], A_glob_base_v[i], A_glob_base_e[i]) : (0.0, 0)
@@ -3555,7 +3572,15 @@ function _simulate_discrete_network_graph(report::CompilationReport,
                         A[i] = A_glob_base_v[i] > 0.0 ?
                                (_lr_me_to_f64(A_val[i], A_exp[i]) - _lr_me_to_f64(A_glob_base_v[i], A_glob_base_e[i])) :
                                _lr_me_to_f64(A_val[i], A_exp[i])
-                        if isfinite(Q[i]) && isfinite(A[i]) && isfinite(Q[i] - A[i]) && isfinite(A_glob)
+                        if _net_disc_reached(i, false)
+                            update!(gh, i, Inf)
+                            update!(ogh, i, Inf)
+                            push!(newly_infected, i)
+                            in_exposed[i] = false
+                            exposed_nodes[w_idx] = exposed_nodes[end]
+                            pop!(exposed_nodes)
+                            continue
+                        elseif !(Q[i] == 0.0 && node_e[i] > 0.0 && isfinite(node_α[i])) && isfinite(Q[i]) && isfinite(A[i]) && isfinite(Q[i] - A[i]) && isfinite(A_glob)
                             update!(gh, i, Q[i] - A[i])
                         elseif node_α[i] > 0.0 && isfinite(node_e[i])
                             update!(gh, i, Inf)
@@ -3564,36 +3589,41 @@ function _simulate_discrete_network_graph(report::CompilationReport,
                     end
                     w_idx += 1
                 end
-                # Pop all susceptibles whose total exposure reaches Q[i]
-                while !isempty(gh)
-                    q_top, i_top = top_with_handle(gh)
-                    (q_top < Inf && q_top <= A_glob) || break
-                    if node_comp[i_top] != s_sp
-                        update!(gh, i_top, Inf)
-                        update!(ogh, i_top, Inf)
-                        continue
+                # Pop all susceptibles whose total exposure reaches Q[i] via positive global hazard
+                if λ_glob_v_cur > 0.0
+                    while !isempty(gh)
+                        q_top, i_top = top_with_handle(gh)
+                        (q_top < Inf && q_top <= A_glob) || break
+                        if node_comp[i_top] != s_sp
+                            update!(gh, i_top, Inf)
+                            update!(ogh, i_top, Inf)
+                            continue
+                        end
+                        if _net_disc_reached(i_top, false)
+                            update!(gh, i_top, Inf)
+                            update!(ogh, i_top, Inf)
+                            push!(newly_infected, i_top)
+                        elseif node_α[i_top] > 0.0 && isfinite(node_e[i_top])
+                            update!(gh, i_top, Inf)
+                            update!(ogh, i_top, _net_ov_glob_key(i_top))
+                        else
+                            update!(gh, i_top, nextfloat(A_glob))
+                        end
                     end
-                    if _net_disc_reached(i_top, false)
-                        update!(gh, i_top, Inf)
+                    while !isempty(ogh)
+                        ov_top, i_top = top_with_handle(ogh)
+                        (ov_top < Inf && ov_top <= A_glob_log + 1e-12) || break
+                        if node_comp[i_top] != s_sp
+                            update!(ogh, i_top, Inf)
+                            continue
+                        end
+                        if !_net_disc_reached(i_top, false)
+                            break
+                        end
                         update!(ogh, i_top, Inf)
+                        update!(gh, i_top, Inf)
                         push!(newly_infected, i_top)
-                    else
-                        update!(gh, i_top, nextfloat(A_glob))
                     end
-                end
-                while !isempty(ogh)
-                    ov_top, i_top = top_with_handle(ogh)
-                    (ov_top < Inf && ov_top <= A_glob_log + 1e-12) || break
-                    if node_comp[i_top] != s_sp
-                        update!(ogh, i_top, Inf)
-                        continue
-                    end
-                    if !_net_disc_reached(i_top, false)
-                        break
-                    end
-                    update!(ogh, i_top, Inf)
-                    update!(gh, i_top, Inf)
-                    push!(newly_infected, i_top)
                 end
                 sort!(newly_infected)
             end
@@ -4226,7 +4256,8 @@ function _simulate_discrete_households(report::CompilationReport,
             return isfinite(Q[i]) || (node_α[i] > 0.0 && isfinite(node_e[i]))
         end
         qi = Q[i]
-        if isfinite(qi) && isfinite(A_glob) && isfinite(A_hh[h])
+        q_underflowed = (qi == 0.0 && node_e[i] > 0.0 && isfinite(node_α[i]))
+        if !q_underflowed && isfinite(qi) && isfinite(A_glob) && isfinite(A_hh[h])
             return qi <= A_glob + A_hh[h]
         elseif node_α[i] > 0.0 && isfinite(node_e[i])
             dgv, dge = _lr_me_sub_nonneg(A_glob_v_ref[], A_glob_e_ref[], node_base_glob_v[i], node_base_glob_e[i])

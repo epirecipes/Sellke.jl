@@ -587,6 +587,30 @@ function _mcmc_ess(x::AbstractVector{Float64})::Float64
     return clamp(n / tau, 1.0, Float64(n))
 end
 
+@inline function _safe_mean_sd(xs)::Tuple{Float64, Float64}
+    n = length(xs)
+    n == 0 && return (NaN, NaN)
+    inv_n = inv(Float64(n))
+    μ = 0.0
+    @inbounds for x in xs
+        μ += Float64(x) * inv_n
+    end
+    n == 1 && return (μ, 0.0)
+    max_d = 0.0
+    @inbounds for x in xs
+        d = abs(Float64(x) - μ)
+        d > max_d && (max_d = d)
+    end
+    (max_d == 0.0 || !isfinite(max_d)) && return (μ, max_d)
+    inv_m = inv(max_d)
+    acc = 0.0
+    @inbounds for x in xs
+        r = (Float64(x) - μ) * inv_m
+        acc += r * r
+    end
+    return (μ, max_d * sqrt(acc / (n - 1)))
+end
+
 function _summarize_ncp(param_names::Vector{Symbol}, samples::Matrix{Float64},
                         logliks::Vector{Float64}, logpriors::Vector{Float64},
                         accept_rate::Float64, mean_ess_evals::Float64,
@@ -602,8 +626,7 @@ function _summarize_ncp(param_names::Vector{Symbol}, samples::Matrix{Float64},
     hi_i = min(ns, round(Int, 0.975 * ns))
     for j in 1:np
         col = vec(samples[:, j])
-        μ = sum(col) / ns
-        sd = ns > 1 ? sqrt(sum((c - μ)^2 for c in col) / (ns - 1)) : 0.0
+        μ, sd = _safe_mean_sd(col)
         sc = sort(col)
         p = param_names[j]
         means[p] = μ
@@ -1366,8 +1389,7 @@ function ncp_smc(prob::SellkeProblem,
         # Empirical unconstrained SDs for parameter rejuvenation
         prop_sd = Vector{Float64}(undef, np)
         for dim in 1:np
-            m = sum(ηs[p][dim] for p in 1:P) / P
-            sd = sqrt(sum((ηs[p][dim] - m)^2 for p in 1:P) / max(1, P - 1))
+            _, sd = _safe_mean_sd(Float64[ηs[p][dim] for p in 1:P])
             prop_sd[dim] = max(0.05, 0.75 * sd)
         end
 

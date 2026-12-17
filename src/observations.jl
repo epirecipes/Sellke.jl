@@ -562,12 +562,74 @@ end
     μp = _primal_val(μf)
     ϕp = _primal_val(ϕf)
     r_p = μp / ϕp
-    if r_p < 1e-6
-        # R25-M35: Exact Poisson-limit expansion avoids μ/ϕ underflow to 0 before * ϕ
+    if r_p < 1e-3
+        # Exact Poisson-limit Horner expansion avoids μ/ϕ underflow & AD ∂/∂ϕ cancellation
         r = μf / ϕf
-        return μf * (one(T) - r * (convert(T, 0.5) - r / convert(T, 3.0)))
+        return μf * (one(T) - r * (convert(T, 0.5) - r * (convert(T, 1.0 / 3.0) - r * (convert(T, 0.25) - r * (convert(T, 0.2) - r / convert(T, 6.0))))))
     end
     return ϕf * _log1p_ratio(μf, ϕf)
+end
+
+@inline function _ldexp_ad(x::T, e::Int) where {T <: Real}
+    e == 0 && return x
+    if -1020 <= e <= 1020
+        return x * ldexp(1.0, e)
+    end
+    e1 = clamp(e ÷ 2, -1020, 1020)
+    e2 = e - e1
+    if -1020 <= e2 <= 1020
+        return (x * ldexp(1.0, e1)) * ldexp(1.0, e2)
+    end
+    e3 = clamp(e2 ÷ 2, -1020, 1020)
+    return ((x * ldexp(1.0, e1)) * ldexp(1.0, e3)) * ldexp(1.0, e2 - e3)
+end
+
+@inline function _dual_has_inf(x)::Bool
+    if x isa Union{AbstractFloat, Integer}
+        return false
+    end
+    if hasproperty(x, :partials)
+        for p in x.partials
+            if !isfinite(_primal_val(p)) || _dual_has_inf(p)
+                return true
+            end
+        end
+        return false
+    end
+    if hasproperty(x, :der)
+        return !isfinite(_primal_val(x.der))
+    end
+    return false
+end
+
+@inline function _log_affine_mean_ad(ρ_T::T, sig_T::T, bg_T::T) where {T <: Real}
+    ρp = _primal_val(ρ_T)
+    sp = _primal_val(sig_T)
+    bgp = _primal_val(bg_T)
+    has_prod = (ρp > 0 && sp > 0)
+    has_bg = (bgp > 0)
+    eρ = ρp > 0 ? frexp(ρp)[2] : 0
+    es = sp > 0 ? frexp(sp)[2] : 0
+    eb = has_bg ? frexp(bgp)[2] : 0
+    e_scale = if has_prod && has_bg
+        max(eρ + es, eb)
+    elseif has_prod
+        eρ + es
+    else
+        eb
+    end
+    s_bg = _ldexp_ad(bg_T, -e_scale)
+    s_prod = if has_prod
+        _ldexp_ad(_ldexp_ad(ρ_T, -eρ) * _ldexp_ad(sig_T, -es), (eρ + es) - e_scale)
+    elseif ρp == 0 && sp > 0
+        _ldexp_ad(ρ_T, es - e_scale) * _ldexp_ad(sig_T, -es)
+    elseif sp == 0 && ρp > 0
+        _ldexp_ad(ρ_T, -eρ) * _ldexp_ad(sig_T, eρ - e_scale)
+    else
+        h1 = e_scale ÷ 2
+        _ldexp_ad(ρ_T, -h1) * _ldexp_ad(sig_T, -(e_scale - h1))
+    end
+    return log(s_bg + s_prod) + convert(T, Float64(e_scale) * log(2.0))
 end
 
 @inline function _logpmf_negbin_logmean(y::Real, log_μ::Real, ϕ::Real)
@@ -580,7 +642,7 @@ end
     end
     yf, lμ, ϕf = convert(T, y), convert(T, log_μ), convert(T, ϕ)
     if isinf(ϕp) && ϕp > 0
-        μ_lim = exp(lμ)
+        μ_lim = (lμp < -740.0 || _dual_has_inf(lμ)) ? zero(T) : exp(lμ)
         if yp > 0 && _primal_val(μ_lim) <= floatmin(Float64) * 1e6
             return yf * lμ - μ_lim - SpecialFunctions.loggamma(yf + one(T))
         end
@@ -589,14 +651,38 @@ end
     lϕ = log(ϕf)
     diff_l = lμ - lϕ
     diff_lp = _primal_val(diff_l)
+    has_inf_lμ = _dual_has_inf(lμ)
     # lϕ - log_sum = -log1p(exp(diff_l)) = -(diff_l + log1p(exp(-diff_l))) when diff_l >= 0
-    neg_l1p = diff_lp >= 0 ? -(diff_l + log1p(exp(-diff_l))) : (diff_lp < -750.0 ? zero(T) : -log1p(exp(diff_l)))
-    phi_neg_l1p = diff_lp < -36.0 ? (lμp < -750.0 ? zero(T) : -exp(lμ)) : (ϕf * neg_l1p)
+    neg_l1p = if diff_lp >= 0
+        diff_lp > 740.0 ? -diff_l : -(diff_l + log1p(exp(-diff_l)))
+    elseif diff_lp < -740.0 || (has_inf_lμ && diff_lp < -36.0)
+        zero(T)
+    else
+        -log1p(exp(diff_l))
+    end
+    phi_neg_l1p = if diff_lp < -7.0
+        if lμp < -740.0 || has_inf_lμ
+            zero(T)
+        elseif diff_lp < -740.0
+            -exp(lμ)
+        else
+            r_ex = exp(diff_l)
+            -exp(lμ) * (one(T) - r_ex * (convert(T, 0.5) - r_ex * (convert(T, 1.0 / 3.0) - r_ex * (convert(T, 0.25) - r_ex * (convert(T, 0.2) - r_ex / convert(T, 6.0))))))
+        end
+    else
+        ϕf * neg_l1p
+    end
     if yp == 0
         return phi_neg_l1p
     end
-    lμ_minus_sum = diff_lp >= 0 ? -log1p(exp(-diff_l)) : (diff_lp < -750.0 ? diff_l : (diff_l - log1p(exp(diff_l))))
-    if yp <= 1024 && ϕp > 1e5 * max(one(yp), yp)
+    lμ_minus_sum = if diff_lp >= 0
+        diff_lp > 740.0 ? zero(T) : -log1p(exp(-diff_l))
+    elseif diff_lp < -740.0 || (has_inf_lμ && diff_lp < -36.0)
+        diff_l
+    else
+        diff_l - log1p(exp(diff_l))
+    end
+    if yp <= 1024 && (ϕp > 1e5 * max(one(yp), yp) || diff_lp < -5.0)
         yi = Int(yp)
         # Rising-factorial form: ∑_{j=0}^{y-1} log(ϕ + j) - loggamma(y+1) = y*log(ϕ) + ∑ log1p(j/ϕ) - loggamma(y+1)
         # Combined with ϕ*(lϕ - log_sum) + y*(lμ - log_sum) = y*lμ + ϕ*neg_l1p + y*neg_l1p + ∑ log1p(j/ϕ) - loggamma(y+1)
@@ -643,7 +729,7 @@ end
     end
     (μp <= 0 || isinf(μp)) && return convert(T, -Inf)
     # NB(r = ϕ, p = ϕ / (ϕ + μ))
-    if isinteger(yp) && yp <= 1024 && (ϕp > 1e5 * max(one(yp), yp) || !isfinite(ϕp + μp))
+    if isinteger(yp) && yp <= 1024 && (ϕp > 1e5 * max(one(yp), yp) || μp < 0.01 * ϕp || !isfinite(ϕp + μp))
         yi = Int(yp)
         # Exact rising-factorial form avoiding loggamma(ϕ+y) - loggamma(ϕ) cancellation & ϕ + μ overflow:
         # ∑_{j=0}^{y-1} log((ϕ + j) / (ϕ + μ)) + y*log(μ) - loggamma(y+1) - ϕ*log(1 + μ/ϕ)
@@ -852,21 +938,16 @@ function _loglik_from_base(obs::PoissonReporting, sig::AbstractVector{<:Real},
         sig_T = convert(T, sig[k])
         prod_k = ρ_T * sig_T
         λ_k = prod_k + bg_T
-        if _primal_val(λ_k) <= floatmin(Float64) * 1e6 && _primal_val(obs.background) == 0 &&
-           _primal_val(obs.ρ) > 0 && _primal_val(sig[k]) > 0
-            # R25-M34: Underflowing or subnormal positive mean ρ * sig -> evaluate directly in log-mean space
+        if _primal_val(λ_k) <= floatmin(Float64) * 1e6 && _primal_val(y_obs[k]) != 0 &&
+           ((_primal_val(obs.ρ) > 0 && _primal_val(sig[k]) > 0) || _primal_val(obs.background) > 0)
+            # Underflowing or subnormal positive mean -> evaluate directly in log-mean space
             # so ForwardDiff never forms 1/λ_k overflow on positive subnormals.
             yp = _primal_val(y_obs[k])
             if !isfinite(yp) || !isinteger(yp) || yp < 0
                 return convert(T, -Inf)
-            elseif yp == 0
-                ll += -λ_k
             else
                 yf = convert(T, y_obs[k])
-                log_λ = log(ρ_T) + log(sig_T)
-                if !(obs.background isa Union{AbstractFloat, Integer})
-                    log_λ += bg_T / max(_primal_val(prod_k), nextfloat(0.0))
-                end
+                log_λ = _log_affine_mean_ad(ρ_T, sig_T, bg_T)
                 ll += yf * log_λ - SpecialFunctions.loggamma(yf + one(T)) - λ_k
             end
         else
@@ -886,19 +967,14 @@ function _loglik_from_base(obs::NegativeBinomialReporting, sig::AbstractVector{<
         sig_T = convert(T, sig[k])
         prod_k = ρ_T * sig_T
         μ_k = prod_k + bg_T
+        ρp = _primal_val(obs.ρ)
+        sp = _primal_val(sig[k])
+        bgp = _primal_val(obs.background)
         is_ovf = isinf(_primal_val(μ_k)) && _primal_val(μ_k) > 0
-        is_unf = _primal_val(μ_k) <= floatmin(Float64) * 1e6 && _primal_val(obs.background) == 0 && _primal_val(y_obs[k]) != 0
-        if (is_ovf || is_unf) &&
-           isfinite(_primal_val(obs.ρ)) && isfinite(_primal_val(sig[k])) &&
-           _primal_val(obs.ρ) > 0 && _primal_val(sig[k]) > 0
-            log_prod = log(ρ_T) + log(sig_T)
-            log_μ = if _primal_val(obs.background) > 0
-                log_prod + log1p(exp(log(bg_T) - log_prod))
-            elseif !(obs.background isa Union{AbstractFloat, Integer})
-                log_prod + bg_T / max(_primal_val(prod_k), nextfloat(0.0))
-            else
-                log_prod
-            end
+        is_unf = _primal_val(μ_k) <= floatmin(Float64) * 1e6 && _primal_val(y_obs[k]) != 0
+        if (is_ovf || is_unf) && isfinite(ρp) && isfinite(sp) && isfinite(bgp) &&
+           ((ρp > 0 && sp > 0) || (is_unf && bgp > 0))
+            log_μ = _log_affine_mean_ad(ρ_T, sig_T, bg_T)
             ll += _logpmf_negbin_logmean(y_obs[k], log_μ, obs.ϕ)
         else
             ll += _logpmf_negbin_mean_disp(y_obs[k], μ_k, obs.ϕ)

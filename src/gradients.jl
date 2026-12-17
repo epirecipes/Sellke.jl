@@ -103,6 +103,59 @@ function local_event_sensitivities(prob::SellkeProblem, param::Symbol;
     return EventSensitivityResult(param, times_b, derivs, stable, min_gap, naive_d, c_b)
 end
 
+@inline function _signed_log_add(s1::Float64, l1::Float64, s2::Float64, l2::Float64)::Float64
+    z1 = (s1 == 0.0 || (isinf(l1) && l1 < 0.0))
+    z2 = (s2 == 0.0 || (isinf(l2) && l2 < 0.0))
+    z1 && z2 && return 0.0
+    z1 && return (l2 > 709.782712893384 ? copysign(Inf, s2) : s2 * exp(l2))
+    z2 && return (l1 > 709.782712893384 ? copysign(Inf, s1) : s1 * exp(l1))
+    if s1 == s2
+        m = max(l1, l2)
+        lm = m + log1p(exp(min(l1, l2) - m))
+        return lm > 709.782712893384 ? copysign(Inf, s1) : s1 * exp(lm)
+    end
+    if l1 == l2
+        return 0.0
+    elseif l1 > l2
+        d = l2 - l1
+        lm = l1 + (d < -37.0 ? 0.0 : log(-expm1(d)))
+        return lm > 709.782712893384 ? copysign(Inf, s1) : s1 * exp(lm)
+    else
+        d = l1 - l2
+        lm = l2 + (d < -37.0 ? 0.0 : log(-expm1(d)))
+        return lm > 709.782712893384 ? copysign(Inf, s2) : s2 * exp(lm)
+    end
+end
+
+@inline function _saltation_dη_scaled(y0f::Float64, ηf::Float64, t_star::Float64,
+                                      log_qoh::Float64, qoh_f::Float64,
+                                      sj::Float64, lj::Float64)::Float64
+    # Computes -sj * exp(lj) * [ y0 * (Q/h_dot) + (1/η) * (t_star - Q/h_dot) ]
+    #          = -sj * exp(lj) * [ (y0 - 1/η) * (Q/h_dot) + t_star / η ]
+    # free of 0 * Inf and (+Inf) + (-Inf) across all extreme scales.
+    if isfinite(qoh_f)
+        diff_t = t_star - qoh_f
+        s1 = y0f == 0.0 ? 0.0 : (sj * sign(y0f))
+        l1 = y0f == 0.0 ? -Inf : (lj + log(abs(y0f)) + log_qoh)
+        s2 = diff_t == 0.0 ? 0.0 : (sj * sign(diff_t) * sign(ηf))
+        l2 = diff_t == 0.0 ? -Inf : (lj + log(abs(diff_t)) - log(abs(ηf)))
+        return -_signed_log_add(s1, l1, s2, l2)
+    else
+        inv_η = inv(ηf)
+        if isfinite(inv_η)
+            coeff_q = y0f - inv_η
+            s1 = coeff_q == 0.0 ? 0.0 : (sj * sign(coeff_q))
+            l1 = coeff_q == 0.0 ? -Inf : (lj + log(abs(coeff_q)) + log_qoh)
+        else
+            s1 = -sj * sign(ηf)
+            l1 = lj + log_qoh - log(abs(ηf))
+        end
+        s2 = t_star == 0.0 ? 0.0 : (sj * sign(ηf))
+        l2 = t_star == 0.0 ? -Inf : (lj + log(t_star) - log(abs(ηf)))
+        return -_signed_log_add(s1, l1, s2, l2)
+    end
+end
+
 """
     hybrid_saltation_sensitivity(a, b, β, η, c, d, Q; y0 = 0.0, T = 2.0) -> NamedTuple
 
@@ -163,20 +216,21 @@ function hybrid_saltation_sensitivity(a::Real, b::Real, β::Real, η::Real,
         crossed = isfinite(t_star) && t_star < Tf
         y_minus = y0f + af * t_star
         log_hdot = log_rate0 + u
+        log_qoh = log(Qf) - log_hdot
         # Compute Q / h_dot directly in log-domain so extreme rate0 overflow/underflow cancels cleanly
-        Q_over_hdot = exp(log(Qf) - log_hdot)
-        dt_star_dβ = -Q_over_hdot / βf
-        # ∂H/∂η / h_dot = y0 * (Q / h_dot) + (a / k) * (t_star - Q / h_dot);
+        Q_over_hdot = exp(log_qoh)
+        dt_star_dβ = -exp(log_qoh - log(βf))
+        # ∂H/∂η / h_dot = y0 * (Q / h_dot) + (1 / η) * (t_star - Q / h_dot);
         # for |u| < 1e-3 use Taylor identity (a * r0 * t_star^2 * ψ) / (r0 * e^u) = a * t_star^2 * ψ * exp(-u).
         if abs(u) < 1e-3
             ψ = 0.5 + u * (1.0 / 3.0 + u * (0.125 + u * (1.0 / 30.0 + u / 144.0)))
-            dt_star_dη = -(y0f * Q_over_hdot + af * (t_star * t_star) * ψ * exp(-u))
+            s1 = y0f == 0.0 ? 0.0 : sign(y0f)
+            l1 = y0f == 0.0 ? -Inf : (log(abs(y0f)) + log_qoh)
+            s2 = (af == 0.0 || t_star == 0.0) ? 0.0 : (sign(af) * sign(ψ))
+            l2 = (af == 0.0 || t_star == 0.0) ? -Inf : (log(abs(af)) + 2.0 * log(t_star) + log(abs(ψ)) - u)
+            dt_star_dη = -_signed_log_add(s1, l1, s2, l2)
         else
-            diff_t = t_star - Q_over_hdot
-            term_ak = (af == 0.0 || diff_t == 0.0) ? 0.0 :
-                      (copysign(1.0, af) * copysign(1.0, k) * copysign(1.0, diff_t) *
-                       exp(log(abs(af)) - log(abs(k)) + log(abs(diff_t))))
-            dt_star_dη = -(y0f * Q_over_hdot + term_ak)
+            dt_star_dη = _saltation_dη_scaled(y0f, ηf, t_star, log_qoh, Q_over_hdot, 1.0, 0.0)
         end
     end
 
@@ -218,28 +272,14 @@ function hybrid_saltation_sensitivity(a::Real, b::Real, β::Real, η::Real,
             u_loc = k * t_star
             if abs(u_loc) < 1e-3
                 ψ_loc = 0.5 + u_loc * (1.0 / 3.0 + u_loc * (0.125 + u_loc * (1.0 / 30.0 + u_loc / 144.0)))
-                term1 = y0f == 0.0 ? 0.0 : (sj * sign(y0f) * exp(lj + log(abs(y0f)) + log(Qf) - log_hdot))
-                term2 = (af == 0.0 || t_star == 0.0) ? 0.0 :
-                        (sj * sign(af) * sign(ψ_loc) * exp(lj + log(abs(af)) + 2.0 * log(t_star) + log(abs(ψ_loc)) - u_loc))
-                -(term1 + term2)
+                s1 = y0f == 0.0 ? 0.0 : (sj * sign(y0f))
+                l1 = y0f == 0.0 ? -Inf : (lj + log(abs(y0f)) + log(Qf) - log_hdot)
+                s2 = (af == 0.0 || t_star == 0.0) ? 0.0 : (sj * sign(af) * sign(ψ_loc))
+                l2 = (af == 0.0 || t_star == 0.0) ? -Inf : (lj + log(abs(af)) + 2.0 * log(t_star) + log(abs(ψ_loc)) - u_loc)
+                -_signed_log_add(s1, l1, s2, l2)
             else
-                # R27-L1: Avoid Float64 overflow in `af / k` when `|1/η| > floatmax`
-                # Identity: -(y0 * (Q/h_dot) + (af/k) * (t_star - Q/h_dot))
                 log_qoh = log(Qf) - log_hdot
-                term_y0 = y0f == 0.0 ? 0.0 : (sj * sign(y0f) * exp(lj + log(abs(y0f)) + log_qoh))
-                term_a = if af == 0.0
-                    0.0
-                else
-                    qoh_f = exp(log_qoh)
-                    if isfinite(qoh_f)
-                        diff_tq = t_star - qoh_f
-                        diff_tq == 0.0 ? 0.0 :
-                            (sj * sign(af) * sign(k) * sign(diff_tq) * exp(lj + log(abs(af)) - log(abs(k)) + log(abs(diff_tq))))
-                    else
-                        -sj * sign(af) * sign(k) * exp(lj + log(abs(af)) - log(abs(k)) + log_qoh)
-                    end
-                end
-                -(term_y0 + term_a)
+                _saltation_dη_scaled(y0f, ηf, t_star, log_qoh, exp(log_qoh), sj, lj)
             end
         end
     end
@@ -971,6 +1011,8 @@ function auxiliary_path_gradient(prob::SellkeProblem, param::Symbol, f_state;
         acc = 0.0
         m_star = length(seg_t)
         k_star = 1
+        last_m = 0
+        last_k = 0
         found = false
         for m in eachindex(seg_t)
             dtm = seg_dt[m]
@@ -978,6 +1020,8 @@ function auxiliary_path_gradient(prob::SellkeProblem, param::Symbol, f_state;
             for j in 1:n_rx
                 w = abs(dam[j]) * dtm
                 w > 0.0 || continue
+                last_m = m
+                last_k = j
                 acc += w
                 if pick <= acc
                     m_star = m
@@ -987,6 +1031,10 @@ function auxiliary_path_gradient(prob::SellkeProblem, param::Symbol, f_state;
                 end
             end
             found && break
+        end
+        if !found && last_m > 0
+            m_star = last_m
+            k_star = last_k
         end
 
         s_star = seg_t[m_star] + rand(rng) * seg_dt[m_star]

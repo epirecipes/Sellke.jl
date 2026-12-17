@@ -468,6 +468,24 @@ function survival_laplace(m::DegreePGF, H::Real)
         return acc
     end
 end
+@inline function _safe_inv_ad(x::T) where {T <: Real}
+    xp = _primal_f64(x)
+    if x isa AbstractFloat || abs(xp) > 1e-150 || xp == 0.0 || !isfinite(xp)
+        return inv(x)
+    end
+    _, e = frexp(xp)
+    sh = -e
+    if -1020 <= sh <= 1020
+        s = ldexp(1.0, sh)
+        return inv(x * s) * s
+    end
+    e1 = clamp(sh ÷ 2, -1020, 1020)
+    e2 = sh - e1
+    s1 = ldexp(1.0, e1)
+    s2 = ldexp(1.0, e2)
+    return (inv((x * s1) * s2) * s1) * s2
+end
+
 function survival_laplace(m::MultiHitThreshold, H::Real)
     Hf = float(H)
     T = promote_type(typeof(Hf), Distributions.partype(m.dist))
@@ -479,21 +497,34 @@ function survival_laplace(m::MultiHitThreshold, H::Real)
         α = convert(T, Distributions.shape(m.dist))
         θ = convert(T, Distributions.scale(m.dist))
         if Hp == 0.0
-            if _primal_f64(α) == 1.0
-                return convert(T, one(T) - convert(T, Hf) / θ)
+            αp = _primal_f64(α)
+            if αp == 1.0
+                return convert(T, one(T) - convert(T, Hf) * _safe_inv_ad(θ))
+            elseif αp < 1.0 && !(Hf isa AbstractFloat)
+                return convert(T, one(T) - (convert(T, Hf) / convert(T, _primal_f64(θ)))^convert(T, αp))
             end
             return one(T)
         end
         isinf(Hp) && return zero(T)
-        return convert(T, exp(_gamma_logq_ad(α, convert(T, Hf) / θ)))
+        z = convert(T, Hf) / θ
+        isinf(_primal_f64(z)) && return zero(T)
+        return convert(T, exp(_gamma_logq_ad(α, z)))
     elseif m.dist isa Weibull
         α = convert(T, Distributions.shape(m.dist))
         θ = convert(T, Distributions.scale(m.dist))
         if Hp == 0.0
-            return _primal_f64(α) == 1.0 ? convert(T, one(T) - convert(T, Hf) / θ) : one(T)
+            αp = _primal_f64(α)
+            if αp == 1.0
+                return convert(T, one(T) - convert(T, Hf) * _safe_inv_ad(θ))
+            elseif αp < 1.0 && !(Hf isa AbstractFloat)
+                return convert(T, one(T) - (convert(T, Hf) / convert(T, _primal_f64(θ)))^convert(T, αp))
+            end
+            return one(T)
         end
         isinf(Hp) && return zero(T)
-        return convert(T, exp(-exp(α * _log_ratio_near(convert(T, Hf), θ))))
+        u = α * _log_ratio_near(convert(T, Hf), θ)
+        _primal_f64(u) > 709.782712893384 && return zero(T)
+        return convert(T, exp(-exp(u)))
     end
     return convert(T, Distributions.ccdf(m.dist, Hf))
 end
@@ -907,17 +938,17 @@ function effective_hazard(m::MultiHitThreshold, H::Real)
         HT = convert(T, Hf)
         if Hp <= 0.0
             if αp == 1.0
-                return convert(T, inv(θT))
+                return convert(T, _safe_inv_ad(θT))
             elseif αp == 2.0
-                return convert(T, (HT / θT) / θT)
+                return Hf isa AbstractFloat ? zero(T) : convert(T, (HT / θT) / θT)
             end
             return αp > 1.0 ? zero(T) : convert(T, Inf)
         elseif isinf(Hp) && Hp > 0.0
-            return convert(T, inv(θT))
+            return convert(T, _safe_inv_ad(θT))
         end
         # R27-M9: Exact cancellation-free fast paths for shape 1 & 2 and scaled incomplete-gamma ratio R(z)
         if αp == 1.0 && α isa Union{AbstractFloat, Integer}
-            return convert(T, inv(θT))
+            return convert(T, _safe_inv_ad(θT))
         elseif αp == 2.0 && α isa Union{AbstractFloat, Integer}
             θp = _primal_f64(θ)
             if Hp <= θp
@@ -929,7 +960,7 @@ function effective_hazard(m::MultiHitThreshold, H::Real)
         z = HT / θT
         zp = _primal_f64(z)
         if isinf(zp) && zp > 0.0
-            return convert(T, inv(θT))
+            return convert(T, _safe_inv_ad(θT))
         elseif zp == 0.0
             log_z = log(HT) - log(θT)
             return convert(T, exp((αT - one(T)) * log_z - log(θT) - SpecialFunctions.loggamma(αT)))
@@ -958,7 +989,8 @@ function effective_hazard(m::MultiHitThreshold, H::Real)
             end
             return convert(T, exp(-log(θT) - log(R_val)))
         end
-        lp = (αT - one(T)) * log(z) - z - log(θT) - SpecialFunctions.loggamma(αT)
+        lp = αp > 100.0 ? (_stirling_log_poisson_pdf_ad(αT, z) - log(θT)) :
+             ((αT - one(T)) * log(z) - z - log(θT) - SpecialFunctions.loggamma(αT))
         lc = (α isa Union{AbstractFloat, Integer} && θ isa Union{AbstractFloat, Integer} && Hf isa AbstractFloat) ?
              convert(T, Float64(Distributions.logccdf(d, Hp))) :
              _gamma_logq_ad(αT, z)
@@ -1379,7 +1411,7 @@ function remaining_susceptibility_var(m::MultiHitThreshold, H::Real)
         if Hp <= 0.0
             (αp == 1.0 && α isa Union{AbstractFloat, Integer}) && return zero(T)
             αp == 2.0 && return convert(T, -exp(log(convert(T, 2.0)) - convert(T, 2.0) * log(θT)))
-            αp == 3.0 && return convert(T, -convert(T, 6.0) * ((HT / θT) / θT) / θT)
+            αp == 3.0 && return (Hf isa AbstractFloat ? zero(T) : convert(T, -convert(T, 6.0) * ((HT / θT) / θT) / θT))
             αp > 2.0 && return zero(T)
             return convert(T, αp > 1.0 ? -Inf : (αp < 1.0 ? Inf : zero(T)))
         elseif isinf(Hp) && Hp > 0.0
@@ -1391,6 +1423,9 @@ function remaining_susceptibility_var(m::MultiHitThreshold, H::Real)
         # h(H) = (α / θ) * (H / θ)^(α - 1) => -h'(H) = -(α (α - 1) / θ^2) * (H / θ)^(α - 2)
         # Compute magnitude in log space with (α - 1) factored out to prevent overflow/underflow and preserve Dual at α = 1.
         log_mag = log(αT) - convert(T, 2.0) * log(θT) + (αT - convert(T, 2.0)) * _log_ratio_near(HT, θT)
+        if _primal_f64(log_mag) > 709.782712893384 && αp != 1.0
+            return convert(T, αp > 1.0 ? -Inf : Inf)
+        end
         return convert(T, -(αT - one(T)) * exp(log_mag))
     elseif d isa Gamma || d isa Erlang
         # R24-M31 / R25-M17 / R26-M10 / R26-M12 / R27-H6 / R27-M9: Exact cancellation-free -h'(H) for Gamma/Erlang
@@ -1403,8 +1438,9 @@ function remaining_susceptibility_var(m::MultiHitThreshold, H::Real)
         HT = convert(T, Hf)
         if Hp <= 0.0
             αp == 1.0 && return zero(T)
-            αp == 2.0 && return convert(T, -exp(-convert(T, 2.0) * log(θT)) + convert(T, 2.0) * ((HT / θT) / θT) / θT)
-            αp == 3.0 && return convert(T, -((HT / θT) / θT) / θT)
+            αp == 2.0 && return (Hf isa AbstractFloat ? convert(T, -exp(-convert(T, 2.0) * log(θT))) :
+                                 convert(T, -exp(-convert(T, 2.0) * log(θT)) + convert(T, 2.0) * ((HT / θT) / θT) / θT))
+            αp == 3.0 && return (Hf isa AbstractFloat ? zero(T) : convert(T, -((HT / θT) / θT) / θT))
             αp > 2.0 && return zero(T)
             return convert(T, αp > 1.0 ? -Inf : Inf)
         elseif isinf(Hp) && Hp > 0.0
@@ -1449,14 +1485,18 @@ function remaining_susceptibility_var(m::MultiHitThreshold, H::Real)
                 Q_large += convert(T, m_i) * term_s
             end
             return convert(T, -exp(log(Q_large) - convert(T, 2.0) * (log(HT) + log(R_val))))
-        elseif zp == 0.0
-            # Underflowed z = H / θ (H << θ): compute -h'(H) = -h(H)*(h(H) + (α-1)/H - 1/θ) in log space
+        elseif zp == 0.0 || (zp < 1e-100 && αp * (log(Hp) - log(θp)) < -40.0)
+            # Tiny/underflowed z = H / θ with Q(α, z) == 1 to machine precision: factor exp(log_h - log(H))
+            # so dominant (1 - α) term never cancels (+Inf) + (-Inf) = NaN against -h(H)^2.
             log_z = log(HT) - log(θT)
             log_h = (αT - one(T)) * log_z - log(θT) - SpecialFunctions.loggamma(αT)
-            term_lin = -(αT - one(T)) * exp(log_h - log(HT))
-            term_sq = -exp(convert(T, 2.0) * log_h)
-            term_th = exp(log_h - log(θT))
-            return convert(T, term_lin + term_sq + term_th)
+            log_h_over_H = log_h - log(HT)
+            if _primal_f64(log_h_over_H) > 709.782712893384 && αp != 1.0
+                return convert(T, αp < 1.0 ? Inf : -Inf)
+            end
+            log_hH = log_h + log(HT)
+            hH_term = _primal_f64(log_hH) < -740.0 ? zero(T) : exp(log_hH)
+            return convert(T, exp(log_h_over_H) * ((one(T) - αT) - hH_term + HT / θT))
         elseif zp > max(50.0, 15.0 * abs(αp))
             inv_z = θT / HT
             R_val = one(T)
@@ -1478,7 +1518,7 @@ function remaining_susceptibility_var(m::MultiHitThreshold, H::Real)
             return convert(T, S_large * exp(-convert(T, 2.0) * (log(HT) + log(R_val))))
         end
         hval = convert(T, effective_hazard(m, Hf))
-        return convert(T, -hval * (hval + (α - one(α)) / Hf - one(θ) / θ))
+        return convert(T, -hval * (hval + (αT - one(T)) * _safe_inv_ad(HT) - _safe_inv_ad(θT)))
     end
     # R24-M31: Scale finite-difference step δ to Hp and distribution scale (no unit 1.0 floor)
     s_scale = let s = _dist_mean_safe(d); (isfinite(s) && s > 0.0) ? s : 1.0 end
@@ -1969,12 +2009,6 @@ function laplace_sellke_ode(m::AbstractSusceptibilityMap, β::Real, γ::Real,
     W_c = i0_tot
     W_e = i0_tot * eb
 
-    @inline function rhs(h_val, wc_val, we_val)
-        ic = max(0.0, wc_val + s0f * _laplace_surv_drop(m, h_val))
-        ie = max(0.0, we_val + s0f * _laplace_inf_drop(m, h_val))
-        return βf * ie, -γf * ic, -γf * ie
-    end
-
     # Sub-step for numerical stability when rates are large (guard non-finite E[AB] e.g. Weibull(0.5))
     eab = mean_sus_inf_product(m)
     rate_est = (isfinite(eab) && eab > 0.0) ? (βf * (s0f * eab + i0f * eb) + γf) : (βf * (s0f + i0f) * eb + γf)
@@ -1983,6 +2017,14 @@ function laplace_sellke_ode(m::AbstractSusceptibilityMap, β::Real, γ::Real,
     hs = h_grid / sub
     if _lr_safe_prod2(γf, hs) > 2.5
         throw(ArgumentError("laplace_sellke_ode: step size dt=$dt requires too many RK4 substeps for recovery rate γ=$γf (γ * hs = $(_lr_safe_prod2(γf, hs)) > 2.5); pass a smaller dt."))
+    end
+    hs_β = _lr_safe_prod2(hs, βf)
+    hs_γ = _lr_safe_prod2(hs, γf)
+
+    @inline function rhs_step(h_val, wc_val, we_val)
+        ic = max(0.0, wc_val + s0f * _laplace_surv_drop(m, h_val))
+        ie = max(0.0, we_val + s0f * _laplace_inf_drop(m, h_val))
+        return hs_β * ie, -hs_γ * ic, -hs_γ * ie
     end
 
     t_grid = range(t0, t1; length = n_steps + 1)
@@ -2000,14 +2042,13 @@ function laplace_sellke_ode(m::AbstractSusceptibilityMap, β::Real, γ::Real,
         heff_vec[n + 1] = Float64(effective_hazard(m, H))
         n == n_steps && break
         for _ in 1:sub
-            k1H, k1Wc, k1We = rhs(H, W_c, W_e)
-            k2H, k2Wc, k2We = rhs(max(0.0, H + 0.5 * (hs * k1H)), W_c + 0.5 * (hs * k1Wc), W_e + 0.5 * (hs * k1We))
-            k3H, k3Wc, k3We = rhs(max(0.0, H + 0.5 * (hs * k2H)), W_c + 0.5 * (hs * k2Wc), W_e + 0.5 * (hs * k2We))
-            k4H, k4Wc, k4We = rhs(max(0.0, H + hs * k3H), W_c + hs * k3Wc, W_e + hs * k3We)
-            # R25-M42 / R26-M19: Multiply by hs before dividing by 6/3 so subnormal hs never underflows
-            H = max(H, H + ((hs * k1H) / 6.0 + (hs * k2H) / 3.0 + (hs * k3H) / 3.0 + (hs * k4H) / 6.0))
-            W_c = W_c + ((hs * k1Wc) / 6.0 + (hs * k2Wc) / 3.0 + (hs * k3Wc) / 3.0 + (hs * k4Wc) / 6.0)
-            W_e = W_e + ((hs * k1We) / 6.0 + (hs * k2We) / 3.0 + (hs * k3We) / 3.0 + (hs * k4We) / 6.0)
+            k1H, k1Wc, k1We = rhs_step(H, W_c, W_e)
+            k2H, k2Wc, k2We = rhs_step(max(0.0, H + 0.5 * k1H), W_c + 0.5 * k1Wc, W_e + 0.5 * k1We)
+            k3H, k3Wc, k3We = rhs_step(max(0.0, H + 0.5 * k2H), W_c + 0.5 * k2Wc, W_e + 0.5 * k2We)
+            k4H, k4Wc, k4We = rhs_step(max(0.0, H + k3H), W_c + k3Wc, W_e + k3We)
+            H = max(H, H + (k1H / 6.0 + k2H / 3.0 + k3H / 3.0 + k4H / 6.0))
+            W_c = W_c + (k1Wc / 6.0 + k2Wc / 3.0 + k3Wc / 3.0 + k4Wc / 6.0)
+            W_e = W_e + (k1We / 6.0 + k2We / 3.0 + k3We / 3.0 + k4We / 6.0)
         end
     end
     return (t = ts, S = S_vec, I = I_vec, I_eff = Ieff_vec, R = R_vec, H = H_vec, h_eff = heff_vec)
@@ -2398,7 +2439,11 @@ function dwell_laplace(d::UnivariateDistribution, s::Real)::Float64
         end
 
         M = ϕ(z_star)
-        if !isfinite(M) || M > 715.0
+        if isnan(M)
+            return NaN
+        elseif M == -Inf
+            return 0.0
+        elseif M > 715.0
             return Inf
         end
         curv = -d2ϕ(z_star)
@@ -2440,7 +2485,11 @@ function dwell_laplace(d::UnivariateDistribution, s::Real)::Float64
             return acc_ls
         end
         pref = exp(-sf * μ_ls)
-        inner = dwell_laplace(d.ρ, sf * σ_ls)
+        s_inner = sf * σ_ls
+        if !isfinite(s_inner)
+            return _dwell_laplace_generic(d, sf)
+        end
+        inner = dwell_laplace(d.ρ, s_inner)
         if (pref == 0.0 && isinf(inner)) || (isinf(pref) && inner == 0.0)
             return _dwell_laplace_generic(d, sf)
         end

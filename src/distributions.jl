@@ -797,9 +797,10 @@ end
     elseif d isa Weibull
         t <= 0.0 && return -Inf
         isinf(t) && return 0.0
-        lc = _safe_logccdf(d, t)
+        u = Float64(Distributions.shape(d)) * _log_ratio_near(t, Float64(Distributions.scale(d)))
+        u < -37.0 && return u
+        lc = -exp(u)
         isfinite(lc) || return 0.0
-        lc == 0.0 && return -Inf
         return lc < -0.6931471805599453 ? log1p(-exp(lc)) : log(-expm1(lc))
     elseif d isa Distributions.Censored
         lo = _bound_lo(d.lower)
@@ -953,6 +954,14 @@ end
     elseif d isa DiscreteUnivariateDistribution && !(d isa Distributions.Truncated)
         k_prev = isinteger(t) ? (t - 1.0) : floor(t)
         return Float64(Distributions.logcdf(d, k_prev))
+    elseif d isa Weibull
+        t <= 0.0 && return -Inf
+        isinf(t) && return 0.0
+        u = Float64(Distributions.shape(d)) * _log_ratio_near(t, Float64(Distributions.scale(d)))
+        u < -37.0 && return u
+        lc = -exp(u)
+        isfinite(lc) || return 0.0
+        return lc < -0.6931471805599453 ? log1p(-exp(lc)) : log(-expm1(lc))
     elseif !_dist_has_atoms(d)
         return Float64(Distributions.logcdf(d, t))
     else

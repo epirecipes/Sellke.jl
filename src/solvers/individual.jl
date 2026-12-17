@@ -1027,10 +1027,12 @@ function _init_driven_pools(active_driven::Vector{Int},
                         draw_exp(noise, LANE_Q_IND, noise_c, g_loc - 1, ag)
                     end
                     q = g_is_inf[g_loc] ? (α > 0.0 ? raw_draw / α : Inf) : raw_draw
-                    if g_is_inf[g_loc] && α > 0.0 && isinf(q) && isfinite(raw_draw)
+                    if g_is_inf[g_loc] && α > 0.0 && isfinite(raw_draw) &&
+                       (isinf(q) || (q == 0.0 && raw_draw > 0.0 && isfinite(α)))
                         key_ov = raw_draw > 0.0 ? (log(raw_draw) - log(α)) : -Inf
                         push!(ov_bufs[g_loc], (key_ov, ag))
                         ov_draw[g_loc][ag] = (raw_draw, α)
+                        q = Inf
                     end
                     bufs[g_loc][ag] = (q, ag)
                 end
@@ -1249,7 +1251,11 @@ function _insert_reentrant!(pool::_DrivenClassPool, Λ::Vector{Float64},
             end
             gid = gids[g_loc]
             inc_q = pool.group_is_inf[g_loc] ? (α > 0.0 ? raw_draw / α : Inf) : raw_draw
-            is_ov = pool.group_is_inf[g_loc] && α > 0.0 && isinf(inc_q) && isfinite(raw_draw)
+            is_ov = pool.group_is_inf[g_loc] && α > 0.0 && isfinite(raw_draw) &&
+                    (isinf(inc_q) || (inc_q == 0.0 && raw_draw > 0.0 && isfinite(α)))
+            if is_ov
+                inc_q = Inf
+            end
             # R24-H4: Rebase group before inserting when Λ is non-finite, Λ + inc_q overflows, or
             # an overflow-threshold re-entrant enters after nonzero pre-entry pressure Λ > 0!
             need_rebase = (!isfinite(Λ[gid]) && (isfinite(inc_q) || is_ov)) ||
@@ -1830,7 +1836,9 @@ function _individual_inner_loop!(
         end
 
         dt_min = min(dt_auto, dt_drv, dt_ent)
-        is_auto_win = !(g_star != 0 && dt_drv <= dt_auto && dt_drv <= dt_ent) && (dt_auto <= dt_ent && !isempty(event_heap))
+        auto_zero_dwell = !isempty(event_heap) && dt_auto == 0.0 && first(event_heap).time <= first(event_heap).enter_time
+        drv_wins = !auto_zero_dwell && g_star != 0 && dt_drv <= dt_auto && dt_drv <= dt_ent
+        is_auto_win = !drv_wins && (dt_auto <= dt_ent && !isempty(event_heap))
         t_cand = is_auto_win ? max(t, t_auto) : (t + dt_min)
 
         # Absorbing state or horizon reached
@@ -1847,8 +1855,10 @@ function _individual_inner_loop!(
                         end
                     end
                     @inbounds for u_idx in auto_list
-                        raw_sev[u_idx] += Float64(u[u_idx]) * dt_rem
-                        eff_sev[u_idx] += _scaled_prod_exp(dt_rem, u_eff[u_idx], u_eff_exp[u_idx])
+                        if u[u_idx] > 0
+                            raw_sev[u_idx] += Float64(u[u_idx]) * dt_rem
+                            eff_sev[u_idx] += _scaled_prod_exp(dt_rem, u_eff[u_idx], u_eff_exp[u_idx])
+                        end
                     end
                 end
                 if save_grid !== nothing
@@ -1945,8 +1955,8 @@ function _individual_inner_loop!(
         fired_enter = NaN
         fired_init_age = 0.0
 
-        # Execute winning event (priority: driven <= auto <= entry on exact floating ties)
-        if g_star != 0 && dt_drv <= dt_auto && dt_drv <= dt_ent
+        # Execute winning event (priority: zero-dwell auto < driven <= auto <= entry on exact ties)
+        if drv_wins
             grp = groups[g_star]
             pool = pools[grp.class_idx]
             eid = g_star_is_ov ? _pop_overflow_individual!(pool, grp.group_local) :

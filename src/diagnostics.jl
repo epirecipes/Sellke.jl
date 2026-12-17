@@ -531,9 +531,13 @@ function _gamma_logq_ad(a::Real, z::Real)
     T = promote_type(typeof(a), typeof(z), Float64)
     aa = T(a)
     zz = T(z)
-    zz <= 0 && return zero(T)
     a_primal = _primal_f64(aa)
     z_primal = _primal_f64(zz)
+    z_primal < 0.0 && return zero(T)
+    if z_primal == 0.0
+        return a_primal == 1.0 ? -zz : zero(T)
+    end
+    isinf(z_primal) && return convert(T, -Inf)
 
     # Large-shape regime (a > 400): O(1) exact primal via SpecialFunctions.gamma_inc + exact ∂/∂z,
     # 4-point Richardson ∂/∂a (skipped when `a` is non-dual), exact 2nd-order Taylor for nested duals,
@@ -551,7 +555,7 @@ function _gamma_logq_ad(a::Real, z::Real)
                 return T(logq0) + T(df_dz) * (zz - T(z_primal))
             end
             # 4-point Richardson central difference for ∂(log Q)/∂a (relative error < 1e-13 in O(1) time)
-            h = max(1e-5, 1e-5 * sqrt(a_primal), 64.0 * eps(a_primal))
+            h = min(0.1 * a_primal, max(1e-5, 1e-5 * sqrt(a_primal), 64.0 * eps(a_primal)))
             pp1, qp1 = SpecialFunctions.gamma_inc(a_primal + h, z_primal, 0)
             pm1, qm1 = SpecialFunctions.gamma_inc(a_primal - h, z_primal, 0)
             pp2, qp2 = SpecialFunctions.gamma_inc(a_primal + 2.0 * h, z_primal, 0)
@@ -570,7 +574,7 @@ function _gamma_logq_ad(a::Real, z::Real)
                 # Nested duals (Hessians): exact analytical ∂²/∂z², ∂²/∂a∂z and 5-point Richardson ∂²/∂a²
                 d2_zz = df_dz * ((a_primal - 1.0) / z_primal - 1.0 - df_dz)
                 d2_az = df_dz * (log(z_primal) - SpecialFunctions.digamma(a_primal) - df_da)
-                h2 = max(1e-3, 1e-3 * sqrt(a_primal))
+                h2 = min(0.1 * a_primal, max(1e-3, 1e-3 * sqrt(a_primal)))
                 pp1_2, qp1_2 = SpecialFunctions.gamma_inc(a_primal + h2, z_primal, 0)
                 pm1_2, qm1_2 = SpecialFunctions.gamma_inc(a_primal - h2, z_primal, 0)
                 pp2_2, qp2_2 = SpecialFunctions.gamma_inc(a_primal + 2.0 * h2, z_primal, 0)
@@ -583,11 +587,15 @@ function _gamma_logq_ad(a::Real, z::Real)
                     d2_aa = (-lqp2_2 + 16.0 * lqp1_2 - 30.0 * logq0 + 16.0 * lqm1_2 - lqm2_2) / (12.0 * h2 * h2)
                     return T(logq0) + T(df_da) * da + T(df_dz) * dz +
                            T(0.5) * (T(d2_aa) * da * da + T(2.0 * d2_az) * da * dz + T(d2_zz) * dz * dz)
+                elseif z_primal <= a_primal + 1.0
+                    return T(logq0) + T(df_da) * da + T(df_dz) * dz
                 end
+            elseif z_primal <= a_primal + 1.0
+                return T(logq0) + T(df_dz) * (zz - T(z_primal))
             end
         end
-        # Ultra-extreme right tail (z >> a): Γ(a, z) = z^(a-1) exp(-z) * scale * ∫_0^∞ exp(-t) g(t) dt
-        # Exact to < 1e-15 via 24-point Gauss-Laguerre quadrature and natively differentiable in any Dual type T!
+        # Ultra-extreme right tail (z > a + 1): Γ(a, z) = z^(a-1) exp(-z) * scale * ∫_0^∞ exp(-t) g(t) dt
+        # Exact to < 1e-15 via 24-point Gauss-Laguerre quadrature + cancellation-free Stirling AD prefactor!
         scale = zz / (zz - aa + one(T))
         int_val = zero(T)
         @inbounds for m in 1:24
@@ -595,7 +603,7 @@ function _gamma_logq_ad(a::Real, z::Real)
             w_q = T(_GLAG24_W[m])
             int_val += w_q * exp((aa - one(T)) * log1p(scale * t_q / zz) - (scale - one(T)) * t_q)
         end
-        return -zz + (aa - one(T)) * log(zz) - SpecialFunctions.loggamma(aa) + log(scale * int_val)
+        return _stirling_log_poisson_pdf_ad(aa, zz) + log(scale * int_val)
     end
 
     if z_primal < a_primal + 1.0
@@ -747,7 +755,7 @@ end
         best_x = x
         best_d = t_use
         @inbounds for xi in xs
-            xf = Float64(xi)
+            xf = Float64(_primal_f64(xi))
             diff = abs(xf - x)
             if diff <= best_d
                 best_d = diff
@@ -798,8 +806,13 @@ end
         if isfinite(lo) && isfinite(hi) && lo >= hi
             return abs(xp - lo) <= tol_lo
         end
-        (isfinite(lo) && abs(xp - lo) <= tol_lo) && return true
-        (isfinite(hi) && abs(xp - hi) <= tol_hi) && return true
+        (xp < lo - tol_lo || xp > hi + tol_hi) && return false
+        if isfinite(lo) && abs(xp - lo) <= tol_lo
+            return _safe_cdf(d.uncensored, lo) > 0.0
+        end
+        if isfinite(hi) && abs(xp - hi) <= tol_hi
+            return _safe_ccdf(d.uncensored, hi) > 0.0 || _surv_inclusive_comp(d.uncensored, hi) > 0.0
+        end
         return _is_atom_at_ad(d.uncensored, x, tol)
     elseif d isa Distributions.Truncated
         lo = _bound_lo(d.lower)
@@ -831,7 +844,9 @@ end
         abs(xp - rx) <= t_use || return false
         lo_d = try Float64(Distributions.minimum(d)) catch; -Inf end
         hi_d = try Float64(Distributions.maximum(d)) catch; Inf end
-        return lo_d <= rx <= hi_d
+        (lo_d <= rx <= hi_d) || return false
+        lp_d = try Float64(_primal_f64(Distributions.logpdf(d, rx))) catch; -Inf end
+        return isfinite(lp_d)
     end
     return false
 end
@@ -841,6 +856,19 @@ end
     lqp >= 0.0 && return convert(T, -Inf)
     !isfinite(lqp) && return zero(T)
     return lqp > -0.6931471805599453 ? log(-expm1(lq)) : log1p(-exp(lq))
+end
+
+@inline function _stirling_log_poisson_pdf_ad(a::T, z::T) where {T <: Real}
+    ap = _primal_f64(a)
+    zp = _primal_f64(z)
+    δ = (z - a) / a
+    δp = (zp - ap) / ap
+    main = if isfinite(δp) && abs(δp) < 0.5
+        a * _l1mx(δ) - log1p(δ)
+    else
+        (a - z) + (a - one(T)) * (log(z) - log(a))
+    end
+    return main - T(0.5) * (log(a) + log(T(2.0 * Float64(π)))) - _stirling_B(a)
 end
 
 @inline function _stirling_log_poisson_pdf_f64(a::Float64, z::Float64)::Float64
@@ -1200,13 +1228,22 @@ end
         k = Distributions.shape(d)
         θ = Distributions.scale(d)
         T = promote_type(typeof(k), typeof(θ), typeof(float(x)))
+        kp = _primal_f64(k)
         if xp < 0.0
             return T(-Inf)
         elseif xp == 0.0
-            kp = _primal_f64(k)
             return kp == 1.0 ? -log(T(θ)) : (kp < 1.0 ? T(Inf) : T(-Inf))
         end
-        return (T(k) - one(T)) * log(T(x)) - T(x) / T(θ) - T(k) * log(T(θ)) - SpecialFunctions.loggamma(T(k))
+        if kp > 100.0
+            z = T(x) / T(θ)
+            zp = _primal_f64(z)
+            if isinf(zp) && zp > 0.0
+                return T(-Inf)
+            elseif zp > 0.0 && isfinite(zp)
+                return _stirling_log_poisson_pdf_ad(T(k), z) - log(T(θ))
+            end
+        end
+        return (T(k) - one(T)) * (log(T(x)) - log(T(θ))) - T(x) / T(θ) - log(T(θ)) - SpecialFunctions.loggamma(T(k))
     elseif d isa LogNormal
         μ = d.μ
         σ = d.σ

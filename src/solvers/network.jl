@@ -38,10 +38,11 @@ struct _NetAutoEvent
     hop_step::Int
     infectivity::Float64
     raw_time::Float64
+    enter_time::Float64
 end
 
-_NetAutoEvent(time::Float64, seq::Int, node::Int, src_u::Int, dest_v::Int, rx_idx::Int, hop_step::Int, infectivity::Float64) =
-    _NetAutoEvent(time, seq, node, src_u, dest_v, rx_idx, hop_step, infectivity, time)
+_NetAutoEvent(time::Float64, seq::Int, node::Int, src_u::Int, dest_v::Int, rx_idx::Int, hop_step::Int, infectivity::Float64, enter_time::Float64 = -Inf) =
+    _NetAutoEvent(time, seq, node, src_u, dest_v, rx_idx, hop_step, infectivity, time, enter_time)
 
 Base.isless(a::_NetAutoEvent, b::_NetAutoEvent) =
     a.time != b.time ? (a.time < b.time) : (a.seq < b.seq)
@@ -637,7 +638,7 @@ function _simulate_network_graph(report::CompilationReport,
             τ, dest, rx_idx = sample_initial_autonomous_hop(noise, spec, initial_condition, sps[c], occ, eid, t0)
             if isfinite(τ)
                 ev_seq += 1
-                push!(event_heap, _NetAutoEvent(t0 + τ, ev_seq, j, c, _dest_to_int(dest), rx_idx, 1, ι))
+                push!(event_heap, _NetAutoEvent(t0 + τ, ev_seq, j, c, _dest_to_int(dest), rx_idx, 1, ι, t0))
             end
         end
     end
@@ -885,7 +886,8 @@ function _simulate_network_graph(report::CompilationReport,
         t = t_next
         fired_rx = 0
 
-        if t_inf <= t_auto && i_star > 0
+        auto_zero_dwell = !isempty(event_heap) && t_auto <= t && first(event_heap).time <= first(event_heap).enter_time
+        if !auto_zero_dwell && t_inf <= t_auto && i_star > 0
             # Node `i_star` becomes infected!
             update!(heap, handles[i_star], Inf)
             if has_global
@@ -1014,7 +1016,7 @@ function _simulate_network_graph(report::CompilationReport,
                     τ, u_next, rx_next = _sample_autonomous_hop_at(noise, spec, eid, 1, t)
                     if isfinite(τ)
                         ev_seq += 1
-                        push!(event_heap, _NetAutoEvent(t + τ, ev_seq, i_star, dest, u_next, rx_next, 1, ι_new))
+                        push!(event_heap, _NetAutoEvent(t + τ, ev_seq, i_star, dest, u_next, rx_next, 1, ι_new, t))
                     end
                 end
             else
@@ -1131,7 +1133,7 @@ function _simulate_network_graph(report::CompilationReport,
                     τ, u_next, rx_next = _sample_autonomous_hop_at(noise, spec, eid, next_hop, t)
                     if isfinite(τ)
                         ev_seq += 1
-                        push!(event_heap, _NetAutoEvent(t + τ, ev_seq, j, dest, u_next, rx_next, next_hop, ι_new))
+                        push!(event_heap, _NetAutoEvent(t + τ, ev_seq, j, dest, u_next, rx_next, next_hop, ι_new, t))
                     end
                 end
             end
@@ -1415,7 +1417,7 @@ function _simulate_households(report::CompilationReport,
             τ, dest, rx_idx = sample_initial_autonomous_hop(noise, spec, initial_condition, sps[c], occ, eid, t0)
             if isfinite(τ)
                 ev_seq += 1
-                push!(event_heap, _NetAutoEvent(t0 + τ, ev_seq, j, c, _dest_to_int(dest), rx_idx, 1, ι))
+                push!(event_heap, _NetAutoEvent(t0 + τ, ev_seq, j, c, _dest_to_int(dest), rx_idx, 1, ι, t0))
             end
         end
     end
@@ -1559,8 +1561,11 @@ function _simulate_households(report::CompilationReport,
         end
 
         dt_min = min(dt_auto, dt_inact, dt_act)
-        is_auto_win_hh = !((dt_inact <= dt_auto && dt_inact <= dt_act && h_inact > 0) ||
-                           (dt_act <= dt_auto && h_act > 0))
+        auto_zero_dwell_hh = !isempty(event_heap) && dt_auto == 0.0 && first(event_heap).time <= first(event_heap).enter_time
+        hh_inf_wins = !auto_zero_dwell_hh &&
+                      ((dt_inact <= dt_auto && dt_inact <= dt_act && h_inact > 0) ||
+                       (dt_act <= dt_auto && h_act > 0))
+        is_auto_win_hh = !hh_inf_wins
         t_cand = is_auto_win_hh && isfinite(t_auto) ? max(t, t_auto) : (t + dt_min)
 
         if !isfinite(dt_min) || t_cand > t_end
@@ -1631,8 +1636,7 @@ function _simulate_households(report::CompilationReport,
         t = t_next
         fired_rx = 0
 
-        if (dt_inact <= dt_auto && dt_inact <= dt_act && h_inact > 0) ||
-           (dt_act <= dt_auto && h_act > 0)
+        if hh_inf_wins
             is_inact = (dt_inact <= dt_act && h_inact > 0)
             h = is_inact ? h_inact : h_act
             i_star = hh_susc_lists[h][hh_cursor[h]]
@@ -1677,7 +1681,7 @@ function _simulate_households(report::CompilationReport,
                     τ, u_next, rx_next = _sample_autonomous_hop_at(noise, spec, eid, 1, t)
                     if isfinite(τ)
                         ev_seq += 1
-                        push!(event_heap, _NetAutoEvent(t + τ, ev_seq, i_star, dest, u_next, rx_next, 1, ι_new))
+                        push!(event_heap, _NetAutoEvent(t + τ, ev_seq, i_star, dest, u_next, rx_next, 1, ι_new, t))
                     end
                 end
             else
@@ -1784,7 +1788,7 @@ function _simulate_households(report::CompilationReport,
                     τ, u_next, rx_next = _sample_autonomous_hop_at(noise, spec, eid, next_hop, t)
                     if isfinite(τ)
                         ev_seq += 1
-                        push!(event_heap, _NetAutoEvent(t + τ, ev_seq, j, dest, u_next, rx_next, next_hop, ι_new))
+                        push!(event_heap, _NetAutoEvent(t + τ, ev_seq, j, dest, u_next, rx_next, next_hop, ι_new, t))
                     end
                 end
             elseif dest == s_sp

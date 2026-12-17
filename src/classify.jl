@@ -1322,6 +1322,13 @@ function _classify_params_impl(sc::StructuralClassification, pmap;
                 return Float64(d.value)
             elseif d isa LogNormal && Float64(d.σ) == 0.0
                 return exp(Float64(d.μ))
+            elseif d isa LocationScale
+                σ_ls = Float64(d.σ)
+                μ_ls = Float64(d.μ)
+                σ_ls == 0.0 && return μ_ls
+                sub_v = σ_ls > 0.0 ? _dist_support_lo(d.ρ) : _dist_support_hi(d.ρ)
+                v = μ_ls + σ_ls * sub_v
+                return isnan(v) ? 0.0 : v
             elseif d isa DiscreteNonParametric
                 xs = Distributions.support(d)
                 ps = Distributions.probs(d)
@@ -1334,7 +1341,8 @@ function _classify_params_impl(sc::StructuralClassification, pmap;
                 end
                 return lo
             else
-                return try Float64(Distributions.minimum(d)) catch; 0.0 end
+                v = try Float64(Distributions.minimum(d)) catch; 0.0 end
+                return isnan(v) ? 0.0 : v
             end
         end
         @inline function _dist_support_hi(d::UnivariateDistribution)::Float64
@@ -1342,6 +1350,13 @@ function _classify_params_impl(sc::StructuralClassification, pmap;
                 return Float64(d.value)
             elseif d isa LogNormal && Float64(d.σ) == 0.0
                 return exp(Float64(d.μ))
+            elseif d isa LocationScale
+                σ_ls = Float64(d.σ)
+                μ_ls = Float64(d.μ)
+                σ_ls == 0.0 && return μ_ls
+                sub_v = σ_ls > 0.0 ? _dist_support_hi(d.ρ) : _dist_support_lo(d.ρ)
+                v = μ_ls + σ_ls * sub_v
+                return isnan(v) ? Inf : v
             elseif d isa DiscreteNonParametric
                 xs = Distributions.support(d)
                 ps = Distributions.probs(d)
@@ -1354,7 +1369,8 @@ function _classify_params_impl(sc::StructuralClassification, pmap;
                 end
                 return hi
             else
-                return try Float64(Distributions.maximum(d)) catch; Inf end
+                v = try Float64(Distributions.maximum(d)) catch; Inf end
+                return isnan(v) ? Inf : v
             end
         end
         @inline _dist_atom_prob_at(d::UnivariateDistribution, x::Float64)::Float64 = _atom_prob_comp(d, x)

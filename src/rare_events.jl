@@ -274,12 +274,28 @@ end
     if d_orig isa Exponential && d_tilt isa Exponential
         θ0 = Float64(Distributions.scale(d_orig))
         θ1 = Float64(Distributions.scale(d_tilt))
-        return log(θ1 / θ0) - ((x / θ0) - (x / θ1))
+        θ0 == θ1 && return 0.0
+        log_r = (0.5 * θ0 <= θ1 <= 2.0 * θ0) ? log1p((θ1 - θ0) / θ0) : (log(θ1) - log(θ0))
+        diff_x = if x <= 0.0
+            0.0
+        else
+            Δθ = θ1 - θ0
+            copysign(1.0, Δθ) * exp(log(x) + log(abs(Δθ)) - log(θ0) - log(θ1))
+        end
+        return log_r - diff_x
     elseif (d_orig isa Gamma || d_orig isa Erlang) && d_tilt isa Gamma
         α = Float64(Distributions.shape(d_orig))
         θ0 = Float64(Distributions.scale(d_orig))
         θ1 = Float64(Distributions.scale(d_tilt))
-        return α * log(θ1 / θ0) - ((x / θ0) - (x / θ1))
+        θ0 == θ1 && return 0.0
+        log_r = (0.5 * θ0 <= θ1 <= 2.0 * θ0) ? log1p((θ1 - θ0) / θ0) : (log(θ1) - log(θ0))
+        diff_x = if x <= 0.0
+            0.0
+        else
+            Δθ = θ1 - θ0
+            copysign(1.0, Δθ) * exp(log(x) + log(abs(Δθ)) - log(θ0) - log(θ1))
+        end
+        return α * log_r - diff_x
     elseif d_orig isa Weibull && d_tilt isa Weibull &&
            Float64(Distributions.shape(d_orig)) == Float64(Distributions.shape(d_tilt))
         α = Float64(Distributions.shape(d_orig))
@@ -636,17 +652,31 @@ function _extract_single_sir_params(prob::SellkeProblem;
     for a_idx in sc.autonomous
         (haskey(auto_specs, a_idx) && _is_active_auto_spec(auto_specs[a_idx])) || continue
         u_probe = copy(u_inert_base)
+        i_probe = 1.0
         if abs_sp !== nothing && abs_sp != a_idx
-            u_probe[s_idx] = 1.0
-            u_probe[a_idx] = 1.0
-            u_probe[abs_sp] = max(0.0, N_dyn - 2.0)
+            if 0.0 < N_dyn < 2.0
+                i_probe = 0.5 * N_dyn
+                u_probe[s_idx] = 0.5 * N_dyn
+                u_probe[a_idx] = i_probe
+                u_probe[abs_sp] = 0.0
+            else
+                u_probe[s_idx] = 1.0
+                u_probe[a_idx] = 1.0
+                u_probe[abs_sp] = max(0.0, N_dyn - 2.0)
+            end
         else
             # No absorbing compartment (e.g. I --> ∅): preserve dynamic population N_dyn in probe
-            u_probe[s_idx] = max(1.0, N_dyn - 1.0)
-            u_probe[a_idx] = 1.0
+            if 0.0 < N_dyn < 2.0
+                i_probe = 0.5 * N_dyn
+                u_probe[s_idx] = 0.5 * N_dyn
+                u_probe[a_idx] = i_probe
+            else
+                u_probe[s_idx] = max(1.0, N_dyn - 1.0)
+                u_probe[a_idx] = 1.0
+            end
         end
         plan.driven_h_eval(h_buf, u_probe, prob.tspan[1])
-        h_tot = sum(h_buf[p] for p in plan.grp_rx_pos[1])
+        h_tot = sum(h_buf[p] for p in plan.grp_rx_pos[1]) / i_probe
         if h_tot > 0.0
             push!(inf_species, a_idx)
             h_at_I1 = h_tot

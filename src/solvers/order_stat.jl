@@ -206,8 +206,10 @@ function _order_stat_inner_loop!(
                         end
                     end
                     @inbounds for u_idx in auto_list
-                        raw_sev[u_idx] += Float64(u[u_idx]) * dt_rem
-                        eff_sev[u_idx] += _scaled_prod_exp(dt_rem, u_eff[u_idx], u_eff_exp[u_idx])
+                        if u[u_idx] > 0
+                            raw_sev[u_idx] += Float64(u[u_idx]) * dt_rem
+                            eff_sev[u_idx] += _scaled_prod_exp(dt_rem, u_eff[u_idx], u_eff_exp[u_idx])
+                        end
                     end
                 end
                 if save_grid !== nothing

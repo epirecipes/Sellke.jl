@@ -239,10 +239,9 @@ end
 end
 
 @inline function _fs_pressure_reaches_het(λ_v::Float64, λ_e::Int, α::Float64, e::Float64)::Bool
-    α > 0.0 || return false
+    (α > 0.0 && λ_v > 0.0) || return false
     e <= 0.0 && return true
-    isinf(λ_v) && return true
-    λ_v > 0.0 || return false
+    (isinf(α) || isinf(λ_v)) && return true
     mα, eα = frexp(α)
     mp, ep = frexp(mα * λ_v)
     e_lhs = eα + λ_e + ep
@@ -2059,7 +2058,7 @@ function _prior_interval_mass_and_sample(prior::UnivariateDistribution, lo::Floa
         elseif k_lo_f >= Float64(typemax(Int) - 1024)
             1.0 - _safe_ccdf(prior, k_lo_f - 1.0)
         else
-            Float64(cdf(prior, k_lo_f - 1.0))
+            _safe_cdf(prior, k_lo_f - 1.0)
         end
         if cdf_lo_left > 0.5 && isfinite(k_lo_f)
             lc_lo = _safe_logccdf(prior, k_lo_f - 1.0)
@@ -2091,24 +2090,24 @@ function _prior_interval_mass_and_sample(prior::UnivariateDistribution, lo::Floa
         elseif k_hi_f >= Float64(typemax(Int) - 1024)
             1.0 - _safe_ccdf(prior, k_hi_f)
         else
-            Float64(cdf(prior, k_hi_f))
+            _safe_cdf(prior, k_hi_f)
         end
         w = max(0.0, cdf_hi - cdf_lo_left)
         w <= 0.0 && return (0.0, NaN)
         lo_c = nextfloat(cdf_lo_left)
         hi_c = prevfloat(cdf_hi)
         q_prob = lo_c <= hi_c ? clamp(cdf_lo_left + u * w, lo_c, hi_c) : (cdf_lo_left + 0.5 * w)
-        s = Float64(quantile(prior, clamp(q_prob, 0.0, 1.0)))
+        s = _safe_quantile(prior, clamp(q_prob, 0.0, 1.0))
         return (w, clamp(s, k_lo_f, k_hi_f))
     else
         has_atoms_p = _dist_has_atoms(prior)
         p_atom_lo = has_atoms_p ? _atom_prob_comp(prior, lo) : 0.0
         p_atom_hi = (has_atoms_p && isfinite(hi)) ? _atom_prob_comp(prior, hi) : 0.0
-        cdf_lo_left = clamp(Float64(cdf(prior, lo)) - p_atom_lo, 0.0, 1.0)
-        cdf_hi_left = isinf(hi) ? 1.0 : clamp(Float64(cdf(prior, hi)) - p_atom_hi, 0.0, 1.0)
+        cdf_lo_left = clamp(_safe_cdf(prior, lo) - p_atom_lo, 0.0, 1.0)
+        cdf_hi_left = isinf(hi) ? 1.0 : clamp(_safe_cdf(prior, hi) - p_atom_hi, 0.0, 1.0)
         w = if cdf_lo_left > 0.5
-            s_lo = has_atoms_p ? _surv_inclusive_comp(prior, lo) : Float64(ccdf(prior, lo))
-            s_hi = isinf(hi) ? 0.0 : (has_atoms_p ? _surv_inclusive_comp(prior, hi) : Float64(ccdf(prior, hi)))
+            s_lo = has_atoms_p ? _surv_inclusive_comp(prior, lo) : _safe_ccdf(prior, lo)
+            s_hi = isinf(hi) ? 0.0 : (has_atoms_p ? _surv_inclusive_comp(prior, hi) : _safe_ccdf(prior, hi))
             max(0.0, s_lo - s_hi)
         else
             max(0.0, cdf_hi_left - cdf_lo_left)
@@ -2126,15 +2125,15 @@ function _prior_interval_mass_and_sample(prior::UnivariateDistribution, lo::Floa
                 val = _inv_logccdf_safe(prior, target_lc)
                 isfinite(val) ? clamp(val, lo, hi) : clamp(lo, lo, hi)
             else
-                s_lo = has_atoms_p ? _surv_inclusive_comp(prior, lo) : Float64(ccdf(prior, lo))
-                s_hi = isinf(hi) ? 0.0 : (has_atoms_p ? _surv_inclusive_comp(prior, hi) : Float64(ccdf(prior, hi)))
+                s_lo = has_atoms_p ? _surv_inclusive_comp(prior, lo) : _safe_ccdf(prior, lo)
+                s_hi = isinf(hi) ? 0.0 : (has_atoms_p ? _surv_inclusive_comp(prior, hi) : _safe_ccdf(prior, hi))
                 s_target = clamp(s_lo - u * (s_lo - s_hi), max(s_hi, nextfloat(0.0)), s_lo)
                 val = _inv_logccdf_safe(prior, log(s_target))
                 isfinite(val) ? clamp(val, lo, hi) : lo
             end
         else
             q_prob = clamp(cdf_lo_left + u * w, cdf_lo_left, min(cdf_hi_left, prevfloat(1.0)))
-            clamp(Float64(quantile(prior, q_prob)), lo, hi)
+            clamp(_safe_quantile(prior, q_prob), lo, hi)
         end
         return (w, sample)
     end

@@ -263,8 +263,12 @@ function stratify(rn::ReactionSystem, strata::Pair{Symbol, <:AbstractVector};
                 mix_mat[s, i] = Float64(v)
             else
                 mix_mat[s, i] = v
+                iv_u = Symbolics.unwrap(adapted.iv)
                 for mv in Symbolics.get_variables(v)
                     mv_u = Symbolics.unwrap(mv)
+                    isequal(mv_u, iv_u) && continue
+                    any(s -> isequal(Symbolics.unwrap(s), mv_u), new_sps) && continue
+                    any(s -> isequal(Symbolics.unwrap(s), mv_u), adapted.species) && continue
                     if !any(p -> isequal(Symbolics.unwrap(p), mv_u), new_ps)
                         push!(new_ps, mv)
                     end

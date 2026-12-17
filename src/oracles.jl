@@ -828,7 +828,10 @@ function _ball_laplace_bigfloat(dwell::UnivariateDistribution)
             return (θ -> sum(psb[i] * subs[i][1](θ) for i in eachindex(psb) if psb[i] > zero(BigFloat)), all_ex)
         end
         sub_ϕ, sub_exact = _ball_laplace_bigfloat(ρ)
-        return (θ -> (θ == zero(BigFloat) ? one(BigFloat) : exp(-θ * μb) * sub_ϕ(θ * σb)), sub_exact)
+        if !sub_exact
+            return (θ -> BigFloat(dwell_laplace(dwell, Float64(θ))), false)
+        end
+        return (θ -> (θ == zero(BigFloat) ? one(BigFloat) : exp(-θ * μb) * sub_ϕ(θ * σb)), true)
     elseif dwell isa Distributions.MixtureModel
         psb = BigFloat.(Distributions.probs(dwell))
         subs = [_ball_laplace_bigfloat(c) for c in Distributions.components(dwell)]

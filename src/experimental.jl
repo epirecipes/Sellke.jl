@@ -235,9 +235,14 @@ function _dsa_survival_curve_internal(spec::DSASpec, t_grid::AbstractVector{<:Re
             h = min(h_cur, dt_max, rem)
             I_now = exp(logI)
             S_now = exp(-H)
-            rate_scale = β * (S_now + I_now) + γ
-            if rate_scale > 0.0 && h * rate_scale > 0.25
-                h = min(h, 0.25 / rate_scale)
+            _sp2 = parentmodule(@__MODULE__)._lr_safe_prod2
+            h_rate = _sp2(h, β) * (S_now + I_now) + _sp2(h, γ)
+            if !isfinite(h_rate) || h_rate > 0.25
+                if isfinite(h_rate) && h_rate > 0.0
+                    h = min(h, h * (0.25 / h_rate))
+                else
+                    h = min(h, 0.25 / max(β, γ))
+                end
             end
             accepted = false
             h_acc = H; li_acc = logI; lH_acc = logH
