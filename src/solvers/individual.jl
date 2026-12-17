@@ -133,6 +133,39 @@ end
     return nothing
 end
 
+@inline function _add_u_eff_scaled_pair!(u_eff::Vector{Float64}, u_eff_exp::Vector{Int},
+                                         sp::Int, v::Float64, v_exp::Int)
+    v == 0.0 && return nothing
+    if v_exp == 0
+        return _add_u_eff_scaled!(u_eff, u_eff_exp, sp, v)
+    end
+    e = @inbounds u_eff_exp[sp]
+    if @inbounds(u_eff[sp]) == 0.0
+        @inbounds u_eff[sp] = v
+        @inbounds u_eff_exp[sp] = v_exp
+        return nothing
+    end
+    if e >= v_exp
+        s = @inbounds u_eff[sp] + ldexp(v, v_exp - e)
+        if isfinite(s)
+            @inbounds u_eff[sp] = s
+        else
+            @inbounds u_eff_exp[sp] = e + 64
+            @inbounds u_eff[sp] = ldexp(u_eff[sp], -64) + ldexp(v, v_exp - (e + 64))
+        end
+    else
+        s = v + ldexp(@inbounds(u_eff[sp]), e - v_exp)
+        if isfinite(s)
+            @inbounds u_eff[sp] = s
+            @inbounds u_eff_exp[sp] = v_exp
+        else
+            @inbounds u_eff_exp[sp] = v_exp + 64
+            @inbounds u_eff[sp] = ldexp(v, -64) + ldexp(u_eff[sp], e - (v_exp + 64))
+        end
+    end
+    return nothing
+end
+
 @inline function _scaled_prod_exp(a::Float64, b::Float64, b_exp::Int)::Float64
     (a == 0.0 || b == 0.0) && return 0.0
     b_exp == 0 && return a * b
@@ -145,7 +178,8 @@ end
 @inline function _sub_u_eff_exact!(u_eff::Vector{Float64}, sp::Int, u_after::Int, w_sub::Float64,
                                    event_heap, chronic_or_abs, driven_inf_weights = nothing,
                                    pending_auto_events = nothing, deferred_partial = nothing,
-                                   u_eff_exp::Union{Nothing, Vector{Int}} = nothing)
+                                   u_eff_exp::Union{Nothing, Vector{Int}} = nothing,
+                                   chronic_u_eff_exp::Union{Nothing, Vector{Int}} = nothing)
     if u_after <= 0
         u_eff[sp] = 0.0
         u_eff_exp !== nothing && (u_eff_exp[sp] = 0)
@@ -162,7 +196,11 @@ end
                 ev_live.src_u == sp && _add_u_eff_scaled!(u_eff, u_eff_exp, sp, ev_live.infectivity)
             end
             if chronic_or_abs isa Vector{Float64}
-                _add_u_eff_scaled!(u_eff, u_eff_exp, sp, chronic_or_abs[sp])
+                if chronic_u_eff_exp !== nothing
+                    _add_u_eff_scaled_pair!(u_eff, u_eff_exp, sp, chronic_or_abs[sp], chronic_u_eff_exp[sp])
+                else
+                    _add_u_eff_scaled!(u_eff, u_eff_exp, sp, chronic_or_abs[sp])
+                end
             elseif chronic_or_abs !== nothing
                 for occ_a in chronic_or_abs[sp]
                     _add_u_eff_scaled!(u_eff, u_eff_exp, sp, occ_a[2])
@@ -1083,12 +1121,98 @@ function _pop_random_active!(pool::_DrivenClassPool, tape::AbstractSellkeNoise, 
     return pack_entity_id(pool.class_idx, ag)
 end
 
+# R24-H4 & R24-H13: Rebase a single driven group safely (guarding !isfinite(shift) and !isfinite(q),
+# and updating remaining doses for active overflow agents from (Λ_val, Λ_exp)).
+function _rebase_pool_group!(pool::_DrivenClassPool, g_loc::Int, g_id::Int,
+                             Λ::Vector{Float64},
+                             total_Λ::Union{Nothing, Vector{Float64}} = nothing,
+                             Λ_val::Union{Nothing, Vector{Float64}} = nothing,
+                             Λ_exp::Union{Nothing, Vector{Int}} = nothing)
+    shift = Λ[g_id]
+    has_me = Λ_val !== nothing && Λ_exp !== nothing
+    shift_v = has_me ? Λ_val[g_id] : (isfinite(shift) ? shift : 0.0)
+    shift_e = has_me ? Λ_exp[g_id] : 0
+    (shift == 0.0 && shift_v == 0.0) && return nothing
+    total_Λ !== nothing && (total_Λ[g_id] += shift)
+    Λ[g_id] = 0.0
+    if has_me
+        Λ_val[g_id] = 0.0
+        Λ_exp[g_id] = 0
+    end
+    if pool.mode === :lazy_ord
+        if isfinite(pool.init_Q_next)
+            pool.init_Q_next = isfinite(shift) ? (pool.init_Q_next - shift) : 0.0
+        end
+        vt = pool.reentry_heap.valtree
+        @inbounds for i in eachindex(vt)
+            q, id = vt[i]
+            if isfinite(q)
+                vt[i] = (isfinite(shift) ? (q - shift) : 0.0, id)
+            end
+        end
+    else
+        h = pool.group_heaps[g_loc]
+        vt = h.valtree
+        mask = pool.active_mask
+        n_live = 0
+        @inbounds for i in eachindex(vt)
+            q, ag = vt[i]
+            if isfinite(q)
+                vt[i] = (isfinite(shift) ? (q - shift) : 0.0, ag)
+            end
+            if ag <= length(mask) && mask[ag]
+                n_live += 1
+            end
+        end
+        if length(vt) > 32 && 2 * n_live < length(vt)
+            live = Vector{Tuple{Float64, Int}}(undef, n_live)
+            pos = 0
+            @inbounds for i in eachindex(vt)
+                q, ag = vt[i]
+                if ag <= length(mask) && mask[ag]
+                    pos += 1
+                    live[pos] = (q, ag)
+                end
+            end
+            pool.group_heaps[g_loc] = BinaryMinHeap(live)
+        end
+        if !isempty(pool.overflow_heaps) && !isempty(pool.overflow_draw[g_loc]) && shift_v > 0.0
+            od = pool.overflow_draw[g_loc]
+            ov_live = Tuple{Float64, Int}[]
+            dead_keys = Int[]
+            for (ag, (e_ov, α_ov)) in od
+                if ag <= length(mask) && mask[ag]
+                    acc_dose = _fs_safe_prod3_exp(α_ov, shift_v, 1.0, shift_e)
+                    e_new = max(0.0, e_ov - acc_dose)
+                    od[ag] = (e_new, α_ov)
+                    key_new = e_new > 0.0 ? (log(e_new) - log(α_ov)) : -Inf
+                    push!(ov_live, (key_new, ag))
+                else
+                    push!(dead_keys, ag)
+                end
+            end
+            for dk in dead_keys
+                delete!(od, dk)
+            end
+            pool.overflow_heaps[g_loc] = BinaryMinHeap(ov_live)
+        end
+    end
+    return nothing
+end
+
 function _insert_reentrant!(pool::_DrivenClassPool, Λ::Vector{Float64},
-                            gids::Vector{Int}, tape::AbstractSellkeNoise)::UInt64
+                            gids::Vector{Int}, tape::AbstractSellkeNoise;
+                            total_Λ::Union{Nothing, Vector{Float64}} = nothing,
+                            Λ_val::Union{Nothing, Vector{Float64}} = nothing,
+                            Λ_exp::Union{Nothing, Vector{Int}} = nothing)::UInt64
     if pool.mode === :lazy_ord
         pool.reentry_seq += 1
         e = draw_exp(tape, LANE_REENTRY, pool.class_idx, 0, pool.reentry_seq)
-        push!(pool.reentry_heap, (Λ[gids[1]] + e, -pool.reentry_seq))
+        gid1 = gids[1]
+        if !isfinite(Λ[gid1] + e) && isfinite(e)
+            _rebase_pool_group!(pool, 1, gid1, Λ, total_Λ, Λ_val, Λ_exp)
+        end
+        push!(pool.reentry_heap, (Λ[gid1] + e, -pool.reentry_seq))
         return pack_entity_id(pool.class_idx + 10000, pool.reentry_seq)
     else
         pool.next_agent_id += 1
@@ -1104,9 +1228,19 @@ function _insert_reentrant!(pool::_DrivenClassPool, Λ::Vector{Float64},
             else
                 draw_exp(tape, LANE_REENTRY, pool.class_idx, g_loc - 1, ag)
             end
+            gid = gids[g_loc]
             inc_q = pool.group_is_inf[g_loc] ? (α > 0.0 ? raw_draw / α : Inf) : raw_draw
-            q = Λ[gids[g_loc]] + inc_q
-            if pool.group_is_inf[g_loc] && α > 0.0 && isinf(inc_q) && isfinite(raw_draw)
+            is_ov = pool.group_is_inf[g_loc] && α > 0.0 && isinf(inc_q) && isfinite(raw_draw)
+            # R24-H4: Rebase group before inserting when Λ is non-finite, Λ + inc_q overflows, or
+            # an overflow-threshold re-entrant enters after nonzero pre-entry pressure Λ > 0!
+            need_rebase = (!isfinite(Λ[gid]) && (isfinite(inc_q) || is_ov)) ||
+                          (isfinite(inc_q) && !isfinite(Λ[gid] + inc_q)) ||
+                          (is_ov && (Λ[gid] > 0.0 || (Λ_val !== nothing && Λ_val[gid] > 0.0)))
+            if need_rebase
+                _rebase_pool_group!(pool, g_loc, gid, Λ, total_Λ, Λ_val, Λ_exp)
+            end
+            q = Λ[gid] + inc_q
+            if is_ov
                 key_ov = raw_draw > 0.0 ? (log(raw_draw) - log(α)) : -Inf
                 push!(pool.overflow_heaps[g_loc], (key_ov, ag))
                 pool.overflow_draw[g_loc][ag] = (raw_draw, α)
@@ -1119,48 +1253,11 @@ end
 
 function _rebase_pools!(pools::Vector{_DrivenClassPool}, groups::Vector{_DrivenExitGroup},
                         groups_by_class::Vector{Vector{Int}}, Λ::Vector{Float64},
-                        total_Λ::Vector{Float64})
+                        total_Λ::Vector{Float64},
+                        Λ_val::Union{Nothing, Vector{Float64}} = nothing,
+                        Λ_exp::Union{Nothing, Vector{Int}} = nothing)
     for (g_id, grp) in enumerate(groups)
-        shift = Λ[g_id]
-        shift == 0.0 && continue
-        total_Λ[g_id] += shift
-        Λ[g_id] = 0.0
-        pool = pools[grp.class_idx]
-        if pool.mode === :lazy_ord
-            if isfinite(pool.init_Q_next)
-                pool.init_Q_next -= shift
-            end
-            vt = pool.reentry_heap.valtree
-            @inbounds for i in eachindex(vt)
-                q, id = vt[i]
-                vt[i] = (q - shift, id)
-            end
-        else
-            h = pool.group_heaps[grp.group_local]
-            vt = h.valtree
-            mask = pool.active_mask
-            # Shift in-place (preserving min-heap order); compact if >50% tombstones
-            n_live = 0
-            @inbounds for i in eachindex(vt)
-                q, ag = vt[i]
-                vt[i] = (q - shift, ag)
-                if ag <= length(mask) && mask[ag]
-                    n_live += 1
-                end
-            end
-            if length(vt) > 32 && 2 * n_live < length(vt)
-                live = Vector{Tuple{Float64, Int}}(undef, n_live)
-                pos = 0
-                @inbounds for i in eachindex(vt)
-                    q, ag = vt[i]
-                    if ag <= length(mask) && mask[ag]
-                        pos += 1
-                        live[pos] = (q, ag)
-                    end
-                end
-                pool.group_heaps[grp.group_local] = BinaryMinHeap(live)
-            end
-        end
+        _rebase_pool_group!(pools[grp.class_idx], grp.group_local, g_id, Λ, total_Λ, Λ_val, Λ_exp)
     end
 end
 
@@ -1453,7 +1550,8 @@ function _individual_inner_loop!(
     maxevents::Int,
     rebase_every::Int,
     driven_inf_weights::Vector{Dict{UInt64, Float64}},
-    u_eff_exp::Vector{Int}
+    u_eff_exp::Vector{Int},
+    chronic_u_eff_exp::Vector{Int}
 ) where {FH, FB, FE, T <: Union{Nothing, _TreeTracker}, L1 <: Union{Nothing, Level1Data}}
     n_sp = length(u)
     groups = plan.groups
@@ -1633,7 +1731,9 @@ function _individual_inner_loop!(
                     g_star = g_id
                     g_star_is_ov = false
                 end
-            else
+            end
+            # R24-H4: Always check overflow_heaps independently of isfinite(q_next)
+            if !isempty(pool_g.overflow_heaps)
                 ag_ov, e_ov, α_ov = _peek_overflow_agent(pool_g, grp.group_local)
                 if ag_ov != 0
                     acc_dose = Λ_val[g_id] == 0.0 ? 0.0 : _fs_safe_prod3_exp(α_ov, Λ_val[g_id], 1.0, Λ_exp[g_id])
@@ -1750,6 +1850,10 @@ function _individual_inner_loop!(
                     hs = group_h_scale[g_id]
                     Λ[g_id] += hs == 1.0 ? (hg * dt_min) : ((hs * dt_min) * hg)
                     _fs_add_prod4!(Λ_val, Λ_exp, g_id, hg, hs, dt_min, 1.0)
+                    if !isfinite(Λ[g_id])
+                        grp_ov = groups[g_id]
+                        _rebase_pool_group!(pools[grp_ov.class_idx], grp_ov.group_local, g_id, Λ, total_Λ, Λ_val, Λ_exp)
+                    end
                 end
             end
             @inbounds for u_idx in auto_list
@@ -1784,7 +1888,7 @@ function _individual_inner_loop!(
             fired_eid = eid
             if has_het_inf && inf_dists[grp.src_sp] !== nothing
                 w_old = pop!(driven_inf_weights[grp.src_sp], eid, 1.0)
-                _sub_u_eff_exact!(u_eff, grp.src_sp, u[grp.src_sp] - 1, w_old, event_heap, chronic_u_eff, driven_inf_weights, nothing, nothing, u_eff_exp)
+                _sub_u_eff_exact!(u_eff, grp.src_sp, u[grp.src_sp] - 1, w_old, event_heap, chronic_u_eff, driven_inf_weights, nothing, nothing, u_eff_exp, chronic_u_eff_exp)
             end
 
             n_out = length(grp.outcome_nets)
@@ -1863,7 +1967,8 @@ function _individual_inner_loop!(
                         if h_max_d > 0.0
                             for local_ri in rx_cands
                                 hv = h_buf[rpos[local_ri]]
-                                hv > 0.0 && (acc_w += hv / h_max_d)
+                                hv > 0.0 || continue
+                                acc_w += hv / h_max_d
                                 if u_r <= acc_w
                                     picked = grp.rx_idxs[local_ri]
                                     break
@@ -1933,7 +2038,7 @@ function _individual_inner_loop!(
                             push!(event_heap, _AutoEvent(t + τ, ev_seq, eid, dest, u_next, rx_next, 1, ι, t))
                         else
                             if has_het_inf && inf_dists[dest] !== nothing
-                                chronic_u_eff[dest] += ι
+                                _add_u_eff_scaled!(chronic_u_eff, chronic_u_eff_exp, dest, ι)
                             end
                             if save_events && track_absorbing[dest]
                                 push!(absorbing_cens::Vector{Tuple{Int, Float64, Float64}}, (dest, t, 0.0))
@@ -1945,7 +2050,8 @@ function _individual_inner_loop!(
                 else
                     dest_c = driven_to_class_vec[dest]
                     if dest_c != 0
-                        eid_d = _insert_reentrant!(pools[dest_c], Λ, groups_by_class[dest_c], noise)
+                        eid_d = _insert_reentrant!(pools[dest_c], Λ, groups_by_class[dest_c], noise;
+                                                   total_Λ = total_Λ, Λ_val = Λ_val, Λ_exp = Λ_exp)
                         if has_het_inf && inf_dists[dest] !== nothing
                             ι_d = draw_from_dist(noise, LANE_HET_INF, inf_dists[dest], eid_d, dest, 1)
                             driven_inf_weights[dest][eid_d] = ι_d
@@ -1964,7 +2070,7 @@ function _individual_inner_loop!(
             rx = reactions[fired_rx]
             _checked_apply_net!(u, rx.net)
             if has_het_inf && inf_dists[ev.src_u] !== nothing
-                _sub_u_eff_exact!(u_eff, ev.src_u, u[ev.src_u], ev.infectivity, event_heap, chronic_u_eff, driven_inf_weights, nothing, nothing, u_eff_exp)
+                _sub_u_eff_exact!(u_eff, ev.src_u, u[ev.src_u], ev.infectivity, event_heap, chronic_u_eff, driven_inf_weights, nothing, nothing, u_eff_exp, chronic_u_eff_exp)
             end
 
             ev_nid = 0
@@ -2006,7 +2112,7 @@ function _individual_inner_loop!(
                             push!(event_heap, _AutoEvent(t + τ, ev_seq, ev.entity_id, dest, u_next, rx_next, next_hop, ι, t))
                         else
                             if has_het_inf && inf_dists[dest] !== nothing
-                                chronic_u_eff[dest] += ι
+                                _add_u_eff_scaled!(chronic_u_eff, chronic_u_eff_exp, dest, ι)
                             end
                             if save_events && track_absorbing[dest]
                                 push!(absorbing_cens::Vector{Tuple{Int, Float64, Float64}}, (dest, t, 0.0))
@@ -2022,7 +2128,8 @@ function _individual_inner_loop!(
                     end
                     dest_c = driven_to_class_vec[dest]
                     if dest_c != 0
-                        eid_d = _insert_reentrant!(pools[dest_c], Λ, groups_by_class[dest_c], noise)
+                        eid_d = _insert_reentrant!(pools[dest_c], Λ, groups_by_class[dest_c], noise;
+                                                   total_Λ = total_Λ, Λ_val = Λ_val, Λ_exp = Λ_exp)
                         if has_het_inf && inf_dists[dest] !== nothing
                             ι_d = draw_from_dist(noise, LANE_HET_INF, inf_dists[dest], eid_d, dest, 1)
                             driven_inf_weights[dest][eid_d] = ι_d
@@ -2050,7 +2157,8 @@ function _individual_inner_loop!(
             if dest !== nothing
                 dest_c = driven_to_class_vec[dest]
                 if dest_c != 0
-                    eid_d = _insert_reentrant!(pools[dest_c], Λ, groups_by_class[dest_c], noise)
+                    eid_d = _insert_reentrant!(pools[dest_c], Λ, groups_by_class[dest_c], noise;
+                                               total_Λ = total_Λ, Λ_val = Λ_val, Λ_exp = Λ_exp)
                     if has_het_inf && inf_dists[dest] !== nothing
                         ι_d = draw_from_dist(noise, LANE_HET_INF, inf_dists[dest], eid_d, dest, 1)
                         driven_inf_weights[dest][eid_d] = ι_d
@@ -2090,7 +2198,7 @@ function _individual_inner_loop!(
                             push!(event_heap, _AutoEvent(t + τ, ev_seq, eid, dest, u_next, rx_next, 1, ι, t))
                         else
                             if has_het_inf && inf_dists[dest] !== nothing
-                                chronic_u_eff[dest] += ι
+                                _add_u_eff_scaled!(chronic_u_eff, chronic_u_eff_exp, dest, ι)
                             end
                             if save_events && track_absorbing[dest]
                                 push!(absorbing_cens::Vector{Tuple{Int, Float64, Float64}}, (dest, t, 0.0))
@@ -2118,7 +2226,7 @@ function _individual_inner_loop!(
         end
 
         if n_events % rebase_every == 0
-            _rebase_pools!(pools, groups, groups_by_class, Λ, total_Λ)
+            _rebase_pools!(pools, groups, groups_by_class, Λ, total_Λ, Λ_val, Λ_exp)
             if has_het_inf
                 # Recompute non-absorbing heterogeneous u_eff from active event_heap + chronic occupants to eliminate subtraction drift
                 for u_idx in auto_list
@@ -2126,7 +2234,7 @@ function _individual_inner_loop!(
                     if inf_dists[u_idx] !== nothing && spec !== nothing && spec.policy !== :absorbing
                         u_eff[u_idx] = 0.0
                         u_eff_exp[u_idx] = 0
-                        _add_u_eff_scaled!(u_eff, u_eff_exp, u_idx, chronic_u_eff[u_idx])
+                        _add_u_eff_scaled_pair!(u_eff, u_eff_exp, u_idx, chronic_u_eff[u_idx], chronic_u_eff_exp[u_idx])
                     end
                 end
                 for ev_i in event_heap.valtree
@@ -2212,6 +2320,7 @@ function _simulate_individual(report::CompilationReport,
     u_eff = Vector{Float64}(undef, n_sp)
     u_eff_exp = zeros(Int, n_sp)
     chronic_u_eff = zeros(Float64, n_sp)
+    chronic_u_eff_exp = zeros(Int, n_sp)
     @inbounds for i in 1:n_sp
         fv = Float64(u0[i])
         u_counts[i] = fv
@@ -2365,7 +2474,7 @@ function _simulate_individual(report::CompilationReport,
                     push!(event_heap, _AutoEvent(t0 + τ, ev_seq, eid, u_idx, _dest_to_int(u_next), rx_idx, 1, ι, t0, sampled_age))
                 else
                     if d_inf !== nothing
-                        chronic_u_eff[u_idx] += ι
+                        _add_u_eff_scaled!(chronic_u_eff, chronic_u_eff_exp, u_idx, ι)
                     end
                     if save_events && track_absorbing[u_idx]
                         push!(absorbing_cens::Vector{Tuple{Int, Float64, Float64}}, (u_idx, t0 - sampled_age, sampled_age))
@@ -2430,7 +2539,7 @@ function _simulate_individual(report::CompilationReport,
         Λ, total_Λ, group_h, h_buf, h_alt_buf, entry_rates, entry_residuals, entry_fire_idx,
         outcome_w, ts, us, save_grid, save_cursor, save_events, ev_times, ev_rxs,
         ev_eids, ev_enters, ev_init_ages, absorbing_cens, track_absorbing,
-        t0, t_end, ev_seq, maxevents, rebase_every, driven_inf_weights, u_eff_exp
+        t0, t_end, ev_seq, maxevents, rebase_every, driven_inf_weights, u_eff_exp, chronic_u_eff_exp
     )
 
     # Combine total accumulated pressure (rebased + residual)

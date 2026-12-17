@@ -167,11 +167,11 @@ function _fenwick_sample(fp::_FenwickPool, u::Float64)::Int
     isempty(fp.node_to_slot) && return 0
     n = length(fp.tree)
     tree_tot = fp.tree[n] # exact Fenwick root sum (power-of-two capacity)
-    if !isfinite(tree_tot) || (fp.scale_exp != 0 && tree_tot < 1e-100)
+    if !isfinite(tree_tot) || (tree_tot > 0.0 && tree_tot < 1e-100)
         tree_tot = _fenwick_rescale_from_raw!(fp)
     elseif tree_tot <= 0.0
         tree_tot = _fenwick_rebuild_total!(fp)
-        if tree_tot <= 0.0 && fp.scale_exp != 0
+        if tree_tot <= 0.0
             tree_tot = _fenwick_rescale_from_raw!(fp)
         end
         tree_tot <= 0.0 && return 0

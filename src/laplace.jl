@@ -497,7 +497,9 @@ function survival_laplace_deriv(m::GammaFrailty, H::Real)
     T = promote_type(typeof(Hf), typeof(m.mean_a), typeof(m.k))
     (isinf(_primal_f64(Hf)) && _primal_f64(Hf) > 0.0) && return zero(T)
     lp = _log1p_prod_ratio_safe(m.mean_a, Hf, m.k)
-    if _primal_f64(m.mean_a) > 0.0
+    # R24-M14: Only fold log(mean_a) into exp when mean_a > 1 (overflow guard); for mean_a <= 1
+    # (including subnormals), multiply directly so Dual AD never differentiates log(subnormal).
+    if _primal_f64(m.mean_a) > 1.0
         return convert(T, -exp(log(convert(T, m.mean_a)) - (m.k + one(m.k)) * lp))
     end
     return convert(T, -m.mean_a * exp(-(m.k + one(m.k)) * lp))
@@ -519,7 +521,7 @@ function survival_laplace_deriv(m::TweedieFrailty, H::Real)
     T = promote_type(typeof(Hf), typeof(m.p_immune), typeof(m.k), typeof(m.mean_active))
     (isinf(_primal_f64(Hf)) && _primal_f64(Hf) > 0.0) && return zero(T)
     lp = _log1p_prod_ratio_safe(m.mean_active, Hf, m.k)
-    if _primal_f64(m.mean_active) > 0.0
+    if _primal_f64(m.mean_active) > 1.0
         return convert(T, -(one(m.p_immune) - m.p_immune) * exp(log(convert(T, m.mean_active)) - (m.k + one(m.k)) * lp))
     end
     return convert(T, -(one(m.p_immune) - m.p_immune) * m.mean_active * exp(-(m.k + one(m.k)) * lp))
@@ -1269,9 +1271,23 @@ function remaining_susceptibility_var(m::MultiHitThreshold, H::Real)
         end
         # h(H) = (α / θ) * (H / θ)^(α - 1) => -h'(H) = -(α (α - 1) / θ^2) * (H / θ)^(α - 2)
         return convert(T, -(α * (α - one(α)) / (θ * θ)) * (Hf / θ)^(α - 2))
+    elseif d isa Gamma || d isa Erlang
+        # R24-M31: Exact analytic -h'(H) for Gamma/Erlang without finite-difference scale distortion
+        α, θ = Distributions.shape(d), Distributions.scale(d)
+        αp = _primal_f64(α)
+        if Hp <= 0.0
+            αp == 1.0 && return zero(T)
+            αp == 2.0 && return convert(T, -one(T) / (θ * θ))
+            αp > 2.0 && return zero(T)
+            return convert(T, αp > 1.0 ? -Inf : Inf)
+        end
+        hval = convert(T, effective_hazard(m, Hf))
+        return convert(T, -hval * (hval + (α - one(α)) / Hf - one(θ) / θ))
     end
-    # Central finite difference on h_eff(H)
-    δ = max(1e-6, 1e-5 * max(1.0, abs(Hp)))
+    # R24-M31: Scale finite-difference step δ to Hp and distribution scale (no unit 1.0 floor)
+    s_scale = let s = _dist_mean_safe(d); (isfinite(s) && s > 0.0) ? s : 1.0 end
+    ref_h = Hp > 0.0 ? Hp : s_scale
+    δ = max(1e-6 * ref_h, 64.0 * eps(max(abs(Hp), floatmin(Float64))))
     h_lo = Hp > δ ? (Hf - δ) : zero(Hf)
     h_hi = Hf + δ
     return -(effective_hazard(m, h_hi) - effective_hazard(m, h_lo)) / (h_hi - h_lo)
@@ -1320,15 +1336,22 @@ end
 function _solve_laplace_fixed_point(m::AbstractSusceptibilityMap, scale_β::Float64,
                                     s0f::Float64, i0f::Float64)
     eb = mean_infectivity(m)
+    # R24-M30: Use cancellation-free _laplace_inf_drop / _safe_cdf instead of eb - infectivity_laplace(m, h)
     @inline function delta_phi(h::Float64)::Float64
-        if m isa HomogeneousSusceptibility
-            return -expm1(-h)
+        if m isa MultiHitThreshold
+            return _safe_cdf(m.dist, h)
         end
-        return eb - Float64(infectivity_laplace(m, h))
+        return _laplace_inf_drop(m, h)
     end
     g(h) = scale_β * (s0f * delta_phi(h) + i0f * eb) - h
-    h_max = max(1.0, scale_β * (s0f + i0f) * eb + 1.0)
-    while g(h_max) > 0.0 && h_max < 1e12
+    h_bound = scale_β * (s0f + i0f) * eb
+    if !(isfinite(h_bound) && h_bound > 0.0)
+        s_fin0 = s0f * Float64(survival_laplace(m, 0.0))
+        z_fin0 = m isa MultiHitThreshold ? (s0f * _safe_cdf(m.dist, 0.0)) : 0.0
+        return (final_size = z_fin0, total_hazard = 0.0, susceptible_final = s_fin0)
+    end
+    h_max = max(floatmin(Float64), h_bound * 1.01 + 4.0 * eps(h_bound))
+    while g(h_max) > 0.0 && h_max < 1e300
         h_max *= 2.0
     end
 
@@ -1336,15 +1359,10 @@ function _solve_laplace_fixed_point(m::AbstractSusceptibilityMap, scale_β::Floa
     if i0f > 0.0
         if is_completely_monotone(m)
             # g(0) = scale_β * i0f * eb > 0, g(h_max) <= 0, concave => unique positive root on [0, h_max]
-            h = g(0.0) <= 0.0 ? 0.0 : Roots.find_zero(g, (0.0, h_max), Roots.Brent(); xatol = 1e-14, xrtol = 1e-13)
+            h = g(0.0) <= 0.0 ? 0.0 : Roots.find_zero(g, (0.0, h_max), Roots.Brent(); xatol = 0.0, xrtol = 1e-13)
         else
             # Non-monotone / multi-hit maps can have multiple roots when i0 > 0 (and near-fold
             # bottlenecks where monotone fixed-point iteration stalls slowly with g(h) > 0).
-            # 1. Scan upward on a dense hybrid log+linear grid from 0 to h_max to bracket the
-            #    FIRST sign change g(x_prev) > 0 && g(x_cur) <= 0, solved to machine accuracy via Brent.
-            # 2. Also run monotone iteration F_iter from 0: only accept h_fp if it ACTUALLY
-            #    converges to a certified root |g(h_fp)| <= 1e-10*(1+h_fp) strictly below h_scan
-            #    (catching sub-grid fold pairs without ever stalling at a non-root bottleneck!).
             n_lin = 512
             n_log = 256
             grid = Vector{Float64}(undef, n_lin + n_log + 2)
@@ -1363,7 +1381,7 @@ function _solve_laplace_fixed_point(m::AbstractSusceptibilityMap, scale_β::Floa
             for idx_g in 2:length(grid)
                 grid[idx_g] <= grid[idx_g - 1] && continue
                 if g_vals[idx_g - 1] > 0.0 && g_vals[idx_g] <= 0.0
-                    h_scan = Roots.find_zero(g, (grid[idx_g - 1], grid[idx_g]), Roots.Brent(); xatol = 1e-14, xrtol = 1e-13)
+                    h_scan = Roots.find_zero(g, (grid[idx_g - 1], grid[idx_g]), Roots.Brent(); xatol = 0.0, xrtol = 1e-13)
                     break
                 end
                 # Refine any 3-point local valley on [grid[idx_g - 2], grid[idx_g]] via golden-section
@@ -1391,11 +1409,11 @@ function _solve_laplace_fixed_point(m::AbstractSusceptibilityMap, scale_β::Floa
                                 d_m = a_m + φ_inv * (b_m - a_m)
                                 fd = g(d_m)
                             end
-                            (b_m - a_m) <= 1e-14 * (1.0 + b_m) && break
+                            (b_m - a_m) <= 1e-14 * max(b_m, floatmin(Float64)) && break
                         end
                         x_min = 0.5 * (a_m + b_m)
                         if g(x_min) <= 0.0
-                            h_scan = Roots.find_zero(g, (grid[idx_g - 2], x_min), Roots.Brent(); xatol = 1e-14, xrtol = 1e-13)
+                            h_scan = Roots.find_zero(g, (grid[idx_g - 2], x_min), Roots.Brent(); xatol = 0.0, xrtol = 1e-13)
                             break
                         end
                     end
@@ -1407,15 +1425,15 @@ function _solve_laplace_fixed_point(m::AbstractSusceptibilityMap, scale_β::Floa
             fp_conv = false
             for _ in 1:400
                 h_nxt = F_iter(h_fp)
-                if abs(h_nxt - h_fp) <= 1e-13 * (1.0 + h_nxt)
+                if abs(h_nxt - h_fp) <= 1e-13 * max(h_nxt, floatmin(Float64))
                     h_fp = h_nxt
-                    fp_conv = abs(g(h_fp)) <= 1e-10 * (1.0 + h_fp)
+                    fp_conv = abs(g(h_fp)) <= 1e-10 * max(h_fp, floatmin(Float64))
                     break
                 end
                 h_fp = h_nxt
             end
             h = (fp_conv && h_fp < h_scan) ? h_fp : h_scan
-            if !(abs(g(h)) <= 1e-8 * (1.0 + h))
+            if !(abs(g(h)) <= 1e-8 * max(h, floatmin(Float64)))
                 throw(ErrorException("_solve_laplace_fixed_point failed to certify root residual (h=$h, g(h)=$(g(h)))."))
             end
         end
@@ -1424,12 +1442,12 @@ function _solve_laplace_fixed_point(m::AbstractSusceptibilityMap, scale_β::Floa
         eab = mean_sus_inf_product(m)
         slope0 = isfinite(eab) ? (scale_β * s0f * eab - 1.0) : Inf
         if slope0 > 0.0
-            lo = min(h_max * 0.25, isfinite(slope0) ? max(1e-12, 0.25 * slope0) : 1e-8)
-            while lo > 1e-15 && g(lo) <= 0.0
+            lo = min(h_max * 0.25, isfinite(slope0) ? max(1e-12 * h_max, 0.25 * slope0) : 1e-8 * h_max)
+            while lo > 1e-300 && g(lo) <= 0.0
                 lo *= 0.25
             end
             if g(lo) > 0.0
-                h = Roots.find_zero(g, (lo, h_max), Roots.Brent(); xatol = 1e-14, xrtol = 1e-13)
+                h = Roots.find_zero(g, (lo, h_max), Roots.Brent(); xatol = 0.0, xrtol = 1e-13)
             end
         end
     else
@@ -1456,7 +1474,7 @@ function _solve_laplace_fixed_point(m::AbstractSusceptibilityMap, scale_β::Floa
         n_g = length(grid_x)
         for k in 1:(n_g - 1)
             if grid_v[k + 1] >= 0.0 && grid_v[k] <= 0.0
-                h = Roots.find_zero(g, (grid_x[k + 1], grid_x[k]), Roots.Brent(); xatol = 1e-14, xrtol = 1e-13)
+                h = Roots.find_zero(g, (grid_x[k + 1], grid_x[k]), Roots.Brent(); xatol = 0.0, xrtol = 1e-13)
                 bracketed = true
                 break
             end
@@ -1487,18 +1505,19 @@ function _solve_laplace_fixed_point(m::AbstractSusceptibilityMap, scale_β::Floa
                 v_peak = max(fc, fd)
                 if v_peak >= 0.0
                     h = v_peak == 0.0 ? x_peak :
-                        Roots.find_zero(g, (x_peak, grid_x[k - 1]), Roots.Brent(); xatol = 1e-14, xrtol = 1e-13)
+                        Roots.find_zero(g, (x_peak, grid_x[k - 1]), Roots.Brent(); xatol = 0.0, xrtol = 1e-13)
                     bracketed = true
                     break
                 end
             end
         end
-        if !bracketed && g(1e-12) > 0.0
-            h = Roots.find_zero(g, (1e-12, h_max), Roots.Brent(); xatol = 1e-14, xrtol = 1e-13)
+        h_probe = min(1e-12, h_max * 1e-12)
+        if !bracketed && h_probe > 0.0 && g(h_probe) > 0.0
+            h = Roots.find_zero(g, (h_probe, h_max), Roots.Brent(); xatol = 0.0, xrtol = 1e-13)
         end
     end
     s_fin = s0f * Float64(survival_laplace(m, h))
-    z_fin = s0f - s_fin
+    z_fin = m isa MultiHitThreshold ? (s0f * _safe_cdf(m.dist, h)) : (s0f * _laplace_surv_drop(m, h))
     return (final_size = z_fin, total_hazard = h, susceptible_final = s_fin)
 end
 
@@ -1689,12 +1708,15 @@ function laplace_sellke_ode(m::AbstractSusceptibilityMap, β::Real, γ::Real,
 
     eb = mean_infectivity(m)
     H = 0.0
+    # Account for any instantaneous threshold-0 mass (e.g. MultiHitThreshold with atom at 0)
+    s0_surv0 = s0f * Float64(survival_laplace(m, 0.0))
+    i0_tot = i0f + max(0.0, s0f - s0_surv0)
     # Relative singularity-free conservation coordinates (preserves arbitrarily small I0 without 1 + I0 cancellation):
-    #   W_c(t) = I_count(t) - S0 * (L_A(0) - L_A(H(t)))    => dW_c/dt = -γ * I_count,  W_c(0) = I0
-    #   W_e(t) = I_eff(t)   - S0 * (Φ(0)   - Φ(H(t)))      => dW_e/dt = -γ * I_eff,    W_e(0) = I0 * E[B]
+    #   W_c(t) = I_count(t) - S0 * (L_A(0) - L_A(H(t)))    => dW_c/dt = -γ * I_count,  W_c(0) = i0_tot
+    #   W_e(t) = I_eff(t)   - S0 * (Φ(0)   - Φ(H(t)))      => dW_e/dt = -γ * I_eff,    W_e(0) = i0_tot * E[B]
     #   dH/dt  = β * I_eff
-    W_c = i0f
-    W_e = i0f * eb
+    W_c = i0_tot
+    W_e = i0_tot * eb
 
     @inline function rhs(h_val, wc_val, we_val)
         ic = max(0.0, wc_val + s0f * _laplace_surv_drop(m, h_val))
@@ -1718,7 +1740,7 @@ function laplace_sellke_ode(m::AbstractSusceptibilityMap, β::Real, γ::Real,
         S_vec[n + 1] = S_cur
         I_vec[n + 1] = I_cur
         Ieff_vec[n + 1] = Ieff_cur
-        R_vec[n + 1] = max(0.0, (i0f + drop_cur) - I_cur)
+        R_vec[n + 1] = max(0.0, (i0_tot + drop_cur) - I_cur)
         H_vec[n + 1] = H
         heff_vec[n + 1] = Float64(effective_hazard(m, H))
         n == n_steps && break
@@ -1786,9 +1808,10 @@ function laplace_renewal_trajectory(m::AbstractSusceptibilityMap, β::Real,
         return sv * Float64(infectivity(a))
     end
 
-    # Half-grid and full-grid lag arrays via TwicePrecision range
+    # R24-M24: Compute midpoints directly from a_grid so n_steps == 1 with tiny subnormal
+    # (t1 - t0 == nextfloat(0.0)) never fails range(0.5*h, (t1-t0)-0.5*h; length=1).
     a_grid = range(0.0, t1 - t0; length = n_steps + 1)
-    a_mid = range(0.5 * h, (t1 - t0) - 0.5 * h; length = n_steps)
+    a_mid = Float64[0.5 * (a_grid[k] + a_grid[k + 1]) for k in 1:n_steps]
     S_kern_half = Float64[surv_at(a) for a in a_mid]
     K_kern_half = Float64[inf_kern(a) for a in a_mid]
     S_init = Float64[surv_at(a) for a in a_grid]
@@ -1805,11 +1828,16 @@ function laplace_renewal_trajectory(m::AbstractSusceptibilityMap, β::Real,
     dC_count = zeros(Float64, n_steps)  # new infection counts in interval (t_{k-1}, t_k]
     dC_eff = zeros(Float64, n_steps)    # new tilted infectivity mass in (t_{k-1}, t_k]
 
+    # R24-M24: Align S(0), I(0), R(0) with survival_laplace(m, 0.0) so zero-atom MultiHitThreshold
+    # conserves S(t) + I(t) + R(t) == S0 + I0 + R0 at every step including t = 0.
+    s0_surv0 = s0f * Float64(survival_laplace(m, 0.0))
+    i0_tot = i0f + max(0.0, s0f - s0_surv0)
+
     H_vec[1] = 0.0
-    S_vec[1] = s0f
-    I_vec[1] = i0f * S_init[1]
-    Ieff_vec[1] = i0f * eb * K_init[1]
-    R_vec[1] = r0f + i0f * (1.0 - S_init[1])
+    S_vec[1] = s0_surv0
+    I_vec[1] = i0_tot * S_init[1]
+    Ieff_vec[1] = i0_tot * eb * K_init[1]
+    R_vec[1] = r0f + i0_tot * (1.0 - S_init[1])
     heff_vec[1] = Float64(effective_hazard(m, 0.0))
 
     C_count_prev = 0.0
@@ -1817,8 +1845,8 @@ function laplace_renewal_trajectory(m::AbstractSusceptibilityMap, β::Real,
 
     for n in 1:n_steps
         # History contributions from intervals 1..(n-1) at time t_n
-        hist_I = i0f * S_init[n + 1]
-        hist_Ieff = i0f * eb * K_init[n + 1]
+        hist_I = i0_tot * S_init[n + 1]
+        hist_Ieff = i0_tot * eb * K_init[n + 1]
         @inbounds for j in 1:(n - 1)
             lag_idx = n - j + 1
             hist_I += dC_count[j] * S_kern_half[lag_idx]
@@ -1860,7 +1888,7 @@ function laplace_renewal_trajectory(m::AbstractSusceptibilityMap, β::Real,
         S_vec[n + 1] = s0f * Float64(survival_laplace(m, H_cur))
         I_vec[n + 1] = max(0.0, hist_I + dCc * S_kern_half[1])
         Ieff_vec[n + 1] = max(0.0, hist_Ieff + dCe * K_kern_half[1])
-        R_vec[n + 1] = max(0.0, r0f + (i0f + C_count_cur) - I_vec[n + 1])
+        R_vec[n + 1] = max(0.0, r0f + (i0_tot + C_count_cur) - I_vec[n + 1])
         heff_vec[n + 1] = Float64(effective_hazard(m, H_cur))
     end
     return (t = ts, S = S_vec, I = I_vec, I_eff = Ieff_vec, R = R_vec, H = H_vec, h_eff = heff_vec)

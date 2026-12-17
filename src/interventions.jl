@@ -461,6 +461,60 @@ end
     return s, err
 end
 
+function _shewchuk_compress(vals::Vector{Float64}, shift::Int)::Tuple{Bool, Vector{Float64}}
+    expan = Float64[]
+    for raw in vals
+        q = shift == 0 ? raw : ldexp(raw, shift)
+        q == 0.0 && continue
+        k = 1
+        @inbounds for i in 1:length(expan)
+            q, h = _two_sum(q, expan[i])
+            if !isfinite(q) || !isfinite(h)
+                return (false, expan)
+            end
+            if h != 0.0
+                expan[k] = h
+                k += 1
+            end
+        end
+        resize!(expan, k - 1)
+        if q != 0.0
+            push!(expan, q)
+        end
+    end
+    n = length(expan)
+    if n > 1
+        q = expan[n]
+        bottom = n
+        for i in (n - 1):-1:1
+            q, h = _two_sum(q, expan[i])
+            if !isfinite(q) || !isfinite(h)
+                return (false, expan)
+            end
+            if h != 0.0
+                expan[bottom] = q
+                bottom -= 1
+                q = h
+            end
+        end
+        expan[bottom] = q
+        top = 1
+        for i in (bottom + 1):n
+            q, h = _two_sum(expan[i], q)
+            if !isfinite(q) || !isfinite(h)
+                return (false, expan)
+            end
+            if h != 0.0
+                expan[top] = h
+                top += 1
+            end
+        end
+        expan[top] = q
+        resize!(expan, top)
+    end
+    return (true, expan)
+end
+
 function _exact_sum_f64(vals::Vector{Float64})::Float64
     isempty(vals) && return 0.0
     if any(!isfinite, vals)
@@ -470,72 +524,56 @@ function _exact_sum_f64(vals::Vector{Float64})::Float64
         end
         return s
     end
-    for shift in (0, -64)
-        expan = Float64[]
-        overflowed = false
-        for raw in vals
-            q = shift == 0 ? raw : ldexp(raw, shift)
-            q == 0.0 && continue
-            k = 1
-            @inbounds for i in 1:length(expan)
-                q, h = _two_sum(q, expan[i])
-                if !isfinite(q) || !isfinite(h)
-                    overflowed = true
-                    break
-                end
-                if h != 0.0
-                    expan[k] = h
-                    k += 1
-                end
-            end
-            overflowed && break
-            resize!(expan, k - 1)
-            if q != 0.0
-                push!(expan, q)
-            end
-        end
-        overflowed && continue
-        isempty(expan) && return 0.0
-        n = length(expan)
-        if n > 1
-            q = expan[n]
-            bottom = n
-            for i in (n - 1):-1:1
-                q, h = _two_sum(q, expan[i])
-                if !isfinite(q) || !isfinite(h)
-                    overflowed = true
-                    break
-                end
-                if h != 0.0
-                    expan[bottom] = q
-                    bottom -= 1
-                    q = h
-                end
-            end
-            overflowed && continue
-            expan[bottom] = q
-            top = 1
-            for i in (bottom + 1):n
-                q, h = _two_sum(expan[i], q)
-                if !isfinite(q) || !isfinite(h)
-                    overflowed = true
-                    break
-                end
-                if h != 0.0
-                    expan[top] = h
-                    top += 1
-                end
-            end
-            overflowed && continue
-            expan[top] = q
-            resize!(expan, top)
-        end
+    ok0, expan0 = _shewchuk_compress(vals, 0)
+    if ok0
+        isempty(expan0) && return 0.0
         res = 0.0
-        for x in expan
+        for x in expan0
             res += x
         end
-        if isfinite(res)
-            return shift == 0 ? res : ldexp(res, -shift)
+        isfinite(res) && return res
+    end
+    # R24-M16: When shift=0 overflows, split into large (|x| >= 1e-200) and small (|x| < 1e-200)
+    # so the -64 overflow retry never flushes subnormal terms before large terms cancel.
+    large = Float64[]
+    small = Float64[]
+    for x in vals
+        ax = abs(x)
+        if ax >= 1e-200
+            push!(large, x)
+        elseif ax > 0.0
+            push!(small, x)
+        end
+    end
+    ok_l, expan_l = _shewchuk_compress(large, -64)
+    if ok_l
+        combined = Float64[]
+        all_finite_l = true
+        for x in expan_l
+            xr = ldexp(x, 64)
+            if !isfinite(xr)
+                all_finite_l = false
+                break
+            end
+            push!(combined, xr)
+        end
+        if all_finite_l
+            append!(combined, small)
+            ok_c, expan_c = _shewchuk_compress(combined, 0)
+            if ok_c
+                isempty(expan_c) && return 0.0
+                res_c = 0.0
+                for x in expan_c
+                    res_c += x
+                end
+                isfinite(res_c) && return res_c
+            end
+        else
+            res_l = 0.0
+            for x in expan_l
+                res_l += x
+            end
+            return ldexp(res_l, 64)
         end
     end
     s = 0.0

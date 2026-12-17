@@ -285,11 +285,15 @@ end
         α = Float64(Distributions.shape(d_orig))
         θ0 = Float64(Distributions.scale(d_orig))
         θ1 = Float64(Distributions.scale(d_tilt))
-        x == 0.0 && return α * log(θ1 / θ0)
-        r0 = x / θ0
-        r1 = x / θ1
-        diff = r0 >= r1 ? (r0^α * (-expm1(α * log(θ0 / θ1)))) : -(r1^α * (-expm1(α * log(θ1 / θ0))))
-        return α * log(θ1 / θ0) - diff
+        log_θ_ratio = log(θ0) - log(θ1)
+        x == 0.0 && return -α * log_θ_ratio
+        # R24-M18: Evaluate (x/θ)^α in log-space so fractional α < 1 never overflows x/θ before exponentiation
+        diff = if θ0 <= θ1
+            exp(α * (log(x) - log(θ0))) * (-expm1(α * log_θ_ratio))
+        else
+            -(exp(α * (log(x) - log(θ1))) * (-expm1(-α * log_θ_ratio)))
+        end
+        return -α * log_θ_ratio - diff
     else
         return Float64(Distributions.logpdf(d_orig, x)) - Float64(Distributions.logpdf(d_tilt, x))
     end

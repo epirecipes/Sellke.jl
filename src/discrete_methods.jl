@@ -91,6 +91,47 @@ end
     return sgn * exp(log(abs(a)) + log(abs(b)) - h)
 end
 
+# R24-M8: Complementary binomial PMF & derivative for large hazard h (where 1 - exp(-h) == 1.0
+# in Float64, while q = exp(-h) > 0 preserves exact escape probability).
+@inline function _binom_pmf_and_dp_hazard(n::Int, k::Int, h::Float64)::Tuple{Float64, Float64}
+    if h <= 0.0
+        return _binom_pmf_and_dp(n, k, 0.0)
+    elseif h < 1.0
+        return _binom_pmf_and_dp(n, k, -expm1(-h))
+    else
+        q = exp(-h)
+        pmf, dq = _binom_pmf_and_dp(n, n - k, q)
+        return (pmf, -dq)
+    end
+end
+
+# R24-M11: Mantissa-exponent representation of a * b * exp(-h) for overflow-free fork weights
+@inline function _dm_me_norm(v::Float64, e::Int)::Tuple{Float64, Int}
+    v == 0.0 && return (0.0, 0)
+    m, ex = frexp(v)
+    return (m, e + ex)
+end
+@inline function _dm_me_add(v1::Float64, e1::Int, v2::Float64, e2::Int)::Tuple{Float64, Int}
+    v1 == 0.0 && return _dm_me_norm(v2, e2)
+    v2 == 0.0 && return _dm_me_norm(v1, e1)
+    if e1 >= e2
+        de = e2 - e1
+        s = de < -60 ? v1 : (v1 + ldexp(v2, de))
+        return _dm_me_norm(s, e1)
+    else
+        de = e1 - e2
+        s = de < -60 ? v2 : (v2 + ldexp(v1, de))
+        return _dm_me_norm(s, e2)
+    end
+end
+@inline function _dm_me_exp_prod(a::Float64, b::Float64, h::Float64)::Tuple{Float64, Int}
+    (a == 0.0 || b == 0.0 || !isfinite(h)) && return (0.0, 0)
+    ma, ea = frexp(a); mb, eb = frexp(b)
+    eh = floor(Int, -h / log(2.0))
+    mh = exp(-h - Float64(eh) * log(2.0))
+    return _dm_me_norm(ma * mb * mh, ea + eb + eh)
+end
+
 """
     build_discrete_sir_oracle(S0::Int, I0::Int, β::Real, γ::Real;
                               N::Int = S0 + I0, dt::Real = 1.0) -> ExactDiscreteOracle
@@ -129,18 +170,17 @@ function build_discrete_sir_oracle(S0::Int, I0::Int, β::Real, γ::Real;
     dP_β = zeros(Float64, n_st, n_st)
     dP_γ = zeros(Float64, n_st, n_st)
 
-    pR = -expm1(-γf * dtf)
-    dpR_dγ = _dm_safe_exp_prod(dtf, 1.0, γf * dtf)
+    hR = γf * dtf
+    dpR_dγ = _dm_safe_exp_prod(dtf, 1.0, hR)
 
     for (idx, (s, i, r)) in enumerate(states)
         hI = (N > 0 && i > 0) ? _dm_safe_prod3(βf, dtf, Float64(i) / Float64(N)) : 0.0
-        pI = -expm1(-hI)
         dpI_dβ = (N > 0 && i > 0) ? _dm_safe_exp_prod(Float64(i) / Float64(N), dtf, hI) : 0.0
         for c in 0:s
-            pc, dpc_dpI = _binom_pmf_and_dp(s, c, pI)
+            pc, dpc_dpI = _binom_pmf_and_dp_hazard(s, c, hI)
             dpc_dβ = dpc_dpI * dpI_dβ
             for d in 0:i
-                pd, dpd_dpR = _binom_pmf_and_dp(i, d, pR)
+                pd, dpd_dpR = _binom_pmf_and_dp_hazard(i, d, hR)
                 dpd_dγ = dpd_dpR * dpR_dγ
                 jdx = state_index[(s - c, i + c - d, r + d)]
                 P[idx, jdx] += pc * pd
@@ -242,23 +282,33 @@ function discrete_boundary_gradient(p_vec::AbstractVector{<:Real},
 
     H = zeros(Float64, K + 1)   # H[k+1] = H_k (H[1] = 0)
     dH = zeros(Float64, K + 1)
+    # R24-M9: Exact division-free product recurrence for S_k = ∏_{j=1}^k (1 - p_j) and
+    # -dS_k = exp(-H_k) * dH_k so near-1 probabilities never overflow dp / (1 - p).
+    S_surv = Vector{Float64}(undef, K + 1)
+    neg_dS = Vector{Float64}(undef, K + 1)
+    S_surv[1] = 1.0
+    neg_dS[1] = 0.0
     for k in 1:K
         pk = Float64(p_vec[k])
         (0.0 <= pk < 1.0) || throw(DomainError(pk, "discrete_boundary_gradient requires interior p_k ∈ [0, 1)."))
+        om = 1.0 - pk
+        dpk = Float64(dp_vec[k])
         H[k + 1] = H[k] - log1p(-pk)
-        dH[k + 1] = dH[k] + Float64(dp_vec[k]) / (1.0 - pk)
+        dH[k + 1] = dH[k] + dpk / om
+        S_surv[k + 1] = S_surv[k] * om
+        neg_dS[k + 1] = neg_dS[k] * om + S_surv[k] * dpk
     end
 
     probs = Vector{Float64}(undef, K + 1)
     for k in 1:K
-        probs[k] = exp(-H[k]) * Float64(p_vec[k])
+        probs[k] = S_surv[k] * Float64(p_vec[k])
     end
-    probs[K + 1] = exp(-H[K + 1])
+    probs[K + 1] = S_surv[K + 1]
 
     val = sum(probs[k] * Float64(L_vec[k]) for k in 1:(K + 1))
     bterms = Vector{Float64}(undef, K)
     for k in 1:K
-        bterms[k] = exp(-H[k + 1]) * dH[k + 1] * (Float64(L_vec[k]) - Float64(L_vec[k + 1]))
+        bterms[k] = neg_dS[k + 1] * (Float64(L_vec[k]) - Float64(L_vec[k + 1]))
     end
     grad = sum(probs[k] * dL[k] for k in 1:(K + 1)) + sum(bterms)
     return (value = val, gradient = grad, probs = probs,
@@ -326,13 +376,26 @@ function discrete_score_gradient(S0::Int, I0::Int, β::Real, γ::Real, K::Int;
         scores[r] = sc
     end
 
-    # Exact unbiased leave-one-out control variate baseline (zero finite-sample bias)
-    sum_vals = sum(vals)
+    # R24-M10: Power-of-two scaled & shifted leave-one-out control variate baseline avoids
+    # sum(vals) overflow, subnormal 1/max_av rounding, and cancellation on huge constant/near-constant objectives
+    max_av = maximum(abs, vals)
     grads = Vector{Float64}(undef, n_replicates)
-    @inbounds for r in 1:n_replicates
-        b_loo = (control_variate && n_replicates >= 2) ? ((sum_vals - vals[r]) / Float64(n_replicates - 1)) : 0.0
-        diff_v = vals[r] - b_loo
-        grads[r] = diff_v == 0.0 ? 0.0 : (diff_v * scores[r])
+    if control_variate && n_replicates >= 2 && isfinite(max_av) && max_av > 0.0
+        _, e_max = frexp(max_av)
+        v0 = ldexp(vals[1], -e_max)
+        dvs = Float64[ldexp(v, -e_max) - v0 for v in vals]
+        sum_dvs = _exact_sum_f64(dvs)
+        nm1 = Float64(n_replicates - 1)
+        @inbounds for r in 1:n_replicates
+            b_loo_s = (sum_dvs - dvs[r]) / nm1
+            diff_v = ldexp(dvs[r] - b_loo_s, e_max)
+            grads[r] = diff_v == 0.0 ? 0.0 : (diff_v * scores[r])
+        end
+    else
+        @inbounds for r in 1:n_replicates
+            diff_v = (control_variate && n_replicates >= 2 && max_av == 0.0) ? 0.0 : vals[r]
+            grads[r] = diff_v == 0.0 ? 0.0 : (diff_v * scores[r])
+        end
     end
     return _make_gradient_estimate(param, :discrete_score, vals, grads, t0)
 end
@@ -390,23 +453,28 @@ function discrete_weak_derivative_gradient(S0::Int, I0::Int, β::Real, γ::Real,
     vals = Vector{Float64}(undef, n_replicates)
     grads = Vector{Float64}(undef, n_replicates)
     st_hist = Vector{Tuple{Int, Int, Int}}(undef, K)
-    w_hist = Vector{Float64}(undef, K)
+    wm_hist = Vector{Float64}(undef, K)
+    we_hist = Vector{Int}(undef, K)
 
     for r in 1:n_replicates
         rng = Random.Xoshiro((seed % UInt64) * 0xbf58476d1ce4e5b9 + UInt64(r))
         s, i, rec = S0, I0, R0_init
-        W_tot = 0.0
+        Wt_m, Wt_e = 0.0, 0
         for k in 1:K
             st_hist[k] = (s, i, rec)
             hI = i > 0 ? _dm_safe_prod3(βf, dtf, Float64(i) / Float64(N)) : 0.0
             pI = -expm1(-hI)
-            wk = if param === :β
-                (s > 0 && i > 0) ? _dm_safe_exp_prod(Float64(s) * (Float64(i) / Float64(N)), dtf, hI) : 0.0
+            # R24-M11: Exponent-scaled fork weights prevent overflow when dt is huge
+            wkm, wke = if param === :β
+                (s > 0 && i > 0) ? _dm_me_exp_prod(Float64(s) * (Float64(i) / Float64(N)), dtf, hI) : (0.0, 0)
             else
-                i > 0 ? _dm_safe_exp_prod(Float64(i), dtf, γf * dtf) : 0.0
+                i > 0 ? _dm_me_exp_prod(Float64(i), dtf, γf * dtf) : (0.0, 0)
             end
-            w_hist[k] = wk
-            W_tot += abs(wk)
+            wm_hist[k] = wkm
+            we_hist[k] = wke
+            if wkm != 0.0
+                Wt_m, Wt_e = _dm_me_add(Wt_m, Wt_e, abs(wkm), wke)
+            end
 
             c = (s > 0 && pI > 0.0) ? rand(rng, Distributions.Binomial(s, pI)) : 0
             d = (i > 0 && pR > 0.0) ? rand(rng, Distributions.Binomial(i, pR)) : 0
@@ -416,17 +484,19 @@ function discrete_weak_derivative_gradient(S0::Int, I0::Int, β::Real, γ::Real,
         end
         vals[r] = Float64(f((s, i, rec)))
 
-        if W_tot <= 0.0
+        if Wt_m <= 0.0
             grads[r] = 0.0
             continue
         end
 
-        # Importance-sample a single fork step k* proportional to |w_k|
-        pick = rand(rng) * W_tot
+        # Importance-sample a single fork step k* proportional to |w_k| using exponent-normalized weights
+        pick = rand(rng) * Wt_m
         acc = 0.0
         k_star = K
         for k in 1:K
-            acc += abs(w_hist[k])
+            wkm = wm_hist[k]
+            wkm == 0.0 && continue
+            acc += ldexp(abs(wkm), we_hist[k] - Wt_e)
             if pick <= acc
                 k_star = k
                 break
@@ -436,7 +506,7 @@ function discrete_weak_derivative_gradient(S0::Int, I0::Int, β::Real, γ::Real,
         sk, ik, rk = st_hist[k_star]
         hI = ik > 0 ? _dm_safe_prod3(βf, dtf, Float64(ik) / Float64(N)) : 0.0
         pI = -expm1(-hI)
-        sgn = w_hist[k_star] >= 0.0 ? 1.0 : -1.0
+        sgn = wm_hist[k_star] >= 0.0 ? 1.0 : -1.0
 
         # Exact single-agent fork at step k_star (other agents shared identically!)
         if param === :β
@@ -461,7 +531,13 @@ function discrete_weak_derivative_gradient(S0::Int, I0::Int, β::Real, γ::Real,
             sm -= cm; im += cm - dm; rm += dm
         end
 
-        grads[r] = W_tot * sgn * (Float64(f((sp, ip, rp))) - Float64(f((sm, im, rm))))
+        df_val = Float64(f((sp, ip, rp))) - Float64(f((sm, im, rm)))
+        if df_val == 0.0
+            grads[r] = 0.0
+        else
+            mdf, edf = frexp(df_val)
+            grads[r] = ldexp((Wt_m * sgn) * mdf, Wt_e + edf)
+        end
     end
 
     return _make_gradient_estimate(param, :discrete_weak_derivative, vals, grads, t0)
@@ -506,10 +582,12 @@ function discrete_competing_exit(probs::AbstractVector{<:Real},
                                  q_thresh::Real,
                                  u_mark::Real)
     ptot = 0.0
+    p_max = 0.0
     for p in probs
         pf = Float64(p)
         (0.0 <= pf <= 1.0) || throw(DomainError(pf, "Each probability must lie in [0, 1]."))
         ptot += pf
+        pf > p_max && (p_max = pf)
     end
     ptot <= 1.0 + 1e-12 || throw(DomainError(ptot, "Mutually exclusive probabilities sum to $ptot > 1."))
     ptot = min(ptot, 1.0)
@@ -522,7 +600,13 @@ function discrete_competing_exit(probs::AbstractVector{<:Real},
     end
     htot = ptot == 1.0 ? Inf : -log1p(-ptot)
     if ptot == 1.0 || qf <= htot
-        target = um * ptot
+        # R24-M12: Max-normalize probabilities before categorical selection to eliminate subnormal quantization bias
+        ptot_s = 0.0
+        for p in probs
+            pf = Float64(p)
+            pf > 0.0 && (ptot_s += pf / p_max)
+        end
+        target = um * ptot_s
         acc = 0.0
         dest = 0
         last_pos = 0
@@ -530,7 +614,7 @@ function discrete_competing_exit(probs::AbstractVector{<:Real},
             pj = Float64(probs[j])
             pj > 0.0 || continue
             last_pos = j
-            acc += pj
+            acc += pj / p_max
             if target < acc
                 dest = j
                 break

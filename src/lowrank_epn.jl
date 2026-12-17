@@ -219,6 +219,72 @@ function _balance_lowrank_factors(W_sus::Matrix{Float64}, W_inf::Matrix{Float64}
     return (Ws_b, Wi_b, shifts)
 end
 
+# R24-H6/H7/H8: Mantissa-exponent arithmetic for overflow/underflow-free loadings V and hazards H
+@inline function _lr_me_norm(v::Float64, e::Int)::Tuple{Float64, Int}
+    v == 0.0 && return (0.0, 0)
+    m, ex = frexp(v)
+    return (m, e + ex)
+end
+@inline function _lr_me_add(v1::Float64, e1::Int, v2::Float64, e2::Int)::Tuple{Float64, Int}
+    v1 == 0.0 && return _lr_me_norm(v2, e2)
+    v2 == 0.0 && return _lr_me_norm(v1, e1)
+    if e1 >= e2
+        de = e2 - e1
+        s = de < -60 ? v1 : (v1 + ldexp(v2, de))
+        return _lr_me_norm(s, e1)
+    else
+        de = e1 - e2
+        s = de < -60 ? v2 : (v2 + ldexp(v1, de))
+        return _lr_me_norm(s, e2)
+    end
+end
+@inline function _lr_me_sub_nonneg(v1::Float64, e1::Int, v2::Float64, e2::Int)::Tuple{Float64, Int}
+    v1 <= 0.0 && return (0.0, 0)
+    v2 <= 0.0 && return (v1, e1)
+    if e2 > e1
+        return (0.0, 0)
+    end
+    de = e2 - e1
+    s = de < -60 ? v1 : (v1 - ldexp(v2, de))
+    return s <= 0.0 ? (0.0, 0) : _lr_me_norm(s, e1)
+end
+@inline function _lr_me_mul(v1::Float64, e1::Int, v2::Float64, e2::Int)::Tuple{Float64, Int}
+    (v1 == 0.0 || v2 == 0.0) && return (0.0, 0)
+    m1, x1 = frexp(v1); m2, x2 = frexp(v2)
+    return _lr_me_norm(m1 * m2, e1 + e2 + x1 + x2)
+end
+@inline _lr_me_to_f64(v::Float64, e::Int)::Float64 = v == 0.0 ? 0.0 : ldexp(v, e)
+@inline function _lr_me_ge_f64(v::Float64, e::Int, q::Float64)::Bool
+    q <= 0.0 && return true
+    v <= 0.0 && return false
+    isinf(q) && return false
+    mv, ev = frexp(v); mq, eq = frexp(q)
+    ev_tot = e + ev
+    return ev_tot != eq ? (ev_tot > eq) : (mv >= mq)
+end
+@inline function _lr_me_gt(v1::Float64, e1::Int, v2::Float64, e2::Int)::Bool
+    v1 <= 0.0 && return false
+    v2 <= 0.0 && return true
+    return e1 != e2 ? (e1 > e2) : (v1 > v2)
+end
+@inline function _lr_me_small_ratio(v::Float64, e::Int, vp::Float64, ep::Int)::Bool
+    vp <= 0.0 && return false
+    v <= 0.0 && return true
+    return (e - ep) < -40 || ((e - ep) <= -39 && ldexp(v, e - ep) <= 1e-12 * vp)
+end
+@inline function _lr_me_q_rem(q::Float64, av::Float64, ae::Int)::Float64
+    _lr_me_ge_f64(av, ae, q) && return 0.0
+    a_f = _lr_me_to_f64(av, ae)
+    return max(0.0, q - a_f)
+end
+@inline function _lr_me_div_rate(q_rem::Float64, rv::Float64, re::Int)::Float64
+    q_rem <= 0.0 && return 0.0
+    rv <= 0.0 && return Inf
+    mq, eq = frexp(q_rem)
+    mr, er = frexp(rv)
+    return ldexp(mq / mr, eq - (re + er))
+end
+
 """
     simulate_lowrank(lr::LowRankContact, initial_infected::AbstractVector{<:Integer},
                      dwell_dist::UnivariateDistribution, tspan::Tuple{Real, Real};
@@ -239,7 +305,9 @@ function simulate_lowrank(lr::LowRankContact,
                           tspan::Tuple{Real, Real};
                           mode::Symbol = :channel_exact,
                           saveat = nothing,
-                          noise::AbstractSellkeNoise = SellkeNoise(1, 1))::LowRankSolution
+                          noise::AbstractSellkeNoise = SellkeNoise(1, 1),
+                          _inf_scale_mult::Float64 = 1.0,
+                          _inf_scale_exp::Int = 0)::LowRankSolution
     mode in (:channel_exact, :single_threshold) ||
         throw(ArgumentError("mode must be :channel_exact or :single_threshold; got :$mode."))
     N, R = lr.N, lr.R
@@ -247,13 +315,20 @@ function simulate_lowrank(lr::LowRankContact,
     (isfinite(t0) && isfinite(t1) && t1 >= t0) || throw(ArgumentError("Invalid tspan $tspan."))
     allunique(initial_infected) || throw(ArgumentError("initial_infected contains duplicate indices."))
     W_sus, W_inf, col_shifts = _balance_lowrank_factors(lr.W_sus, lr.W_inf)
+    has_ext_scale = (_inf_scale_mult != 1.0 || _inf_scale_exp != 0)
+    @inline function _inf_contrib(w_raw::Float64)::Tuple{Float64, Int}
+        w_raw == 0.0 && return (0.0, 0)
+        return has_ext_scale ? _lr_me_mul(w_raw, 0, _inf_scale_mult, _inf_scale_exp) : _lr_me_norm(w_raw, 0)
+    end
 
     state = zeros(Int8, N)  # 0 = S, 1 = I, 2 = R
     inf_t = fill(Inf, N)
     rec_t = fill(Inf, N)
     rec_heap = DataStructures.BinaryMinHeap{Tuple{Float64, Int}}()
-    H = zeros(Float64, R)
-    V = zeros(Float64, R)   # active infectious loading sum ∑_{j ∈ I} W_inf[j, r]
+    H_val = zeros(Float64, R)
+    H_exp = zeros(Int, R)
+    V_val = zeros(Float64, R)   # active infectious loading sum ∑_{j ∈ I} W_inf[j, r] in mantissa-exponent form
+    V_exp = zeros(Int, R)
 
     n_init = 0
     for j_raw in initial_infected
@@ -265,7 +340,10 @@ function simulate_lowrank(lr::LowRankContact,
         τ = draw_dwell(noise, dwell_dist, UInt64(j), 0, 1)
         push!(rec_heap, (t0 + τ, j))
         @inbounds for r in 1:R
-            V[r] += W_inf[j, r]
+            cv, ce = _inf_contrib(W_inf[j, r])
+            if cv > 0.0
+                V_val[r], V_exp[r] = _lr_me_add(V_val[r], V_exp[r], cv, ce)
+            end
         end
     end
 
@@ -304,18 +382,23 @@ function simulate_lowrank(lr::LowRankContact,
     end
 
     # Drain zero-duration founder recoveries (e.g., Dirac(0.0)) before initial t0 save
-    V_peak = copy(V)
+    V_peak_val = copy(V_val)
+    V_peak_exp = copy(V_exp)
     @inline function _recompute_V!()
-        fill!(V, 0.0)
+        fill!(V_val, 0.0); fill!(V_exp, 0)
         if n_I > 0
             @inbounds for k_act in 1:N
                 state[k_act] == Int8(1) || continue
                 for r_act in 1:R
-                    V[r_act] += W_inf[k_act, r_act]
+                    cv, ce = _inf_contrib(W_inf[k_act, r_act])
+                    if cv > 0.0
+                        V_val[r_act], V_exp[r_act] = _lr_me_add(V_val[r_act], V_exp[r_act], cv, ce)
+                    end
                 end
             end
         end
-        copyto!(V_peak, V)
+        copyto!(V_peak_val, V_val)
+        copyto!(V_peak_exp, V_exp)
         return nothing
     end
     while !isempty(rec_heap) && first(rec_heap)[1] <= t0
@@ -325,13 +408,17 @@ function simulate_lowrank(lr::LowRankContact,
             rec_t[j] = t0
             n_I -= 1; n_R += 1
             @inbounds for r in 1:R
-                V[r] = max(0.0, V[r] - W_inf[j, r])
+                cv, ce = _inf_contrib(W_inf[j, r])
+                if cv > 0.0
+                    V_val[r], V_exp[r] = _lr_me_sub_nonneg(V_val[r], V_exp[r], cv, ce)
+                end
             end
         end
     end
     if n_I == 0
-        fill!(V, 0.0); fill!(V_peak, 0.0)
-    elseif any(r -> V_peak[r] > 0.0 && V[r] <= 1e-12 * V_peak[r], 1:R)
+        fill!(V_val, 0.0); fill!(V_exp, 0)
+        fill!(V_peak_val, 0.0); fill!(V_peak_exp, 0)
+    elseif any(r -> _lr_me_small_ratio(V_val[r], V_exp[r], V_peak_val[r], V_peak_exp[r]), 1:R)
         _recompute_V!()
     end
 
@@ -353,13 +440,12 @@ function simulate_lowrank(lr::LowRankContact,
     while t < t1 && n_I > 0
         t_next_rec = isempty(rec_heap) ? Inf : first(rec_heap)[1]
 
-        # Find earliest infection time under constant active loading vector V
+        # Find earliest infection time under constant active loading vector (V_val, V_exp)
         t_next_inf = Inf
         next_node = 0
         if mode === :channel_exact
             @inbounds for r in 1:R
-                vr = V[r]
-                vr > 0.0 || continue
+                V_val[r] > 0.0 || continue
                 ptr = ch_ptr[r]
                 nodes_r = ch_nodes[r]
                 q_r = ch_q[r]
@@ -372,20 +458,13 @@ function simulate_lowrank(lr::LowRankContact,
                 if ptr <= len_r
                     qi = q_r[ptr]
                     wi = w_r[ptr]
-                    acc_r = _lr_safe_prod2(wi, H[r])
-                    q_rem_r = max(0.0, qi - acc_r)
+                    av, ae = _lr_me_mul(wi, 0, H_val[r], H_exp[r])
+                    q_rem_r = _lr_me_q_rem(qi, av, ae)
                     dt_r = if q_rem_r == 0.0
                         0.0
                     else
-                        rate_r = _lr_safe_prod2(wi, vr)
-                        if isfinite(rate_r) && rate_r > 0.0
-                            q_rem_r / rate_r
-                        else
-                            mq, eq = frexp(q_rem_r)
-                            mw, ew = frexp(wi)
-                            mv, ev = frexp(vr)
-                            ldexp(mq / (mw * mv), eq - ew - ev)
-                        end
+                        rv, re = _lr_me_mul(wi, 0, V_val[r], V_exp[r])
+                        _lr_me_div_rate(q_rem_r, rv, re)
                     end
                     tc = t + dt_r
                     if tc < t_next_inf
@@ -397,56 +476,24 @@ function simulate_lowrank(lr::LowRankContact,
         else
             @inbounds for i in 1:N
                 state[i] == Int8(0) || continue
-                rate_i = 0.0
-                acc_i = 0.0
-                rate_ov = false
+                rate_v, rate_e = 0.0, 0
+                acc_v, acc_e = 0.0, 0
                 for r in 1:R
                     w = W_sus[i, r]
-                    if w != 0.0
-                        vr = V[r]
-                        if vr > 0.0
-                            tr = w * vr
-                            if !isfinite(tr) || abs(tr) < floatmin(Float64)
-                                rate_ov = true
-                            end
-                            rate_i += tr
+                    if w > 0.0
+                        if V_val[r] > 0.0
+                            tv, te = _lr_me_mul(w, 0, V_val[r], V_exp[r])
+                            rate_v, rate_e = _lr_me_add(rate_v, rate_e, tv, te)
                         end
-                        hr = H[r]
-                        if hr > 0.0
-                            acc_i += _lr_safe_prod2(w, hr)
+                        if H_val[r] > 0.0
+                            av, ae = _lr_me_mul(w, 0, H_val[r], H_exp[r])
+                            acc_v, acc_e = _lr_me_add(acc_v, acc_e, av, ae)
                         end
                     end
                 end
-                q_rem_i = max(0.0, Q_single[i] - acc_i)
-                dt_i = if !rate_ov && isfinite(rate_i) && rate_i > 0.0
-                    q_rem_i / rate_i
-                else
-                    e_max = typemin(Int)
-                    for r in 1:R
-                        w = W_sus[i, r]; vr = V[r]
-                        if w > 0.0 && vr > 0.0
-                            _, ew = frexp(w); _, ev = frexp(vr)
-                            e_term = ew + ev
-                            e_term > e_max && (e_max = e_term)
-                        end
-                    end
-                    e_max == typemin(Int) && continue
-                    rm_sum = 0.0
-                    for r in 1:R
-                        w = W_sus[i, r]; vr = V[r]
-                        if w > 0.0 && vr > 0.0
-                            mw, ew = frexp(w); mv, ev = frexp(vr)
-                            rm_sum += ldexp(mw * mv, (ew + ev) - e_max)
-                        end
-                    end
-                    rm_sum > 0.0 || continue
-                    if q_rem_i == 0.0
-                        0.0
-                    else
-                        mq, eq = frexp(q_rem_i)
-                        ldexp(mq / rm_sum, eq - e_max)
-                    end
-                end
+                rate_v > 0.0 || continue
+                q_rem_i = _lr_me_q_rem(Q_single[i], acc_v, acc_e)
+                dt_i = _lr_me_div_rate(q_rem_i, rate_v, rate_e)
                 tc = t + dt_i
                 if tc < t_next_inf
                     t_next_inf = tc
@@ -458,8 +505,13 @@ function simulate_lowrank(lr::LowRankContact,
         t_ev = min(t_next_rec, t_next_inf)
         if t_ev > t1
             dt_rem = t1 - t
-            @inbounds for r in 1:R
-                H[r] += V[r] * dt_rem
+            if dt_rem > 0.0
+                @inbounds for r in 1:R
+                    if V_val[r] > 0.0
+                        dv, de = _lr_me_mul(V_val[r], V_exp[r], dt_rem, 0)
+                        H_val[r], H_exp[r] = _lr_me_add(H_val[r], H_exp[r], dv, de)
+                    end
+                end
             end
             t = t1
             break
@@ -475,8 +527,13 @@ function simulate_lowrank(lr::LowRankContact,
         end
 
         dt_ev = t_ev - t
-        @inbounds for r in 1:R
-            H[r] += V[r] * dt_ev
+        if dt_ev > 0.0
+            @inbounds for r in 1:R
+                if V_val[r] > 0.0
+                    dv, de = _lr_me_mul(V_val[r], V_exp[r], dt_ev, 0)
+                    H_val[r], H_exp[r] = _lr_me_add(H_val[r], H_exp[r], dv, de)
+                end
+            end
         end
         t = t_ev
 
@@ -491,9 +548,12 @@ function simulate_lowrank(lr::LowRankContact,
                 τ = draw_dwell(noise, dwell_dist, UInt64(cur_inf), 0, 1)
                 push!(rec_heap, (t + τ, cur_inf))
                 @inbounds for r in 1:R
-                    V[r] += W_inf[cur_inf, r]
-                    if V[r] > V_peak[r]
-                        V_peak[r] = V[r]
+                    cv, ce = _inf_contrib(W_inf[cur_inf, r])
+                    if cv > 0.0
+                        V_val[r], V_exp[r] = _lr_me_add(V_val[r], V_exp[r], cv, ce)
+                        if _lr_me_gt(V_val[r], V_exp[r], V_peak_val[r], V_peak_exp[r])
+                            V_peak_val[r] = V_val[r]; V_peak_exp[r] = V_exp[r]
+                        end
                     end
                 end
                 if save_grid === nothing
@@ -503,7 +563,7 @@ function simulate_lowrank(lr::LowRankContact,
                 if n_S > 0
                     if mode === :channel_exact
                         @inbounds for r in 1:R
-                            V[r] > 0.0 || continue
+                            V_val[r] > 0.0 || continue
                             ptr = ch_ptr[r]
                             nodes_r = ch_nodes[r]
                             q_r = ch_q[r]
@@ -513,24 +573,30 @@ function simulate_lowrank(lr::LowRankContact,
                                 ptr += 1
                             end
                             ch_ptr[r] = ptr
-                            if ptr <= len_r && _lr_safe_prod2(w_r[ptr], H[r]) >= q_r[ptr]
-                                cur_inf = nodes_r[ptr]
-                                break
+                            if ptr <= len_r
+                                av, ae = _lr_me_mul(w_r[ptr], 0, H_val[r], H_exp[r])
+                                if _lr_me_ge_f64(av, ae, q_r[ptr])
+                                    cur_inf = nodes_r[ptr]
+                                    break
+                                end
                             end
                         end
                     else
                         @inbounds for i in 1:N
                             state[i] == Int8(0) || continue
-                            acc_i = 0.0
+                            acc_v, acc_e = 0.0, 0
                             has_rate_i = false
                             for r in 1:R
                                 w = W_sus[i, r]
                                 if w > 0.0
-                                    V[r] > 0.0 && (has_rate_i = true)
-                                    H[r] > 0.0 && (acc_i += _lr_safe_prod2(w, H[r]))
+                                    V_val[r] > 0.0 && (has_rate_i = true)
+                                    if H_val[r] > 0.0
+                                        av, ae = _lr_me_mul(w, 0, H_val[r], H_exp[r])
+                                        acc_v, acc_e = _lr_me_add(acc_v, acc_e, av, ae)
+                                    end
                                 end
                             end
-                            if has_rate_i && acc_i >= Q_single[i]
+                            if has_rate_i && _lr_me_ge_f64(acc_v, acc_e, Q_single[i])
                                 cur_inf = i
                                 break
                             end
@@ -548,14 +614,18 @@ function simulate_lowrank(lr::LowRankContact,
                     n_I -= 1; n_R += 1
                     rec_fired_tie = true
                     @inbounds for r in 1:R
-                        V[r] = max(0.0, V[r] - W_inf[j, r])
+                        cv, ce = _inf_contrib(W_inf[j, r])
+                        if cv > 0.0
+                            V_val[r], V_exp[r] = _lr_me_sub_nonneg(V_val[r], V_exp[r], cv, ce)
+                        end
                     end
                 end
             end
             if rec_fired_tie
                 if n_I == 0
-                    fill!(V, 0.0); fill!(V_peak, 0.0)
-                elseif any(r -> V_peak[r] > 0.0 && V[r] <= 1e-12 * V_peak[r], 1:R)
+                    fill!(V_val, 0.0); fill!(V_exp, 0)
+                    fill!(V_peak_val, 0.0); fill!(V_peak_exp, 0)
+                elseif any(r -> _lr_me_small_ratio(V_val[r], V_exp[r], V_peak_val[r], V_peak_exp[r]), 1:R)
                     _recompute_V!()
                 end
             end
@@ -579,13 +649,17 @@ function simulate_lowrank(lr::LowRankContact,
                     rec_t[j] = t
                     n_I -= 1; n_R += 1
                     @inbounds for r in 1:R
-                        V[r] = max(0.0, V[r] - W_inf[j, r])
+                        cv, ce = _inf_contrib(W_inf[j, r])
+                        if cv > 0.0
+                            V_val[r], V_exp[r] = _lr_me_sub_nonneg(V_val[r], V_exp[r], cv, ce)
+                        end
                     end
                 end
             end
             if n_I == 0
-                fill!(V, 0.0); fill!(V_peak, 0.0)
-            elseif any(r -> V_peak[r] > 0.0 && V[r] <= 1e-12 * V_peak[r], 1:R)
+                fill!(V_val, 0.0); fill!(V_exp, 0)
+                fill!(V_peak_val, 0.0); fill!(V_peak_exp, 0)
+            elseif any(r -> _lr_me_small_ratio(V_val[r], V_exp[r], V_peak_val[r], V_peak_exp[r]), 1:R)
                 _recompute_V!()
             end
             if save_grid === nothing
@@ -611,7 +685,7 @@ function simulate_lowrank(lr::LowRankContact,
         push!(ts_out, t1); push!(S_out, n_S); push!(I_out, n_I); push!(R_out, n_R)
     end
 
-    H_out = Float64[col_shifts[r] == 0 ? H[r] : ldexp(H[r], col_shifts[r]) for r in 1:R]
+    H_out = Float64[_lr_me_to_f64(H_val[r], H_exp[r] + col_shifts[r]) for r in 1:R]
     return LowRankSolution(ts_out, S_out, I_out, R_out, H_out, n_sec, n_init + n_sec,
                            inf_t, rec_t, mode, SciMLBase.ReturnCode.Success)
 end
@@ -762,8 +836,21 @@ function draw_correlated_traits(traits::AbstractCorrelatedTraits, N::Integer;
     else
         0.0
     end
-    inv_Nf = 1.0 / Float64(Nf)
-    eab = sum(_lr_safe_prod3(A[i], B[i], inv_Nf) for i in 1:Nf)
+    # R24-L2: Sum exponent-scaled A[i]*B[i] before dividing by Nf to prevent subnormal underflow
+    eab_v, eab_e = 0.0, 0
+    @inbounds for i in 1:Nf
+        ai, bi = A[i], B[i]
+        if ai > 0.0 && bi > 0.0
+            pv, pe = _lr_me_mul(ai, 0, bi, 0)
+            eab_v, eab_e = _lr_me_add(eab_v, eab_e, pv, pe)
+        end
+    end
+    eab = if eab_v == 0.0
+        0.0
+    else
+        mN, eN = frexp(Float64(Nf))
+        ldexp(eab_v / mN, eab_e - eN)
+    end
     return (A = A, B = B, emp_corr = corr, emp_eab = eab)
 end
 
@@ -811,13 +898,24 @@ function final_size_correlated_traits(traits::AbstractCorrelatedTraits,
     end
     sort!(sus_pairs; by = first)
 
-    H = 0.0
+    # R24-H7: Track cumulative hazard in mantissa-exponent form (H_val, H_exp) so H > floatmax
+    # never triggers false infections for tiny-susceptibility individuals.
+    mN_fs, eN_fs = frexp(Nf)
+    @inline function _fs_add_h(hv::Float64, he::Int, b_j::Float64, τ_j::Float64)::Tuple{Float64, Int}
+        (βf > 0.0 && b_j > 0.0 && τ_j > 0.0) || return (hv, he)
+        if isinf(τ_j)
+            return (Inf, 0)
+        end
+        dv, de = _lr_me_mul(βf, 0, b_j, 0)
+        dv, de = _lr_me_mul(dv, de, τ_j, 0)
+        dv, de = _lr_me_norm(dv / mN_fs, de - eN_fs)
+        return isinf(hv) ? (Inf, 0) : _lr_me_add(hv, he, dv, de)
+    end
+    H_val, H_exp = 0.0, 0
     for k in 1:i0
         j = s0 + k
         τ = draw_dwell(noise, dwell_dist, UInt64(j), 0, 1)
-        if βf > 0.0 && B[j] > 0.0 && τ > 0.0
-            H += _lr_safe_prod4(βf, 1.0 / Nf, B[j], τ)
-        end
+        H_val, H_exp = _fs_add_h(H_val, H_exp, B[j], τ)
     end
 
     infected = falses(N_tot)
@@ -829,16 +927,21 @@ function final_size_correlated_traits(traits::AbstractCorrelatedTraits,
     n_sus_pos = length(sus_pairs)
     while ptr <= n_sus_pos
         _, qi, ai, i = sus_pairs[ptr]
-        (isinf(H) || _lr_safe_prod2(ai, H) >= qi) || break
+        reaches = if isinf(H_val)
+            true
+        else
+            pv, pe = _lr_me_mul(ai, 0, H_val, H_exp)
+            _lr_me_ge_f64(pv, pe, qi)
+        end
+        reaches || break
         infected[i] = true
         z += 1
         τ = draw_dwell(noise, dwell_dist, UInt64(i), 0, 1)
-        if βf > 0.0 && B[i] > 0.0 && τ > 0.0
-            H += _lr_safe_prod4(βf, 1.0 / Nf, B[i], τ)
-        end
+        H_val, H_exp = _fs_add_h(H_val, H_exp, B[i], τ)
         ptr += 1
     end
-    return (final_size = z, attack_rate = z / max(1, s0), total_hazard = H,
+    H_out = isinf(H_val) ? Inf : _lr_me_to_f64(H_val, H_exp)
+    return (final_size = z, attack_rate = z / max(1, s0), total_hazard = H_out,
             A = A, B = B, emp_corr = tr.emp_corr, emp_eab = tr.emp_eab,
             infected_mask = infected)
 end
@@ -870,10 +973,12 @@ function simulate_correlated_traits(traits::AbstractCorrelatedTraits,
     (isfinite(βf) && βf >= 0.0) || throw(ArgumentError("β must be finite and >= 0; got $β."))
     N_tot >= 1 || throw(ArgumentError("simulate_correlated_traits requires S0 + I0 >= 1; got S0=$s0, I0=$i0."))
     tr = draw_correlated_traits(traits, N_tot; noise = noise)
-    # Balance binary exponent of (β / N) across W_sus and W_inf to avoid intermediate overflow/underflow
+    # R24-H8: Pass unshifted raw traits (tr.A, tr.B) and carry (β / N) via exact mantissa-exponent
+    # scaling inside simulate_lowrank so mixed-scale traits (e.g. 1e-300 alongside 1e308) never underflow!
     W_sus = Matrix{Float64}(undef, N_tot, 1)
     W_inf = Matrix{Float64}(undef, N_tot, 1)
-    k_sus = 0
+    scale_m = 1.0
+    scale_e = 0
     if βf == 0.0
         @inbounds for i in 1:N_tot
             W_sus[i, 1] = tr.A[i]
@@ -882,32 +987,18 @@ function simulate_correlated_traits(traits::AbstractCorrelatedTraits,
     else
         mβ, eβ = frexp(βf)
         mN, eN = frexp(Nf)
-        m_ratio = mβ / mN
-        e_ratio = eβ - eN
-        max_a = maximum(tr.A)
-        max_b = maximum(tr.B)
-        ea_max = max_a > 0.0 ? exponent(max_a) : 0
-        eb_max = max_b > 0.0 ? exponent(max_b) : 0
-        # Choose shift `k` on W_sus and `e_ratio - k` on W_inf so both maxima stay near exponent 0
-        k_ideal = fld(e_ratio + eb_max - ea_max, 2)
-        k_lo = max(-1020 - ea_max, e_ratio + eb_max - 1020)
-        k_hi = min(1020 - ea_max, e_ratio + eb_max + 1020)
-        k_sus = k_lo <= k_hi ? clamp(k_ideal, k_lo, k_hi) : clamp(k_ideal, -1020 - ea_max, 1020 - ea_max)
-        k_inf = e_ratio - k_sus
+        scale_m, ex_r = frexp(mβ / mN)
+        scale_e = (eβ - eN) + ex_r
         @inbounds for i in 1:N_tot
-            W_sus[i, 1] = ldexp(tr.A[i], k_sus)
-            W_inf[i, 1] = ldexp(tr.B[i], k_inf) * m_ratio
+            W_sus[i, 1] = tr.A[i]
+            W_inf[i, 1] = tr.B[i]
         end
     end
     lr = LowRankContact(W_sus, W_inf)
     init_inf = collect((s0 + 1):N_tot)
-    sol = simulate_lowrank(lr, init_inf, dwell_dist, tspan;
-                           mode = :channel_exact, saveat = saveat, noise = noise)
-    if k_sus != 0
-        # Restore cumulative hazard H to unshifted units W_inf[j, 1] = (β / N) * B_j
-        sol.H .= ldexp.(sol.H, k_sus)
-    end
-    return sol
+    return simulate_lowrank(lr, init_inf, dwell_dist, tspan;
+                            mode = :channel_exact, saveat = saveat, noise = noise,
+                            _inf_scale_mult = scale_m, _inf_scale_exp = scale_e)
 end
 
 # ---------------------------------------------------------------------------
@@ -1090,8 +1181,65 @@ end
 function build_epn(contact::MultiLayer, dwell_dist::UnivariateDistribution;
                    β::Real = 1.0,
                    noise::AbstractSellkeNoise = SellkeNoise(1, 1))::EpidemicPercolationNetwork
-    net = _multilayer_to_network(contact; include_global = true)
-    return build_epn(net, dwell_dist; β = β, noise = noise)
+    # R24-M19: Sample each layer and global mixing via exponent-safe _lr_safe_prod4 directly
+    # so subnormal β_global / N or layer.β / length(grp) never underflows to 0 before multiplying β * τ_j.
+    N = contact.N
+    βf = Float64(β)
+    (isfinite(βf) && βf >= 0.0) || throw(ArgumentError("β must be finite and >= 0."))
+    dwells = [draw_dwell(noise, dwell_dist, UInt64(j), 0, 1) for j in 1:N]
+    src = Int[]
+    dst = Int[]
+    if βf > 0.0
+        for (l_idx, layer) in enumerate(contact.layers)
+            layer.β > 0.0 || continue
+            for grp in layer.groups
+                m = length(grp)
+                m <= 1 && continue
+                inv_denom = layer.freq_dep ? (1.0 / Float64(m)) : 1.0
+                for a in 1:m, b in 1:m
+                    a == b && continue
+                    j = grp[a]; i = grp[b]
+                    e_thresh = draw_exp(noise, LANE_Q_IND, pack_entity_id(l_idx + 2, j), i, 1)
+                    if _lr_safe_prod4(βf, layer.β, inv_denom, dwells[j]) >= e_thresh
+                        push!(src, j); push!(dst, i)
+                    end
+                end
+            end
+        end
+        if contact.β_global > 0.0
+            inv_N = 1.0 / Float64(N)
+            for j in 1:N
+                rate_j = _lr_safe_prod4(βf, contact.β_global, inv_N, dwells[j])
+                rate_j > 0.0 || continue
+                p_edge = -expm1(-rate_j)
+                if N <= 500
+                    for i in 1:N
+                        i == j && continue
+                        u = draw_uniform(noise, LANE_Q_IND, pack_entity_id(2, j), i, 1)
+                        if u < p_edge
+                            push!(src, j); push!(dst, i)
+                        end
+                    end
+                else
+                    log1mp = -rate_j
+                    step_k = 1
+                    i = 0
+                    while true
+                        u = draw_uniform(noise, LANE_Q_IND, pack_entity_id(2, j), step_k, 1)
+                        step_k += 1
+                        skip_f = log(u) / log1mp
+                        (!isfinite(skip_f) || skip_f >= Float64(N - i)) && break
+                        skip = floor(Int, skip_f)
+                        i += skip + 1
+                        i > N && break
+                        i == j && continue
+                        push!(src, j); push!(dst, i)
+                    end
+                end
+            end
+        end
+    end
+    return _build_csr_from_directed(N, src, dst, dwells)
 end
 
 function _bfs_reachable(N::Int, ptr::Vector{Int}, nbr::Vector{Int},

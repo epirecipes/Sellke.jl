@@ -1077,14 +1077,47 @@ end
             return la
         elseif !isfinite(lbp)
             return la
-        elseif lbp >= lap
-            return oftype(la, -Inf)
-        elseif lap > -1e-6 && Distributions.partype(u) <: AbstractFloat
-            c_hi = _safe_cdf(u, hi)
-            if c_hi < 0.5
-                p_lo_strict = max(0.0, _safe_cdf(u, lo) - _atom_prob_comp(u, lo))
-                mass = max(0.0, c_hi - p_lo_strict)
-                return mass > 0.0 ? oftype(la, log(mass)) : oftype(la, -Inf)
+        elseif lbp >= lap || lap > -1e-6
+            # R24-M29: Deep left-tail truncation (where logccdf(lo) ≈ logccdf(hi) ≈ 0) —
+            # compute log Z in logcdf-space (AD-safe) and fall back to bounded discrete log-PMF sum.
+            lf_hi = _logcdf_inclusive_ad(u, hi, tol_hi)
+            lf_lo = _logcdf_strict_ad(u, lo, tol_lo)
+            lf_hip, lf_lop = _primal_f64(lf_hi), _primal_f64(lf_lo)
+            if isfinite(lf_hip)
+                if !isfinite(lf_lop)
+                    return oftype(la, lf_hi)
+                elseif lf_lop < lf_hip
+                    return oftype(la, lf_hi + log(-expm1(lf_lo - lf_hi)))
+                end
+            end
+            if _is_integer_lattice_dist(u)
+                d_lo = try Float64(Distributions.minimum(u)) catch; -Inf end
+                d_hi = try Float64(Distributions.maximum(u)) catch; Inf end
+                k_lo_f = ceil(max(lo, d_lo))
+                k_hi_f = floor(min(hi, d_hi))
+                if isfinite(k_lo_f) && isfinite(k_hi_f) && k_lo_f <= k_hi_f &&
+                   (k_hi_f - k_lo_f) <= 10_000.0 &&
+                   abs(k_lo_f) < Float64(typemax(Int) - 1024) && abs(k_hi_f) < Float64(typemax(Int) - 1024)
+                    k_lo_i, k_hi_i = Int(k_lo_f), Int(k_hi_f)
+                    lps = [_logpdf_ad(u, Float64(k), 0.0) for k in k_lo_i:k_hi_i]
+                    m_p = -Inf
+                    for lp in lps
+                        v = _primal_f64(lp)
+                        v > m_p && (m_p = v)
+                    end
+                    if isfinite(m_p)
+                        z_sum = zero(la)
+                        for lp in lps
+                            isfinite(_primal_f64(lp)) && (z_sum += exp(lp - m_p))
+                        end
+                        if _primal_f64(z_sum) > 0.0
+                            return oftype(la, m_p + log(z_sum))
+                        end
+                    end
+                end
+            end
+            if lbp >= lap
+                return oftype(la, -Inf)
             end
         end
         return la + log(-expm1(lb - la))

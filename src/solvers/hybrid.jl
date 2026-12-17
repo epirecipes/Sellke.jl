@@ -827,7 +827,10 @@ function _apply_hybrid_state_pulses!(pulses::Vector{StatePulse}, t::Float64,
                                      track_absorbing::BitVector,
                                      u::Vector{Int}, u_counts::Vector{Float64}, u_eff::Vector{Float64},
                                      noise::AbstractSellkeNoise, st,
-                                     driven_inf_weights::Vector{Dict{UInt64, Float64}})
+                                     driven_inf_weights::Vector{Dict{UInt64, Float64}},
+                                     u_eff_exp::Union{Nothing, Vector{Int}} = nothing,
+                                     Λ_val::Union{Nothing, Vector{Float64}} = nothing,
+                                     Λ_exp::Union{Nothing, Vector{Int}} = nothing)
     isempty(pulses) && return (false, event_heap)
     changed = false
     is_auto = plan.is_auto
@@ -868,7 +871,7 @@ function _apply_hybrid_state_pulses!(pulses::Vector{StatePulse}, t::Float64,
                     end
                 end
                 if has_het_inf && inf_dists[src] !== nothing && !has_k_src
-                    _sub_u_eff_exact!(u_eff, src, u[src], w_rem_tot, event_heap, absorbing_occ, driven_inf_weights)
+                    _sub_u_eff_exact!(u_eff, src, u[src], w_rem_tot, event_heap, absorbing_occ, driven_inf_weights, nothing, nothing, u_eff_exp)
                 elseif (!has_het_inf || inf_dists[src] === nothing) && !has_k_src
                     u_eff[src] = Float64(u[src])
                 end
@@ -882,7 +885,7 @@ function _apply_hybrid_state_pulses!(pulses::Vector{StatePulse}, t::Float64,
                         rem_eid = _pop_random_active!(pools[src_c], noise, st.entry_agent_seq, 1)
                         if has_d_inf_src && !has_k_src
                             w_old = pop!(driven_inf_weights[src], rem_eid, 1.0)
-                            _sub_u_eff_exact!(u_eff, src, u[src], w_old, event_heap, absorbing_occ, driven_inf_weights)
+                            _sub_u_eff_exact!(u_eff, src, u[src], w_old, event_heap, absorbing_occ, driven_inf_weights, nothing, nothing, u_eff_exp)
                         end
                         if has_k_src && active_inf_pool !== nothing
                             _remove_active_infective!(active_inf_pool, rem_eid)
@@ -921,7 +924,7 @@ function _apply_hybrid_state_pulses!(pulses::Vector{StatePulse}, t::Float64,
                         draw_from_dist(noise, LANE_HET_INF, d_inf, eid, dst, next_hop)
                     end
                     if d_inf !== nothing && !has_k_dst
-                        u_eff[dst] += ι
+                        u_eff_exp === nothing ? (u_eff[dst] += ι) : _add_u_eff_scaled!(u_eff, u_eff_exp, dst, ι)
                     elseif !has_k_dst
                         u_eff[dst] += 1.0
                     end
@@ -946,12 +949,13 @@ function _apply_hybrid_state_pulses!(pulses::Vector{StatePulse}, t::Float64,
                 d_inf_dst = has_het_inf ? inf_dists[dst] : nothing
                 if use_pools && dst_c != 0
                     for _ in 1:n_move
-                        eid_d = _insert_reentrant!(pools[dst_c], Λ, groups_by_class[dst_c], noise)
+                        eid_d = _insert_reentrant!(pools[dst_c], Λ, groups_by_class[dst_c], noise;
+                                                   Λ_val = Λ_val, Λ_exp = Λ_exp)
                         if d_inf_dst !== nothing || has_k_dst
                             ι_d = d_inf_dst === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_INF, d_inf_dst, eid_d, dst, 1)
                             driven_inf_weights[dst][eid_d] = ι_d
                             if d_inf_dst !== nothing && !has_k_dst
-                                u_eff[dst] += ι_d
+                                u_eff_exp === nothing ? (u_eff[dst] += ι_d) : _add_u_eff_scaled!(u_eff, u_eff_exp, dst, ι_d)
                             end
                             if has_k_dst && active_inf_pool !== nothing
                                 _add_active_infective!(active_inf_pool, eid_d, dst, t, 0.0, ι_d)
@@ -981,7 +985,7 @@ function _apply_hybrid_state_pulses!(pulses::Vector{StatePulse}, t::Float64,
                     d_inf = has_het_inf ? inf_dists[dst] : nothing
                     ι = d_inf === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_INF, d_inf, eid, dst, 1)
                     if d_inf !== nothing && !has_k_dst
-                        u_eff[dst] += ι
+                        u_eff_exp === nothing ? (u_eff[dst] += ι) : _add_u_eff_scaled!(u_eff, u_eff_exp, dst, ι)
                     elseif !has_k_dst
                         u_eff[dst] += 1.0
                     end
@@ -1006,12 +1010,13 @@ function _apply_hybrid_state_pulses!(pulses::Vector{StatePulse}, t::Float64,
                 d_inf_dst = has_het_inf ? inf_dists[dst] : nothing
                 if use_pools && dst_c != 0
                     for _ in 1:n_add
-                        eid_d = _insert_reentrant!(pools[dst_c], Λ, groups_by_class[dst_c], noise)
+                        eid_d = _insert_reentrant!(pools[dst_c], Λ, groups_by_class[dst_c], noise;
+                                                   Λ_val = Λ_val, Λ_exp = Λ_exp)
                         if d_inf_dst !== nothing || has_k_dst
                             ι_d = d_inf_dst === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_INF, d_inf_dst, eid_d, dst, 1)
                             driven_inf_weights[dst][eid_d] = ι_d
                             if d_inf_dst !== nothing && !has_k_dst
-                                u_eff[dst] += ι_d
+                                u_eff_exp === nothing ? (u_eff[dst] += ι_d) : _add_u_eff_scaled!(u_eff, u_eff_exp, dst, ι_d)
                             end
                             if has_k_dst && active_inf_pool !== nothing
                                 _add_active_infective!(active_inf_pool, eid_d, dst, t, 0.0, ι_d)
@@ -1458,9 +1463,28 @@ struct _CalTimeRHS{FH, FB, FE, CF, K, AM}
     kernel_vec::K
     active_inf_pool::AM
     u_eff_exp::Union{Nothing, Vector{Int}}
+    ov_scale::Union{Nothing, Vector{Float64}}
 end
 
-# 24-argument compatibility constructor defaulting `u_eff_exp = nothing`
+# 25-argument compatibility constructor defaulting `ov_scale = nothing`
+_CalTimeRHS(n_xc::Int, nG::Int, nE::Int, dxc_buf::Vector{Float64},
+            gh_tmp::Vector{Float64}, er_tmp::Vector{Float64},
+            h_buf::Vector{Float64}, h_alt_buf::Vector{Float64},
+            u_counts::Vector{Float64}, u_eff::Vector{Float64}, u::Vector{Int},
+            driven_h_eval::_CompiledHazards{FH}, driven_het_base_eval::_CompiledHazards{FB},
+            het_rx_mode::Vector{Int}, entry_eval::_CompiledHazards{FE},
+            cflow::CF, groups::Vector{_DrivenExitGroup}, grp_rx_pos::Vector{Vector{Int}},
+            has_driven_rxs::Bool, has_entries::Bool,
+            inf_dists::Vector{Union{Nothing, UnivariateDistribution}}, has_het_inf::Bool,
+            kernel_vec::K, active_inf_pool::AM,
+            u_eff_exp::Union{Nothing, Vector{Int}}) where {FH, FB, FE, CF, K, AM} =
+    _CalTimeRHS(n_xc, nG, nE, dxc_buf, gh_tmp, er_tmp, h_buf, h_alt_buf,
+                u_counts, u_eff, u, driven_h_eval, driven_het_base_eval,
+                het_rx_mode, entry_eval, cflow, groups, grp_rx_pos,
+                has_driven_rxs, has_entries, inf_dists, has_het_inf,
+                kernel_vec, active_inf_pool, u_eff_exp, nothing)
+
+# 24-argument compatibility constructor defaulting `u_eff_exp = nothing, ov_scale = nothing`
 _CalTimeRHS(n_xc::Int, nG::Int, nE::Int, dxc_buf::Vector{Float64},
             gh_tmp::Vector{Float64}, er_tmp::Vector{Float64},
             h_buf::Vector{Float64}, h_alt_buf::Vector{Float64},
@@ -1475,7 +1499,7 @@ _CalTimeRHS(n_xc::Int, nG::Int, nE::Int, dxc_buf::Vector{Float64},
                 u_counts, u_eff, u, driven_h_eval, driven_het_base_eval,
                 het_rx_mode, entry_eval, cflow, groups, grp_rx_pos,
                 has_driven_rxs, has_entries, inf_dists, has_het_inf,
-                kernel_vec, active_inf_pool, nothing)
+                kernel_vec, active_inf_pool, nothing, nothing)
 
 function (f::_CalTimeRHS{FH, FB, FE, CF, K, AM})(dy::Vector{Float64}, y::Vector{Float64}, tau::Float64) where {FH, FB, FE, CF, K, AM}
     n_xc = f.n_xc
@@ -1492,8 +1516,10 @@ function (f::_CalTimeRHS{FH, FB, FE, CF, K, AM})(dy::Vector{Float64}, y::Vector{
                           f.inf_dists, f.has_het_inf, f.kernel_vec, f.active_inf_pool, f.u_eff_exp;
                           trial_stage = true)
     nG = f.nG
+    ovs = f.ov_scale
     @inbounds for g in 1:nG
-        dy[n_xc + g] = f.gh_tmp[g]
+        gh_g = f.gh_tmp[g]
+        dy[n_xc + g] = (ovs !== nothing && ovs[g] != 1.0) ? _lr_safe_prod2(gh_g, ovs[g]) : gh_g
     end
     @inbounds for e in 1:f.nE
         dy[n_xc + nG + e] = f.er_tmp[e]
@@ -1572,23 +1598,37 @@ function (f::_CalTimeRHS{FH, FB, FE, CF, K, AM})(dy::AbstractVector, y::Abstract
             if need_base
                 f.driven_het_base_eval.eval!(h_alt, uc_T, tau)
             end
-            h_eff = need_eff ? (hv = Vector{T}(undef, length(f.h_buf)); f.driven_h_eval.eval!(hv, ue_T, tau); hv) : h_alt
+            # R24-H14: Apply u_eff_exp scaling in generic Dual _CalTimeRHS
+            ue_full = if f.u_eff_exp !== nothing && (need_eff || f.driven_het_base_eval.eval! isa _DualHetBaseEval)
+                T[f.u_eff_exp[i] == 0 ? ue_T[i] : _safe_ldexp_scale(ue_T[i], f.u_eff_exp[i]) for i in 1:n_sp]
+            else
+                ue_T
+            end
+            h_eff = need_eff ? (hv = Vector{T}(undef, length(f.h_buf)); f.driven_h_eval.eval!(hv, ue_full, tau); hv) : h_alt
             @inbounds for k in eachindex(f.het_rx_mode)
                 m = f.het_rx_mode[k]
                 if m > 0
-                    h_T[k] = h_alt[k] * ue_T[m]
+                    em = f.u_eff_exp === nothing ? 0 : f.u_eff_exp[m]
+                    prod_km = h_alt[k] * ue_T[m]
+                    h_T[k] = em == 0 ? prod_km : _safe_ldexp_scale(prod_km, em)
                 elseif m == -1
                     h_T[k] = h_eff[k]
                 end
             end
             if f.driven_het_base_eval.eval! isa _DualHetBaseEval
-                _eval_dual_het_entries!(f.driven_het_base_eval.eval!, h_T, uc_T, ue_T, tau)
+                _eval_dual_het_entries!(f.driven_het_base_eval.eval!, h_T, uc_T, ue_full, tau)
             end
         end
     end
     hm = (CF !== Nothing) ? f.cflow.hazard_multiplier : nothing
     xc_v = @view(y[1:n_xc])
-    xd_hm = (f.has_het_inf || K !== Nothing) ? ue_T : f.u
+    ue_hm = if f.u_eff_exp !== nothing && (f.has_het_inf || K !== Nothing)
+        T[f.u_eff_exp[i] == 0 ? ue_T[i] : _safe_ldexp_scale(ue_T[i], f.u_eff_exp[i]) for i in 1:n_sp]
+    else
+        ue_T
+    end
+    xd_hm = (f.has_het_inf || K !== Nothing) ? ue_hm : f.u
+    ovs = f.ov_scale
     @inbounds for g in 1:nG
         if f.u[f.groups[g].src_sp] == 0
             dy[n_xc + g] = zero(T)
@@ -1606,7 +1646,7 @@ function (f::_CalTimeRHS{FH, FB, FE, CF, K, AM})(dy::AbstractVector, y::Abstract
             mv = hm(xc_v, xd_g, g, tau)
             s = mv > zero(T) ? s * mv : zero(T)
         end
-        dy[n_xc + g] = s
+        dy[n_xc + g] = (ovs !== nothing && ovs[g] != 1.0) ? (s * convert(T, ovs[g])) : s
     end
     if f.has_entries
         er_T = Vector{T}(undef, nE)
@@ -1840,22 +1880,35 @@ function (f::_CHVRHS{FH, FB, FE, CF, K, AM})(dy::AbstractVector, y::AbstractVect
             if need_base
                 f.driven_het_base_eval.eval!(h_alt, uc_T, t_cal)
             end
-            h_eff = need_eff ? (hv = Vector{T}(undef, length(f.h_buf)); f.driven_h_eval.eval!(hv, ue_T, t_cal); hv) : h_alt
+            # R24-H14: Apply u_eff_exp scaling in generic Dual _CHVRHS
+            ue_full = if f.u_eff_exp !== nothing && (need_eff || f.driven_het_base_eval.eval! isa _DualHetBaseEval)
+                T[f.u_eff_exp[i] == 0 ? ue_T[i] : _safe_ldexp_scale(ue_T[i], f.u_eff_exp[i]) for i in 1:n_sp]
+            else
+                ue_T
+            end
+            h_eff = need_eff ? (hv = Vector{T}(undef, length(f.h_buf)); f.driven_h_eval.eval!(hv, ue_full, t_cal); hv) : h_alt
             @inbounds for k in eachindex(f.het_rx_mode)
                 m = f.het_rx_mode[k]
                 if m > 0
-                    h_T[k] = h_alt[k] * ue_T[m]
+                    em = f.u_eff_exp === nothing ? 0 : f.u_eff_exp[m]
+                    prod_km = h_alt[k] * ue_T[m]
+                    h_T[k] = em == 0 ? prod_km : _safe_ldexp_scale(prod_km, em)
                 elseif m == -1
                     h_T[k] = h_eff[k]
                 end
             end
             if f.driven_het_base_eval.eval! isa _DualHetBaseEval
-                _eval_dual_het_entries!(f.driven_het_base_eval.eval!, h_T, uc_T, ue_T, t_cal)
+                _eval_dual_het_entries!(f.driven_het_base_eval.eval!, h_T, uc_T, ue_full, t_cal)
             end
         end
     end
     hm = (CF !== Nothing) ? f.cflow.hazard_multiplier : nothing
-    xd_hm = (f.has_het_inf || K !== Nothing) ? ue_T : f.u
+    ue_hm = if f.u_eff_exp !== nothing && (f.has_het_inf || K !== Nothing)
+        T[f.u_eff_exp[i] == 0 ? ue_T[i] : _safe_ldexp_scale(ue_T[i], f.u_eff_exp[i]) for i in 1:n_sp]
+    else
+        ue_T
+    end
+    xd_hm = (f.has_het_inf || K !== Nothing) ? ue_hm : f.u
     gh_T = Vector{T}(undef, nG)
     @inbounds for g in 1:nG
         if f.u[f.groups[g].src_sp] == 0
@@ -1996,17 +2049,41 @@ function _step_calendar_time!(
     has_het_inf::Bool,
     kernel_vec::K,
     active_inf_pool::AM,
-    u_eff_exp::Union{Nothing, Vector{Int}} = nothing
+    u_eff_exp::Union{Nothing, Vector{Int}} = nothing,
+    Λ_val::Union{Nothing, Vector{Float64}} = nothing,
+    Λ_exp::Union{Nothing, Vector{Int}} = nothing
 ) where {A, FH, FB, FE, CF, K, AM}
     n_xc = length(xc)
     nG = length(groups)
     nE = length(entry_residuals)
 
+    # R24-H10: Support overflowed positive susceptibility (e / α == Inf) via dose-scaled ODE channels
+    ov_scale = ones(Float64, nG)
+    group_is_ov = falses(nG)
+    any_ov_scale = false
     has_zero_rem = false
     @inbounds for g in 1:nG
         grp = groups[g]
-        q_next = _peek_group_threshold(pools[grp.class_idx], grp.group_local)
+        pool_g = pools[grp.class_idx]
+        q_next = _peek_group_threshold(pool_g, grp.group_local)
         rq = isfinite(q_next) ? max(0.0, q_next - Λ[g]) : Inf
+        if !isempty(pool_g.overflow_heaps)
+            ag_ov, e_ov, α_ov = _peek_overflow_agent(pool_g, grp.group_local)
+            if ag_ov != 0
+                acc_dose = (Λ_val !== nothing && Λ_exp !== nothing && Λ_val[g] > 0.0) ?
+                           _fs_safe_prod3_exp(α_ov, Λ_val[g], 1.0, Λ_exp[g]) :
+                           _lr_safe_prod2(α_ov, Λ[g])
+                e_rem = max(0.0, e_ov - acc_dose)
+                ov_earlier = !isfinite(rq) || e_rem == 0.0 ||
+                             (rq > 0.0 && (log(e_rem) - log(α_ov)) < log(rq))
+                if ov_earlier
+                    rq = e_rem
+                    ov_scale[g] = α_ov
+                    group_is_ov[g] = true
+                    any_ov_scale = true
+                end
+            end
+        end
         rem_Q[g] = rq
         rq == 0.0 && (has_zero_rem = true)
     end
@@ -2017,7 +2094,7 @@ function _step_calendar_time!(
                               inf_dists, has_het_inf, kernel_vec, active_inf_pool, u_eff_exp)
         @inbounds for g in 1:nG
             if rem_Q[g] == 0.0 && gh_tmp[g] > 0.0
-                return (t_cross = t, event_kind = :driven, g_star = g, e_star = 0)
+                return (t_cross = t, event_kind = :driven, g_star = g, e_star = 0, g_star_is_ov = group_is_ov[g])
             end
         end
     end
@@ -2035,7 +2112,8 @@ function _step_calendar_time!(
         n_xc, nG, nE, dxc_buf, gh_tmp, er_tmp, h_buf, h_alt_buf, u_counts, u_eff, u,
         driven_h_eval, driven_het_base_eval, het_rx_mode, entry_eval,
         cflow, groups, grp_rx_pos, has_driven_rxs, has_entries,
-        inf_dists, has_het_inf, kernel_vec, active_inf_pool, u_eff_exp
+        inf_dists, has_het_inf, kernel_vec, active_inf_pool, u_eff_exp,
+        any_ov_scale ? ov_scale : nothing
     )
     stop_fn = _CalTimeStop(n_xc, nG, nE, rem_Q, rem_E)
 
@@ -2044,13 +2122,12 @@ function _step_calendar_time!(
     t_cross = res_ode.t
     y_end = res_ode.y
     if res_ode.status === :failed
-        # Re-evaluate at the accepted state with trial_stage = false so genuinely invalid negative multipliers throw DomainError
         _eval_hybrid_hazards!(gh_tmp, er_tmp, h_buf, h_alt_buf, u_counts, u_eff, u,
                               n_xc > 0 ? @view(y_end[1:n_xc]) : xc, t_cross,
                               driven_h_eval, driven_het_base_eval, het_rx_mode, entry_eval,
                               cflow, groups, grp_rx_pos, has_driven_rxs, has_entries,
                               inf_dists, has_het_inf, kernel_vec, active_inf_pool, u_eff_exp; trial_stage = false)
-        return (t_cross = t_cross, event_kind = :failed, g_star = 0, e_star = 0)
+        return (t_cross = t_cross, event_kind = :failed, g_star = 0, e_star = 0, g_star_is_ov = false)
     end
     if n_xc > 0
         @inbounds for i in 1:n_xc
@@ -2058,7 +2135,23 @@ function _step_calendar_time!(
         end
     end
     @inbounds for g in 1:nG
-        Λ[g] += y_end[n_xc + g]
+        yg = y_end[n_xc + g]
+        if yg > 0.0
+            if group_is_ov[g]
+                my, ey = frexp(yg); mα, eα = frexp(ov_scale[g])
+                if Λ_val !== nothing && Λ_exp !== nothing
+                    Λ_val[g], Λ_exp[g] = _lr_me_add(Λ_val[g], Λ_exp[g], my / mα, ey - eα)
+                    Λ[g] = _lr_me_to_f64(Λ_val[g], Λ_exp[g])
+                else
+                    Λ[g] += ldexp(my / mα, ey - eα)
+                end
+            else
+                Λ[g] += yg
+                if Λ_val !== nothing && Λ_exp !== nothing
+                    Λ_val[g], Λ_exp[g] = _lr_me_add(Λ_val[g], Λ_exp[g], yg, 0)
+                end
+            end
+        end
     end
     @inbounds for e in 1:nE
         val = entry_residuals[e] - y_end[n_xc + nG + e]
@@ -2094,15 +2187,14 @@ function _step_calendar_time!(
             end
         end
     elseif t_cross == t_limit
-        # Tightly bounded relative endpoint crossing check: resolves exact terminal crossings
-        # missed by a few ULPs / ODE reltol without misclassifying tiny-pressure calendar stops.
+        # R24-M1: Cap 64*eps(rq) at max(reltol, 1e-9)*rq so subnormal rq never snaps at half exposure!
         best_ratio = -Inf
         @inbounds for g in 1:nG
             rq = rem_Q[g]
             if isfinite(rq) && rq > 0.0
                 yg = y_end[n_xc + g]
                 yg > 0.0 || continue
-                tol_g = max(inv_alg.reltol * rq, 64.0 * eps(rq))
+                tol_g = min(max(inv_alg.reltol, 1e-9) * rq, max(inv_alg.reltol * rq, 64.0 * eps(rq)))
                 v = yg - rq
                 if v >= -tol_g && (v / rq) > best_ratio
                     best_ratio = v / rq
@@ -2117,7 +2209,7 @@ function _step_calendar_time!(
             if isfinite(re) && re > 0.0
                 ye = y_end[n_xc + nG + e]
                 ye > 0.0 || continue
-                tol_e = max(inv_alg.reltol * re, 64.0 * eps(re))
+                tol_e = min(max(inv_alg.reltol, 1e-9) * re, max(inv_alg.reltol * re, 64.0 * eps(re)))
                 v = ye - re
                 if v >= -tol_e && (v / re) > best_ratio
                     best_ratio = v / re
@@ -2127,7 +2219,7 @@ function _step_calendar_time!(
                 end
             end
         end
-        if event_kind === :driven && g_star > 0
+        if event_kind === :driven && g_star > 0 && !group_is_ov[g_star]
             grp_s = groups[g_star]
             q_s = _peek_group_threshold(pools[grp_s.class_idx], grp_s.group_local)
             if isfinite(q_s) && Λ[g_star] < q_s
@@ -2135,7 +2227,14 @@ function _step_calendar_time!(
             end
         end
     end
-    return (t_cross = t_cross, event_kind = event_kind, g_star = g_star, e_star = e_star)
+    g_star_is_ov = (event_kind === :driven && g_star > 0) ? group_is_ov[g_star] : false
+    @inbounds for g in 1:nG
+        if !isfinite(Λ[g])
+            grp_ov = groups[g]
+            _rebase_pool_group!(pools[grp_ov.class_idx], grp_ov.group_local, g, Λ, nothing, Λ_val, Λ_exp)
+        end
+    end
+    return (t_cross = t_cross, event_kind = event_kind, g_star = g_star, e_star = e_star, g_star_is_ov = g_star_is_ov)
 end
 
 function _step_chv!(
@@ -2285,9 +2384,9 @@ function _step_chv!(
                         tol_g = if rq == 0.0
                             0.0
                         elseif stopped_before_limit
-                            max(1e-6 * rq, inv_alg.reltol * rq, 64.0 * eps(rq))
+                            min(max(1e-6, inv_alg.reltol) * rq, max(1e-6 * rq, inv_alg.reltol * rq, 64.0 * eps(rq)))
                         else
-                            max(inv_alg.reltol * rq, 64.0 * eps(rq))
+                            min(max(inv_alg.reltol, 1e-9) * rq, max(inv_alg.reltol * rq, 64.0 * eps(rq)))
                         end
                         if v >= -tol_g && (v / scale_q) > best_ratio
                             best_ratio = v / scale_q
@@ -2394,6 +2493,7 @@ struct _QuadGroupIntegrand{FH, FB, CF, K, AM}
     kernel_vec::K
     active_inf_pool::AM
     u_eff_exp::Union{Nothing, Vector{Int}}
+    scale_mult::Float64
 end
 
 @inline function (qi::_QuadGroupIntegrand{FH, FB, CF, K, AM})(s::Float64)::Float64 where {FH, FB, CF, K, AM}
@@ -2431,7 +2531,7 @@ end
         end
     end
     isfinite(acc) || throw(DomainError(acc, "Aggregate per-capita hazard overflowed Float64 in QuadratureInversion at t=$s for group $(qi.g)."))
-    return acc
+    return qi.scale_mult == 1.0 ? acc : _lr_safe_prod2(acc, qi.scale_mult)
 end
 
 @inline function _accum_thinning_Λ!(
@@ -2801,7 +2901,9 @@ function _hybrid_inner_loop!(
     het_rx_mode::Vector{Int},
     driven_inf_weights::Vector{Dict{UInt64, Float64}},
     time_bps::Vector{Float64} = Float64[],
-    u_eff_exp::Union{Nothing, Vector{Int}} = nothing
+    u_eff_exp::Union{Nothing, Vector{Int}} = nothing,
+    Λ_val::Union{Nothing, Vector{Float64}} = nothing,
+    Λ_exp::Union{Nothing, Vector{Int}} = nothing
 )::Bool where {IA <: AbstractHazardInversion, CF, FH, FB, FE, K, AM}
     groups = plan.groups
     groups_by_class = plan.groups_by_class
@@ -2852,6 +2954,7 @@ function _hybrid_inner_loop!(
         event_kind = :limit
         g_star = 0
         e_star = 0
+        g_star_is_ov = false
 
         if t_limit > t
             if IA <: CalendarTimeInversion
@@ -2861,23 +2964,44 @@ function _hybrid_inner_loop!(
                     gh_tmp, er_tmp, h_buf, h_alt_buf, u_counts, u_eff, u,
                     driven_h_eval, driven_het_base_eval, het_rx_mode, entry_eval,
                     cflow, groups, grp_rx_pos, has_driven_rxs, has_entries,
-                    inf_dists, has_het_inf, kernel_vec, active_inf_pool, u_eff_exp
+                    inf_dists, has_het_inf, kernel_vec, active_inf_pool, u_eff_exp,
+                    Λ_val, Λ_exp
                 )
                 t_cross = step_r.t_cross
                 event_kind = step_r.event_kind
                 g_star = step_r.g_star
                 e_star = step_r.e_star
+                g_star_is_ov = step_r.g_star_is_ov
 
             elseif IA <: AnalyticInversion
                 best_t = t_limit
                 for g in 1:nG
                     u[groups[g].src_sp] > 0 || continue
-                    q_next = _peek_group_threshold(pools[groups[g].class_idx], groups[g].group_local)
-                    isfinite(q_next) || continue
-                    Δ = max(0.0, q_next - Λ[g])
-                    tot_inc = Float64(inv_alg.cum_hazard_fn(u, g, t, best_t))
+                    pool_g = pools[groups[g].class_idx]
+                    q_next = _peek_group_threshold(pool_g, groups[g].group_local)
+                    rq = isfinite(q_next) ? max(0.0, q_next - Λ[g]) : Inf
+                    is_ov_g = false
+                    scale_g = 1.0
+                    if !isempty(pool_g.overflow_heaps)
+                        ag_ov, e_ov, α_ov = _peek_overflow_agent(pool_g, groups[g].group_local)
+                        if ag_ov != 0
+                            acc_dose = (Λ_val !== nothing && Λ_exp !== nothing && Λ_val[g] > 0.0) ?
+                                       _fs_safe_prod3_exp(α_ov, Λ_val[g], 1.0, Λ_exp[g]) :
+                                       _lr_safe_prod2(α_ov, Λ[g])
+                            e_rem = max(0.0, e_ov - acc_dose)
+                            if !isfinite(rq) || e_rem == 0.0 || (rq > 0.0 && (log(e_rem) - log(α_ov)) < log(rq))
+                                rq = e_rem
+                                scale_g = α_ov
+                                is_ov_g = true
+                            end
+                        end
+                    end
+                    isfinite(rq) || continue
+                    Δ = rq
+                    raw_inc = Float64(inv_alg.cum_hazard_fn(u, g, t, best_t))
+                    tot_inc = is_ov_g ? _lr_safe_prod2(scale_g, raw_inc) : raw_inc
                     if (Δ > 0.0 && tot_inc >= Δ) || (Δ == 0.0 && tot_inc > 0.0)
-                        tg = if inv_alg.inv_cum_hazard_fn !== nothing
+                        tg = if !is_ov_g && inv_alg.inv_cum_hazard_fn !== nothing
                             Float64(inv_alg.inv_cum_hazard_fn(u, g, t, Δ))
                         elseif Δ == 0.0
                             lo_a, hi_a = t, best_t
@@ -2893,8 +3017,8 @@ function _hybrid_inner_loop!(
                             end
                             lo_a == t ? t : (lo_a + 0.5 * (hi_a - lo_a))
                         else
-                            let cum_fn = inv_alg.cum_hazard_fn, u_c = u, g_c = g, t_c = t, Δ_c = Δ
-                                Roots.find_zero(s -> Float64(cum_fn(u_c, g_c, t_c, s)) - Δ_c,
+                            let cum_fn = inv_alg.cum_hazard_fn, u_c = u, g_c = g, t_c = t, Δ_c = Δ, sc_c = scale_g, ov_c = is_ov_g
+                                Roots.find_zero(s -> (ov_c ? _lr_safe_prod2(sc_c, Float64(cum_fn(u_c, g_c, t_c, s))) : Float64(cum_fn(u_c, g_c, t_c, s))) - Δ_c,
                                                 (t_c, best_t), Roots.AlefeldPotraShi();
                                                 xatol = inv_alg.abstol, xrtol = inv_alg.reltol)
                             end
@@ -2903,13 +3027,21 @@ function _hybrid_inner_loop!(
                             best_t = tg
                             event_kind = :driven
                             g_star = g
+                            g_star_is_ov = is_ov_g
                         end
                     end
                 end
                 t_cross = best_t
                 for g in 1:nG
                     if u[groups[g].src_sp] > 0
-                        Λ[g] += Float64(inv_alg.cum_hazard_fn(u, g, t, t_cross))
+                        inc_g = Float64(inv_alg.cum_hazard_fn(u, g, t, t_cross))
+                        Λ[g] += inc_g
+                        if Λ_val !== nothing && Λ_exp !== nothing && inc_g > 0.0 && isfinite(inc_g)
+                            Λ_val[g], Λ_exp[g] = _lr_me_add(Λ_val[g], Λ_exp[g], inc_g, 0)
+                        end
+                        if !isfinite(Λ[g])
+                            _rebase_pool_group!(pools[groups[g].class_idx], groups[g].group_local, g, Λ, nothing, Λ_val, Λ_exp)
+                        end
                     end
                 end
 
@@ -2933,8 +3065,8 @@ function _hybrid_inner_loop!(
                         end
                     end
                 end
-                quad_seg = (g::Int, a::Float64, b::Float64) -> begin
-                    b <= a && return 0.0
+                quad_seg_me = (g::Int, a::Float64, b::Float64, sc_m::Float64) -> begin
+                    b <= a && return (0.0, 0)
                     empty!(quad_pts)
                     push!(quad_pts, a)
                     for bp in bps
@@ -2943,67 +3075,125 @@ function _hybrid_inner_loop!(
                         end
                     end
                     push!(quad_pts, b)
-                    integrand_g = _QuadGroupIntegrand(
+                    # Probe midpoint to choose a power-of-2 downscale shift so QuadGK never overflows Ik - Ig = Inf - Inf
+                    probe_ig = _QuadGroupIntegrand(
                         g, driven_h_eval, driven_het_base_eval, het_rx_mode,
                         cflow, grp_rx_pos[g], h_buf, h_alt_buf, u_counts, u_eff, u, xc,
-                        inf_dists, has_het_inf, kernel_vec, active_inf_pool, u_eff_exp
+                        inf_dists, has_het_inf, kernel_vec, active_inf_pool, u_eff_exp, sc_m
+                    )
+                    h_probe = max(probe_ig(0.5 * (a + b)), probe_ig(a), probe_ig(b))
+                    sh = 0
+                    if h_probe > 0.0
+                        _, eh = frexp(h_probe)
+                        _, ew = frexp(b - a)
+                        if eh + ew > 800
+                            sh = eh + ew - 100
+                        end
+                    end
+                    integrand_g = sh == 0 ? probe_ig : _QuadGroupIntegrand(
+                        g, driven_h_eval, driven_het_base_eval, het_rx_mode,
+                        cflow, grp_rx_pos[g], h_buf, h_alt_buf, u_counts, u_eff, u, xc,
+                        inf_dists, has_het_inf, kernel_vec, active_inf_pool, u_eff_exp, ldexp(sc_m, -sh)
                     )
                     acc = 0.0
                     for pi in 1:(length(quad_pts) - 1)
                         acc += _sellke_quadrature(integrand_g, quad_pts[pi], quad_pts[pi + 1];
-                                                 abstol = inv_alg.abstol, reltol = inv_alg.reltol)
+                                                 abstol = sh == 0 ? inv_alg.abstol : 0.0, reltol = inv_alg.reltol)
                     end
-                    return acc
+                    return _lr_me_norm(acc, sh)
                 end
-                best_inc = 0.0
+                best_inc_v = 0.0
+                best_inc_e = 0
+                best_scale = 1.0
                 for g in 1:nG
                     u[groups[g].src_sp] > 0 || continue
-                    q_next = _peek_group_threshold(pools[groups[g].class_idx], groups[g].group_local)
-                    isfinite(q_next) || continue
-                    Δ = max(0.0, q_next - Λ[g])
-                    tot_inc = quad_seg(g, t, best_t)
-                    if (Δ > 0.0 && tot_inc >= Δ) || (Δ == 0.0 && tot_inc > 0.0)
-                        # Incremental bracketed bisection: integrate ONLY [lo, mid] each step!
+                    pool_g = pools[groups[g].class_idx]
+                    q_next = _peek_group_threshold(pool_g, groups[g].group_local)
+                    rq = isfinite(q_next) ? max(0.0, q_next - Λ[g]) : Inf
+                    is_ov_g = false
+                    scale_g = 1.0
+                    if !isempty(pool_g.overflow_heaps)
+                        ag_ov, e_ov, α_ov = _peek_overflow_agent(pool_g, groups[g].group_local)
+                        if ag_ov != 0
+                            acc_dose = (Λ_val !== nothing && Λ_exp !== nothing && Λ_val[g] > 0.0) ?
+                                       _fs_safe_prod3_exp(α_ov, Λ_val[g], 1.0, Λ_exp[g]) :
+                                       _lr_safe_prod2(α_ov, Λ[g])
+                            e_rem = max(0.0, e_ov - acc_dose)
+                            if !isfinite(rq) || e_rem == 0.0 || (rq > 0.0 && (log(e_rem) - log(α_ov)) < log(rq))
+                                rq = e_rem
+                                scale_g = α_ov
+                                is_ov_g = true
+                            end
+                        end
+                    end
+                    isfinite(rq) || continue
+                    Δ = rq
+                    Δ_v, Δ_e = _lr_me_norm(Δ, 0)
+                    tot_v, tot_e = quad_seg_me(g, t, best_t, scale_g)
+                    reached = Δ > 0.0 ? _lr_me_ge_f64(tot_v, tot_e, Δ) : (tot_v > 0.0)
+                    if reached
                         lo, hi = t, best_t
-                        acc_lo = 0.0
-                        acc_hi = tot_inc
+                        acc_lo_v, acc_lo_e = 0.0, 0
+                        acc_hi_v, acc_hi_e = tot_v, tot_e
                         atol_t = inv_alg.abstol
                         rtol_t = inv_alg.reltol
                         tol_h = max(atol_t, rtol_t * max(Δ, 0.0))
                         for _ in 1:80
                             ulp_t = max(16.0 * eps(max(abs(lo), abs(hi))), floatmin(Float64))
+                            diff_v, diff_e = _lr_me_sub_nonneg(acc_hi_v, acc_hi_e, acc_lo_v, acc_lo_e)
                             if hi - lo <= ulp_t ||
                                (hi - lo <= max(atol_t, rtol_t * max(abs(lo), abs(hi), hi - t)) &&
-                                abs(acc_hi - acc_lo) <= tol_h)
+                                _lr_me_to_f64(diff_v, diff_e) <= tol_h)
                                 break
                             end
                             mid = lo + 0.5 * (hi - lo)
-                            inc_left = quad_seg(g, lo, mid)
-                            val_mid = acc_lo + inc_left
-                            if (Δ > 0.0 ? (val_mid >= Δ) : (val_mid > 0.0))
+                            inc_lv, inc_le = quad_seg_me(g, lo, mid, scale_g)
+                            val_mv, val_me = _lr_me_add(acc_lo_v, acc_lo_e, inc_lv, inc_le)
+                            if (Δ > 0.0 ? _lr_me_ge_f64(val_mv, val_me, Δ) : (val_mv > 0.0))
                                 hi = mid
-                                acc_hi = val_mid
+                                acc_hi_v, acc_hi_e = val_mv, val_me
                             else
                                 lo = mid
-                                acc_lo = val_mid
+                                acc_lo_v, acc_lo_e = val_mv, val_me
                             end
                         end
                         tg = (Δ == 0.0 && lo == t) ? t : (lo + 0.5 * (hi - lo))
                         if tg <= best_t
                             best_t = tg
-                            best_inc = 0.5 * (acc_lo + acc_hi)
+                            sv, se = _lr_me_add(acc_lo_v, acc_lo_e, acc_hi_v, acc_hi_e)
+                            best_inc_v, best_inc_e = _lr_me_norm(sv, se - 1)
+                            best_scale = scale_g
                             event_kind = :driven
                             g_star = g
+                            g_star_is_ov = is_ov_g
                         end
                     end
                 end
                 t_cross = best_t
                 for g in 1:nG
                     if u[groups[g].src_sp] > 0
-                        if g == g_star && event_kind === :driven
-                            Λ[g] += best_inc
+                        if g == g_star && event_kind === :driven && g_star_is_ov
+                            if best_inc_v > 0.0
+                                mα, eα = frexp(best_scale)
+                                dv, de = _lr_me_norm(best_inc_v / mα, best_inc_e - eα)
+                                if Λ_val !== nothing && Λ_exp !== nothing
+                                    Λ_val[g], Λ_exp[g] = _lr_me_add(Λ_val[g], Λ_exp[g], dv, de)
+                                    Λ[g] = _lr_me_to_f64(Λ_val[g], Λ_exp[g])
+                                else
+                                    Λ[g] += _lr_me_to_f64(dv, de)
+                                end
+                            end
                         else
-                            Λ[g] += quad_seg(g, t, t_cross)
+                            inc_v, inc_e = (g == g_star && event_kind === :driven) ? (best_inc_v, best_inc_e) : quad_seg_me(g, t, t_cross, 1.0)
+                            if Λ_val !== nothing && Λ_exp !== nothing && inc_v > 0.0
+                                Λ_val[g], Λ_exp[g] = _lr_me_add(Λ_val[g], Λ_exp[g], inc_v, inc_e)
+                                Λ[g] = _lr_me_to_f64(Λ_val[g], Λ_exp[g])
+                            else
+                                Λ[g] += _lr_me_to_f64(inc_v, inc_e)
+                            end
+                        end
+                        if !isfinite(Λ[g])
+                            _rebase_pool_group!(pools[groups[g].class_idx], groups[g].group_local, g, Λ, nothing, Λ_val, Λ_exp)
                         end
                     end
                 end
@@ -3048,15 +3238,35 @@ function _hybrid_inner_loop!(
             need_h_eval = false
             for g in cand_gids
                 u[groups[g].src_sp] > 0 || continue
-                q_next = _peek_group_threshold(pools[groups[g].class_idx], groups[g].group_local)
+                pool_g = pools[groups[g].class_idx]
+                q_next = _peek_group_threshold(pool_g, groups[g].group_local)
                 if isfinite(q_next) && q_next <= Λ[g]
                     if q_next > 0.0 || Λ[g] > 0.0
                         t_cross = t
                         event_kind = :driven
                         g_star = g
+                        g_star_is_ov = false
                         break
                     else
                         need_h_eval = true
+                    end
+                elseif !isempty(pool_g.overflow_heaps)
+                    ag_ov, e_ov, α_ov = _peek_overflow_agent(pool_g, groups[g].group_local)
+                    if ag_ov != 0
+                        acc_dose = (Λ_val !== nothing && Λ_exp !== nothing && Λ_val[g] > 0.0) ?
+                                   _fs_safe_prod3_exp(α_ov, Λ_val[g], 1.0, Λ_exp[g]) :
+                                   _lr_safe_prod2(α_ov, Λ[g])
+                        if e_ov <= acc_dose
+                            if e_ov > 0.0 || acc_dose > 0.0
+                                t_cross = t
+                                event_kind = :driven
+                                g_star = g
+                                g_star_is_ov = true
+                                break
+                            else
+                                need_h_eval = true
+                            end
+                        end
                     end
                 end
             end
@@ -3067,12 +3277,28 @@ function _hybrid_inner_loop!(
                                       inf_dists, has_het_inf, kernel_vec, active_inf_pool, u_eff_exp)
                 for g in cand_gids
                     u[groups[g].src_sp] > 0 || continue
-                    q_next = _peek_group_threshold(pools[groups[g].class_idx], groups[g].group_local)
+                    pool_g = pools[groups[g].class_idx]
+                    q_next = _peek_group_threshold(pool_g, groups[g].group_local)
                     if isfinite(q_next) && q_next <= Λ[g] && gh_tmp[g] > 0.0
                         t_cross = t
                         event_kind = :driven
                         g_star = g
+                        g_star_is_ov = false
                         break
+                    elseif !isempty(pool_g.overflow_heaps) && gh_tmp[g] > 0.0
+                        ag_ov, e_ov, α_ov = _peek_overflow_agent(pool_g, groups[g].group_local)
+                        if ag_ov != 0
+                            acc_dose = (Λ_val !== nothing && Λ_exp !== nothing && Λ_val[g] > 0.0) ?
+                                       _fs_safe_prod3_exp(α_ov, Λ_val[g], 1.0, Λ_exp[g]) :
+                                       _lr_safe_prod2(α_ov, Λ[g])
+                            if e_ov <= acc_dose
+                                t_cross = t
+                                event_kind = :driven
+                                g_star = g
+                                g_star_is_ov = true
+                                break
+                            end
+                        end
                     end
                 end
             end
@@ -3150,8 +3376,12 @@ function _hybrid_inner_loop!(
                     pack_entity_id(length(sc.driven) + g_star, rk)
                 end
             else
-                _, e_pop = _pop_group_individual!(pools[grp.class_idx], grp.group_local, noise)
-                e_pop
+                if g_star_is_ov
+                    _pop_overflow_individual!(pools[grp.class_idx], grp.group_local)
+                else
+                    _, e_pop = _pop_group_individual!(pools[grp.class_idx], grp.group_local, noise)
+                    e_pop
+                end
             end
             fired_eid = eid
 
@@ -3249,14 +3479,15 @@ function _hybrid_inner_loop!(
                     if dest_c != 0
                         p_dc = pools[dest_c]
                         if !is_aggregate_inverter || p_dc.track_active_list || any(!isnothing, p_dc.group_thresh_dists)
-                            eid_d = _insert_reentrant!(p_dc, Λ, groups_by_class[dest_c], noise)
+                            eid_d = _insert_reentrant!(p_dc, Λ, groups_by_class[dest_c], noise;
+                                                       Λ_val = Λ_val, Λ_exp = Λ_exp)
                             has_k_d = _has_kernel(kernel_vec, dest)
                             d_inf_d = has_het_inf ? inf_dists[dest] : nothing
                             if d_inf_d !== nothing || has_k_d
                                 ι_d = d_inf_d === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_INF, d_inf_d, eid_d, dest, 1)
                                 driven_inf_weights[dest][eid_d] = ι_d
                                 if d_inf_d !== nothing && !has_k_d
-                                    u_eff[dest] += ι_d
+                                    u_eff_exp === nothing ? (u_eff[dest] += ι_d) : _add_u_eff_scaled!(u_eff, u_eff_exp, dest, ι_d)
                                 end
                                 if has_k_d
                                     _add_active_infective!(active_inf_pool, eid_d, dest, t, 0.0, ι_d)
@@ -3286,14 +3517,15 @@ function _hybrid_inner_loop!(
                 if use_pools && dest_c != 0
                     p_dc = pools[dest_c]
                     if !is_aggregate_inverter || p_dc.track_active_list || any(!isnothing, p_dc.group_thresh_dists)
-                        eid_d = _insert_reentrant!(p_dc, Λ, groups_by_class[dest_c], noise)
+                        eid_d = _insert_reentrant!(p_dc, Λ, groups_by_class[dest_c], noise;
+                                                   Λ_val = Λ_val, Λ_exp = Λ_exp)
                         has_k_d = _has_kernel(kernel_vec, dest)
                         d_inf_d = has_het_inf ? inf_dists[dest] : nothing
                         if d_inf_d !== nothing || has_k_d
                             ι_d = d_inf_d === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_INF, d_inf_d, eid_d, dest, 1)
                             driven_inf_weights[dest][eid_d] = ι_d
                             if d_inf_d !== nothing && !has_k_d
-                                u_eff[dest] += ι_d
+                                u_eff_exp === nothing ? (u_eff[dest] += ι_d) : _add_u_eff_scaled!(u_eff, u_eff_exp, dest, ι_d)
                             end
                             if has_k_d
                                 _add_active_infective!(active_inf_pool, eid_d, dest, t, 0.0, ι_d)
@@ -3411,14 +3643,15 @@ function _hybrid_inner_loop!(
                         if dest_c != 0
                             p_dc = pools[dest_c]
                             if !is_aggregate_inverter || p_dc.track_active_list || any(!isnothing, p_dc.group_thresh_dists)
-                                eid_d = _insert_reentrant!(p_dc, Λ, groups_by_class[dest_c], noise)
+                                eid_d = _insert_reentrant!(p_dc, Λ, groups_by_class[dest_c], noise;
+                                                           Λ_val = Λ_val, Λ_exp = Λ_exp)
                                 has_k_d = _has_kernel(kernel_vec, dest)
                                 d_inf_d = has_het_inf ? inf_dists[dest] : nothing
                                 if d_inf_d !== nothing || has_k_d
                                     ι_d = d_inf_d === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_INF, d_inf_d, eid_d, dest, 1)
                                     driven_inf_weights[dest][eid_d] = ι_d
                                     if d_inf_d !== nothing && !has_k_d
-                                        u_eff[dest] += ι_d
+                                        u_eff_exp === nothing ? (u_eff[dest] += ι_d) : _add_u_eff_scaled!(u_eff, u_eff_exp, dest, ι_d)
                                     end
                                     if has_k_d
                                         _add_active_infective!(active_inf_pool, eid_d, dest, t, 0.0, ι_d)
@@ -4737,6 +4970,8 @@ function _simulate_hybrid(report::CompilationReport,
     driven_h_exprs = nothing
     entry_p_exprs = nothing
     entry_key = isempty(entry_rxs) ? nothing : Int[-r for r in entry_rxs]
+    Λ_val = zeros(Float64, nG)
+    Λ_exp = zeros(Int, nG)
 
     while true
         paused_iv = _hybrid_inner_loop!(
@@ -4748,7 +4983,8 @@ function _simulate_hybrid(report::CompilationReport,
             ws_ode, y0_buf, rem_Q, rem_E, thresh_gids, dxc_buf,
             ts, us, save_grid, save_events, ev_times, ev_rxs,
             ev_eids, ev_enters, ev_init_ages,
-            ivs, t_end, maxevents, st, het_rx_mode, driven_inf_weights, time_bps, u_eff_exp
+            ivs, t_end, maxevents, st, het_rx_mode, driven_inf_weights, time_bps, u_eff_exp,
+            Λ_val, Λ_exp
         )
         paused_iv || break
 
@@ -4843,7 +5079,7 @@ function _simulate_hybrid(report::CompilationReport,
                     iv.state_pulses, st.t, adapted, plan, auto_exits_vec,
                     inf_dists, has_het_inf, kernel_vec, active_inf_pool,
                     pools, use_pools_outer, Λ, event_heap, absorbing_occ, track_absorbing,
-                    u, u_counts, u_eff, noise, st, driven_inf_weights
+                    u, u_counts, u_eff, noise, st, driven_inf_weights, u_eff_exp, Λ_val, Λ_exp
                 )
                 if pulse_changed && save_grid === nothing
                     if length(ts) == 1 && ts[1] == st.t && st.n_events == 0

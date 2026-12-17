@@ -716,11 +716,36 @@ end
             return (x, log_jac)
         end
     elseif isfinite(b.lo)
+        # R24-M17: Round-trip wide-span η > log(floatmax) where b.lo < 0 and x = b.lo + exp(η) is still finite
         e = exp(η)
-        return isfinite(e) ? (b.lo + e, η) : (Inf, -Inf)
+        if isfinite(e)
+            x = b.lo + e
+            return isfinite(x) ? (x, η) : (Inf, -Inf)
+        end
+        e_half = exp(η - log(2.0))
+        if isfinite(e_half)
+            x_half = 0.5 * b.lo + e_half
+            if isfinite(x_half) && abs(x_half) <= 0.5 * floatmax(Float64)
+                x = 2.0 * x_half
+                return isfinite(x) ? (x, η) : (Inf, -Inf)
+            end
+        end
+        return (Inf, -Inf)
     elseif isfinite(b.hi)
         e = exp(η)
-        return isfinite(e) ? (b.hi - e, η) : (-Inf, -Inf)
+        if isfinite(e)
+            x = b.hi - e
+            return isfinite(x) ? (x, η) : (-Inf, -Inf)
+        end
+        e_half = exp(η - log(2.0))
+        if isfinite(e_half)
+            x_half = 0.5 * b.hi - e_half
+            if isfinite(x_half) && abs(x_half) <= 0.5 * floatmax(Float64)
+                x = 2.0 * x_half
+                return isfinite(x) ? (x, η) : (-Inf, -Inf)
+            end
+        end
+        return (-Inf, -Inf)
     else
         return (η, 0.0)
     end

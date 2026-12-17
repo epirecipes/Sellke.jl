@@ -247,7 +247,8 @@ function weibull_mean_cv(μ::Real, cv::Real)
         ζ4 = (π * π) * (π * π) / 90.0
         c1 = ζ3 / ζ2
         c2 = 2.5 * c1 * c1 - 1.75 * ζ4 / ζ2
-        x0 = sqrt(log1p(cv0 * cv0) / ζ2)
+        # R24-M13: Avoid cv0*cv0 underflow to 0 for tiny cv < 1e-162 via Taylor expansion of sqrt(log1p(cv^2))/sqrt(ζ2)
+        x0 = (cv0 / sqrt(ζ2)) * (1.0 - 0.25 * (cv0 * cv0))
         1.0 / (x0 * (1.0 + x0 * (c1 + c2 * x0)))
     else
         target0 = log1p(cv0 * cv0)
@@ -277,8 +278,12 @@ function weibull_mean_cv(μ::Real, cv::Real)
         ζ4 = (π * π) * (π * π) / 90.0
         c1 = ζ3 / ζ2
         c2 = 2.5 * c1 * c1 - 1.75 * ζ4 / ζ2
-        x0T = sqrt(log1p(cvT * cvT) / convert(T, ζ2))
-        kT = one(T) / (x0T * (one(T) + x0T * (convert(T, c1) + convert(T, c2) * x0T)))
+        x0T = (cvT / sqrt(convert(T, ζ2))) * (one(T) - convert(T, 0.25) * (cvT * cvT))
+        # Scale x0T to O(1) before inversion so Dual inv never underflows x0^2 to 0/0 = NaN
+        x0_p = _primal_f64(x0T)
+        _, e_x = frexp(x0_p)
+        x0_s = ldexp(x0T, -e_x)
+        kT = ldexp(one(T) / (x0_s * (one(T) + x0T * (convert(T, c1) + convert(T, c2) * x0T))), -e_x)
     else
         targetT = log1p(cvT * cvT)
         oneT = one(T)
@@ -292,7 +297,10 @@ function weibull_mean_cv(μ::Real, cv::Real)
             kT = kT - fv / df
         end
     end
-    λT = μT / exp(SpecialFunctions.loggamma(one(T) + one(T) / kT))
+    k_p = _primal_f64(kT)
+    _, e_k = frexp(k_p)
+    inv_kT = abs(e_k) > 400 ? ldexp(one(T) / ldexp(kT, -e_k), -e_k) : (one(T) / kT)
+    λT = μT / exp(SpecialFunctions.loggamma(one(T) + inv_kT))
     return Weibull(kT, λT)
 end
 
@@ -753,6 +761,87 @@ function _snap_atom_t(d::UnivariateDistribution, t::Float64, tol::Float64)::Floa
     return t
 end
 
+@inline function _trunc_total_mass(d::Distributions.Truncated)::Float64
+    u = d.untruncated
+    if !_dist_has_atoms(u)
+        return Float64(d.tp)
+    end
+    lo = _bound_lo(d.lower)
+    hi = _bound_hi(d.upper)
+    s_lo = isfinite(lo) ? _surv_inclusive_comp(u, lo) : 1.0
+    s_hi = isfinite(hi) ? _safe_ccdf(u, hi) : 0.0
+    if s_lo >= 0.5 && s_hi >= 0.5 && isfinite(hi)
+        c_hi = _safe_cdf(u, hi)
+        lc_lo = isfinite(lo) ? _safe_logcdf_strict(u, lo) : -Inf
+        c_lo = isfinite(lc_lo) ? exp(lc_lo) : 0.0
+        return clamp(c_hi - c_lo, 0.0, 1.0)
+    end
+    return clamp(s_lo - s_hi, 0.0, 1.0)
+end
+
+@inline function _safe_logcdf(d::UnivariateDistribution, t::Float64)::Float64
+    if d isa Dirac
+        return t >= Float64(d.value) ? 0.0 : -Inf
+    elseif d isa Distributions.Censored
+        lo = _bound_lo(d.lower)
+        hi = _bound_hi(d.upper)
+        t < lo && return -Inf
+        t >= hi && return 0.0
+        return _safe_logcdf(d.uncensored, t)
+    elseif d isa Distributions.LocationScale
+        μ_ls = Float64(d.μ)
+        σ_ls = Float64(d.σ)
+        if σ_ls > 0.0
+            return _safe_logcdf(d.ρ, _affine_inv_snap(t, μ_ls, σ_ls, d.ρ))
+        elseif σ_ls < 0.0
+            return _safe_logsurv_inclusive(d.ρ, _affine_inv_snap(t, μ_ls, σ_ls, d.ρ))
+        else
+            return t >= μ_ls ? 0.0 : -Inf
+        end
+    elseif d isa Distributions.DiscreteNonParametric
+        xs = Distributions.support(d)
+        ps = Distributions.probs(d)
+        acc = 0.0
+        @inbounds for i in eachindex(xs)
+            if Float64(xs[i]) <= t
+                acc += Float64(ps[i])
+            end
+        end
+        return acc > 0.0 ? min(0.0, log(acc)) : -Inf
+    elseif d isa Distributions.MixtureModel
+        ps = Distributions.probs(d)
+        cs = Distributions.components(d)
+        m = -Inf
+        lws = Vector{Float64}(undef, length(cs))
+        @inbounds for i in eachindex(cs)
+            pi = Float64(ps[i])
+            lw = pi > 0.0 ? (log(pi) + _safe_logcdf(cs[i], t)) : -Inf
+            lws[i] = lw
+            lw > m && (m = lw)
+        end
+        isfinite(m) || return -Inf
+        acc = 0.0
+        @inbounds for lw in lws
+            isfinite(lw) && (acc += exp(lw - m))
+        end
+        return min(0.0, m + log(acc))
+    elseif d isa Distributions.Truncated
+        lo = _bound_lo(d.lower)
+        hi = _bound_hi(d.upper)
+        t < lo && return -Inf
+        t >= hi && return 0.0
+        lc_s = _safe_logcdf_strict(d, t)
+        lp_a = _dist_has_atoms(d.untruncated) ? _log_atom_prob_comp(d, t) : -Inf
+        return isfinite(lp_a) ? min(0.0, _log_add_exp_f64(lc_s, lp_a)) : lc_s
+    end
+    lc = try Float64(Distributions.logcdf(d, t)) catch; -Inf end
+    if !isfinite(lc)
+        c0 = _safe_cdf(d, t)
+        lc = c0 > 0.0 ? min(0.0, log(c0)) : -Inf
+    end
+    return lc
+end
+
 @inline function _safe_logcdf_strict(d::UnivariateDistribution, t::Float64)::Float64
     if d isa Dirac
         return t > Float64(d.value) ? 0.0 : -Inf
@@ -768,7 +857,7 @@ end
         t <= lo && return -Inf
         t > hi && return 0.0
         u = d.untruncated
-        tp = Float64(d.tp)
+        tp = _trunc_total_mass(d)
         logZ = if tp > 1e-200
             log(tp)
         else
@@ -777,7 +866,7 @@ end
             if isfinite(ls_lo_z) && ls_lo_z < -0.5 && (!isfinite(ls_hi_z) || ls_hi_z < ls_lo_z)
                 isfinite(ls_hi_z) ? (ls_lo_z + log(-expm1(ls_hi_z - ls_lo_z))) : ls_lo_z
             else
-                lc_hi_z = isfinite(hi) ? Float64(Distributions.logcdf(u, hi)) : 0.0
+                lc_hi_z = isfinite(hi) ? _safe_logcdf(u, hi) : 0.0
                 lc_lo_z = isfinite(lo) ? _safe_logcdf_strict(u, lo) : -Inf
                 if isfinite(lc_hi_z) && (!isfinite(lc_lo_z) || lc_lo_z < lc_hi_z)
                     isfinite(lc_lo_z) ? (lc_hi_z + log(-expm1(lc_lo_z - lc_hi_z))) : lc_hi_z
@@ -881,11 +970,7 @@ function _log_atom_prob_comp(d::UnivariateDistribution, t::Float64)::Float64
         (t < lo_c || t > hi_c) && return -Inf
         lp = -Inf
         if isfinite(lo_c) && t == lo_c
-            lc_lo = try Float64(Distributions.logcdf(d.uncensored, lo_c)) catch; -Inf end
-            if !isfinite(lc_lo)
-                c0 = _safe_cdf(d.uncensored, lo_c)
-                lc_lo = c0 > 0.0 ? log(c0) : -Inf
-            end
+            lc_lo = _safe_logcdf(d.uncensored, lo_c)
             lp = _log_add_exp_f64(lp, lc_lo)
         end
         if isfinite(hi_c) && t == hi_c
@@ -912,7 +997,7 @@ function _log_atom_prob_comp(d::UnivariateDistribution, t::Float64)::Float64
         lo = _bound_lo(d.lower)
         hi = _bound_hi(d.upper)
         (t >= lo && t <= hi) || return -Inf
-        tp = Float64(d.tp)
+        tp = _trunc_total_mass(d)
         if tp <= 1e-12
             ok_bd, k_lo_bd, k_hi_bd = _bounded_discrete_trunc_bounds(d)
             if ok_bd
@@ -946,7 +1031,7 @@ function _log_atom_prob_comp(d::UnivariateDistribution, t::Float64)::Float64
         l_tp = if isfinite(lc_lo) && (!isfinite(lc_hi) || lc_hi < lc_lo)
             isfinite(lc_hi) ? (lc_lo + log(-expm1(lc_hi - lc_lo))) : lc_lo
         elseif isfinite(hi)
-            lf_hi = try Float64(Distributions.logcdf(d.untruncated, hi)) catch; -Inf end
+            lf_hi = _safe_logcdf(d.untruncated, hi)
             lf_lo = isfinite(lo) ? _safe_logcdf_strict(d.untruncated, lo) : -Inf
             isfinite(lf_hi) ? ((isfinite(lf_lo) && lf_lo < lf_hi) ? (lf_hi + log(-expm1(lf_lo - lf_hi))) : lf_hi) : -Inf
         else
@@ -1018,7 +1103,7 @@ end
         hi = _bound_hi(d.upper)
         t < lo && return 1.0
         t >= hi && return 0.0
-        tp = Float64(d.tp)
+        tp = _trunc_total_mass(d)
         if tp <= 1e-12
             lc = _safe_logccdf(d, t)
             return isfinite(lc) ? clamp(exp(lc), 0.0, 1.0) : 0.0
@@ -1215,7 +1300,7 @@ end
             return 0.0
         end
         t >= hi && return -Inf
-        tp = Float64(d.tp)
+        tp = _trunc_total_mass(d)
         # Check bounded discrete log-PMF BEFORE untruncated logccdf early-return (handles far-tail underflow)
         if tp <= 1e-12
             ok_bd, k_lo_bd, k_hi_bd = _bounded_discrete_trunc_bounds(d)
@@ -1235,8 +1320,8 @@ end
         end
         # Deep left-tail truncation: when logccdf(hi) ≈ logccdf(t) ≈ 0.0, compute log S_trunc in logcdf-space
         if isfinite(hi) && (lc_hi >= lc_t || lc_hi >= lc_lo)
-            lf_hi = try Float64(Distributions.logcdf(d.untruncated, hi)) catch; -Inf end
-            lf_t = try Float64(Distributions.logcdf(d.untruncated, t)) catch; -Inf end
+            lf_hi = _safe_logcdf(d.untruncated, hi)
+            lf_t = _safe_logcdf(d.untruncated, t)
             lf_lo = isfinite(lo) ? _safe_logcdf_strict(d.untruncated, lo) : -Inf
             if isfinite(lf_hi)
                 log_num = (isfinite(lf_t) && lf_t < lf_hi) ? (lf_hi + log(-expm1(lf_t - lf_hi))) :
@@ -1303,7 +1388,7 @@ end
         isinf(_bound_hi(d.upper)) || return 0.0
         p_u = _prob_at_inf(d.untruncated)
         p_u > 0.0 || return 0.0
-        tp = Float64(d.tp)
+        tp = _trunc_total_mass(d)
         if tp > 1e-200
             return clamp(p_u / tp, 0.0, 1.0)
         end
@@ -1365,7 +1450,7 @@ end
         lo = _bound_lo(d.lower)
         hi = _bound_hi(d.upper)
         (t >= lo && t <= hi) || return 0.0
-        tp = Float64(d.tp)
+        tp = _trunc_total_mass(d)
         if tp > 1e-200
             p_u = _atom_prob_comp(d.untruncated, t)
             p_u > 0.0 && return clamp(p_u / tp, 0.0, 1.0)
@@ -1585,16 +1670,23 @@ function _collect_discrete_atoms!(atoms::Vector{Float64}, dists::AbstractVector{
             if d isa DiscreteUnivariateDistribution && !(d isa Distributions.DiscreteNonParametric) &&
                !(d isa Dirac) && !(d isa Distributions.LocationScale) && !(d isa Distributions.Censored) &&
                !(d isa Distributions.MixtureModel) && !(d isa Distributions.Truncated)
+                # R24-M27: Use window-relative lower quantile invlogcdf(d, logcdf(d, k_cap) + log(1e-15))
+                # so low-mass discrete truncation windows (e.g. truncated(Poisson(100), 0, 31)) keep all significant atoms.
+                lc_cap = isfinite(t_cap) ? _safe_logcdf(d, Float64(k_cap)) : 0.0
+                target_lc_lo = (isfinite(lc_cap) ? lc_cap : 0.0) - 34.538776394910684
                 d_lo = try
-                    ql = Float64(Distributions.quantile(d, 1e-15))
+                    ql = if isfinite(lc_cap) && lc_cap < -1.0
+                        Float64(Distributions.invlogcdf(d, target_lc_lo))
+                    else
+                        Float64(Distributions.quantile(d, 1e-15))
+                    end
                     isfinite(ql) ? max(k_lo_bound, floor(Int, ql) - 1) : k_lo_bound
                 catch
                     ml = try Float64(Distributions.minimum(d)) catch; lo_min end
                     isfinite(ml) ? max(k_lo_bound, ceil(Int, ml)) : k_lo_bound
                 end
-                # Far-lower-tail truncated windows (e.g. truncated(Poisson(100), 0, 10)) have quantile > k_cap:
-                # fall back to the distribution's support minimum clamped to k_lo_bound.
-                if d_lo > k_cap
+                if d_lo > k_cap || (isfinite(lc_cap) && lc_cap < -20.0 && d_lo > k_lo_bound &&
+                                    _safe_logcdf(d, Float64(d_lo - 1)) > target_lc_lo)
                     ml = try Float64(Distributions.minimum(d)) catch; lo_min end
                     d_lo = isfinite(ml) ? max(k_lo_bound, ceil(Int, ml)) : k_lo_bound
                 end
@@ -1662,6 +1754,22 @@ function surrogate_rates_competing(dists::AbstractVector{<:UnivariateDistributio
     if K == 1
         m = _dist_mean_safe(dists[1])
         return (rates = [m == 0.0 ? Inf : (isinf(m) ? 0.0 : 1.0 / m)], probs = [1.0], mean_min = m)
+    end
+    # R24-H9: Strip clocks that never fire (P(D = Inf) == 1) before single-clock / Pareto dispatch
+    active_idxs = Int[k for k in 1:K if _prob_at_inf(dists[k]) < 1.0]
+    if isempty(active_idxs)
+        probs = zeros(Float64, K)
+        probs[1] = 1.0
+        return (rates = zeros(Float64, K), probs = probs, mean_min = Inf)
+    elseif length(active_idxs) < K
+        sub = surrogate_rates_competing(dists[active_idxs])
+        rates_full = zeros(Float64, K)
+        probs_full = zeros(Float64, K)
+        @inbounds for (j, k) in enumerate(active_idxs)
+            rates_full[k] = sub.rates[j]
+            probs_full[k] = sub.probs[j]
+        end
+        return (rates = rates_full, probs = probs_full, mean_min = sub.mean_min)
     end
     if all(d -> d isa Exponential, dists)
         scales = Float64[Float64(scale(d)) for d in dists]
@@ -1949,42 +2057,87 @@ function surrogate_rates_competing(dists::AbstractVector{<:UnivariateDistributio
                     end
                 end
             else
-                # Power substitution u = (t_hi / t)^(alpha_sum - 1) cancels the power-law singularity
+                # R24-H9: Power substitution u = (t_hi / t)^(alpha_sum - 1) over [u_ovf, 1.0]
+                # where t stays safely finite (<= t_ovf), plus exact asymptotic Pareto remainder on [t_ovf, ∞).
                 am1 = alpha_sum - 1.0
                 inv_am1 = 1.0 / am1
-                mean_min += _adapt_gl_quad(u -> begin
-                    u <= 1e-300 && return 0.0
-                    t = t_hi * u^(-inv_am1)
-                    isfinite(t) || return 0.0
-                    log_s = 0.0
-                    @inbounds for j in 1:K
-                        lsj = _safe_logccdf(dists[j], t)
-                        isfinite(lsj) || return 0.0
-                        log_s += lsj
-                    end
-                    val = exp(log_s - (alpha_sum * inv_am1) * log(u)) * (t_hi * inv_am1)
-                    isfinite(val) ? val : 0.0
-                end, 0.0, 1.0)
-                for k in cont_idxs
-                    dk = dists[k]
-                    probs[k] += _adapt_gl_quad(u -> begin
-                        u <= 1e-300 && return 0.0
-                        t = t_hi * u^(-inv_am1)
+                log_t_hi = log(t_hi)
+                t_ovf = min(0.1 * floatmax(Float64), max(t_hi * 1e16, 1e200))
+                if !isfinite(t_ovf) || t_ovf <= t_hi
+                    t_ovf = t_hi
+                end
+                u_ovf = t_ovf > t_hi ? clamp(exp(am1 * (log_t_hi - log(t_ovf))), 0.0, 1.0) : 1.0
+                if u_ovf < 1.0
+                    mean_min += _adapt_gl_quad(u -> begin
+                        u <= 0.0 && return 0.0
+                        t = exp(log_t_hi - inv_am1 * log(u))
                         isfinite(t) || return 0.0
-                        val = if dk isa Distributions.Censored
-                            (t > _bound_lo(dk.lower) && t < _bound_hi(dk.upper)) ? Float64(Distributions.pdf(dk.uncensored, t)) : 0.0
-                        else
-                            Float64(Distributions.pdf(dk, t))
-                        end
-                        (isfinite(val) && val > 0.0) || return 0.0
+                        log_s = 0.0
                         @inbounds for j in 1:K
-                            j == k && continue
-                            val *= _surv_strict_comp(dists[j], t)
-                            val == 0.0 && return 0.0
+                            lsj = _safe_logccdf(dists[j], t)
+                            isfinite(lsj) || return 0.0
+                            log_s += lsj
                         end
-                        res_u = val * (t_hi * inv_am1) * u^(-alpha_sum * inv_am1)
-                        isfinite(res_u) ? res_u : 0.0
-                    end, 0.0, 1.0)
+                        val = exp(log_s - (alpha_sum * inv_am1) * log(u) + log_t_hi - log(am1))
+                        isfinite(val) ? val : 0.0
+                    end, u_ovf, 1.0)
+                    for k in cont_idxs
+                        dk = dists[k]
+                        probs[k] += _adapt_gl_quad(u -> begin
+                            u <= 0.0 && return 0.0
+                            t = exp(log_t_hi - inv_am1 * log(u))
+                            isfinite(t) || return 0.0
+                            lp_k = if dk isa Distributions.Censored
+                                (t > _bound_lo(dk.lower) && t < _bound_hi(dk.upper)) ?
+                                    (try Float64(Distributions.logpdf(dk.uncensored, t)) catch; -Inf end) : -Inf
+                            else
+                                try Float64(Distributions.logpdf(dk, t)) catch; -Inf end
+                            end
+                            if !isfinite(lp_k)
+                                pv = if dk isa Distributions.Censored
+                                    (t > _bound_lo(dk.lower) && t < _bound_hi(dk.upper)) ? Float64(Distributions.pdf(dk.uncensored, t)) : 0.0
+                                else
+                                    Float64(Distributions.pdf(dk, t))
+                                end
+                                lp_k = (isfinite(pv) && pv > 0.0) ? log(pv) : -Inf
+                            end
+                            isfinite(lp_k) || return 0.0
+                            log_acc = lp_k
+                            @inbounds for j in 1:K
+                                j == k && continue
+                                lsj = _safe_logccdf(dists[j], t)
+                                isfinite(lsj) || return 0.0
+                                log_acc += lsj
+                            end
+                            res_u = exp(log_acc + log_t_hi - log(am1) - (alpha_sum * inv_am1) * log(u))
+                            isfinite(res_u) ? res_u : 0.0
+                        end, u_ovf, 1.0)
+                    end
+                end
+                # Analytic Pareto asymptotic remainder on [t_ovf, ∞)
+                if u_ovf > 0.0
+                    log_s_ovf = 0.0
+                    for j in 1:K
+                        lsj = _safe_logccdf(dists[j], t_ovf)
+                        if !isfinite(lsj)
+                            log_s_ovf = -Inf
+                            break
+                        end
+                        log_s_ovf += lsj
+                    end
+                    if isfinite(log_s_ovf)
+                        rem_mean = exp(log(t_ovf) + log_s_ovf - log(am1))
+                        isfinite(rem_mean) && (mean_min += rem_mean)
+                        s_ovf = exp(log_s_ovf)
+                        if s_ovf > 0.0
+                            for k in cont_idxs
+                                ak = _pareto_tail_alpha(dists[k])
+                                if isfinite(ak) && ak > 0.0
+                                    probs[k] += (ak / alpha_sum) * s_ovf
+                                end
+                            end
+                        end
+                    end
                 end
             end
         elseif tail_surv > 1e-15
@@ -2510,7 +2663,7 @@ function _inv_logccdf_safe(d::UnivariateDistribution, target_lc::Float64)::Float
     elseif d isa Distributions.Truncated
         lo = _bound_lo(d.lower)
         hi = _bound_hi(d.upper)
-        tp = Float64(d.tp)
+        tp = _trunc_total_mass(d)
         # Check bounded discrete log-PMF FIRST (before lc_lo early-return)
         if isfinite(hi) && tp <= 1e-12
             ok_bd, k_lo_bd, k_hi_bd = _bounded_discrete_trunc_bounds(d)
@@ -2532,7 +2685,7 @@ function _inv_logccdf_safe(d::UnivariateDistribution, target_lc::Float64)::Float
                     return _bounded_discrete_trunc_inv_logccdf(d, target_lc, k_lo_bd, k_hi_bd)
                 end
                 # Deep left-tail truncation (e.g. truncated(Normal(50, 1), 0, 10)): invert in logcdf-space
-                lf_hi = try Float64(Distributions.logcdf(d.untruncated, hi)) catch; -Inf end
+                lf_hi = _safe_logcdf(d.untruncated, hi)
                 lf_lo = isfinite(lo) ? _safe_logcdf_strict(d.untruncated, lo) : -Inf
                 if isfinite(lf_hi)
                     t1 = lf_hi + log(-expm1(target_lc))
@@ -2943,27 +3096,29 @@ function sample_conditional_residual(noise::AbstractSellkeNoise, d::UnivariateDi
         sort!(sub_atoms)
         unique!(sub_atoms)
         u_draw = draw_uniform(noise, lane, entity_id, sub_id, step)
-        tot_p = 0.0
         cand_x = Float64[]
-        cand_p = Float64[]
+        cand_lp = Float64[]
+        max_lp = -Inf
         for xi in sub_atoms
             if xi >= lo_t && xi <= hi_t && (inclusive ? xi >= age : xi > age)
-                pi = _atom_prob_comp(d, xi)
-                if pi > 0.0
-                    tot_p += pi
+                lpi = _log_atom_prob_comp(d, xi)
+                if isfinite(lpi)
                     push!(cand_x, xi)
-                    push!(cand_p, pi)
+                    push!(cand_lp, lpi)
+                    lpi > max_lp && (max_lp = lpi)
                 end
             end
         end
         cmp_str = inclusive ? ">=" : ">"
-        tot_p > 0.0 || throw(DomainError(age, "Impossible initial age $age for distribution $d: P(D $cmp_str a) = 0."))
-        thresh = u_draw * tot_p
+        isfinite(max_lp) || throw(DomainError(age, "Impossible initial age $age for distribution $d: P(D $cmp_str a) = 0."))
+        cand_w = Float64[exp(lpi - max_lp) for lpi in cand_lp]
+        tot_w = sum(cand_w)
+        thresh = u_draw * tot_w
         acc = 0.0
         last_x = cand_x[end]
         for i in eachindex(cand_x)
             last_x = cand_x[i]
-            acc += cand_p[i]
+            acc += cand_w[i]
             if acc >= thresh
                 return max(0.0, last_x - age)
             end

@@ -404,6 +404,8 @@ function _simulate_network_graph(report::CompilationReport,
     # active local nodes (inf_nb_count[i] > 0) sit in dense swap-remove `active_local_nodes`!
     heap = DataStructures.MutableBinaryMinHeap{Float64}()
     handles = Vector{Int}(undef, N)
+    ov_glob_heap = has_global ? DataStructures.MutableBinaryMinHeap{Float64}() : nothing
+    ov_glob_handles = has_global ? Vector{Int}(undef, N) : Int[]
     active_local_nodes = Int[]
     active_local_pos = zeros(Int, N)
 
@@ -412,6 +414,9 @@ function _simulate_network_graph(report::CompilationReport,
             push!(active_local_nodes, i)
             active_local_pos[i] = length(active_local_nodes)
             update!(heap, handles[i], Inf)
+            if has_global
+                update!(ov_glob_heap::DataStructures.MutableBinaryMinHeap{Float64}, ov_glob_handles[i], Inf)
+            end
         end
     end
 
@@ -429,18 +434,38 @@ function _simulate_network_graph(report::CompilationReport,
     end
 
     # Global infectious node tracking (used only when has_global): O(log I) via _FenwickPool!
+    # R24-H3 & R24-H15: Mantissa-exponent A_glob and I_glob_tot prevent overflow & stuck-Inf totals.
     A_glob = 0.0
-    I_glob_tot_ref = Ref(0.0)
+    A_glob_v_ref = Ref(0.0)
+    A_glob_e_ref = Ref(0)
+    I_glob_v_ref = Ref(0.0)
+    I_glob_e_ref = Ref(0)
+    I_glob_peak_v_ref = Ref(0.0)
+    I_glob_peak_e_ref = Ref(0)
     inf_nodes = Int[]
     inf_node_pos = zeros(Int, N)
     inf_node_w = zeros(Float64, N)
     glob_fenwick = has_global ? _FenwickPool(max(16, min(N, 256))) : nothing
 
+    @inline function _rebuild_glob_tot!()
+        tv, te = 0.0, 0
+        @inbounds for j_g in inf_nodes
+            wj = inf_node_w[j_g]
+            if wj > 0.0
+                tv, te = _lr_me_add(tv, te, wj, 0)
+            end
+        end
+        I_glob_v_ref[] = tv
+        I_glob_e_ref[] = te
+        I_glob_peak_v_ref[] = tv
+        I_glob_peak_e_ref[] = te
+        return nothing
+    end
+
     @inline function _set_glob_inf!(j::Int, w_new::Float64)
         has_global || return
         w_old = inf_node_w[j]
         inf_node_w[j] = w_new
-        I_glob_tot_ref[] = max(0.0, I_glob_tot_ref[] - w_old + w_new)
         pos = inf_node_pos[j]
         if w_new > 0.0
             if pos == 0
@@ -459,13 +484,22 @@ function _simulate_network_graph(report::CompilationReport,
             _fenwick_remove!(glob_fenwick::_FenwickPool, j)
         end
         if isempty(inf_nodes)
-            I_glob_tot_ref[] = 0.0
-        elseif w_old > 0.0 && I_glob_tot_ref[] <= 1e-12 * max(1.0, w_old)
-            acc_g = 0.0
-            @inbounds for j_g in inf_nodes
-                acc_g += inf_node_w[j_g]
+            I_glob_v_ref[] = 0.0; I_glob_e_ref[] = 0
+            I_glob_peak_v_ref[] = 0.0; I_glob_peak_e_ref[] = 0
+        else
+            tv, te = I_glob_v_ref[], I_glob_e_ref[]
+            if w_old > 0.0
+                tv, te = _lr_me_sub_nonneg(tv, te, w_old, 0)
             end
-            I_glob_tot_ref[] = acc_g
+            if w_new > 0.0
+                tv, te = _lr_me_add(tv, te, w_new, 0)
+            end
+            I_glob_v_ref[] = tv; I_glob_e_ref[] = te
+            if _lr_me_gt(tv, te, I_glob_peak_v_ref[], I_glob_peak_e_ref[])
+                I_glob_peak_v_ref[] = tv; I_glob_peak_e_ref[] = te
+            elseif w_old > 0.0 && _lr_me_small_ratio(tv, te, I_glob_peak_v_ref[], I_glob_peak_e_ref[])
+                _rebuild_glob_tot!()
+            end
         end
     end
 
@@ -474,6 +508,8 @@ function _simulate_network_graph(report::CompilationReport,
     node_e = zeros(Float64, N)
     A_val = zeros(Float64, N)
     A_exp = zeros(Int, N)
+    A_glob_base_v = has_global ? zeros(Float64, N) : Float64[]
+    A_glob_base_e = has_global ? zeros(Int, N) : Int[]
     for i in 1:N
         α = d_sus === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_SUS, d_sus, 1, 0, i)
         e = draw_exp(noise, LANE_Q_IND, 1, 0, i)
@@ -481,18 +517,49 @@ function _simulate_network_graph(report::CompilationReport,
         node_e[i] = e
         Q[i] = α > 0.0 ? e / α : Inf
         handles[i] = push!(heap, Inf)
+        if has_global
+            ov_glob_handles[i] = push!(ov_glob_heap::DataStructures.MutableBinaryMinHeap{Float64}, Inf)
+        end
         node_eid[i] = pack_entity_id(0, i)
     end
-    @inline function _node_dt_from_hazard(i::Int, λ_i::Float64, A_g::Float64 = 0.0)::Float64
-        λ_i > 0.0 || return Inf
+    @inline function _ov_glob_key(i::Int)::Float64
+        (node_α[i] > 0.0 && isfinite(node_e[i])) || return Inf
+        acc_loc = A_val[i] == 0.0 ? 0.0 : _fs_safe_prod3_exp(node_α[i], A_val[i], 1.0, A_exp[i])
+        e_left = max(0.0, node_e[i] - acc_loc)
+        inc_v, inc_e = if e_left > 0.0
+            me, ee = frexp(e_left); mα, eα = frexp(node_α[i])
+            _lr_me_norm(me / mα, ee - eα)
+        else
+            (0.0, 0)
+        end
+        tv, te = _lr_me_add(A_glob_base_v[i], A_glob_base_e[i], inc_v, inc_e)
+        return tv > 0.0 ? (log(tv) + Float64(te) * log(2.0)) : -Inf
+    end
+    @inline function _node_dt_from_hazard(i::Int, λ_v::Float64, λ_e::Int, use_glob::Bool = false)::Float64
+        λ_v > 0.0 || return Inf
         if isfinite(Q[i])
-            rem_q = max(0.0, Q[i] - A_g - A[i])
-            return κ_scale == 1.0 ? (rem_q / λ_i) : ((rem_q / λ_i) / κ_scale)
+            rem_q = if use_glob
+                dg = A_glob - _lr_me_to_f64(A_glob_base_v[i], A_glob_base_e[i])
+                max(0.0, (Q[i] - (A_glob_base_v[i] > 0.0 ? _lr_me_to_f64(A_glob_base_v[i], A_glob_base_e[i]) : 0.0)) - dg - A[i])
+            else
+                max(0.0, Q[i] - A[i])
+            end
+            rem_q == 0.0 && return 0.0
+            rv, re = _lr_me_mul(λ_v, λ_e, κ_scale, 0)
+            return _lr_me_div_rate(rem_q, rv, re)
         elseif node_α[i] > 0.0 && isfinite(node_e[i])
-            acc_dose = (A_val[i] == 0.0 ? 0.0 : _fs_safe_prod3_exp(node_α[i], A_val[i], 1.0, A_exp[i])) +
-                       (A_g > 0.0 ? _fs_safe_prod3(node_α[i], A_g, 1.0) : 0.0)
-            e_rem = max(0.0, node_e[i] - acc_dose)
-            return _fs_div_scaled_denom(e_rem, node_α[i], λ_i, κ_scale)
+            acc_loc = A_val[i] == 0.0 ? 0.0 : _fs_safe_prod3_exp(node_α[i], A_val[i], 1.0, A_exp[i])
+            acc_glob = if use_glob && A_glob_v_ref[] > 0.0
+                dgv, dge = _lr_me_sub_nonneg(A_glob_v_ref[], A_glob_e_ref[], A_glob_base_v[i], A_glob_base_e[i])
+                dgv > 0.0 ? _fs_safe_prod3_exp(node_α[i], dgv, 1.0, dge) : 0.0
+            else
+                0.0
+            end
+            e_rem = max(0.0, node_e[i] - acc_loc - acc_glob)
+            e_rem == 0.0 && return 0.0
+            rv, re = _lr_me_mul(λ_v, λ_e, κ_scale, 0)
+            rv, re = _lr_me_mul(rv, re, node_α[i], 0)
+            return _lr_me_div_rate(e_rem, rv, re)
         end
         return Inf
     end
@@ -555,7 +622,7 @@ function _simulate_network_graph(report::CompilationReport,
     if !has_global
         for i in 1:N
             if node_comp[i] == s_sp && λ_in[i] > 0.0 && (isfinite(Q[i]) || (node_α[i] > 0.0 && isfinite(node_e[i])))
-                dt_i = _node_dt_from_hazard(i, λ_in[i])
+                dt_i = _node_dt_from_hazard(i, λ_in[i], 0, false)
                 update!(heap, handles[i], t0 + dt_i)
             end
         end
@@ -564,8 +631,10 @@ function _simulate_network_graph(report::CompilationReport,
             if node_comp[i] == s_sp && (isfinite(Q[i]) || (node_α[i] > 0.0 && isfinite(node_e[i])))
                 if inf_nb_count[i] > 0 && λ_in[i] > 0.0
                     _add_active_local!(i)
-                else
+                elseif isfinite(Q[i])
                     update!(heap, handles[i], Q[i])
+                else
+                    update!(ov_glob_heap::DataStructures.MutableBinaryMinHeap{Float64}, ov_glob_handles[i], _ov_glob_key(i))
                 end
             end
         end
@@ -611,11 +680,12 @@ function _simulate_network_graph(report::CompilationReport,
                 w_new = has_new && w > 0.0 ? _fs_safe_prod3(κ_new, w, ι_new) : 0.0
                 Δw = w_new - w_old
                 λ_new = λ_in[i] + Δw
-                λ_in[i] = (λ_new > 0.0 && !(Δw < 0.0 && λ_new <= 1e-12 * max(1.0, -Δw))) ? λ_new : _recompute_λ_in(i)
+                # R24-H15: Trigger exact rebuild on non-finite λ_new as well as cancellation drift
+                λ_in[i] = (isfinite(λ_new) && λ_new > 0.0 && !(Δw < 0.0 && λ_new <= 1e-12 * max(1.0, -Δw))) ? λ_new : _recompute_λ_in(i)
             end
             if !has_global
                 t_proj = if λ_in[i] > 0.0 && (isfinite(Q[i]) || (node_α[i] > 0.0 && isfinite(node_e[i])))
-                    t_now + _node_dt_from_hazard(i, λ_in[i])
+                    t_now + _node_dt_from_hazard(i, λ_in[i], 0, false)
                 else
                     Inf
                 end
@@ -625,7 +695,16 @@ function _simulate_network_graph(report::CompilationReport,
                     _add_active_local!(i)
                 else
                     _rem_active_local!(i)
-                    update!(heap, handles[i], isfinite(Q[i]) ? (Q[i] - A[i]) : Inf)
+                    if isfinite(Q[i])
+                        update!(heap, handles[i], Q[i] - A[i])
+                        update!(ov_glob_heap::DataStructures.MutableBinaryMinHeap{Float64}, ov_glob_handles[i], Inf)
+                    elseif node_α[i] > 0.0 && isfinite(node_e[i])
+                        update!(heap, handles[i], Inf)
+                        update!(ov_glob_heap::DataStructures.MutableBinaryMinHeap{Float64}, ov_glob_handles[i], _ov_glob_key(i))
+                    else
+                        update!(heap, handles[i], Inf)
+                        update!(ov_glob_heap::DataStructures.MutableBinaryMinHeap{Float64}, ov_glob_handles[i], Inf)
+                    end
                 end
             end
         end
@@ -651,28 +730,39 @@ function _simulate_network_graph(report::CompilationReport,
 
     while t <= t_end
         t_auto = isempty(event_heap) ? Inf : first(event_heap).time
-        λ_glob = has_global ? bg_per_N * I_glob_tot_ref[] : 0.0
+        λ_glob_v, λ_glob_e = (has_global && I_glob_v_ref[] > 0.0) ?
+                             _lr_me_mul(bg_per_N, 0, I_glob_v_ref[], I_glob_e_ref[]) : (0.0, 0)
+        λ_glob = _lr_me_to_f64(λ_glob_v, λ_glob_e)
 
         t_inf = Inf
         i_star = 0
         if !has_global
             t_inf, i_star = top_with_handle(heap)
         else
-            # 1. Earliest crossing among inactive-local susceptibles in O(1)
-            if λ_glob > 0.0
+            # 1. Earliest crossing among inactive-local susceptibles in O(1) (both finite and overflow heaps!)
+            if λ_glob_v > 0.0
                 q_top, i_top = top_with_handle(heap)
                 if isfinite(q_top)
                     rem_g = max(0.0, q_top - A_glob)
-                    t_inf = t + (κ_scale == 1.0 ? (rem_g / λ_glob) : ((rem_g / λ_glob) / κ_scale))
+                    rv, re = _lr_me_mul(λ_glob_v, λ_glob_e, κ_scale, 0)
+                    t_inf = t + _lr_me_div_rate(rem_g, rv, re)
                     i_star = i_top
+                end
+                ov_top, i_ov = top_with_handle(ov_glob_heap::DataStructures.MutableBinaryMinHeap{Float64})
+                if isfinite(ov_top)
+                    t_ov = t + _node_dt_from_hazard(i_ov, λ_glob_v, λ_glob_e, true)
+                    if t_ov < t_inf
+                        t_inf = t_ov
+                        i_star = i_ov
+                    end
                 end
             end
             # 2. Earliest crossing among active-local susceptibles in O(|active_local_nodes|)
             @inbounds for idx_l in eachindex(active_local_nodes)
                 i_l = active_local_nodes[idx_l]
-                λ_i = λ_glob + λ_in[i_l]
-                if λ_i > 0.0 && (isfinite(Q[i_l]) || (node_α[i_l] > 0.0 && isfinite(node_e[i_l])))
-                    t_l = t + _node_dt_from_hazard(i_l, λ_i, A_glob)
+                λ_iv, λ_ie = _lr_me_add(λ_glob_v, λ_glob_e, λ_in[i_l], 0)
+                if λ_iv > 0.0 && (isfinite(Q[i_l]) || (node_α[i_l] > 0.0 && isfinite(node_e[i_l])))
+                    t_l = t + _node_dt_from_hazard(i_l, λ_iv, λ_ie, true)
                     if t_l < t_inf
                         t_inf = t_l
                         i_star = i_l
@@ -727,8 +817,11 @@ function _simulate_network_graph(report::CompilationReport,
         if has_global
             dt_step = t_next - t
             if dt_step > 0.0
-                if λ_glob > 0.0
-                    A_glob += κ_scale == 1.0 ? (λ_glob * dt_step) : ((κ_scale * dt_step) * λ_glob)
+                if λ_glob_v > 0.0
+                    dgv, dge = _lr_me_mul(λ_glob_v, λ_glob_e, κ_scale, 0)
+                    dgv, dge = _lr_me_mul(dgv, dge, dt_step, 0)
+                    A_glob_v_ref[], A_glob_e_ref[] = _lr_me_add(A_glob_v_ref[], A_glob_e_ref[], dgv, dge)
+                    A_glob = _lr_me_to_f64(A_glob_v_ref[], A_glob_e_ref[])
                 end
                 @inbounds for idx_l in eachindex(active_local_nodes)
                     i_l = active_local_nodes[idx_l]
@@ -744,7 +837,10 @@ function _simulate_network_graph(report::CompilationReport,
         if t_inf <= t_auto && i_star > 0
             # Node `i_star` becomes infected!
             update!(heap, handles[i_star], Inf)
-            has_global && _rem_active_local!(i_star)
+            if has_global
+                update!(ov_glob_heap::DataStructures.MutableBinaryMinHeap{Float64}, ov_glob_handles[i_star], Inf)
+                _rem_active_local!(i_star)
+            end
             λ_in[i_star] = 0.0
             inf_nb_count[i_star] = 0
 
@@ -885,6 +981,10 @@ function _simulate_network_graph(report::CompilationReport,
                 A[j] = 0.0
                 A_val[j] = 0.0
                 A_exp[j] = 0
+                if has_global
+                    A_glob_base_v[j] = A_glob_v_ref[]
+                    A_glob_base_e[j] = A_glob_e_ref[]
+                end
                 t_last[j] = t
                 # Recompute incoming neighbor hazard & active infectious neighbor count on node j
                 λ_j = 0.0
@@ -901,14 +1001,23 @@ function _simulate_network_graph(report::CompilationReport,
                 λ_in[j] = λ_j
                 inf_nb_count[j] = cnt_j
                 if !has_global
-                    t_re = (λ_j > 0.0 && (isfinite(Q[j]) || (α > 0.0 && isfinite(e)))) ? (t + _node_dt_from_hazard(j, λ_j)) : Inf
+                    t_re = (λ_j > 0.0 && (isfinite(Q[j]) || (α > 0.0 && isfinite(e)))) ? (t + _node_dt_from_hazard(j, λ_j, 0, false)) : Inf
                     update!(heap, handles[j], t_re)
                 else
                     if cnt_j > 0 && λ_j > 0.0 && (isfinite(Q[j]) || (α > 0.0 && isfinite(e)))
                         _add_active_local!(j)
                     else
                         _rem_active_local!(j)
-                        update!(heap, handles[j], isfinite(Q[j]) ? Q[j] : Inf)
+                        if isfinite(Q[j])
+                            update!(heap, handles[j], Q[j])
+                            update!(ov_glob_heap::DataStructures.MutableBinaryMinHeap{Float64}, ov_glob_handles[j], Inf)
+                        elseif α > 0.0 && isfinite(e)
+                            update!(heap, handles[j], Inf)
+                            update!(ov_glob_heap::DataStructures.MutableBinaryMinHeap{Float64}, ov_glob_handles[j], _ov_glob_key(j))
+                        else
+                            update!(heap, handles[j], Inf)
+                            update!(ov_glob_heap::DataStructures.MutableBinaryMinHeap{Float64}, ov_glob_handles[j], Inf)
+                        end
                     end
                 end
             else
@@ -1018,19 +1127,34 @@ function _simulate_households(report::CompilationReport,
     node_eid = Vector{UInt64}(undef, N)
     reentry_count = zeros(Int, N)
     d_sus = sus_dists[s_sp]
+    # R24-H10 & R24-H15: Track raw (e, α), sort keys, and mantissa-exponent hazards/totals in households
+    node_α = ones(Float64, N)
+    node_e = zeros(Float64, N)
+    node_sort_key = fill(Inf, N)
+    node_base_glob_v = zeros(Float64, N)
+    node_base_glob_e = zeros(Int, N)
+    node_base_hh_v = zeros(Float64, N)
+    node_base_hh_e = zeros(Int, N)
     for i in 1:N
         α = d_sus === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_SUS, d_sus, 1, 0, i)
         e = draw_exp(noise, LANE_Q_IND, 1, 0, i)
+        node_α[i] = α
+        node_e[i] = e
         Q[i] = α > 0.0 ? e / α : Inf
+        node_sort_key[i] = α > 0.0 ? (e > 0.0 ? (log(e) - log(α)) : -Inf) : Inf
         node_eid[i] = pack_entity_id(0, i)
     end
 
     hh_denom = Float64[hh.freq_dep_local ? Float64(hh.sizes[h]) : 1.0 for h in 1:H]
     A_glob = 0.0
-    I_eff_tot = 0.0
+    A_glob_v = 0.0; A_glob_e = 0
+    I_eff_tot_v = 0.0; I_eff_tot_e = 0
+    I_eff_tot_peak_v = 0.0; I_eff_tot_peak_e = 0
     I_eff_tot_by_c = zeros(Float64, n_inf_c)
     A_hh = zeros(Float64, H)
-    I_eff_hh = zeros(Float64, H)
+    A_hh_v = zeros(Float64, H); A_hh_e = zeros(Int, H)
+    I_eff_hh_v = zeros(Float64, H); I_eff_hh_e = zeros(Int, H)
+    I_eff_hh_peak_v = zeros(Float64, H); I_eff_hh_peak_e = zeros(Int, H)
     I_eff_hh_by_c = zeros(Float64, n_inf_c, H)
     inf_cnt_hh = zeros(Int, H)
     hh_susc_lists = [Int[] for _ in 1:H]
@@ -1038,7 +1162,7 @@ function _simulate_households(report::CompilationReport,
 
     for h in 1:H
         s_list = [i for i in hh.members[h] if node_comp[i] == s_sp]
-        sort!(s_list, by = i -> Q[i])
+        sort!(s_list, by = i -> node_sort_key[i])
         hh_susc_lists[h] = s_list
     end
 
@@ -1046,20 +1170,66 @@ function _simulate_households(report::CompilationReport,
     active_hhs_vec = Int[]
     active_hh_pos = zeros(Int, H)
 
-    # Inactive households' next susceptible sits in `global_heap` with key = Q_next - A_hh[h]
+    # Inactive households' next susceptible sits in `global_heap` (finite) or `ov_global_heap` (overflow)
     global_heap = DataStructures.MutableBinaryMinHeap{Float64}()
+    ov_global_heap = DataStructures.MutableBinaryMinHeap{Float64}()
     hh_handles = Vector{Int}(undef, H)
+    hh_ov_handles = Vector{Int}(undef, H)
     for h in 1:H
         hh_handles[h] = push!(global_heap, Inf)
+        hh_ov_handles[h] = push!(ov_global_heap, Inf)
+    end
+
+    @inline function _hh_ov_glob_key(h::Int, i::Int)::Float64
+        (node_α[i] > 0.0 && isfinite(node_e[i])) || return Inf
+        dhv, dhe = _lr_me_sub_nonneg(A_hh_v[h], A_hh_e[h], node_base_hh_v[i], node_base_hh_e[i])
+        acc_hh = dhv > 0.0 ? _fs_safe_prod3_exp(node_α[i], dhv, 1.0, dhe) : 0.0
+        e_left = max(0.0, node_e[i] - acc_hh)
+        inc_v, inc_e = if e_left > 0.0
+            me, ee = frexp(e_left); mα, eα = frexp(node_α[i])
+            _lr_me_norm(me / mα, ee - eα)
+        else
+            (0.0, 0)
+        end
+        tv, te = _lr_me_add(node_base_glob_v[i], node_base_glob_e[i], inc_v, inc_e)
+        return tv > 0.0 ? (log(tv) + Float64(te) * log(2.0)) : -Inf
+    end
+
+    @inline function _hh_node_dt(h::Int, i::Int, λ_v::Float64, λ_e::Int)::Float64
+        λ_v > 0.0 || return Inf
+        if isfinite(Q[i])
+            rem_q = max(0.0, Q[i] - A_glob - A_hh[h])
+            return _lr_me_div_rate(rem_q, λ_v, λ_e)
+        elseif node_α[i] > 0.0 && isfinite(node_e[i])
+            dgv, dge = _lr_me_sub_nonneg(A_glob_v, A_glob_e, node_base_glob_v[i], node_base_glob_e[i])
+            dhv, dhe = _lr_me_sub_nonneg(A_hh_v[h], A_hh_e[h], node_base_hh_v[i], node_base_hh_e[i])
+            acc_g = dgv > 0.0 ? _fs_safe_prod3_exp(node_α[i], dgv, 1.0, dge) : 0.0
+            acc_h = dhv > 0.0 ? _fs_safe_prod3_exp(node_α[i], dhv, 1.0, dhe) : 0.0
+            e_rem = max(0.0, node_e[i] - acc_g - acc_h)
+            e_rem == 0.0 && return 0.0
+            rv, re = _lr_me_mul(λ_v, λ_e, node_α[i], 0)
+            return _lr_me_div_rate(e_rem, rv, re)
+        end
+        return Inf
     end
 
     @inline function sync_inactive_key!(h::Int)
         if active_hh_pos[h] == 0 && hh_cursor[h] <= length(hh_susc_lists[h])
             i_next = hh_susc_lists[h][hh_cursor[h]]
             q_i = Q[i_next]
-            update!(global_heap, hh_handles[h], isfinite(q_i) ? (q_i - A_hh[h]) : Inf)
+            if isfinite(q_i)
+                update!(global_heap, hh_handles[h], q_i - A_hh[h])
+                update!(ov_global_heap, hh_ov_handles[h], Inf)
+            elseif node_α[i_next] > 0.0 && isfinite(node_e[i_next])
+                update!(global_heap, hh_handles[h], Inf)
+                update!(ov_global_heap, hh_ov_handles[h], _hh_ov_glob_key(h, i_next))
+            else
+                update!(global_heap, hh_handles[h], Inf)
+                update!(ov_global_heap, hh_ov_handles[h], Inf)
+            end
         else
             update!(global_heap, hh_handles[h], Inf)
+            update!(ov_global_heap, hh_ov_handles[h], Inf)
         end
     end
 
@@ -1068,6 +1238,7 @@ function _simulate_households(report::CompilationReport,
             push!(active_hhs_vec, h)
             active_hh_pos[h] = length(active_hhs_vec)
             update!(global_heap, hh_handles[h], Inf)
+            update!(ov_global_heap, hh_ov_handles[h], Inf)
         end
     end
 
@@ -1093,13 +1264,12 @@ function _simulate_households(report::CompilationReport,
             hh_cursor[h] = 1
             cur = 1
         end
-        qj = Q[j]
-        # Binary search insertion in sorted active slice list[cur:end]
+        kj = node_sort_key[j]
         lo = cur
         hi = length(list) + 1
         while lo < hi
             mid = (lo + hi) >>> 1
-            if Q[list[mid]] <= qj
+            if node_sort_key[list[mid]] <= kj
                 lo = mid + 1
             else
                 hi = mid
@@ -1129,8 +1299,14 @@ function _simulate_households(report::CompilationReport,
             w_add = rk * ι
             I_eff_hh_by_c[ci, h] += w_add
             I_eff_tot_by_c[ci] += w_add
-            I_eff_hh[h] += w_add
-            I_eff_tot += w_add
+            I_eff_hh_v[h], I_eff_hh_e[h] = _lr_me_add(I_eff_hh_v[h], I_eff_hh_e[h], w_add, 0)
+            if _lr_me_gt(I_eff_hh_v[h], I_eff_hh_e[h], I_eff_hh_peak_v[h], I_eff_hh_peak_e[h])
+                I_eff_hh_peak_v[h] = I_eff_hh_v[h]; I_eff_hh_peak_e[h] = I_eff_hh_e[h]
+            end
+            I_eff_tot_v, I_eff_tot_e = _lr_me_add(I_eff_tot_v, I_eff_tot_e, w_add, 0)
+            if _lr_me_gt(I_eff_tot_v, I_eff_tot_e, I_eff_tot_peak_v, I_eff_tot_peak_e)
+                I_eff_tot_peak_v = I_eff_tot_v; I_eff_tot_peak_e = I_eff_tot_e
+            end
             inf_cnt_hh[h] += 1
             _activate_hh!(h)
         end
@@ -1156,19 +1332,25 @@ function _simulate_households(report::CompilationReport,
         else
             bg_N = hh.β_global / Float64(N)
             bl_h = hh.β_local / hh_denom[h]
-            tot_w = 0.0
+            w_max = 0.0
             @inbounds for ci in 1:n_inf_c
                 w = bg_N * I_eff_tot_by_c[ci] + bl_h * I_eff_hh_by_c[ci, h]
-                comp_w_buf[ci] = w > 0.0 ? w : 0.0
-                tot_w += comp_w_buf[ci]
+                comp_w_buf[ci] = (isfinite(w) && w > 0.0) ? w : (isinf(w) && w > 0.0 ? floatmax(Float64) : 0.0)
+                comp_w_buf[ci] > w_max && (w_max = comp_w_buf[ci])
             end
-            if tot_w > 0.0
+            if w_max > 0.0
+                tot_w = 0.0
+                @inbounds for ci in 1:n_inf_c
+                    comp_w_buf[ci] /= w_max
+                    tot_w += comp_w_buf[ci]
+                end
                 u_p = draw_uniform(noise, LANE_DONOR, ev_num, 0, 1) * tot_w
                 acc = 0.0
                 picked_ci = n_inf_c
                 @inbounds for ci in 1:n_inf_c
+                    comp_w_buf[ci] > 0.0 || continue
                     acc += comp_w_buf[ci]
-                    if u_p <= acc && comp_w_buf[ci] > 0.0
+                    if u_p <= acc
                         picked_ci = ci
                         break
                     end
@@ -1200,19 +1382,35 @@ function _simulate_households(report::CompilationReport,
     n_events = 0
     retcode = SciMLBase.ReturnCode.Success
 
+    inv_N_hh = 1.0 / Float64(N)
     while t <= t_end
-        λ_glob = (hh.β_global / Float64(N)) * I_eff_tot
+        λ_glob_v, λ_glob_e = if hh.β_global > 0.0 && I_eff_tot_v > 0.0
+            gv, ge = _lr_me_mul(hh.β_global, 0, inv_N_hh, 0)
+            _lr_me_mul(gv, ge, I_eff_tot_v, I_eff_tot_e)
+        else
+            (0.0, 0)
+        end
         t_auto = isempty(event_heap) ? Inf : first(event_heap).time
         dt_auto = isfinite(t_auto) ? max(0.0, t_auto - t) : Inf
 
-        # 1. Earliest crossing among all inactive households in O(1)!
+        # 1. Earliest crossing among all inactive households in O(1) (both finite and overflow heaps!)
         dt_inact = Inf
         h_inact = 0
-        if λ_glob > 0.0
+        if λ_glob_v > 0.0
             q_glob_top, h_top = top_with_handle(global_heap)
             if isfinite(q_glob_top)
-                dt_inact = max(0.0, (q_glob_top - A_glob) / λ_glob)
+                rem_g = max(0.0, q_glob_top - A_glob)
+                dt_inact = _lr_me_div_rate(rem_g, λ_glob_v, λ_glob_e)
                 h_inact = h_top
+            end
+            ov_glob_top, h_ov_top = top_with_handle(ov_global_heap)
+            if isfinite(ov_glob_top)
+                i_ov = hh_susc_lists[h_ov_top][hh_cursor[h_ov_top]]
+                dt_ov = _hh_node_dt(h_ov_top, i_ov, λ_glob_v, λ_glob_e)
+                if dt_ov < dt_inact
+                    dt_inact = dt_ov
+                    h_inact = h_ov_top
+                end
             end
         end
 
@@ -1223,12 +1421,17 @@ function _simulate_households(report::CompilationReport,
             h = active_hhs_vec[idx_a]
             cur_h = hh_cursor[h]
             cur_h <= length(hh_susc_lists[h]) || continue
-            λ_h = λ_glob + (hh.β_local / hh_denom[h]) * I_eff_hh[h]
-            λ_h > 0.0 || continue
+            λ_loc_v, λ_loc_e = if hh.β_local > 0.0 && I_eff_hh_v[h] > 0.0
+                lv, le = _lr_me_mul(hh.β_local, 0, 1.0 / hh_denom[h], 0)
+                _lr_me_mul(lv, le, I_eff_hh_v[h], I_eff_hh_e[h])
+            else
+                (0.0, 0)
+            end
+            λ_hv, λ_he = _lr_me_add(λ_glob_v, λ_glob_e, λ_loc_v, λ_loc_e)
+            λ_hv > 0.0 || continue
             i_next = hh_susc_lists[h][cur_h]
-            q_next = Q[i_next]
-            isfinite(q_next) || continue
-            dt_h = max(0.0, (q_next - A_glob - A_hh[h]) / λ_h)
+            (isfinite(Q[i_next]) || (node_α[i_next] > 0.0 && isfinite(node_e[i_next]))) || continue
+            dt_h = _hh_node_dt(h, i_next, λ_hv, λ_he)
             if dt_h < dt_act
                 dt_act = dt_h
                 h_act = h
@@ -1282,14 +1485,22 @@ function _simulate_households(report::CompilationReport,
             end
         end
 
-        # Advance global & active-household cumulative pressures
+        # Advance global & active-household cumulative pressures in mantissa-exponent form
         if dt_min > 0.0
-            if λ_glob > 0.0
-                A_glob += λ_glob * dt_min
+            if λ_glob_v > 0.0
+                dgv, dge = _lr_me_mul(λ_glob_v, λ_glob_e, dt_min, 0)
+                A_glob_v, A_glob_e = _lr_me_add(A_glob_v, A_glob_e, dgv, dge)
+                A_glob = _lr_me_to_f64(A_glob_v, A_glob_e)
             end
             @inbounds for idx_a in eachindex(active_hhs_vec)
                 h = active_hhs_vec[idx_a]
-                A_hh[h] += (hh.β_local / hh_denom[h]) * I_eff_hh[h] * dt_min
+                if hh.β_local > 0.0 && I_eff_hh_v[h] > 0.0
+                    lv, le = _lr_me_mul(hh.β_local, 0, 1.0 / hh_denom[h], 0)
+                    lv, le = _lr_me_mul(lv, le, I_eff_hh_v[h], I_eff_hh_e[h])
+                    lv, le = _lr_me_mul(lv, le, dt_min, 0)
+                    A_hh_v[h], A_hh_e[h] = _lr_me_add(A_hh_v[h], A_hh_e[h], lv, le)
+                    A_hh[h] = _lr_me_to_f64(A_hh_v[h], A_hh_e[h])
+                end
             end
         end
 
@@ -1318,8 +1529,14 @@ function _simulate_households(report::CompilationReport,
                     w_add = rk * ι_new
                     I_eff_hh_by_c[ci, h] += w_add
                     I_eff_tot_by_c[ci] += w_add
-                    I_eff_hh[h] += w_add
-                    I_eff_tot += w_add
+                    I_eff_hh_v[h], I_eff_hh_e[h] = _lr_me_add(I_eff_hh_v[h], I_eff_hh_e[h], w_add, 0)
+                    if _lr_me_gt(I_eff_hh_v[h], I_eff_hh_e[h], I_eff_hh_peak_v[h], I_eff_hh_peak_e[h])
+                        I_eff_hh_peak_v[h] = I_eff_hh_v[h]; I_eff_hh_peak_e[h] = I_eff_hh_e[h]
+                    end
+                    I_eff_tot_v, I_eff_tot_e = _lr_me_add(I_eff_tot_v, I_eff_tot_e, w_add, 0)
+                    if _lr_me_gt(I_eff_tot_v, I_eff_tot_e, I_eff_tot_peak_v, I_eff_tot_peak_e)
+                        I_eff_tot_peak_v = I_eff_tot_v; I_eff_tot_peak_e = I_eff_tot_e
+                    end
                     inf_cnt_hh[h] += 1
                     _activate_hh!(h)
                 end
@@ -1348,7 +1565,7 @@ function _simulate_households(report::CompilationReport,
                 ci_old = comp_to_inf_idx[ev.src_u]
                 w_sub = rk_old * ev.infectivity
                 I_eff_hh_by_c[ci_old, h] = max(0.0, I_eff_hh_by_c[ci_old, h] - w_sub)
-                if I_eff_hh_by_c[ci_old, h] <= 1e-12 * max(1.0, w_sub)
+                if !isfinite(I_eff_hh_by_c[ci_old, h]) || I_eff_hh_by_c[ci_old, h] <= 1e-12 * max(1.0, w_sub)
                     acc_hc = 0.0
                     for j_m in hh.members[h]
                         (j_m != j && node_comp[j_m] == ev.src_u) && (acc_hc += rk_old * node_ι[j_m])
@@ -1356,22 +1573,32 @@ function _simulate_households(report::CompilationReport,
                     I_eff_hh_by_c[ci_old, h] = acc_hc
                 end
                 I_eff_tot_by_c[ci_old] = max(0.0, I_eff_tot_by_c[ci_old] - w_sub)
-                if I_eff_tot_by_c[ci_old] <= 1e-12 * max(1.0, w_sub)
+                if !isfinite(I_eff_tot_by_c[ci_old]) || I_eff_tot_by_c[ci_old] <= 1e-12 * max(1.0, w_sub)
                     I_eff_tot_by_c[ci_old] = sum(I_eff_hh_by_c[ci_old, ha] for ha in active_hhs_vec; init = 0.0)
                 end
-                I_eff_hh[h] = max(0.0, I_eff_hh[h] - w_sub)
-                if I_eff_hh[h] <= 1e-12 * max(1.0, w_sub)
-                    acc_h = 0.0
+                I_eff_hh_v[h], I_eff_hh_e[h] = _lr_me_sub_nonneg(I_eff_hh_v[h], I_eff_hh_e[h], w_sub, 0)
+                if _lr_me_small_ratio(I_eff_hh_v[h], I_eff_hh_e[h], I_eff_hh_peak_v[h], I_eff_hh_peak_e[h])
+                    hv, he = 0.0, 0
                     for j_m in hh.members[h]
                         j_m == j && continue
                         cm = node_comp[j_m]
-                        (cm > 0 && rel_κ_vec[cm] > 0.0) && (acc_h += rel_κ_vec[cm] * node_ι[j_m])
+                        if cm > 0 && rel_κ_vec[cm] > 0.0
+                            hv, he = _lr_me_add(hv, he, rel_κ_vec[cm] * node_ι[j_m], 0)
+                        end
                     end
-                    I_eff_hh[h] = acc_h
+                    I_eff_hh_v[h] = hv; I_eff_hh_e[h] = he
+                    I_eff_hh_peak_v[h] = hv; I_eff_hh_peak_e[h] = he
                 end
-                I_eff_tot = max(0.0, I_eff_tot - w_sub)
-                if I_eff_tot <= 1e-12 * max(1.0, w_sub)
-                    I_eff_tot = sum(I_eff_hh[ha] for ha in active_hhs_vec; init = 0.0)
+                I_eff_tot_v, I_eff_tot_e = _lr_me_sub_nonneg(I_eff_tot_v, I_eff_tot_e, w_sub, 0)
+                if _lr_me_small_ratio(I_eff_tot_v, I_eff_tot_e, I_eff_tot_peak_v, I_eff_tot_peak_e)
+                    tv, te = 0.0, 0
+                    for ha in active_hhs_vec
+                        if I_eff_hh_v[ha] > 0.0
+                            tv, te = _lr_me_add(tv, te, I_eff_hh_v[ha], I_eff_hh_e[ha])
+                        end
+                    end
+                    I_eff_tot_v = tv; I_eff_tot_e = te
+                    I_eff_tot_peak_v = tv; I_eff_tot_peak_e = te
                 end
                 inf_cnt_hh[h] -= 1
             end
@@ -1388,8 +1615,14 @@ function _simulate_households(report::CompilationReport,
                     w_add = rk_new * ι_new
                     I_eff_hh_by_c[ci_new, h] += w_add
                     I_eff_tot_by_c[ci_new] += w_add
-                    I_eff_hh[h] += w_add
-                    I_eff_tot += w_add
+                    I_eff_hh_v[h], I_eff_hh_e[h] = _lr_me_add(I_eff_hh_v[h], I_eff_hh_e[h], w_add, 0)
+                    if _lr_me_gt(I_eff_hh_v[h], I_eff_hh_e[h], I_eff_hh_peak_v[h], I_eff_hh_peak_e[h])
+                        I_eff_hh_peak_v[h] = I_eff_hh_v[h]; I_eff_hh_peak_e[h] = I_eff_hh_e[h]
+                    end
+                    I_eff_tot_v, I_eff_tot_e = _lr_me_add(I_eff_tot_v, I_eff_tot_e, w_add, 0)
+                    if _lr_me_gt(I_eff_tot_v, I_eff_tot_e, I_eff_tot_peak_v, I_eff_tot_peak_e)
+                        I_eff_tot_peak_v = I_eff_tot_v; I_eff_tot_peak_e = I_eff_tot_e
+                    end
                     inf_cnt_hh[h] += 1
                     _activate_hh!(h)
                 end
@@ -1408,14 +1641,32 @@ function _simulate_households(report::CompilationReport,
                 reentry_count[j] += 1
                 α = d_sus === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_SUS, d_sus, 1, reentry_count[j], j)
                 e = draw_exp(noise, LANE_REENTRY, 1, reentry_count[j], j)
+                node_α[j] = α
+                node_e[j] = e
+                node_base_glob_v[j] = A_glob_v; node_base_glob_e[j] = A_glob_e
+                node_base_hh_v[j] = A_hh_v[h]; node_base_hh_e[j] = A_hh_e[h]
                 Q[j] = α > 0.0 ? (A_glob + A_hh[h] + e / α) : Inf
+                if α > 0.0 && isfinite(e)
+                    inc_v, inc_e = if e > 0.0
+                        me, ee = frexp(e); mα, eα = frexp(α)
+                        _lr_me_norm(me / mα, ee - eα)
+                    else
+                        (0.0, 0)
+                    end
+                    bv, be = _lr_me_add(A_glob_v, A_glob_e, A_hh_v[h], A_hh_e[h])
+                    tv, te = _lr_me_add(bv, be, inc_v, inc_e)
+                    node_sort_key[j] = tv > 0.0 ? (log(tv) + Float64(te) * log(2.0)) : -Inf
+                else
+                    node_sort_key[j] = Inf
+                end
                 _insert_hh_reentrant!(h, j)
             else
                 node_comp[j] = 0
             end
             if inf_cnt_hh[h] <= 0
                 inf_cnt_hh[h] = 0
-                I_eff_hh[h] = 0.0
+                I_eff_hh_v[h] = 0.0; I_eff_hh_e[h] = 0
+                I_eff_hh_peak_v[h] = 0.0; I_eff_hh_peak_e[h] = 0
                 @inbounds for ci in 1:n_inf_c
                     I_eff_hh_by_c[ci, h] = 0.0
                 end

@@ -306,19 +306,38 @@ function SpatialKernel(coords::AbstractMatrix{<:Real}, kernel::Function;
 
     out_nb = [Tuple{Int, Float64}[] for _ in 1:N]
 
+    # R24-M25: Subtract per-dimension coordinate minimum before cell scaling so huge constant
+    # offsets never lose cell-index precision or overflow Int.
+    c_min = Vector{Float64}(undef, d)
+    c_max = Vector{Float64}(undef, d)
+    @inbounds for m in 1:d
+        lo_m = C[m, 1]
+        hi_m = lo_m
+        for i in 2:N
+            v = C[m, i]
+            v < lo_m && (lo_m = v)
+            v > hi_m && (hi_m = v)
+        end
+        c_min[m] = lo_m
+        c_max[m] = hi_m
+    end
+
     # Slightly inflate cell width by (1 + 1e-12) so points at distance <= cut never land >1 cell apart
     cell_w = (isfinite(cut) && cut > 0.0) ? (cut * (1.0 + 1e-12)) : NaN
     inv_c = (isfinite(cell_w) && cell_w > 0.0) ? (1.0 / cell_w) : NaN
     use_cell_list = isfinite(inv_c) && d <= 3 && N > 64 &&
-                    all(x -> isfinite(x * inv_c) && abs(x * inv_c) < 1e15, C)
+                    all(m -> begin
+                        span_m = c_max[m] - c_min[m]
+                        isfinite(span_m) && isfinite(span_m * inv_c) && (span_m * inv_c) < 1e9
+                    end, 1:d)
     if use_cell_list
         # Spatial grid cell-list acceleration: O(N * k_local) instead of O(N^2)
         cells = Dict{Tuple{Int, Int, Int}, Vector{Int}}()
         node_cell = Vector{Tuple{Int, Int, Int}}(undef, N)
         @inbounds for i in 1:N
-            cx = floor(Int, C[1, i] * inv_c)
-            cy = d >= 2 ? floor(Int, C[2, i] * inv_c) : 0
-            cz = d >= 3 ? floor(Int, C[3, i] * inv_c) : 0
+            cx = floor(Int, (C[1, i] - c_min[1]) * inv_c)
+            cy = d >= 2 ? floor(Int, (C[2, i] - c_min[2]) * inv_c) : 0
+            cz = d >= 3 ? floor(Int, (C[3, i] - c_min[3]) * inv_c) : 0
             key = (cx, cy, cz)
             node_cell[i] = key
             push!(get!(cells, key, Int[]), i)

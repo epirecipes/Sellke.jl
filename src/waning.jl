@@ -35,8 +35,27 @@ struct ExponentialWaning <: AbstractWaningCurve
     end
 end
 
-@inline (w::ExponentialWaning)(a::Real)::Float64 =
-    (a <= 0.0 || w.ω == 0.0) ? 0.0 : w.max_sus * (-expm1(-w.ω * Float64(a)))
+@inline function (w::ExponentialWaning)(a::Real)::Float64
+    af = Float64(a)
+    (af <= 0.0 || w.ω == 0.0 || w.max_sus == 0.0) && return 0.0
+    # R24-M23: Exponent-aware product prevents ω*a or max_sus*(ω*a) underflow/overflow
+    wa = w.ω * af
+    if wa == 0.0 || isinf(wa)
+        mω, eω = frexp(w.ω); ma, ea = frexp(af)
+        e_wa = eω + ea
+        m_wa = mω * ma
+        if e_wa < -20
+            ms, es = frexp(w.max_sus)
+            return ldexp(ms * m_wa, es + e_wa)
+        end
+        wa = ldexp(m_wa, e_wa)
+    end
+    if wa < 1e-4
+        ms, es = frexp(w.max_sus); mw, ew = frexp(wa)
+        return ldexp(ms * mw * (1.0 - 0.5 * wa), es + ew)
+    end
+    return w.max_sus * (-expm1(-wa))
+end
 
 """
     HillWaning(a50::Real, p::Real = 2.0; max_sus::Real = 1.0)
@@ -58,13 +77,17 @@ end
 
 @inline function (w::HillWaning)(a::Real)::Float64
     af = Float64(a)
-    af <= 0.0 && return 0.0
-    if af >= w.a50
-        return w.max_sus / (1.0 + (w.a50 / af)^w.p)
-    else
-        r = (af / w.a50)^w.p
-        return w.max_sus * (r / (1.0 + r))
+    (af <= 0.0 || w.max_sus == 0.0) && return 0.0
+    # R24-M23: Log-domain evaluation prevents (a / a50)^p overflow/underflow for extreme ratios
+    lp = w.p * (log(af) - log(w.a50))
+    if lp >= 0.0
+        return w.max_sus / (1.0 + exp(-lp))
     end
+    el = exp(lp)
+    if el > 0.0
+        return w.max_sus * (el / (1.0 + el))
+    end
+    return exp(log(w.max_sus) + lp)
 end
 
 """
@@ -144,12 +167,29 @@ const _GL4_W = (0.3478548451374538, 0.6521451548625461, 0.6521451548625461, 0.34
 @inline function _exp_waning_span(max_sus::Float64, ω::Float64, u0::Float64, u1::Float64)::Float64
     du = u1 - u0
     (du <= 0.0 || ω == 0.0 || max_sus == 0.0) && return 0.0
-    wdu = ω * du
-    e0 = exp(-ω * u0)
-    if wdu < 1e-4
-        return max_sus * du * ((-expm1(-ω * u0)) + e0 * (0.5 * wdu - (wdu * wdu) / 6.0 + (wdu * wdu * wdu) / 24.0))
+    # R24-M23: Overflow/underflow-safe span integral using du * (1 + e0 * expm1(-wdu) / wdu)
+    mω, eω = frexp(ω); mdu, edu = frexp(du)
+    wdu = ldexp(mω * mdu, eω + edu)
+    wu0 = if u0 <= 0.0
+        0.0
+    else
+        mu0, eu0 = frexp(u0)
+        ldexp(mω * mu0, eω + eu0)
     end
-    return max_sus * (du + e0 * expm1(-wdu) / ω)
+    e0 = exp(-wu0)
+    avg_fac = if wdu < 1e-4
+        if wu0 == 0.0 && wdu == 0.0
+            # Pure subnormal quadratic regime: max_sus * du * (0.5 * ω * du)
+            ms, es = frexp(max_sus)
+            return ldexp(0.5 * ms * mω * (mdu * mdu), es + eω + 2 * edu)
+        end
+        (-expm1(-wu0)) + e0 * (0.5 * wdu - (wdu * wdu) / 6.0 + (wdu * wdu * wdu) / 24.0)
+    else
+        1.0 + e0 * (expm1(-wdu) / wdu)
+    end
+    avg_fac <= 0.0 && return 0.0
+    ms, es = frexp(max_sus); mf, ef = frexp(avg_fac)
+    return ldexp(ms * mdu * mf, es + edu + ef)
 end
 
 @inline function _waning_interval_integral(w::ExponentialWaning, a0::Float64, a1::Float64)::Float64
@@ -405,9 +445,41 @@ function simulate_waning(S0::Integer, I0::Integer, β::Real,
             boost = (bf == 1.0 || m <= 1) ? 1.0 : bf^(m - 1)
             boost == 0.0 && return 0.0
             sp == 0.0 && return λ_const * boost * waning_curve(0.0) * dt_ab
-            a0 = max(0.0, t_a - rec_t[i]) * sp
-            a1 = max(0.0, t_b - rec_t[i]) * sp
-            return (λ_const * boost / sp) * _waning_interval_integral(waning_curve, a0, a1)
+            # R24-M5: Integrate directly in calendar time u = t - rec_t[i] without dividing by tiny/subnormal sp
+            u0 = max(0.0, t_a - rec_t[i])
+            u1 = max(0.0, t_b - rec_t[i])
+            time_int = if waning_curve isa ExponentialWaning
+                mω, eω = frexp(waning_curve.ω); msp, esp = frexp(sp)
+                ω_eff = ldexp(mω * msp, eω + esp)
+                if ω_eff > 0.0 && isfinite(ω_eff)
+                    _exp_waning_span(waning_curve.max_sus, ω_eff, u0, u1)
+                else
+                    # Exact subnormal small-argument integral: max_sus * ω * sp * (u1^2 - u0^2) / 2
+                    ms, es = frexp(waning_curve.max_sus)
+                    m_du, e_du = frexp(u1 - u0)
+                    m_su, e_su = frexp(0.5 * (u0 + u1))
+                    ldexp(ms * mω * msp * m_du * m_su, es + eω + esp + e_du + e_su)
+                end
+            else
+                a0 = u0 * sp
+                a1 = u1 * sp
+                da = a1 - a0
+                if isfinite(da) && da > floatmin(Float64) * 1e6 && isfinite(a1)
+                    # Safe normalized average (integral / da) * dt_ab avoids λ_const * boost / sp overflow
+                    (_waning_interval_integral(waning_curve, a0, a1) / da) * dt_ab
+                else
+                    mid_u = 0.5 * (u0 + u1)
+                    half_u = 0.5 * (u1 - u0)
+                    acc_u = 0.0
+                    @inbounds for q in 1:4
+                        acc_u += _GL4_W[q] * waning_curve((mid_u + half_u * _GL4_X[q]) * sp)
+                    end
+                    half_u * acc_u
+                end
+            end
+            time_int <= 0.0 && return 0.0
+            ml, el = frexp(λ_const); mb, eb = frexp(boost); mt, et = frexp(time_int)
+            return ldexp(ml * mb * mt, el + eb + et)
         else
             g_inf(tq) = sus_at(i, tq) * foi_at(tq)
             qb = _QUAD_BACKEND[]
@@ -700,6 +772,16 @@ function simulate_waning(S0::Integer, I0::Integer, β::Real,
         end
     end
 
+    # R24-M6: On MaxIters early stop (especially with saveat), ensure final valid (t, state) is recorded
+    if retcode === SciMLBase.ReturnCode.MaxIters
+        if isempty(ts_out) || ts_out[end] < t
+            push!(ts_out, t); push!(S_out, n_S); push!(I_out, n_I); push!(R_out, n_R)
+            push!(Seff_out, total_s_eff(t))
+        elseif ts_out[end] == t && (S_out[end] != n_S || I_out[end] != n_I || R_out[end] != n_R)
+            S_out[end] = n_S; I_out[end] = n_I; R_out[end] = n_R; Seff_out[end] = total_s_eff(t)
+        end
+    end
+
     return WaningSellkeSolution(ts_out, S_out, I_out, R_out, Seff_out,
                                 tot_inf, tot_reinf, inf_count, retcode, noise)
 end
@@ -972,13 +1054,14 @@ function waning_flln(β::Real, dwell_dist::UnivariateDistribution,
         a < 0.0 && return 1.0
         return _safe_ccdf(dwell_dist, a)
     end
+    # R24-M21: Cancellation-free interval recovery probabilities
     S_init = [surv_τ(a_grid[d + 1]) for d in 0:n_steps]
-    p_rec_init = [max(0.0, S_init[d] - S_init[d + 1]) for d in 1:n_steps]
+    p_rec_init = [_dist_interval_mass(dwell_dist, a_grid[d], a_grid[d + 1], S_init[d], S_init[d + 1]) for d in 1:n_steps]
     S_mid = [surv_τ(a_mid[d]) for d in 1:n_steps]
     p_rec_mid = Vector{Float64}(undef, n_steps)
-    p_rec_mid[1] = max(0.0, 1.0 - S_mid[1])
+    p_rec_mid[1] = clamp(exp(_safe_logcdf(dwell_dist, a_mid[1])), 0.0, 1.0)
     for d in 2:n_steps
-        p_rec_mid[d] = max(0.0, S_mid[d - 1] - S_mid[d])
+        p_rec_mid[d] = _dist_interval_mass(dwell_dist, a_mid[d - 1], a_mid[d], S_mid[d - 1], S_mid[d])
     end
 
     # Track initial R0 (plus instant-0 recoveries) separately at EXACT age n*h instead of midpoint bin (n+0.5)*h
@@ -1013,10 +1096,11 @@ function waning_flln(β::Real, dwell_dist::UnivariateDistribution,
 
         inf_R = 0.0
         if r_init_cur > 0.0
-            rate_init = λ_n * _waning_interval_integral(waning_curve, (n - 1) * h, n * h)
+            # R24-M4 & R24-M22: Use exact TwicePrecision age_edge and multiplicative survival exp(-rate)
+            rate_init = λ_n * _waning_interval_integral(waning_curve, age_edge(n - 1), age_edge(n))
             inf_init = r_init_cur * (-expm1(-rate_init))
             inf_R += inf_init
-            r_init_cur -= inf_init
+            r_init_cur *= exp(-rate_init)
         end
         fill!(r_next, 0.0)
         @inbounds for k in 1:(n_age - 1)
@@ -1025,7 +1109,7 @@ function waning_flln(β::Real, dwell_dist::UnivariateDistribution,
             rate_k = σ_int[k] * λ_n
             inf_k = rk * (-expm1(-rate_k))
             inf_R += inf_k
-            r_next[k + 1] += rk - inf_k
+            r_next[k + 1] += rk * exp(-rate_k)
         end
         # Tail bin stays in n_age
         rt = r_bins[n_age]
@@ -1033,7 +1117,7 @@ function waning_flln(β::Real, dwell_dist::UnivariateDistribution,
             rate_t = σ_tail * λ_n * h
             inf_t = rt * (-expm1(-rate_t))
             inf_R += inf_t
-            r_next[n_age] += rt - inf_t
+            r_next[n_age] += rt * exp(-rate_t)
         end
 
         dC_n = inf_S + inf_R
@@ -1057,9 +1141,9 @@ function waning_flln(β::Real, dwell_dist::UnivariateDistribution,
         r_bins, r_next = r_next, r_bins
         R_cur = r_init_cur + sum(r_bins)
 
-        seff = S_cur + r_init_cur * waning_curve(n * h)
+        seff = S_cur + r_init_cur * waning_curve(age_edge(n))
         @inbounds for k in 1:(n_age - 1)
-            seff += r_bins[k] * waning_curve((k - 1) * h)
+            seff += r_bins[k] * waning_curve(age_edge(k - 1))
         end
         seff += r_bins[n_age] * σ_tail
 

@@ -1069,7 +1069,8 @@ function beta_interval(unit_report::CompilationReport, u0map, z_obs::Int, noise:
         eff_sev = zeros(Float64, n_sp)
         ΔS = zeros(Float64, 1)
 
-        S_cur = 0.0
+        S_val = 0.0
+        S_exp = 0
         founder_seq = 0
         for u_idx in l1.autonomous
             spec_u = @inbounds auto_exits[u_idx]
@@ -1087,45 +1088,59 @@ function beta_interval(unit_report::CompilationReport, u0map, z_obs::Int, noise:
                                              l1, inf_pos, auto_exits, inf_dists, noise;
                                              first_hop = fhop, auto_pos = auto_pos,
                                              can_reach_inf_or_abs = can_reach_inf_or_abs)
-                S_cur += ΔS[1]
+                if ΔS[1] > 0.0
+                    S_val, S_exp = isinf(ΔS[1]) ? (Inf, 0) :
+                        (isinf(S_val) ? (Inf, 0) : _lr_me_add(S_val, S_exp, ΔS[1], 0))
+                end
             end
         end
 
         is_het = sus_dists[l1.classes[1]] !== nothing
-        het_pairs = Tuple{Float64, Int}[]
+        # R24-M26: Store (log_key, e, α, ag) so e/α overflow never collapses distinct positive susceptibilities
+        het_pairs = Tuple{Float64, Float64, Float64, Int}[]
         if is_het && n > 0
             d_sus = sus_dists[l1.classes[1]]
             resize!(het_pairs, n)
             for ag in 1:n
                 α = draw_from_dist(noise, LANE_HET_SUS, d_sus, nc1, 0, ag)
                 e = draw_exp(noise, LANE_Q_IND, nc1, 0, ag)
-                het_pairs[ag] = (α > 0.0 ? e / α : Inf, ag)
+                lkey = α > 0.0 ? (e > 0.0 ? (log(e) - log(α)) : -Inf) : Inf
+                het_pairs[ag] = (lkey, e, α, ag)
             end
-            sort!(het_pairs)
+            sort!(het_pairs; by = first)
         end
 
         q_prev_ref = Ref(0.0)
-        @inline function _next_q(k::Int)::Float64
+        @inline function _next_q_pair(k::Int)::Tuple{Float64, Float64}
             if is_het
-                return @inbounds het_pairs[k][1]
+                p = @inbounds het_pairs[k]
+                return (p[2], p[3])
             else
                 ek = draw_exp(noise, LANE_Q_ORD, nc1, 0, k)
                 qv = q_prev_ref[] + ek / Float64(n - k + 1)
                 q_prev_ref[] = qv
-                return qv
+                return (qv, 1.0)
             end
+        end
+        @inline function _ratio_over_S(e_k::Float64, α_k::Float64, sv::Float64, se::Int)::Float64
+            (α_k <= 0.0 || isinf(e_k)) && return Inf
+            e_k <= 0.0 && return 0.0
+            isinf(sv) && return 0.0
+            sv <= 0.0 && return Inf
+            me, ee = frexp(e_k); mα, eα = frexp(α_k); ms, es = frexp(sv)
+            return ldexp(me / (mα * ms), ee - eα - (se + es))
         end
 
         if z_obs == 0
-            if n == 0 || S_cur == 0.0
+            if n == 0 || S_val == 0.0
                 return BetaInterval(0.0, Inf, true, 0, noise)
             end
-            q1 = _next_q(1)
-            hi = q1 / S_cur
+            e1, α1 = _next_q_pair(1)
+            hi = _ratio_over_S(e1, α1, S_val, S_exp)
             return BetaInterval(0.0, hi, 0.0 < hi, 0, noise)
         end
 
-        if S_cur == 0.0
+        if S_val == 0.0
             return BetaInterval(Inf, 0.0, false, z_obs, noise)
         end
 
@@ -1134,10 +1149,10 @@ function beta_interval(unit_report::CompilationReport, u0map, z_obs::Int, noise:
 
         lo = 0.0
         for k in 1:z_obs
-            qk = _next_q(k)
-            lo = max(lo, qk / S_cur)
+            ek, αk = _next_q_pair(k)
+            lo = max(lo, _ratio_over_S(ek, αk, S_val, S_exp))
             eid = if is_het
-                pack_entity_id(nc1, het_pairs[k][2])
+                pack_entity_id(nc1, het_pairs[k][4])
             elseif label_perm1 !== nothing
                 pack_entity_id(nc1, label_perm1[k])
             else
@@ -1148,14 +1163,17 @@ function beta_interval(unit_report::CompilationReport, u0map, z_obs::Int, noise:
                                          l1, inf_pos, auto_exits, inf_dists, noise;
                                          auto_pos = auto_pos,
                                          can_reach_inf_or_abs = can_reach_inf_or_abs)
-            S_cur += ΔS[1]
+            if ΔS[1] > 0.0
+                S_val, S_exp = isinf(ΔS[1]) ? (Inf, 0) :
+                    (isinf(S_val) ? (Inf, 0) : _lr_me_add(S_val, S_exp, ΔS[1], 0))
+            end
         end
 
         hi = if z_obs == n
             Inf
         else
-            q_next = _next_q(z_obs + 1)
-            q_next / S_cur
+            en, αn = _next_q_pair(z_obs + 1)
+            _ratio_over_S(en, αn, S_val, S_exp)
         end
 
         return BetaInterval(lo, hi, lo < hi, z_obs, noise)
@@ -1163,7 +1181,8 @@ function beta_interval(unit_report::CompilationReport, u0map, z_obs::Int, noise:
         # Multitype: hoist founder pressure & sorted heterogeneous thresholds ONCE per tape!
         raw_sev_0 = zeros(Float64, n_sp)
         eff_sev_0 = zeros(Float64, n_sp)
-        Λ_founder = zeros(Float64, nD)
+        Λ_founder_v = zeros(Float64, nD)
+        Λ_founder_e = zeros(Int, nD)
         ΔΛ_tmp = zeros(Float64, nD)
 
         founder_seq = 0
@@ -1184,35 +1203,42 @@ function beta_interval(unit_report::CompilationReport, u0map, z_obs::Int, noise:
                                              first_hop = fhop, auto_pos = auto_pos,
                                              can_reach_inf_or_abs = can_reach_inf_or_abs)
                 @inbounds for b in 1:nD
-                    Λ_founder[b] += ΔΛ_tmp[b]
+                    db = ΔΛ_tmp[b]
+                    if db > 0.0
+                        Λ_founder_v[b], Λ_founder_e[b] = isinf(db) || isinf(Λ_founder_v[b]) ? (Inf, 0) :
+                            _lr_me_add(Λ_founder_v[b], Λ_founder_e[b], db, 0)
+                    end
                 end
             end
         end
 
         n_init = [u0[d_sp] for d_sp in l1.classes]
         is_het = [sus_dists[d_sp] !== nothing for d_sp in l1.classes]
-        het_pairs = Vector{Vector{Tuple{Float64, Int}}}(undef, nD)
+        het_pairs = Vector{Vector{Tuple{Float64, Float64, Float64, Int}}}(undef, nD)
         for a in 1:nD
             na = n_init[a]
             nca = noise_cls_vec[a]
             if is_het[a]
                 d_sus = sus_dists[l1.classes[a]]
-                pairs = Vector{Tuple{Float64, Int}}(undef, na)
+                pairs = Vector{Tuple{Float64, Float64, Float64, Int}}(undef, na)
                 for ag in 1:na
                     α = draw_from_dist(noise, LANE_HET_SUS, d_sus, nca, 0, ag)
                     e = draw_exp(noise, LANE_Q_IND, nca, 0, ag)
-                    pairs[ag] = (α > 0.0 ? e / α : Inf, ag)
+                    lkey = α > 0.0 ? (e > 0.0 ? (log(e) - log(α)) : -Inf) : Inf
+                    pairs[ag] = (lkey, e, α, ag)
                 end
-                sort!(pairs)
+                sort!(pairs; by = first)
                 het_pairs[a] = pairs
             else
-                het_pairs[a] = Tuple{Float64, Int}[]
+                het_pairs[a] = Tuple{Float64, Float64, Float64, Int}[]
             end
         end
 
-        Λ_buf = Vector{Float64}(undef, nD)
+        Λ_buf_v = Vector{Float64}(undef, nD)
+        Λ_buf_e = Vector{Int}(undef, nD)
         Z_buf = Vector{Int}(undef, nD)
-        Q_next_buf = Vector{Float64}(undef, nD)
+        E_next_buf = Vector{Float64}(undef, nD)
+        A_next_buf = Vector{Float64}(undef, nD)
         raw_scratch = Vector{Float64}(undef, n_sp)
         eff_scratch = Vector{Float64}(undef, n_sp)
 
@@ -1221,9 +1247,10 @@ function beta_interval(unit_report::CompilationReport, u0map, z_obs::Int, noise:
         cached_Q = [Float64[] for _ in 1:nD]
         cached_ΔΛ = [Vector{Vector{Float64}}() for _ in 1:nD]
 
-        @inline function _get_q(a::Int, k::Int)::Float64
+        @inline function _get_ea(a::Int, k::Int)::Tuple{Float64, Float64}
             if is_het[a]
-                return @inbounds het_pairs[a][k][1]
+                p = @inbounds het_pairs[a][k]
+                return (p[2], p[3])
             end
             nca = @inbounds noise_cls_vec[a]
             qs = @inbounds cached_Q[a]
@@ -1233,7 +1260,7 @@ function beta_interval(unit_report::CompilationReport, u0map, z_obs::Int, noise:
                 ek = draw_exp(noise, LANE_Q_ORD, nca, 0, j)
                 push!(qs, prev_q + ek / Float64(n_init[a] - j + 1))
             end
-            return @inbounds qs[k]
+            return (@inbounds(qs[k]), 1.0)
         end
 
         label_perms = Vector{Union{Nothing, Vector{Int}}}(nothing, nD)
@@ -1251,7 +1278,7 @@ function beta_interval(unit_report::CompilationReport, u0map, z_obs::Int, noise:
             while length(ds) < k
                 j = length(ds) + 1
                 eid = if is_het[a]
-                    pack_entity_id(nca, het_pairs[a][j][2])
+                    pack_entity_id(nca, het_pairs[a][j][4])
                 elseif label_perms[a] !== nothing
                     pack_entity_id(nca, (label_perms[a]::Vector{Int})[j])
                 else
@@ -1269,26 +1296,53 @@ function beta_interval(unit_report::CompilationReport, u0map, z_obs::Int, noise:
 
         function z_of_c(c::Float64)::Int
             @inbounds for b in 1:nD
-                Λ_buf[b] = Λ_founder[b] > 0.0 ? c * Λ_founder[b] : 0.0
+                if c > 0.0 && Λ_founder_v[b] > 0.0
+                    if isinf(c) || isinf(Λ_founder_v[b])
+                        Λ_buf_v[b] = Inf; Λ_buf_e[b] = 0
+                    else
+                        Λ_buf_v[b], Λ_buf_e[b] = _lr_me_mul(c, 0, Λ_founder_v[b], Λ_founder_e[b])
+                    end
+                else
+                    Λ_buf_v[b] = 0.0; Λ_buf_e[b] = 0
+                end
                 Z_buf[b] = 0
-                Q_next_buf[b] = n_init[b] > 0 ? _get_q(b, 1) : Inf
+                if n_init[b] > 0
+                    eb, αb = _get_ea(b, 1)
+                    E_next_buf[b] = eb; A_next_buf[b] = αb
+                else
+                    E_next_buf[b] = Inf; A_next_buf[b] = 0.0
+                end
             end
             changed = true
             while changed
                 changed = false
                 for a in 1:nD
-                    while Z_buf[a] < n_init[a] && isfinite(Q_next_buf[a]) && Q_next_buf[a] <= Λ_buf[a]
+                    while Z_buf[a] < n_init[a] && A_next_buf[a] > 0.0 && isfinite(E_next_buf[a]) &&
+                          (isinf(Λ_buf_v[a]) || begin
+                              pv, pe = _lr_me_mul(A_next_buf[a], 0, Λ_buf_v[a], Λ_buf_e[a])
+                              _lr_me_ge_f64(pv, pe, E_next_buf[a])
+                          end)
                         changed = true
                         Z_buf[a] += 1
                         k = Z_buf[a]
                         dlam = _get_dlam(a, k)
                         @inbounds for b in 1:nD
                             db = dlam[b]
-                            if db > 0.0
-                                Λ_buf[b] += c * db
+                            if db > 0.0 && c > 0.0
+                                if isinf(c) || isinf(db) || isinf(Λ_buf_v[b])
+                                    Λ_buf_v[b] = Inf; Λ_buf_e[b] = 0
+                                else
+                                    dv, de = _lr_me_mul(c, 0, db, 0)
+                                    Λ_buf_v[b], Λ_buf_e[b] = _lr_me_add(Λ_buf_v[b], Λ_buf_e[b], dv, de)
+                                end
                             end
                         end
-                        Q_next_buf[a] = k < n_init[a] ? _get_q(a, k + 1) : Inf
+                        if k < n_init[a]
+                            ea, αa = _get_ea(a, k + 1)
+                            E_next_buf[a] = ea; A_next_buf[a] = αa
+                        else
+                            E_next_buf[a] = Inf; A_next_buf[a] = 0.0
+                        end
                     end
                 end
             end
@@ -1355,7 +1409,7 @@ function beta_interval(unit_report::CompilationReport, u0map, z_obs::Int, noise:
         lo = if z_obs == 0
             0.0
         else
-            if all(==(0.0), Λ_founder)
+            if all(==(0.0), Λ_founder_v)
                 return BetaInterval(Inf, 0.0, false, z_obs, noise)
             end
             hi_search = min(1.0, max_beta)
@@ -1516,13 +1570,15 @@ function _prior_interval_mass_and_sample(prior::UnivariateDistribution, lo::Floa
     elseif prior isa Distributions.Truncated
         lo_t = _bound_lo(prior.lower)
         hi_t = _bound_hi(prior.upper)
-        tp = Float64(prior.tp)
+        tp = _trunc_total_mass(prior)
         eff_lo = max(lo, lo_t)
         eff_hi = isfinite(hi_t) ? min(hi, nextfloat(hi_t)) : hi
         eff_lo < eff_hi || return (0.0, NaN)
+        sample_hi = isfinite(eff_hi) ? min(hi_t, prevfloat(eff_hi)) : hi_t
+        sample_hi < eff_lo && (sample_hi = eff_lo)
         w_u, s_u = _prior_interval_mass_and_sample(prior.untruncated, eff_lo, eff_hi, u)
         if tp > 0.0 && w_u > 0.0
-            return (clamp(w_u / tp, 0.0, 1.0), clamp(s_u, lo_t, hi_t))
+            return (clamp(w_u / tp, 0.0, 1.0), clamp(s_u, eff_lo, sample_hi))
         end
         # Exact bounded discrete log-PMF normalization restricted strictly to [eff_lo, eff_hi)
         if prior.untruncated isa DiscreteUnivariateDistribution
@@ -1578,14 +1634,47 @@ function _prior_interval_mass_and_sample(prior::UnivariateDistribution, lo::Floa
                 return (w_cond, Float64(picked))
             end
         end
-        # Far-tail log-space conditional mass & sample when tp or w_u underflowed Float64
+        # R24-H12: Far-tail log-space conditional mass & sample (both right-tail logccdf and deep left-tail logcdf)
         lc_lo_t = isfinite(lo_t) ? _safe_logsurv_inclusive(prior.untruncated, lo_t) : 0.0
         lc_hi_t = isfinite(hi_t) ? _safe_logccdf(prior.untruncated, hi_t) : -Inf
+        lc_lo_e = isfinite(eff_lo) ? _safe_logsurv_inclusive(prior.untruncated, eff_lo) : 0.0
+        lc_hi_e = isfinite(eff_hi) ? _safe_logsurv_inclusive(prior.untruncated, eff_hi) : -Inf
+        if isfinite(hi_t) && ((isfinite(lc_hi_t) && lc_hi_t >= lc_lo_t) || (isfinite(lc_hi_e) && lc_hi_e >= lc_lo_e))
+            lf_hi_t = _safe_logcdf(prior.untruncated, hi_t)
+            lf_lo_t = isfinite(lo_t) ? _safe_logcdf_strict(prior.untruncated, lo_t) : -Inf
+            isfinite(lf_hi_t) || return (0.0, NaN)
+            log_tp_l = (isfinite(lf_lo_t) && lf_lo_t < lf_hi_t) ? (lf_hi_t + log(-expm1(lf_lo_t - lf_hi_t))) :
+                       (isfinite(lf_lo_t) ? -Inf : lf_hi_t)
+            isfinite(log_tp_l) || return (0.0, NaN)
+            lf_hi_e = isfinite(eff_hi) ? _safe_logcdf_strict(prior.untruncated, eff_hi) : 0.0
+            lf_lo_e = isfinite(eff_lo) ? _safe_logcdf_strict(prior.untruncated, eff_lo) : -Inf
+            isfinite(lf_hi_e) || return (0.0, NaN)
+            log_wu_l = (isfinite(lf_lo_e) && lf_lo_e < lf_hi_e) ? (lf_hi_e + log(-expm1(lf_lo_e - lf_hi_e))) :
+                       (isfinite(lf_lo_e) ? -Inf : lf_hi_e)
+            isfinite(log_wu_l) || return (0.0, NaN)
+            w_cond_l = clamp(exp(log_wu_l - log_tp_l), 0.0, 1.0)
+            w_cond_l > 0.0 || return (0.0, NaN)
+            uc = clamp(u, nextfloat(0.0), prevfloat(1.0))
+            target_lf = isfinite(lf_lo_e) ? _log_add_exp_f64(lf_lo_e + log1p(-uc), lf_hi_e + log(uc)) : (lf_hi_e + log(uc))
+            s_left = try Float64(Distributions.invlogcdf(prior.untruncated, target_lf)) catch; NaN end
+            if !isfinite(s_left) || s_left < eff_lo || s_left > sample_hi
+                bl, bh = eff_lo, sample_hi
+                for _ in 1:80
+                    bm = 0.5 * (bl + bh)
+                    (bm == bl || bm == bh) && break
+                    if _safe_logcdf(prior.untruncated, bm) < target_lf
+                        bl = bm
+                    else
+                        bh = bm
+                    end
+                end
+                s_left = 0.5 * (bl + bh)
+            end
+            return (w_cond_l, clamp(s_left, eff_lo, sample_hi))
+        end
         isfinite(lc_lo_t) || return (0.0, NaN)
         log_tp = isfinite(lc_hi_t) ? (lc_hi_t >= lc_lo_t ? -Inf : lc_lo_t + log(-expm1(lc_hi_t - lc_lo_t))) : lc_lo_t
         isfinite(log_tp) || return (0.0, NaN)
-        lc_lo_e = isfinite(eff_lo) ? _safe_logsurv_inclusive(prior.untruncated, eff_lo) : 0.0
-        lc_hi_e = isfinite(eff_hi) ? _safe_logsurv_inclusive(prior.untruncated, eff_hi) : -Inf
         isfinite(lc_lo_e) || return (0.0, NaN)
         log_wu = isfinite(lc_hi_e) ? (lc_hi_e >= lc_lo_e ? -Inf : lc_lo_e + log(-expm1(lc_hi_e - lc_lo_e))) : lc_lo_e
         isfinite(log_wu) || return (0.0, NaN)
@@ -1594,7 +1683,7 @@ function _prior_interval_mass_and_sample(prior::UnivariateDistribution, lo::Floa
         ratio = isfinite(lc_hi_e) ? exp(lc_hi_e - lc_lo_e) : 0.0
         mix = clamp((1.0 - u) + u * ratio, nextfloat(0.0), 1.0)
         s_far = _inv_logccdf_safe(prior.untruncated, lc_lo_e + log(mix))
-        return (w_cond, clamp(isfinite(s_far) ? s_far : eff_lo, lo_t, hi_t))
+        return (w_cond, clamp(isfinite(s_far) ? s_far : eff_lo, eff_lo, sample_hi))
     elseif prior isa Distributions.LocationScale && prior.ρ isa DiscreteUnivariateDistribution
         μ_ls = Float64(prior.μ)
         σ_ls = Float64(prior.σ)

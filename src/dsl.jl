@@ -106,15 +106,14 @@ Symbolics.@register_derivative _safe_scaled_prod(w, m, L) 3 -_safe_scaled_prod(w
         a_mid = sh1 == 0 ? convert(T, a) : _safe_ldexp_scale(convert(T, a), sh1)
         return convert(T, _safe_ldexp_scale(a_mid * inv_b_rem, sh - sh1))
     end
-    # Both or `b` may carry Dual partials: normalize conservatively without amplifying tiny-primal Duals
-    sh_b = eb < -500 ? min(-eb, 500) : (eb > 500 ? max(-eb, -500) : 0)
+    # R24-M15: Normalize both `a` and `b` before dividing directly (`a_s / b_s`) so small `a`
+    # cancels tiny `b` without forming an overflowing intermediate reciprocal `1 / b`.
+    sh_a = (ap != 0.0 && isfinite(ap)) ? clamp(-ea, -1000, 1000) : 0
+    sh_b = clamp(-eb, -1000, 1000)
+    a_s = sh_a == 0 ? convert(T, a) : _safe_ldexp_scale(convert(T, a), sh_a)
     b_s = sh_b == 0 ? convert(T, b) : _safe_ldexp_scale(convert(T, b), sh_b)
-    inv_b_rem = rem_scale_T / b_s
-    sh = sh_b - e_tot
-    sh1 = (ea < -900 && sh > 0) ? min(sh, -900 - ea) :
-          (ea > 900 && sh < 0) ? max(sh, 900 - ea) : 0
-    a_mid = sh1 == 0 ? convert(T, a) : _safe_ldexp_scale(convert(T, a), sh1)
-    return convert(T, _safe_ldexp_scale(a_mid * inv_b_rem, sh - sh1))
+    q_rem = (a_s / b_s) * rem_scale_T
+    return convert(T, _safe_ldexp_scale(q_rem, (sh_b - sh_a) - e_tot))
 end
 Symbolics.@register_symbolic _safe_scaled_div(a, b, L)
 Symbolics.@register_derivative _safe_scaled_div(a, b, L) 1 _safe_scaled_div(1.0, b, L)

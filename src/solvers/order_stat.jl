@@ -62,7 +62,8 @@ function _order_stat_inner_loop!(
     ev_seq::Int,
     maxevents::Int,
     rebase_every::Int,
-    u_eff_exp::Vector{Int}
+    u_eff_exp::Vector{Int},
+    chronic_u_eff_exp::Vector{Int}
 ) where {FH, FB, FE}
     n_sp = length(u)
     groups = plan.groups
@@ -352,7 +353,7 @@ function _order_stat_inner_loop!(
                         ev_seq += 1
                         push!(event_heap, _AutoEvent(t + τ, ev_seq, eid, dest, u_next, rx_next, 1, ι, t))
                     elseif has_het_inf && inf_dists[dest] !== nothing
-                        chronic_u_eff[dest] += ι
+                        _add_u_eff_scaled!(chronic_u_eff, chronic_u_eff_exp, dest, ι)
                     end
                 end
             end
@@ -363,7 +364,7 @@ function _order_stat_inner_loop!(
             rx = reactions[fired_rx]
             _checked_apply_net!(u, rx.net)
             if has_het_inf && inf_dists[ev.src_u] !== nothing
-                _sub_u_eff_exact!(u_eff, ev.src_u, u[ev.src_u], ev.infectivity, event_heap, chronic_u_eff, nothing, nothing, nothing, u_eff_exp)
+                _sub_u_eff_exact!(u_eff, ev.src_u, u[ev.src_u], ev.infectivity, event_heap, chronic_u_eff, nothing, nothing, nothing, u_eff_exp, chronic_u_eff_exp)
             end
             dest = ev.dest_v
             if dest != 0 && is_auto[dest]
@@ -386,7 +387,7 @@ function _order_stat_inner_loop!(
                         ev_seq += 1
                         push!(event_heap, _AutoEvent(t + τ, ev_seq, ev.entity_id, dest, u_next, rx_next, next_hop, ι, t))
                     elseif has_het_inf && inf_dists[dest] !== nothing
-                        chronic_u_eff[dest] += ι
+                        _add_u_eff_scaled!(chronic_u_eff, chronic_u_eff_exp, dest, ι)
                     end
                 end
             end
@@ -419,7 +420,7 @@ function _order_stat_inner_loop!(
                         ev_seq += 1
                         push!(event_heap, _AutoEvent(t + τ, ev_seq, eid, dest, u_next, rx_next, 1, ι, t))
                     elseif has_het_inf && inf_dists[dest] !== nothing
-                        chronic_u_eff[dest] += ι
+                        _add_u_eff_scaled!(chronic_u_eff, chronic_u_eff_exp, dest, ι)
                     end
                 end
             end
@@ -432,7 +433,7 @@ function _order_stat_inner_loop!(
                 if inf_dists[u_idx] !== nothing && spec !== nothing && spec.policy !== :absorbing
                     u_eff[u_idx] = 0.0
                     u_eff_exp[u_idx] = 0
-                    _add_u_eff_scaled!(u_eff, u_eff_exp, u_idx, chronic_u_eff[u_idx])
+                    _add_u_eff_scaled_pair!(u_eff, u_eff_exp, u_idx, chronic_u_eff[u_idx], chronic_u_eff_exp[u_idx])
                 end
             end
             @inbounds for ev_h in event_heap.valtree
@@ -535,6 +536,7 @@ function _simulate_order_stat(report::CompilationReport,
     u_eff = Vector{Float64}(undef, n_sp)
     u_eff_exp = zeros(Int, n_sp)
     chronic_u_eff = zeros(Float64, n_sp)
+    chronic_u_eff_exp = zeros(Int, n_sp)
     @inbounds for i in 1:n_sp
         u_eff[i] = Float64(u0[i])
     end
@@ -581,7 +583,7 @@ function _simulate_order_stat(report::CompilationReport,
                     ev_seq += 1
                     push!(event_heap, _AutoEvent(t0 + τ, ev_seq, eid, u_idx, _dest_to_int(u_next), rx_idx, 1, ι, t0))
                 elseif d_inf !== nothing
-                    chronic_u_eff[u_idx] += ι
+                    _add_u_eff_scaled!(chronic_u_eff, chronic_u_eff_exp, u_idx, ι)
                 end
             end
         end
@@ -609,7 +611,7 @@ function _simulate_order_stat(report::CompilationReport,
         group_B, group_fire_idx, group_noise_cls, group_h, group_Λ,
         h_buf, h_alt_buf, entry_rates, entry_residuals, entry_fire_idx,
         outcome_w, ts, us, save_grid, save_cursor, save_events, ev_times, ev_rxs,
-        t0, t_end, ev_seq, maxevents, rebase_every, u_eff_exp
+        t0, t_end, ev_seq, maxevents, rebase_every, u_eff_exp, chronic_u_eff_exp
     )
 
     sps_names = adapted.species_names

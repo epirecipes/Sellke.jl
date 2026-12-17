@@ -231,7 +231,7 @@ function continuum_sellke(prob::SellkeProblem;
     counter_set = Set(sc.counter_indices)
     S0 = Float64(prob.u0[s_idx])
     I0 = Float64(prob.u0[i_idx])
-    N = Float64(sum(prob.u0[j] for j in eachindex(prob.u0) if !(j in counter_set); init = 0))
+    N = sum(Float64(prob.u0[j]) for j in eachindex(prob.u0) if !(j in counter_set); init = 0.0)
     N > 0.0 || throw(ArgumentError("Total population N must be > 0."))
 
     # Extract per-susceptible infection hazard per infectious individual β_eff = λ(u) / (S * I)
@@ -396,28 +396,43 @@ function qmc_ensemble(prob::SellkeProblem, summary_fn, M::Integer;
     end
     n_founders, dwell_sub, n_classes = _infer_qmc_layout(prob)
 
+    # R24-M20: Use exact Shewchuk summation so mixed-sign cancellation (e.g. [1e308, -1e308, 1, 1])
+    # never loses small-magnitude residuals in shift means or SEs.
     @inline function _scaled_mean(xs::AbstractVector{Float64})::Float64
-        any(x -> !isfinite(x), xs) && return sum(xs) / Float64(length(xs))
-        max_a = maximum(abs, xs)
-        max_a == 0.0 && return 0.0
-        return (sum(x / max_a for x in xs) / Float64(length(xs))) * max_a
+        n_x = length(xs)
+        any(x -> !isfinite(x), xs) && return sum(xs) / Float64(n_x)
+        s = _exact_sum_f64(collect(Float64, xs))
+        if isfinite(s)
+            return s / Float64(n_x)
+        end
+        s_sh = _exact_sum_f64(Float64[ldexp(x, -64) for x in xs])
+        return ldexp(s_sh / Float64(n_x), 64)
     end
     @inline function _scaled_mean_se(xs::AbstractVector{Float64})::Tuple{Float64, Float64}
         n_x = length(xs)
         if any(x -> !isfinite(x), xs)
             return (sum(xs) / Float64(n_x), NaN)
         end
-        max_a = maximum(abs, xs)
-        max_a == 0.0 && return (0.0, 0.0)
-        m_s = sum(x / max_a for x in xs) / Float64(n_x)
-        m = m_s * max_a
-        max_d = maximum(abs(x / max_a - m_s) for x in xs)
-        if max_d == 0.0
-            return (m, 0.0)
+        m = _scaled_mean(xs)
+        max_d = 0.0
+        half_diff = false
+        for x in xs
+            d = abs(x - m)
+            if !isfinite(d)
+                half_diff = true
+                break
+            end
+            d > max_d && (max_d = d)
         end
-        ss = sum(((x / max_a - m_s) / max_d)^2 for x in xs)
-        se_scaled = max_d * sqrt(ss / (Float64(n_x - 1) * Float64(n_x)))
-        return (m, se_scaled * max_a)
+        if half_diff
+            max_dh = maximum(abs(0.5 * x - 0.5 * m) for x in xs)
+            max_dh == 0.0 && return (m, 0.0)
+            ss = sum(((0.5 * x - 0.5 * m) / max_dh)^2 for x in xs)
+            return (m, 2.0 * max_dh * sqrt(ss / (Float64(n_x - 1) * Float64(n_x))))
+        end
+        max_d == 0.0 && return (m, 0.0)
+        ss = sum(((x - m) / max_d)^2 for x in xs)
+        return (m, max_d * sqrt(ss / (Float64(n_x - 1) * Float64(n_x))))
     end
 
     shift_means = Vector{Float64}(undef, ns)

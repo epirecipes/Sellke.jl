@@ -121,9 +121,16 @@ approximate_targets(rep::ConversionReport) =
                 allow_approximate::Bool = true) -> Bool
 
 Return `true` if `prob` can be converted to `target` (e.g. `JumpProblem`,
-`:JumpProblem`, `ODEProblem`, `SDEProblem`, `DiscreteProblem`, `:PDMPProblem`).
-Set `allow_approximate = false` to require an exact (`:exact` or `:exact_erlang`)
-conversion.
+`:JumpProblem`, `ODEProblem`, `SDEProblem`, `DiscreteProblem`, `:PDMPProblem`)
+as reported by [`convertible_types`](@ref).
+
+When `allow_approximate = true` (default), returns `true` for `:exact`,
+`:exact_erlang`, and `:approximate` targets (such as fluid `ODEProblem`/`SDEProblem`
+or Erlang-expanded `DiscreteProblem` via `expand_erlang = true`). Non-Erlang
+distributions that require an explicit `approximate = :erlang` or
+`approximate = :markov_surrogate` override in `convert(...)` are reported as
+`:unsupported` by default. Set `allow_approximate = false` to require an exact
+(`:exact` or `:exact_erlang`) conversion.
 """
 function can_convert(prob::SellkeProblem, target::Union{Symbol, Type};
                      continuous_flow = nothing,
@@ -237,11 +244,17 @@ function _dist_cv2_safe(d::UnivariateDistribution, μ::Float64)::Float64
         return 1.0 / Float64(Distributions.shape(d))
     elseif d isa Distributions.Weibull
         α = Float64(Distributions.shape(d))
+        # R24-H11: Avoid catastrophic loggamma cancellation for large shape α (which produced cv2 < 0 -> k = 1)
+        if α > 1e4
+            inv_a = 1.0 / α
+            return (π * π / 6.0) * (inv_a * inv_a)
+        end
         g1 = SpecialFunctions.loggamma(1.0 + 1.0 / α)
         g2 = SpecialFunctions.loggamma(1.0 + 2.0 / α)
-        return expm1(g2 - 2.0 * g1)
+        return max(0.0, expm1(g2 - 2.0 * g1))
     elseif d isa Distributions.LogNormal
-        σ = Float64(Distributions.scale(d))
+        # R24-H1: Distributions.scale(::LogNormal) does not exist in Distributions 0.25; use d.σ
+        σ = Float64(d.σ)
         return expm1(σ * σ)
     elseif d isa Distributions.InverseGaussian
         return Float64(d.μ) / Float64(d.λ)
@@ -1306,11 +1319,19 @@ function _lower_to_markov_system_impl(prob::SellkeProblem;
             else
                 syms = Any[]
                 nms = Symbol[]
-                # Exact stationary stage weights with competing exponential exit rate μ_ext:
-                # w_j ∝ (r / (r + μ_ext))^(j - 1) (reduces to uniform 1/k when μ_ext == 0)
-                μ_ext = isempty(pl.exp_exit_rates) ? 0.0 : sum(pl.exp_exit_rates)
+                # R24-M2: Max-normalize stage & competing exponential exit rates so r_st + μ_ext never overflows
                 r_st = pl.stage_rate
-                ρ = (r_st + μ_ext) > 0.0 ? (r_st / (r_st + μ_ext)) : 1.0
+                m_rate = r_st
+                for er_v in pl.exp_exit_rates
+                    er_v > m_rate && (m_rate = er_v)
+                end
+                ρ = if m_rate > 0.0
+                    r_n = r_st / m_rate
+                    μ_n = isempty(pl.exp_exit_rates) ? 0.0 : sum(x / m_rate for x in pl.exp_exit_rates)
+                    (r_n + μ_n) > 0.0 ? (r_n / (r_n + μ_n)) : 1.0
+                else
+                    1.0
+                end
                 eq_w = Float64[ρ^(j - 1) for j in 1:k]
                 eq_w ./= sum(eq_w)
                 for j in 1:k
@@ -1340,14 +1361,21 @@ function _lower_to_markov_system_impl(prob::SellkeProblem;
             syms = Any[]
             nms = Symbol[]
             ebr = Tuple{Float64, Any}[]
-            μ_ext = isempty(pl.exp_exit_rates) ? 0.0 : sum(pl.exp_exit_rates)
+            # R24-M2: Max-normalize branch & competing exponential exit rates to avoid r_b + μ_ext overflow
+            m_rate_mb = isempty(pl.exp_exit_rates) ? 0.0 : maximum(pl.exp_exit_rates)
+            for br in pl.branches
+                br.rate > m_rate_mb && (m_rate_mb = br.rate)
+            end
+            μ_ext_n = (m_rate_mb > 0.0 && !isempty(pl.exp_exit_rates)) ?
+                      sum(x / m_rate_mb for x in pl.exp_exit_rates) : 0.0
             # Exact stationary stage weights per branch b and stage j:
             # w_{b, j} ∝ (p_b / (r_b + μ_ext)) * (r_b / (r_b + μ_ext))^(j - 1)
             branch_stage_ws = Vector{Vector{Float64}}(undef, length(pl.branches))
             eq_tot = 0.0
             for (b_idx, br) in enumerate(pl.branches)
-                denom_b = br.rate + μ_ext
-                ρ_b = denom_b > 0.0 ? (br.rate / denom_b) : 1.0
+                r_bn = m_rate_mb > 0.0 ? (br.rate / m_rate_mb) : 0.0
+                denom_b = r_bn + μ_ext_n
+                ρ_b = denom_b > 0.0 ? (r_bn / denom_b) : 1.0
                 base_b = denom_b > 0.0 ? (br.prob / denom_b) : 0.0
                 ws_b = Float64[base_b * (ρ_b^(j - 1)) for j in 1:br.k]
                 branch_stage_ws[b_idx] = ws_b
@@ -2290,16 +2318,25 @@ function _chain_binomial_step!(u_next::AbstractVector{Int}, u::AbstractVector{In
         end
     end
 
-    # 3. Apply simultaneous net stoichiometry updates
+    # 3. Apply simultaneous net stoichiometry updates with checked Int128 accumulation (R24-H2)
+    u_acc = Vector{Int128}(undef, n_sp)
     @inbounds for i in 1:n_sp
-        u_next[i] = u[i]
+        u_acc[i] = Int128(u[i])
     end
     @inbounds for r in 1:n_rx
         c = counts[r]
         c == 0 && continue
+        c128 = Int128(c)
         for (si, dn) in cb.nets[r]
-            u_next[si] += dn * c
+            u_acc[si] += Int128(dn) * c128
         end
+    end
+    @inbounds for i in 1:n_sp
+        v = u_acc[i]
+        if v > Int128(typemax(Int)) || v < Int128(typemin(Int))
+            throw(OverflowError("SellkeChainBinomial stoichiometry update for species $i overflowed Int (got $v at t=$t_eval)."))
+        end
+        u_next[i] = Int(v)
     end
     return u_next
 end
@@ -2552,6 +2589,7 @@ function SciMLBase.solve(dprob::SciMLBase.DiscreteProblem, alg::SellkeChainBinom
     p = dprob.p
     dp_kwargs = dprob.kwargs
     allowed_cb_kws = (:save_events, :save_transmission_tree, :maxevents)
+    allowed_dp_kws = (:callback, :dt, :saveat, :save_events, :save_transmission_tree, :maxevents)
     for k in keys(kwargs)
         if k === :callback
             if kwargs[:callback] !== nothing
@@ -2559,6 +2597,12 @@ function SciMLBase.solve(dprob::SciMLBase.DiscreteProblem, alg::SellkeChainBinom
             end
         elseif !(k in allowed_cb_kws)
             throw(ArgumentError("Unsupported keyword argument `:$k` for `solve(::DiscreteProblem, ::SellkeChainBinomial)`."))
+        end
+    end
+    # R24-L1: Validate stored dprob.kwargs as well as call-site kwargs
+    for k in keys(dp_kwargs)
+        if !(k in allowed_dp_kws)
+            throw(ArgumentError("Unsupported stored `DiscreteProblem` keyword argument `:$k` for `solve(::DiscreteProblem, ::SellkeChainBinomial)`."))
         end
     end
     if haskey(dp_kwargs, :callback) && !_is_internal_cb_only(dp_kwargs[:callback])

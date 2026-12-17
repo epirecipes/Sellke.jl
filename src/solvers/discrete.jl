@@ -560,21 +560,61 @@ function _eval_discrete_step_hazards!(
                         acc_lin = 0.0
                         if !pi.time_dep
                             for j in eachindex(pi.donor_sps)
-                                ue = u_eff[pi.donor_sps[j]]
+                                sp_j = pi.donor_sps[j]
+                                ue = u_eff[sp_j]
                                 if ue > 0.0
-                                    acc_lin += pi.coeffs[j] == 1.0 ? Inf : pi.log_escapes[j] * ue
+                                    ue_e = u_eff_exp === nothing ? 0 : u_eff_exp[sp_j]
+                                    if pi.coeffs[j] == 1.0
+                                        acc_lin = Inf
+                                        if ΔΛ_val !== nothing && ΔΛ_exp !== nothing
+                                            _fs_add_scaled!(ΔΛ_val, ΔΛ_exp, g_id, Inf, 0)
+                                        end
+                                    else
+                                        le_j = pi.log_escapes[j]
+                                        acc_lin += _fs_safe_prod3_exp(le_j, 1.0, ue, ue_e)
+                                        if ΔΛ_val !== nothing && ΔΛ_exp !== nothing && le_j > 0.0
+                                            if isinf(le_j) || isinf(ue)
+                                                _fs_add_scaled!(ΔΛ_val, ΔΛ_exp, g_id, Inf, 0)
+                                            else
+                                                ml, el = frexp(le_j)
+                                                mu, eu = frexp(ue)
+                                                mp, ep = frexp(ml * mu)
+                                                _fs_add_scaled!(ΔΛ_val, ΔΛ_exp, g_id, mp, el + eu + ue_e + ep)
+                                            end
+                                        end
+                                    end
                                 end
                             end
                         else
                             for j in eachindex(pi.donor_sps)
-                                ue = u_eff[pi.donor_sps[j]]
+                                sp_j = pi.donor_sps[j]
+                                ue = u_eff[sp_j]
                                 ue > 0.0 || continue
+                                ue_e = u_eff_exp === nothing ? 0 : u_eff_exp[sp_j]
                                 pj = Float64(pi.coeff_fns[j](t))
                                 if !isfinite(pj) || pj < -1e-12 || pj > 1.0 + 1e-12
                                     throw(DomainError(pj, "SellkeDiscrete(hazard_mode=:probability): time-varying per-contact probability must lie in [0, 1]; got $pj at t=$t."))
                                 end
                                 pj_c = clamp(pj, 0.0, 1.0)
-                                acc_lin += pj_c == 1.0 ? Inf : (pj_c > 0.0 ? (-log1p(-pj_c)) * ue : 0.0)
+                                if pj_c == 1.0
+                                    acc_lin = Inf
+                                    if ΔΛ_val !== nothing && ΔΛ_exp !== nothing
+                                        _fs_add_scaled!(ΔΛ_val, ΔΛ_exp, g_id, Inf, 0)
+                                    end
+                                elseif pj_c > 0.0
+                                    le_j = -log1p(-pj_c)
+                                    acc_lin += _fs_safe_prod3_exp(le_j, 1.0, ue, ue_e)
+                                    if ΔΛ_val !== nothing && ΔΛ_exp !== nothing
+                                        if isinf(le_j) || isinf(ue)
+                                            _fs_add_scaled!(ΔΛ_val, ΔΛ_exp, g_id, Inf, 0)
+                                        else
+                                            ml, el = frexp(le_j)
+                                            mu, eu = frexp(ue)
+                                            mp, ep = frexp(ml * mu)
+                                            _fs_add_scaled!(ΔΛ_val, ΔΛ_exp, g_id, mp, el + eu + ue_e + ep)
+                                        end
+                                    end
+                                end
                             end
                         end
                         acc_lin
@@ -584,7 +624,11 @@ function _eval_discrete_step_hazards!(
                             throw(DomainError(pk, "SellkeDiscrete(hazard_mode=:probability): step probability must lie in [0, 1]; got $pk at t=$t, u=$u."))
                         end
                         pk_c = clamp(pk, 0.0, 1.0)
-                        pk_c == 1.0 ? Inf : (pk_c > 0.0 ? -log1p(-pk_c) : 0.0)
+                        hk_val = pk_c == 1.0 ? Inf : (pk_c > 0.0 ? -log1p(-pk_c) : 0.0)
+                        if ΔΛ_val !== nothing && ΔΛ_exp !== nothing && hk_val > 0.0
+                            _fs_add_prod4!(ΔΛ_val, ΔΛ_exp, g_id, hk_val, 1.0, 1.0, 1.0)
+                        end
+                        hk_val
                     end
                     h_buf[k] = hk
                     acc += hk
@@ -732,7 +776,11 @@ function _apply_discrete_state_pulses!(
     dwell_rounding::Symbol,
     noise::AbstractSellkeNoise,
     st::_DiscreteLoopState,
-    driven_inf_weights::Vector{Dict{UInt64, Float64}}
+    driven_inf_weights::Vector{Dict{UInt64, Float64}},
+    u_eff_exp::Union{Nothing, Vector{Int}} = nothing,
+    total_Λ::Union{Nothing, Vector{Float64}} = nothing,
+    Λ_val::Union{Nothing, Vector{Float64}} = nothing,
+    Λ_exp::Union{Nothing, Vector{Int}} = nothing
 )::BinaryMinHeap{_AutoEvent}
     isempty(pulses) && return event_heap
     is_auto = plan.is_auto
@@ -789,7 +837,7 @@ function _apply_discrete_state_pulses!(
                     push!(removed_nids, ev_nid)
                 end
                 if has_het_inf && inf_dists[src] !== nothing && !has_k_src
-                    _sub_u_eff_exact!(u_eff, src, u[src], w_rem_tot, event_heap, absorbing_occ, driven_inf_weights)
+                    _sub_u_eff_exact!(u_eff, src, u[src], w_rem_tot, event_heap, absorbing_occ, driven_inf_weights, nothing, nothing, u_eff_exp)
                 elseif (!has_het_inf || inf_dists[src] === nothing) && !has_k_src
                     u_eff[src] = Float64(u[src])
                 end
@@ -803,7 +851,7 @@ function _apply_discrete_state_pulses!(
                         rem_eid = _pop_random_active!(pools[src_c], noise, st.entry_agent_seq, 1)
                         if has_d_inf_src && !has_k_src
                             w_old = pop!(driven_inf_weights[src], rem_eid, 1.0)
-                            _sub_u_eff_exact!(u_eff, src, u[src], w_old, event_heap, absorbing_occ, driven_inf_weights)
+                            _sub_u_eff_exact!(u_eff, src, u[src], w_old, event_heap, absorbing_occ, driven_inf_weights, nothing, nothing, u_eff_exp)
                         end
                         if has_k_src && active_inf_pool !== nothing
                             _remove_active_infective!(active_inf_pool, rem_eid)
@@ -841,7 +889,11 @@ function _apply_discrete_state_pulses!(
                         draw_from_dist(noise, LANE_HET_INF, d_inf, eid, dst, next_hop)
                     end
                     if d_inf !== nothing && !has_k_dst
-                        u_eff[dst] += ι
+                        if u_eff_exp !== nothing
+                            _add_u_eff_scaled!(u_eff, u_eff_exp, dst, ι)
+                        else
+                            u_eff[dst] += ι
+                        end
                     elseif !has_k_dst
                         u_eff[dst] += 1.0
                     end
@@ -883,12 +935,17 @@ function _apply_discrete_state_pulses!(
                 d_inf_dst = has_het_inf ? inf_dists[dst] : nothing
                 if dst_c != 0
                     for _ in 1:n_move
-                        eid_d = _insert_reentrant!(pools[dst_c], Λ, groups_by_class[dst_c], noise)
+                        eid_d = _insert_reentrant!(pools[dst_c], Λ, groups_by_class[dst_c], noise;
+                                                   total_Λ = total_Λ, Λ_val = Λ_val, Λ_exp = Λ_exp)
                         if d_inf_dst !== nothing || has_k_dst
                             ι_d = d_inf_dst === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_INF, d_inf_dst, eid_d, dst, 1)
                             driven_inf_weights[dst][eid_d] = ι_d
                             if d_inf_dst !== nothing && !has_k_dst
-                                u_eff[dst] += ι_d
+                                if u_eff_exp !== nothing
+                                    _add_u_eff_scaled!(u_eff, u_eff_exp, dst, ι_d)
+                                else
+                                    u_eff[dst] += ι_d
+                                end
                             end
                             if has_k_dst && active_inf_pool !== nothing
                                 _add_active_infective!(active_inf_pool, eid_d, dst, t_cur, 0.0, ι_d)
@@ -917,7 +974,11 @@ function _apply_discrete_state_pulses!(
                     d_inf = has_het_inf ? inf_dists[dst] : nothing
                     ι = d_inf === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_INF, d_inf, eid, dst, 1)
                     if d_inf !== nothing && !has_k_dst
-                        u_eff[dst] += ι
+                        if u_eff_exp !== nothing
+                            _add_u_eff_scaled!(u_eff, u_eff_exp, dst, ι)
+                        else
+                            u_eff[dst] += ι
+                        end
                     elseif !has_k_dst
                         u_eff[dst] += 1.0
                     end
@@ -954,12 +1015,17 @@ function _apply_discrete_state_pulses!(
                 d_inf_dst = has_het_inf ? inf_dists[dst] : nothing
                 if dst_c != 0
                     for _ in 1:n_add
-                        eid_d = _insert_reentrant!(pools[dst_c], Λ, groups_by_class[dst_c], noise)
+                        eid_d = _insert_reentrant!(pools[dst_c], Λ, groups_by_class[dst_c], noise;
+                                                   total_Λ = total_Λ, Λ_val = Λ_val, Λ_exp = Λ_exp)
                         if d_inf_dst !== nothing || has_k_dst
                             ι_d = d_inf_dst === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_INF, d_inf_dst, eid_d, dst, 1)
                             driven_inf_weights[dst][eid_d] = ι_d
                             if d_inf_dst !== nothing && !has_k_dst
-                                u_eff[dst] += ι_d
+                                if u_eff_exp !== nothing
+                                    _add_u_eff_scaled!(u_eff, u_eff_exp, dst, ι_d)
+                                else
+                                    u_eff[dst] += ι_d
+                                end
                             end
                             if has_k_dst && active_inf_pool !== nothing
                                 _add_active_infective!(active_inf_pool, eid_d, dst, t_cur, 0.0, ι_d)
@@ -985,7 +1051,11 @@ function _drain_discrete_zero_exits!(
     u::Vector{Int}, u_counts::Vector{Float64}, u_eff::Vector{Float64},
     driven_inf_weights::Vector{Dict{UInt64, Float64}},
     dt::Float64, hazard_mode::Symbol, dwell_rounding::Symbol,
-    save_events::Bool, ev_times, ev_rxs, maxevents::Int, st::_DiscreteLoopState
+    save_events::Bool, ev_times, ev_rxs, maxevents::Int, st::_DiscreteLoopState,
+    u_eff_exp::Union{Nothing, Vector{Int}} = nothing,
+    total_Λ::Union{Nothing, Vector{Float64}} = nothing,
+    Λ_val::Union{Nothing, Vector{Float64}} = nothing,
+    Λ_exp::Union{Nothing, Vector{Int}} = nothing
 )::Int
     drained = 0
     zero_hops = Dict{UInt64, Int}()
@@ -1012,7 +1082,7 @@ function _drain_discrete_zero_exits!(
             push!(ev_rxs::Vector{Int}, fired_rx)
         end
         if has_het_inf && inf_dists[ev.src_u] !== nothing && !_has_kernel(kernel_vec, ev.src_u)
-            _sub_u_eff_exact!(u_eff, ev.src_u, u[ev.src_u], ev.infectivity, event_heap, absorbing_occ, driven_inf_weights)
+            _sub_u_eff_exact!(u_eff, ev.src_u, u[ev.src_u], ev.infectivity, event_heap, absorbing_occ, driven_inf_weights, nothing, nothing, u_eff_exp)
         end
         if active_inf_pool !== nothing
             _remove_active_infective!(active_inf_pool, ev.entity_id)
@@ -1032,7 +1102,11 @@ function _drain_discrete_zero_exits!(
                 ι = (!has_het_inf || inf_dists[dest] === nothing) ? 1.0 :
                     draw_from_dist(noise, LANE_HET_INF, inf_dists[dest], ev.entity_id, dest, 1)
                 if has_het_inf && inf_dists[dest] !== nothing && !has_k_dest
-                    u_eff[dest] += ι
+                    if u_eff_exp !== nothing
+                        _add_u_eff_scaled!(u_eff, u_eff_exp, dest, ι)
+                    else
+                        u_eff[dest] += ι
+                    end
                 elseif !has_k_dest
                     u_eff[dest] = Float64(u[dest])
                 end
@@ -1066,14 +1140,19 @@ function _drain_discrete_zero_exits!(
                 end
                 dest_c = driven_to_class_vec[dest]
                 if dest_c != 0
-                    eid_d = _insert_reentrant!(pools[dest_c], Λ, groups_by_class[dest_c], noise)
+                    eid_d = _insert_reentrant!(pools[dest_c], Λ, groups_by_class[dest_c], noise;
+                                               total_Λ = total_Λ, Λ_val = Λ_val, Λ_exp = Λ_exp)
                     has_k_d = _has_kernel(kernel_vec, dest)
                     d_inf_d = has_het_inf ? inf_dists[dest] : nothing
                     if d_inf_d !== nothing || has_k_d
                         ι_d = d_inf_d === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_INF, d_inf_d, eid_d, dest, 1)
                         driven_inf_weights[dest][eid_d] = ι_d
                         if d_inf_d !== nothing && !has_k_d
-                            u_eff[dest] += ι_d
+                            if u_eff_exp !== nothing
+                                _add_u_eff_scaled!(u_eff, u_eff_exp, dest, ι_d)
+                            else
+                                u_eff[dest] += ι_d
+                            end
                         end
                         if has_k_d && active_inf_pool !== nothing
                             _add_active_infective!(active_inf_pool, eid_d, dest, t_now, 0.0, ι_d)
@@ -1354,7 +1433,8 @@ function _discrete_wellmixed_inner_loop!(
         end
 
         # Advance cumulative pressures Λ_old -> Λ (keep Λ finite if ΔΛ == Inf so future newborns remain valid,
-        # while recording the Inf increment in diagnostic `total_Λ`)
+        # while recording the Inf increment in diagnostic `total_Λ`; similarly keep (Λ_val, Λ_exp) finite
+        # when ΔΛ_val == Inf from probability-1 steps)
         @inbounds for g_id in 1:nG
             Λ_old[g_id] = Λ[g_id]
             dg = ΔΛ[g_id]
@@ -1366,8 +1446,12 @@ function _discrete_wellmixed_inner_loop!(
                 end
             end
             if ΔΛ_val[g_id] > 0.0
-                _fs_add_scaled!(Λ_val, Λ_exp, g_id, ΔΛ_val[g_id], ΔΛ_exp[g_id])
-            elseif dg > 0.0
+                if isfinite(ΔΛ_val[g_id])
+                    _fs_add_scaled!(Λ_val, Λ_exp, g_id, ΔΛ_val[g_id], ΔΛ_exp[g_id])
+                else
+                    total_Λ[g_id] = Inf
+                end
+            elseif dg > 0.0 && isfinite(dg)
                 _fs_add_prod4!(Λ_val, Λ_exp, g_id, dg, 1.0, 1.0, 1.0)
             end
         end
@@ -1502,7 +1586,7 @@ function _discrete_wellmixed_inner_loop!(
                 for g_loc in eachindex(gids)
                     g_id = gids[g_loc]
                     Δg = ΔΛ[g_id]
-                    Δg > 0.0 || continue
+                    (Δg > 0.0 || ΔΛ_val[g_id] > 0.0) || continue
                     Λ_lim = isfinite(Δg) ? Λ[g_id] : Inf
                     h_g = pool.group_heaps[g_loc]
                     while !isempty(h_g)
@@ -1527,6 +1611,7 @@ function _discrete_wellmixed_inner_loop!(
                     if !isempty(pool.overflow_heaps)
                         oh_g = pool.overflow_heaps[g_loc]
                         od_g = pool.overflow_draw[g_loc]
+                        inf_prob_step = !isfinite(ΔΛ_val[g_id]) || (!isfinite(Δg) && ΔΛ_val[g_id] == 0.0)
                         while !isempty(oh_g)
                             _, ag_ov = first(oh_g)
                             if ag_ov > length(mask) || !(@inbounds mask[ag_ov])
@@ -1535,7 +1620,8 @@ function _discrete_wellmixed_inner_loop!(
                                 continue
                             end
                             e_ov, α_ov = od_g[ag_ov]
-                            _fs_pressure_reaches_het(Λ_val[g_id], Λ_exp[g_id], α_ov, e_ov) || break
+                            ((inf_prob_step && α_ov > 0.0 && isfinite(e_ov)) ||
+                             _fs_pressure_reaches_het(Λ_val[g_id], Λ_exp[g_id], α_ov, e_ov)) || break
                             pop!(oh_g)
                             delete!(od_g, ag_ov)
                             score_ov = within_step === :substep ? 0.5 : Float64(g_loc)
@@ -1843,8 +1929,16 @@ function _discrete_wellmixed_inner_loop!(
                 _fenwick_insert!(tree.fenwick_pools[dest_sp], nid, ι)
             end
         end
+        # R24-H4: Rebase any group whose cumulative Float64 pressure overflowed before inserting re-entrants
+        @inbounds for g_id in 1:nG
+            if !isfinite(Λ[g_id]) || (!isfinite(ΔΛ[g_id]) && isfinite(ΔΛ_val[g_id]) && ΔΛ_val[g_id] > 0.0)
+                grp_rb = groups[g_id]
+                _rebase_pool_group!(pools[grp_rb.class_idx], grp_rb.group_local, g_id, Λ, total_Λ, Λ_val, Λ_exp)
+            end
+        end
         for dest_c in pending_reentries
-            eid_d = _insert_reentrant!(pools[dest_c], Λ, groups_by_class[dest_c], noise)
+            eid_d = _insert_reentrant!(pools[dest_c], Λ, groups_by_class[dest_c], noise;
+                                       total_Λ = total_Λ, Λ_val = Λ_val, Λ_exp = Λ_exp)
             dest_sp = pools[dest_c].src_sp
             has_k_d = _has_kernel(kernel_vec, dest_sp)
             d_inf_d = has_het_inf ? inf_dists[dest_sp] : nothing
@@ -1868,7 +1962,8 @@ function _discrete_wellmixed_inner_loop!(
             pools, Λ, absorbing_occ, track_absorbing, tree, noise,
             u, u_counts, u_eff, driven_inf_weights,
             dt, hazard_mode, dwell_rounding,
-            save_events, ev_times, ev_rxs, maxevents, st
+            save_events, ev_times, ev_rxs, maxevents, st,
+            u_eff_exp, total_Λ, Λ_val, Λ_exp
         )
 
         if st.retcode == SciMLBase.ReturnCode.MaxIters
@@ -1908,7 +2003,7 @@ function _discrete_wellmixed_inner_loop!(
 
         # Periodic hazard rebasing for indefinite Float64 precision on endemic runs
         if step_events > 0 && div(st.n_events, rebase_every) > st.rebase_count
-            _rebase_pools!(pools, groups, groups_by_class, Λ, total_Λ)
+            _rebase_pools!(pools, groups, groups_by_class, Λ, total_Λ, Λ_val, Λ_exp)
             st.rebase_count = div(st.n_events, rebase_every)
         end
 
@@ -2323,7 +2418,7 @@ function _simulate_discrete_wellmixed(report::CompilationReport,
                     inf_dists, has_het_inf, kernel_vec, active_inf_pool,
                     pools, Λ, event_heap, absorbing_occ, track_absorbing, tree,
                     u, u_counts, u_eff, dt, hazard_mode, dwell_rounding, noise, st,
-                    driven_inf_weights
+                    driven_inf_weights, u_eff_exp, total_Λ, Λ_val, Λ_exp
                 )
             end
         end
@@ -2342,7 +2437,8 @@ function _simulate_discrete_wellmixed(report::CompilationReport,
         pools, Λ, absorbing_occ, track_absorbing, tree, noise,
         u, u_counts, u_eff, driven_inf_weights,
         dt, hazard_mode, dwell_rounding,
-        save_events, ev_times, ev_rxs, maxevents, st
+        save_events, ev_times, ev_rxs, maxevents, st,
+        u_eff_exp, total_Λ, Λ_val, Λ_exp
     )
 
     use_l1_B = (active_report.level === :final_size && active_report.level1 !== nothing &&
@@ -2401,7 +2497,8 @@ function _simulate_discrete_wellmixed(report::CompilationReport,
             pools, Λ, absorbing_occ, track_absorbing, tree, noise,
             u, u_counts, u_eff, driven_inf_weights,
             dt, hazard_mode, dwell_rounding,
-            save_events, ev_times, ev_rxs, maxevents, st
+            save_events, ev_times, ev_rxs, maxevents, st,
+            u_eff_exp, total_Λ, Λ_val, Λ_exp
         )
 
         # Record step state after applying end-of-step interventions and zero-duration drains
@@ -2544,6 +2641,10 @@ function _simulate_discrete_network_graph(report::CompilationReport,
         w_glob
     end
     λ_glob_tot_ref = Ref(0.0)
+    λ_glob_v_ref = Ref(0.0)
+    λ_glob_e_ref = Ref(0)
+    λ_glob_peak_v_ref = Ref(0.0)
+    λ_glob_peak_e_ref = Ref(0)
     inf_glob_count_ref = Ref(0)
     inf_glob_inf_count_ref = Ref(0)
     glob_fenwick = has_glob ? _FenwickPool(max(16, min(N, 256))) : nothing
@@ -2560,7 +2661,12 @@ function _simulate_discrete_network_graph(report::CompilationReport,
             end
         elseif hg > 0.0
             _fenwick_insert!(glob_fenwick::_FenwickPool, j, hg)
-            λ_glob_tot_ref[] += hg
+            tv, te = _lr_me_add(λ_glob_v_ref[], λ_glob_e_ref[], hg, 0)
+            λ_glob_v_ref[] = tv; λ_glob_e_ref[] = te
+            if _lr_me_gt(tv, te, λ_glob_peak_v_ref[], λ_glob_peak_e_ref[])
+                λ_glob_peak_v_ref[] = tv; λ_glob_peak_e_ref[] = te
+            end
+            λ_glob_tot_ref[] = _lr_me_to_f64(tv, te)
             inf_glob_count_ref[] += 1
         end
     end
@@ -2584,25 +2690,33 @@ function _simulate_discrete_network_graph(report::CompilationReport,
             c_new = max(0, inf_glob_count_ref[] - 1)
             inf_glob_count_ref[] = c_new
             if c_new == 0
+                λ_glob_v_ref[] = 0.0; λ_glob_e_ref[] = 0
+                λ_glob_peak_v_ref[] = 0.0; λ_glob_peak_e_ref[] = 0
                 λ_glob_tot_ref[] = 0.0
             else
-                λ_g_new = max(0.0, λ_glob_tot_ref[] - hg_old)
-                if λ_g_new <= 1e-12 * max(1.0, hg_old)
-                    acc_g = 0.0
-                    @inbounds for w_g in (glob_fenwick::_FenwickPool).weights
-                        acc_g += w_g
+                tv, te = _lr_me_sub_nonneg(λ_glob_v_ref[], λ_glob_e_ref[], hg_old, 0)
+                if _lr_me_small_ratio(tv, te, λ_glob_peak_v_ref[], λ_glob_peak_e_ref[])
+                    tv = 0.0; te = 0
+                    @inbounds for w_g in (glob_fenwick::_FenwickPool).raw_weights
+                        w_g > 0.0 && ((tv, te) = _lr_me_add(tv, te, w_g, 0))
                     end
-                    λ_glob_tot_ref[] = acc_g
-                else
-                    λ_glob_tot_ref[] = λ_g_new
+                    λ_glob_peak_v_ref[] = tv; λ_glob_peak_e_ref[] = te
                 end
+                λ_glob_v_ref[] = tv; λ_glob_e_ref[] = te
+                λ_glob_tot_ref[] = _lr_me_to_f64(tv, te)
             end
         end
     end
 
-    # Per-node Sellke thresholds & incoming step hazards
+    # Per-node Sellke thresholds & incoming step hazards (R24-H10: retain raw (e, α) and mantissa-exponent A)
     Q = Vector{Float64}(undef, N)
     A = zeros(Float64, N)
+    A_val = zeros(Float64, N)
+    A_exp = zeros(Int, N)
+    node_α = ones(Float64, N)
+    node_e = ones(Float64, N)
+    A_glob_base_v = zeros(Float64, N)
+    A_glob_base_e = zeros(Int, N)
     λ_in = zeros(Float64, N)
     inf_nb_count = zeros(Int, N)
     node_ι = ones(Float64, N)
@@ -2612,6 +2726,8 @@ function _simulate_discrete_network_graph(report::CompilationReport,
     for i in 1:N
         α = d_sus === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_SUS, d_sus, 1, 0, i)
         e = draw_exp(noise, LANE_Q_IND, 1, 0, i)
+        node_α[i] = α
+        node_e[i] = e
         Q[i] = α > 0.0 ? e / α : Inf
         node_eid[i] = pack_entity_id(0, i)
     end
@@ -2701,11 +2817,84 @@ function _simulate_discrete_network_graph(report::CompilationReport,
     in_exposed = falses(N)
     exposed_nodes = Int[]
     A_glob = 0.0
+    A_glob_v_ref = Ref(0.0)
+    A_glob_e_ref = Ref(0)
     glob_heap = has_glob ? MutableBinaryMinHeap{Float64}() : nothing
+    ov_glob_heap = has_glob ? MutableBinaryMinHeap{Float64}() : nothing
+
+    @inline function _net_ov_glob_key(i::Int)::Float64
+        (node_α[i] > 0.0 && isfinite(node_e[i])) || return Inf
+        acc_loc = A_val[i] > 0.0 ? _fs_safe_prod3_exp(node_α[i], A_val[i], 1.0, A_exp[i]) : 0.0
+        e_left = max(0.0, node_e[i] - acc_loc)
+        inc_v, inc_e = if e_left > 0.0
+            me, ee = frexp(e_left); mα, eα = frexp(node_α[i])
+            _lr_me_norm(me / mα, ee - eα)
+        else
+            (0.0, 0)
+        end
+        tv, te = _lr_me_add(A_glob_base_v[i], A_glob_base_e[i], inc_v, inc_e)
+        return tv > 0.0 ? (log(tv) + Float64(te) * log(2.0)) : -Inf
+    end
+
+    @inline function _net_disc_reached(i::Int, force_inf::Bool)::Bool
+        if force_inf
+            return isfinite(Q[i]) || (node_α[i] > 0.0 && isfinite(node_e[i]))
+        end
+        if isfinite(Q[i]) && isfinite(A[i]) && (!has_glob || isfinite(A_glob))
+            return (has_glob ? A_glob : 0.0) + A[i] >= Q[i]
+        elseif node_α[i] > 0.0 && isfinite(node_e[i])
+            dgv, dge = has_glob ? _lr_me_sub_nonneg(A_glob_v_ref[], A_glob_e_ref[], A_glob_base_v[i], A_glob_base_e[i]) : (0.0, 0)
+            dtv, dte = _lr_me_add(dgv, dge, A_val[i], A_exp[i])
+            return _fs_pressure_reaches_het(dtv, dte, node_α[i], node_e[i])
+        end
+        return false
+    end
+
+    @inline function _net_set_reentrant!(j::Int)
+        reentry_count[j] += 1
+        α = d_sus === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_SUS, d_sus, 1, reentry_count[j], j)
+        e = draw_exp(noise, LANE_REENTRY, 1, reentry_count[j], j)
+        node_α[j] = α
+        node_e[j] = e
+        Q[j] = α > 0.0 ? e / α : Inf
+        A[j] = has_glob ? -A_glob : 0.0
+        A_val[j] = 0.0; A_exp[j] = 0
+        A_glob_base_v[j] = A_glob_v_ref[]; A_glob_base_e[j] = A_glob_e_ref[]
+        if has_glob
+            gh = glob_heap::MutableBinaryMinHeap{Float64}
+            ogh = ov_glob_heap::MutableBinaryMinHeap{Float64}
+            if isfinite(Q[j]) && isfinite(A[j]) && isfinite(Q[j] - A[j])
+                update!(gh, j, Q[j] - A[j])
+                update!(ogh, j, Inf)
+            elseif α > 0.0 && isfinite(e)
+                update!(gh, j, Inf)
+                update!(ogh, j, _net_ov_glob_key(j))
+            else
+                update!(gh, j, Inf)
+                update!(ogh, j, Inf)
+            end
+        end
+    end
+
     if has_glob
         gh = glob_heap::MutableBinaryMinHeap{Float64}
+        ogh = ov_glob_heap::MutableBinaryMinHeap{Float64}
         for i in 1:N
-            push!(gh, node_comp[i] == s_sp ? Q[i] : Inf)
+            if node_comp[i] == s_sp
+                if isfinite(Q[i])
+                    push!(gh, Q[i])
+                    push!(ogh, Inf)
+                elseif node_α[i] > 0.0 && isfinite(node_e[i])
+                    push!(gh, Inf)
+                    push!(ogh, _net_ov_glob_key(i))
+                else
+                    push!(gh, Inf)
+                    push!(ogh, Inf)
+                end
+            else
+                push!(gh, Inf)
+                push!(ogh, Inf)
+            end
         end
     end
 
@@ -2823,14 +3012,7 @@ function _simulate_discrete_network_graph(report::CompilationReport,
                     active_tree_nid[j] = 0
                 end
                 node_comp[j] = s_sp
-                reentry_count[j] += 1
-                α = d_sus === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_SUS, d_sus, 1, reentry_count[j], j)
-                e = draw_exp(noise, LANE_REENTRY, 1, reentry_count[j], j)
-                Q[j] = α > 0.0 ? e / α : Inf
-                A[j] = has_glob ? -A_glob : 0.0
-                if has_glob
-                    update!(glob_heap::MutableBinaryMinHeap{Float64}, j, isfinite(Q[j]) ? (Q[j] - A[j]) : Inf)
-                end
+                _net_set_reentrant!(j)
             else
                 node_comp[j] = dest
                 eid = node_eid[j]
@@ -2960,10 +3142,13 @@ function _simulate_discrete_network_graph(report::CompilationReport,
                 if u[s_sp] == 0
                     break
                 end
-                can_local = any(i -> node_comp[i] == s_sp && λ_in[i] > 0.0 && isfinite(Q[i]), exposed_nodes)
+                can_local = any(i -> node_comp[i] == s_sp && λ_in[i] > 0.0 &&
+                                     (isfinite(Q[i]) || (node_α[i] > 0.0 && isfinite(node_e[i]))), exposed_nodes)
                 can_global = has_glob && inf_glob_count_ref[] > 0 &&
-                             !isempty(glob_heap::MutableBinaryMinHeap{Float64}) &&
-                             isfinite(first(glob_heap::MutableBinaryMinHeap{Float64}))
+                             ((!isempty(glob_heap::MutableBinaryMinHeap{Float64}) &&
+                               isfinite(first(glob_heap::MutableBinaryMinHeap{Float64}))) ||
+                              (!isempty(ov_glob_heap::MutableBinaryMinHeap{Float64}) &&
+                               isfinite(first(ov_glob_heap::MutableBinaryMinHeap{Float64}))))
                 if !can_local && !can_global
                     break
                 end
@@ -3013,24 +3198,41 @@ function _simulate_discrete_network_graph(report::CompilationReport,
         # 1. Advance pressure on all exposed susceptibles; collect those crossing Q[i]
         scale_dt = hazard_mode === :probability ? 1.0 : (step_dt * κ_scale)
         λ_glob_cur = λ_glob_tot_ref[]
+        λ_glob_v_cur = λ_glob_v_ref[]
+        λ_glob_e_cur = λ_glob_e_ref[]
         inf_glob_inf_cur = inf_glob_inf_count_ref[]
         if has_glob
             gh = glob_heap::MutableBinaryMinHeap{Float64}
+            ogh = ov_glob_heap::MutableBinaryMinHeap{Float64}
             if inf_glob_inf_cur > 0
-                # Probability-one global infectious donor: infect every susceptible with finite threshold Q[i]
+                # Probability-one global infectious donor: infect every susceptible with finite threshold or positive α
                 while !isempty(gh)
                     q_top, i_top = top_with_handle(gh)
                     isfinite(q_top) || break
                     update!(gh, i_top, Inf)
+                    update!(ogh, i_top, Inf)
                     if node_comp[i_top] == s_sp && isfinite(Q[i_top])
+                        push!(newly_infected, i_top)
+                    end
+                end
+                while !isempty(ogh)
+                    ov_top, i_top = top_with_handle(ogh)
+                    isfinite(ov_top) || break
+                    update!(ogh, i_top, Inf)
+                    update!(gh, i_top, Inf)
+                    if node_comp[i_top] == s_sp && node_α[i_top] > 0.0 && isfinite(node_e[i_top])
                         push!(newly_infected, i_top)
                     end
                 end
                 sort!(newly_infected)
             else
-                if λ_glob_cur > 0.0
-                    A_glob += λ_glob_cur * scale_dt
+                if λ_glob_v_cur > 0.0
+                    dgv, dge = _lr_me_mul(λ_glob_v_cur, λ_glob_e_cur, scale_dt, 0)
+                    agv, age = _lr_me_add(A_glob_v_ref[], A_glob_e_ref[], dgv, dge)
+                    A_glob_v_ref[] = agv; A_glob_e_ref[] = age
+                    A_glob = _lr_me_to_f64(agv, age)
                 end
+                A_glob_log = A_glob_v_ref[] > 0.0 ? (log(A_glob_v_ref[]) + Float64(A_glob_e_ref[]) * log(2.0)) : -Inf
                 # Advance local-neighbor exposure only for exposed_nodes in O(|exposed| log N)
                 w_idx = 1
                 while w_idx <= length(exposed_nodes)
@@ -3041,20 +3243,53 @@ function _simulate_discrete_network_graph(report::CompilationReport,
                         pop!(exposed_nodes)
                         continue
                     end
-                    A[i] += λ_in[i] * scale_dt
-                    if isfinite(Q[i])
-                        update!(gh, i, Q[i] - A[i])
+                    force_inf_i = isinf(λ_in[i])
+                    if force_inf_i
+                        if isfinite(Q[i]) || (node_α[i] > 0.0 && isfinite(node_e[i]))
+                            update!(gh, i, Inf)
+                            update!(ogh, i, Inf)
+                            push!(newly_infected, i)
+                            in_exposed[i] = false
+                            exposed_nodes[w_idx] = exposed_nodes[end]
+                            pop!(exposed_nodes)
+                            continue
+                        end
+                    else
+                        A[i] += λ_in[i] * scale_dt
+                        dlv, dle = _lr_me_mul(λ_in[i], 0, scale_dt, 0)
+                        A_val[i], A_exp[i] = _lr_me_add(A_val[i], A_exp[i], dlv, dle)
+                        if isfinite(Q[i]) && isfinite(A[i]) && isfinite(Q[i] - A[i]) && isfinite(A_glob)
+                            update!(gh, i, Q[i] - A[i])
+                        elseif node_α[i] > 0.0 && isfinite(node_e[i])
+                            update!(gh, i, Inf)
+                            update!(ogh, i, _net_ov_glob_key(i))
+                        end
                     end
                     w_idx += 1
                 end
-                # Pop all susceptibles whose total exposure A_glob + A[i] >= Q[i] (i.e. Q[i] - A[i] <= A_glob)
+                # Pop all susceptibles whose total exposure reaches Q[i]
                 while !isempty(gh)
                     q_top, i_top = top_with_handle(gh)
                     (q_top < Inf && q_top <= A_glob) || break
                     update!(gh, i_top, Inf)
-                    if node_comp[i_top] == s_sp && isfinite(Q[i_top])
+                    update!(ogh, i_top, Inf)
+                    if node_comp[i_top] == s_sp && _net_disc_reached(i_top, false)
                         push!(newly_infected, i_top)
                     end
+                end
+                while !isempty(ogh)
+                    ov_top, i_top = top_with_handle(ogh)
+                    (ov_top < Inf && ov_top <= A_glob_log + 1e-12) || break
+                    if node_comp[i_top] != s_sp
+                        update!(ogh, i_top, Inf)
+                        continue
+                    end
+                    if !_net_disc_reached(i_top, false)
+                        break
+                    end
+                    update!(ogh, i_top, Inf)
+                    update!(gh, i_top, Inf)
+                    push!(newly_infected, i_top)
                 end
                 sort!(newly_infected)
             end
@@ -3068,8 +3303,13 @@ function _simulate_discrete_network_graph(report::CompilationReport,
                     pop!(exposed_nodes)
                     continue
                 end
-                A[i] += λ_in[i] * scale_dt
-                if isfinite(Q[i]) && A[i] >= Q[i]
+                force_inf_i = isinf(λ_in[i])
+                if !force_inf_i
+                    A[i] += λ_in[i] * scale_dt
+                    dlv, dle = _lr_me_mul(λ_in[i], 0, scale_dt, 0)
+                    A_val[i], A_exp[i] = _lr_me_add(A_val[i], A_exp[i], dlv, dle)
+                end
+                if _net_disc_reached(i, force_inf_i)
                     push!(newly_infected, i)
                     in_exposed[i] = false
                     exposed_nodes[w_idx] = exposed_nodes[end]
@@ -3131,27 +3371,73 @@ function _simulate_discrete_network_graph(report::CompilationReport,
                     end
                 end
             elseif tot_w_all > 0.0
-                u_pick = draw_uniform(noise, LANE_DONOR, n_events + 1, 0, 1) * tot_w_all
-                if u_pick <= tot_w
-                    acc = 0.0
+                if isfinite(tot_w_all)
+                    u_pick = draw_uniform(noise, LANE_DONOR, n_events + 1, 0, 1) * tot_w_all
+                    if u_pick <= tot_w
+                        acc = 0.0
+                        @inbounds for (j, w) in net.in_neighbors[i_star]
+                            c_j = node_comp[j]
+                            κ_j = c_j > 0 ? κ_vec[c_j] : 0.0
+                            κ_j > 0.0 || continue
+                            h_ji = edge_step_hazard(c_j, w, node_ι[j])
+                            h_ji > 0.0 || continue
+                            acc += h_ji
+                            if u_pick <= acc
+                                donor_j = j
+                                donor_c = c_j
+                                donor_w = w
+                                break
+                            end
+                        end
+                    elseif tot_w_glob > 0.0
+                        u_g = clamp((u_pick - tot_w) / tot_w_glob, 0.0, prevfloat(1.0))
+                        j_g = _fenwick_sample(glob_fenwick::_FenwickPool, u_g)
+                        if j_g > 0
+                            donor_j = j_g
+                            donor_c = node_comp[j_g]
+                        end
+                    end
+                else
+                    # Overflow-safe mantissa-exponent split between local and global finite donors
+                    loc_v, loc_e = 0.0, 0
                     @inbounds for (j, w) in net.in_neighbors[i_star]
                         c_j = node_comp[j]
                         κ_j = c_j > 0 ? κ_vec[c_j] : 0.0
-                        κ_j > 0.0 || continue
-                        acc += edge_step_hazard(c_j, w, node_ι[j])
-                        if u_pick <= acc
-                            donor_j = j
-                            donor_c = c_j
-                            donor_w = w
-                            break
+                        if κ_j > 0.0
+                            h_ji = edge_step_hazard(c_j, w, node_ι[j])
+                            (isfinite(h_ji) && h_ji > 0.0) && ((loc_v, loc_e) = _lr_me_add(loc_v, loc_e, h_ji, 0))
                         end
                     end
-                elseif tot_w_glob > 0.0
-                    u_g = clamp((u_pick - tot_w) / tot_w_glob, 0.0, prevfloat(1.0))
-                    j_g = _fenwick_sample(glob_fenwick::_FenwickPool, u_g)
-                    if j_g > 0
-                        donor_j = j_g
-                        donor_c = node_comp[j_g]
+                    gv, ge = has_glob ? (λ_glob_v_cur, λ_glob_e_cur) : (0.0, 0)
+                    tv, te = _lr_me_add(loc_v, loc_e, gv, ge)
+                    if tv > 0.0
+                        p_loc = loc_v > 0.0 ? clamp(ldexp(loc_v / tv, loc_e - te), 0.0, 1.0) : 0.0
+                        u_raw = draw_uniform(noise, LANE_DONOR, n_events + 1, 0, 1)
+                        if u_raw < p_loc && loc_v > 0.0
+                            u_loc = (u_raw / p_loc) * loc_v
+                            acc_l = 0.0
+                            @inbounds for (j, w) in net.in_neighbors[i_star]
+                                c_j = node_comp[j]
+                                κ_j = c_j > 0 ? κ_vec[c_j] : 0.0
+                                κ_j > 0.0 || continue
+                                h_ji = edge_step_hazard(c_j, w, node_ι[j])
+                                (isfinite(h_ji) && h_ji > 0.0) || continue
+                                acc_l += ldexp(h_ji, -loc_e)
+                                if u_loc <= acc_l
+                                    donor_j = j
+                                    donor_c = c_j
+                                    donor_w = w
+                                    break
+                                end
+                            end
+                        elseif gv > 0.0
+                            u_g = p_loc < 1.0 ? clamp((u_raw - p_loc) / (1.0 - p_loc), 0.0, prevfloat(1.0)) : 0.0
+                            j_g = _fenwick_sample(glob_fenwick::_FenwickPool, u_g)
+                            if j_g > 0
+                                donor_j = j_g
+                                donor_c = node_comp[j_g]
+                            end
+                        end
                     end
                 end
             end
@@ -3263,14 +3549,7 @@ function _simulate_discrete_network_graph(report::CompilationReport,
                     active_tree_nid[j] = 0
                 end
                 node_comp[j] = s_sp
-                reentry_count[j] += 1
-                α = d_sus === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_SUS, d_sus, 1, reentry_count[j], j)
-                e = draw_exp(noise, LANE_REENTRY, 1, reentry_count[j], j)
-                Q[j] = α > 0.0 ? e / α : Inf
-                A[j] = has_glob ? -A_glob : 0.0
-                if has_glob
-                    update!(glob_heap::MutableBinaryMinHeap{Float64}, j, isfinite(Q[j]) ? (Q[j] - A[j]) : Inf)
-                end
+                _net_set_reentrant!(j)
             else
                 node_comp[j] = dest
                 eid = node_eid[j]
@@ -3463,14 +3742,7 @@ function _simulate_discrete_network_graph(report::CompilationReport,
                 end
                 if dest == s_sp
                     node_comp[j] = s_sp
-                    reentry_count[j] += 1
-                    α = d_sus === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_SUS, d_sus, 1, reentry_count[j], j)
-                    e = draw_exp(noise, LANE_REENTRY, 1, reentry_count[j], j)
-                    Q[j] = α > 0.0 ? (e / α) : Inf
-                    A[j] = has_glob ? -A_glob : 0.0
-                    if has_glob
-                        update!(glob_heap::MutableBinaryMinHeap{Float64}, j, isfinite(Q[j]) ? (Q[j] - A[j]) : Inf)
-                    end
+                    _net_set_reentrant!(j)
                 else
                     node_comp[j] = 0
                 end
@@ -3653,23 +3925,43 @@ function _simulate_discrete_households(report::CompilationReport,
     rel_κ_vec = _compute_rel_κ_vec(rx_for_comp, n_sp)
 
     Q = Vector{Float64}(undef, N)
+    node_α = ones(Float64, N)
+    node_e = zeros(Float64, N)
+    node_sort_key = fill(Inf, N)
+    node_base_glob_v = zeros(Float64, N)
+    node_base_glob_e = zeros(Int, N)
+    node_base_hh_v = zeros(Float64, N)
+    node_base_hh_e = zeros(Int, N)
     node_eid = Vector{UInt64}(undef, N)
     reentry_count = zeros(Int, N)
     d_sus = sus_dists[s_sp]
     for i in 1:N
         α = d_sus === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_SUS, d_sus, 1, 0, i)
         e = draw_exp(noise, LANE_Q_IND, 1, 0, i)
+        node_α[i] = α
+        node_e[i] = e
         Q[i] = α > 0.0 ? e / α : Inf
+        node_sort_key[i] = α > 0.0 ? (e > 0.0 ? (log(e) - log(α)) : -Inf) : Inf
         node_eid[i] = pack_entity_id(0, i)
     end
 
     hh_denom = Float64[hh.freq_dep_local ? Float64(hh.sizes[h]) : 1.0 for h in 1:H]
     A_glob = 0.0
-    I_eff_tot = 0.0
+    A_glob_v_ref = Ref(0.0)
+    A_glob_e_ref = Ref(0)
+    I_eff_tot_v_ref = Ref(0.0)
+    I_eff_tot_e_ref = Ref(0)
+    I_eff_tot_peak_v_ref = Ref(0.0)
+    I_eff_tot_peak_e_ref = Ref(0)
     I_eff_tot_by_c = zeros(Float64, n_inf_c)
     inf_cnt_tot_by_c = zeros(Int, n_inf_c)
     A_hh = zeros(Float64, H)
-    I_eff_hh = zeros(Float64, H)
+    A_hh_v = zeros(Float64, H)
+    A_hh_e = zeros(Int, H)
+    I_eff_hh_v = zeros(Float64, H)
+    I_eff_hh_e = zeros(Int, H)
+    I_eff_hh_peak_v = zeros(Float64, H)
+    I_eff_hh_peak_e = zeros(Int, H)
     I_eff_hh_by_c = zeros(Float64, n_inf_c, H)
     inf_cnt_hh_by_c = zeros(Int, n_inf_c, H)
     inf_cnt_hh = zeros(Int, H)
@@ -3678,25 +3970,69 @@ function _simulate_discrete_households(report::CompilationReport,
 
     for h in 1:H
         s_list = [i for i in hh.members[h] if node_comp[i] == s_sp]
-        sort!(s_list, by = i -> Q[i])
+        sort!(s_list, by = i -> node_sort_key[i])
         hh_susc_lists[h] = s_list
     end
 
     active_hhs_vec = Int[]
     active_hh_pos = zeros(Int, H)
     global_heap = DataStructures.MutableBinaryMinHeap{Float64}()
+    ov_global_heap = DataStructures.MutableBinaryMinHeap{Float64}()
     hh_handles = Vector{Int}(undef, H)
+    hh_ov_handles = Vector{Int}(undef, H)
     for h in 1:H
         hh_handles[h] = push!(global_heap, Inf)
+        hh_ov_handles[h] = push!(ov_global_heap, Inf)
+    end
+
+    @inline function _hh_ov_glob_key(h::Int, i::Int)::Float64
+        (node_α[i] > 0.0 && isfinite(node_e[i])) || return Inf
+        dhv, dhe = _lr_me_sub_nonneg(A_hh_v[h], A_hh_e[h], node_base_hh_v[i], node_base_hh_e[i])
+        acc_hh = dhv > 0.0 ? _fs_safe_prod3_exp(node_α[i], dhv, 1.0, dhe) : 0.0
+        e_left = max(0.0, node_e[i] - acc_hh)
+        inc_v, inc_e = if e_left > 0.0
+            me, ee = frexp(e_left); mα, eα = frexp(node_α[i])
+            _lr_me_norm(me / mα, ee - eα)
+        else
+            (0.0, 0)
+        end
+        tv, te = _lr_me_add(node_base_glob_v[i], node_base_glob_e[i], inc_v, inc_e)
+        return tv > 0.0 ? (log(tv) + Float64(te) * log(2.0)) : -Inf
+    end
+
+    @inline function _hh_disc_reached(h::Int, i::Int, force_inf::Bool)::Bool
+        if force_inf
+            return isfinite(Q[i]) || (node_α[i] > 0.0 && isfinite(node_e[i]))
+        end
+        qi = Q[i]
+        if isfinite(qi) && isfinite(A_glob) && isfinite(A_hh[h])
+            return qi <= A_glob + A_hh[h]
+        elseif node_α[i] > 0.0 && isfinite(node_e[i])
+            dgv, dge = _lr_me_sub_nonneg(A_glob_v_ref[], A_glob_e_ref[], node_base_glob_v[i], node_base_glob_e[i])
+            dhv, dhe = _lr_me_sub_nonneg(A_hh_v[h], A_hh_e[h], node_base_hh_v[i], node_base_hh_e[i])
+            dtv, dte = _lr_me_add(dgv, dge, dhv, dhe)
+            return _fs_pressure_reaches_het(dtv, dte, node_α[i], node_e[i])
+        end
+        return false
     end
 
     @inline function sync_inactive_key!(h::Int)
         if active_hh_pos[h] == 0 && hh_cursor[h] <= length(hh_susc_lists[h])
             i_next = hh_susc_lists[h][hh_cursor[h]]
             q_i = Q[i_next]
-            update!(global_heap, hh_handles[h], isfinite(q_i) ? (q_i - A_hh[h]) : Inf)
+            if isfinite(q_i) && isfinite(A_hh[h]) && isfinite(q_i - A_hh[h])
+                update!(global_heap, hh_handles[h], q_i - A_hh[h])
+                update!(ov_global_heap, hh_ov_handles[h], Inf)
+            elseif node_α[i_next] > 0.0 && isfinite(node_e[i_next])
+                update!(global_heap, hh_handles[h], Inf)
+                update!(ov_global_heap, hh_ov_handles[h], _hh_ov_glob_key(h, i_next))
+            else
+                update!(global_heap, hh_handles[h], Inf)
+                update!(ov_global_heap, hh_ov_handles[h], Inf)
+            end
         else
             update!(global_heap, hh_handles[h], Inf)
+            update!(ov_global_heap, hh_ov_handles[h], Inf)
         end
     end
 
@@ -3705,6 +4041,7 @@ function _simulate_discrete_households(report::CompilationReport,
             push!(active_hhs_vec, h)
             active_hh_pos[h] = length(active_hhs_vec)
             update!(global_heap, hh_handles[h], Inf)
+            update!(ov_global_heap, hh_ov_handles[h], Inf)
         end
     end
 
@@ -3730,12 +4067,12 @@ function _simulate_discrete_households(report::CompilationReport,
             hh_cursor[h] = 1
             cur = 1
         end
-        qj = Q[j]
+        kj = node_sort_key[j]
         lo = cur
         hi = length(list) + 1
         while lo < hi
             mid = (lo + hi) >>> 1
-            if Q[list[mid]] <= qj
+            if node_sort_key[list[mid]] <= kj
                 lo = mid + 1
             else
                 hi = mid
@@ -3743,6 +4080,116 @@ function _simulate_discrete_households(report::CompilationReport,
         end
         insert!(list, lo, j)
         sync_inactive_key!(h)
+    end
+
+    @inline function _hh_set_reentrant!(h::Int, j::Int)
+        reentry_count[j] += 1
+        α = d_sus === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_SUS, d_sus, 1, reentry_count[j], j)
+        e = draw_exp(noise, LANE_REENTRY, 1, reentry_count[j], j)
+        node_α[j] = α
+        node_e[j] = e
+        agv, age = A_glob_v_ref[], A_glob_e_ref[]
+        node_base_glob_v[j] = agv; node_base_glob_e[j] = age
+        node_base_hh_v[j] = A_hh_v[h]; node_base_hh_e[j] = A_hh_e[h]
+        Q[j] = α > 0.0 ? (A_glob + A_hh[h] + e / α) : Inf
+        if α > 0.0 && isfinite(e)
+            inc_v, inc_e = if e > 0.0
+                me, ee = frexp(e); mα, eα = frexp(α)
+                _lr_me_norm(me / mα, ee - eα)
+            else
+                (0.0, 0)
+            end
+            bv, be = _lr_me_add(agv, age, A_hh_v[h], A_hh_e[h])
+            tv, te = _lr_me_add(bv, be, inc_v, inc_e)
+            node_sort_key[j] = tv > 0.0 ? (log(tv) + Float64(te) * log(2.0)) : -Inf
+        else
+            node_sort_key[j] = Inf
+        end
+        _insert_hh_reentrant!(h, j)
+    end
+
+    @inline function _hh_add_inf!(h::Int, c_sp::Int, ι::Float64)
+        rk = rel_κ_vec[c_sp]
+        rk > 0.0 || return
+        ci = comp_to_inf_idx[c_sp]
+        w_add = rk * ι
+        I_eff_hh_by_c[ci, h] += w_add
+        I_eff_tot_by_c[ci] += w_add
+        inf_cnt_hh_by_c[ci, h] += 1
+        inf_cnt_tot_by_c[ci] += 1
+        wv, we = _lr_me_mul(rk, 0, ι, 0)
+        hv, he = _lr_me_add(I_eff_hh_v[h], I_eff_hh_e[h], wv, we)
+        I_eff_hh_v[h] = hv; I_eff_hh_e[h] = he
+        if _lr_me_gt(hv, he, I_eff_hh_peak_v[h], I_eff_hh_peak_e[h])
+            I_eff_hh_peak_v[h] = hv; I_eff_hh_peak_e[h] = he
+        end
+        tv, te = _lr_me_add(I_eff_tot_v_ref[], I_eff_tot_e_ref[], wv, we)
+        I_eff_tot_v_ref[] = tv; I_eff_tot_e_ref[] = te
+        if _lr_me_gt(tv, te, I_eff_tot_peak_v_ref[], I_eff_tot_peak_e_ref[])
+            I_eff_tot_peak_v_ref[] = tv; I_eff_tot_peak_e_ref[] = te
+        end
+        inf_cnt_hh[h] += 1
+        _activate_hh!(h)
+    end
+
+    @inline function _hh_sub_inf!(h::Int, src_u::Int, ι_old::Float64, exclude_j::Int)
+        rk_old = rel_κ_vec[src_u]
+        rk_old > 0.0 || return
+        ci_old = comp_to_inf_idx[src_u]
+        w_sub = rk_old * ι_old
+        inf_cnt_hh_by_c[ci_old, h] = max(0, inf_cnt_hh_by_c[ci_old, h] - 1)
+        inf_cnt_tot_by_c[ci_old] = max(0, inf_cnt_tot_by_c[ci_old] - 1)
+        if inf_cnt_hh_by_c[ci_old, h] == 0
+            I_eff_hh_by_c[ci_old, h] = 0.0
+        else
+            cur_hc = I_eff_hh_by_c[ci_old, h]
+            next_hc = isfinite(cur_hc) && isfinite(w_sub) ? max(0.0, cur_hc - w_sub) : -1.0
+            if !isfinite(next_hc) || next_hc <= 1e-12 * max(1.0, w_sub)
+                acc_hc = 0.0
+                for j_m in hh.members[h]
+                    (j_m != exclude_j && node_comp[j_m] == src_u) && (acc_hc += rk_old * node_ι[j_m])
+                end
+                I_eff_hh_by_c[ci_old, h] = acc_hc
+            else
+                I_eff_hh_by_c[ci_old, h] = next_hc
+            end
+        end
+        if inf_cnt_tot_by_c[ci_old] == 0
+            I_eff_tot_by_c[ci_old] = 0.0
+        else
+            cur_tc = I_eff_tot_by_c[ci_old]
+            next_tc = isfinite(cur_tc) && isfinite(w_sub) ? max(0.0, cur_tc - w_sub) : -1.0
+            if !isfinite(next_tc) || next_tc <= 1e-12 * max(1.0, w_sub)
+                I_eff_tot_by_c[ci_old] = sum(I_eff_hh_by_c[ci_old, ha] for ha in active_hhs_vec; init = 0.0)
+            else
+                I_eff_tot_by_c[ci_old] = next_tc
+            end
+        end
+        wv, we = _lr_me_mul(rk_old, 0, ι_old, 0)
+        hv, he = _lr_me_sub_nonneg(I_eff_hh_v[h], I_eff_hh_e[h], wv, we)
+        if _lr_me_small_ratio(hv, he, I_eff_hh_peak_v[h], I_eff_hh_peak_e[h])
+            hv = 0.0; he = 0
+            for j_m in hh.members[h]
+                j_m == exclude_j && continue
+                cm = node_comp[j_m]
+                if cm > 0 && rel_κ_vec[cm] > 0.0
+                    mjv, mje = _lr_me_mul(rel_κ_vec[cm], 0, node_ι[j_m], 0)
+                    hv, he = _lr_me_add(hv, he, mjv, mje)
+                end
+            end
+            I_eff_hh_peak_v[h] = hv; I_eff_hh_peak_e[h] = he
+        end
+        I_eff_hh_v[h] = hv; I_eff_hh_e[h] = he
+        tv, te = _lr_me_sub_nonneg(I_eff_tot_v_ref[], I_eff_tot_e_ref[], wv, we)
+        if _lr_me_small_ratio(tv, te, I_eff_tot_peak_v_ref[], I_eff_tot_peak_e_ref[])
+            tv = 0.0; te = 0
+            for ha in active_hhs_vec
+                I_eff_hh_v[ha] > 0.0 && ((tv, te) = _lr_me_add(tv, te, I_eff_hh_v[ha], I_eff_hh_e[ha]))
+            end
+            I_eff_tot_peak_v_ref[] = tv; I_eff_tot_peak_e_ref[] = te
+        end
+        I_eff_tot_v_ref[] = tv; I_eff_tot_e_ref[] = te
+        inf_cnt_hh[h] -= 1
     end
 
     event_heap = BinaryMinHeap{_NetAutoEvent}()
@@ -3757,20 +4204,7 @@ function _simulate_discrete_households(report::CompilationReport,
         d_inf = inf_dists[c]
         ι = d_inf === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_INF, d_inf, eid, c, 1)
         node_ι[j] = ι
-        rk = rel_κ_vec[c]
-        if rk > 0.0
-            h = hh.household_of[j]
-            ci = comp_to_inf_idx[c]
-            w_add = rk * ι
-            I_eff_hh_by_c[ci, h] += w_add
-            I_eff_tot_by_c[ci] += w_add
-            inf_cnt_hh_by_c[ci, h] += 1
-            inf_cnt_tot_by_c[ci] += 1
-            I_eff_hh[h] += w_add
-            I_eff_tot += w_add
-            inf_cnt_hh[h] += 1
-            _activate_hh!(h)
-        end
+        _hh_add_inf!(hh.household_of[j], c, ι)
         spec = auto_exits_vec[c]
         if spec !== nothing && spec.policy !== :absorbing
             occ = occ_of_node[j]
@@ -3798,18 +4232,22 @@ function _simulate_discrete_households(report::CompilationReport,
         c_chosen = if n_inf_c == 1
             inf_comps[1]
         else
-            tot_w = 0.0
             n_inf = 0
+            max_exp = typemin(Int)
             @inbounds for ci in 1:n_inf_c
-                w_g = step_I_tot_c[ci] > 0.0 ? (isinf(g_rate) ? Inf : g_rate * step_I_tot_c[ci]) : 0.0
-                w_l = step_I_hh_c[ci, h] > 0.0 ? (isinf(l_rate) ? Inf : l_rate * step_I_hh_c[ci, h]) : 0.0
-                w = w_g + w_l
-                if isinf(w)
+                it_ci = step_I_tot_c[ci]
+                ih_ci = step_I_hh_c[ci, h]
+                if (it_ci > 0.0 && isinf(g_rate)) || (ih_ci > 0.0 && isinf(l_rate))
                     n_inf += 1
                     comp_w_buf[ci] = Inf
                 else
-                    comp_w_buf[ci] = w > 0.0 ? w : 0.0
-                    tot_w += comp_w_buf[ci]
+                    wg_v, wg_e = (it_ci > 0.0 && g_rate > 0.0) ? _lr_me_mul(g_rate, 0, it_ci, 0) : (0.0, 0)
+                    wl_v, wl_e = (ih_ci > 0.0 && l_rate > 0.0) ? _lr_me_mul(l_rate, 0, ih_ci, 0) : (0.0, 0)
+                    wv, we = _lr_me_add(wg_v, wg_e, wl_v, wl_e)
+                    if wv > 0.0
+                        we > max_exp && (max_exp = we)
+                    end
+                    comp_w_buf[ci] = 0.0
                 end
             end
             if n_inf > 0
@@ -3826,7 +4264,18 @@ function _simulate_discrete_households(report::CompilationReport,
                     end
                 end
                 inf_comps[picked_ci]
-            elseif tot_w > 0.0
+            elseif max_exp > typemin(Int)
+                tot_w = 0.0
+                @inbounds for ci in 1:n_inf_c
+                    it_ci = step_I_tot_c[ci]
+                    ih_ci = step_I_hh_c[ci, h]
+                    wg_v, wg_e = (it_ci > 0.0 && g_rate > 0.0) ? _lr_me_mul(g_rate, 0, it_ci, 0) : (0.0, 0)
+                    wl_v, wl_e = (ih_ci > 0.0 && l_rate > 0.0) ? _lr_me_mul(l_rate, 0, ih_ci, 0) : (0.0, 0)
+                    wv, we = _lr_me_add(wg_v, wg_e, wl_v, wl_e)
+                    ws = wv > 0.0 ? ldexp(wv, we - max_exp) : 0.0
+                    comp_w_buf[ci] = ws
+                    tot_w += ws
+                end
                 u_p = draw_uniform(noise, LANE_DONOR, ev_num, 0, 1) * tot_w
                 acc = 0.0
                 picked_ci = n_inf_c
@@ -3878,40 +4327,7 @@ function _simulate_discrete_households(report::CompilationReport,
                 push!(ev_times::Vector{Float64}, t_cur)
                 push!(ev_rxs::Vector{Int}, fired_rx)
             end
-            rk_old = rel_κ_vec[ev.src_u]
-            if rk_old > 0.0
-                ci_old = comp_to_inf_idx[ev.src_u]
-                w_sub = rk_old * ev.infectivity
-                inf_cnt_hh_by_c[ci_old, h] = max(0, inf_cnt_hh_by_c[ci_old, h] - 1)
-                inf_cnt_tot_by_c[ci_old] = max(0, inf_cnt_tot_by_c[ci_old] - 1)
-                I_eff_hh_by_c[ci_old, h] = inf_cnt_hh_by_c[ci_old, h] == 0 ? 0.0 : max(0.0, I_eff_hh_by_c[ci_old, h] - w_sub)
-                if inf_cnt_hh_by_c[ci_old, h] > 0 && I_eff_hh_by_c[ci_old, h] <= 1e-12 * max(1.0, w_sub)
-                    acc_hc = 0.0
-                    for j_m in hh.members[h]
-                        (j_m != j && node_comp[j_m] == ev.src_u) && (acc_hc += rk_old * node_ι[j_m])
-                    end
-                    I_eff_hh_by_c[ci_old, h] = acc_hc
-                end
-                I_eff_tot_by_c[ci_old] = inf_cnt_tot_by_c[ci_old] == 0 ? 0.0 : max(0.0, I_eff_tot_by_c[ci_old] - w_sub)
-                if inf_cnt_tot_by_c[ci_old] > 0 && I_eff_tot_by_c[ci_old] <= 1e-12 * max(1.0, w_sub)
-                    I_eff_tot_by_c[ci_old] = sum(I_eff_hh_by_c[ci_old, ha] for ha in active_hhs_vec; init = 0.0)
-                end
-                I_eff_hh[h] = max(0.0, I_eff_hh[h] - w_sub)
-                if I_eff_hh[h] <= 1e-12 * max(1.0, w_sub)
-                    acc_h = 0.0
-                    for j_m in hh.members[h]
-                        j_m == j && continue
-                        cm = node_comp[j_m]
-                        (cm > 0 && rel_κ_vec[cm] > 0.0) && (acc_h += rel_κ_vec[cm] * node_ι[j_m])
-                    end
-                    I_eff_hh[h] = acc_h
-                end
-                I_eff_tot = max(0.0, I_eff_tot - w_sub)
-                if I_eff_tot <= 1e-12 * max(1.0, w_sub)
-                    I_eff_tot = sum(I_eff_hh[ha] for ha in active_hhs_vec; init = 0.0)
-                end
-                inf_cnt_hh[h] -= 1
-            end
+            _hh_sub_inf!(h, ev.src_u, ev.infectivity, j)
             dest = ev.dest_v
             if dest != 0 && is_auto[dest]
                 node_comp[j] = dest
@@ -3919,19 +4335,7 @@ function _simulate_discrete_households(report::CompilationReport,
                 d_inf = inf_dists[dest]
                 ι_new = d_inf === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_INF, d_inf, eid, dest, 1)
                 node_ι[j] = ι_new
-                rk_new = rel_κ_vec[dest]
-                if rk_new > 0.0
-                    ci_new = comp_to_inf_idx[dest]
-                    w_add = rk_new * ι_new
-                    I_eff_hh_by_c[ci_new, h] += w_add
-                    I_eff_tot_by_c[ci_new] += w_add
-                    inf_cnt_hh_by_c[ci_new, h] += 1
-                    inf_cnt_tot_by_c[ci_new] += 1
-                    I_eff_hh[h] += w_add
-                    I_eff_tot += w_add
-                    inf_cnt_hh[h] += 1
-                    _activate_hh!(h)
-                end
+                _hh_add_inf!(h, dest, ι_new)
                 spec = auto_exits_vec[dest]
                 if spec !== nothing && spec.policy !== :absorbing
                     next_hop = ev.hop_step + 1
@@ -3943,24 +4347,22 @@ function _simulate_discrete_households(report::CompilationReport,
                 end
             elseif dest == s_sp
                 node_comp[j] = s_sp
-                reentry_count[j] += 1
-                α = d_sus === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_SUS, d_sus, 1, reentry_count[j], j)
-                e = draw_exp(noise, LANE_REENTRY, 1, reentry_count[j], j)
-                Q[j] = α > 0.0 ? (A_glob + A_hh[h] + e / α) : Inf
-                _insert_hh_reentrant!(h, j)
+                _hh_set_reentrant!(h, j)
             else
                 node_comp[j] = 0
             end
             if inf_cnt_hh[h] <= 0
                 inf_cnt_hh[h] = 0
-                I_eff_hh[h] = 0.0
+                I_eff_hh_v[h] = 0.0; I_eff_hh_e[h] = 0
+                I_eff_hh_peak_v[h] = 0.0; I_eff_hh_peak_e[h] = 0
                 @inbounds for ci in 1:n_inf_c
                     I_eff_hh_by_c[ci, h] = 0.0
                 end
                 _deactivate_hh!(h)
             end
             if isempty(active_hhs_vec)
-                I_eff_tot = 0.0
+                I_eff_tot_v_ref[] = 0.0; I_eff_tot_e_ref[] = 0
+                I_eff_tot_peak_v_ref[] = 0.0; I_eff_tot_peak_e_ref[] = 0
                 fill!(I_eff_tot_by_c, 0.0)
             end
         end
@@ -3993,14 +4395,21 @@ function _simulate_discrete_households(report::CompilationReport,
 
         if !isfinite(t_end)
             if isempty(event_heap)
-                if I_eff_tot <= 0.0 || u[s_sp] == 0
+                if I_eff_tot_v_ref[] <= 0.0 || u[s_sp] == 0
                     break
                 end
-                can_glob_hh = (hh.β_global > 0.0 && I_eff_tot > 0.0) &&
+                can_glob_hh = (hh.β_global > 0.0 && I_eff_tot_v_ref[] > 0.0) &&
                               ((!isempty(global_heap) && isfinite(first(global_heap))) ||
-                               any(h -> hh_cursor[h] <= length(hh_susc_lists[h]) && isfinite(Q[hh_susc_lists[h][hh_cursor[h]]]), active_hhs_vec))
+                               (!isempty(ov_global_heap) && isfinite(first(ov_global_heap))) ||
+                               any(h -> hh_cursor[h] <= length(hh_susc_lists[h]) && begin
+                                   i_h = hh_susc_lists[h][hh_cursor[h]]
+                                   isfinite(Q[i_h]) || (node_α[i_h] > 0.0 && isfinite(node_e[i_h]))
+                               end, active_hhs_vec))
                 can_loc_hh = (hh.β_local > 0.0) &&
-                             any(h -> I_eff_hh[h] > 0.0 && hh_cursor[h] <= length(hh_susc_lists[h]) && isfinite(Q[hh_susc_lists[h][hh_cursor[h]]]), active_hhs_vec)
+                             any(h -> I_eff_hh_v[h] > 0.0 && hh_cursor[h] <= length(hh_susc_lists[h]) && begin
+                                 i_h = hh_susc_lists[h][hh_cursor[h]]
+                                 isfinite(Q[i_h]) || (node_α[i_h] > 0.0 && isfinite(node_e[i_h]))
+                             end, active_hhs_vec)
                 if !can_glob_hh && !can_loc_hh
                     break
                 end
@@ -4048,10 +4457,10 @@ function _simulate_discrete_households(report::CompilationReport,
             copyto!(step_I_hh_c, I_eff_hh_by_c)
         end
 
-        # 1. Advance global and active-household pressures (keeping A_glob & A_hh ALWAYS FINITE!)
+        # 1. Advance global and active-household pressures (mantissa-exponent + finite Float64 shadow)
         step_inf_glob = false
         g_rate_step = 0.0
-        if I_eff_tot > 0.0
+        if I_eff_tot_v_ref[] > 0.0
             if hazard_mode === :probability
                 p_g = hh.β_global / Float64(N)
                 (0.0 <= p_g <= 1.0) || throw(DomainError(p_g, "Global per-contact probability must lie in [0, 1]; got $p_g."))
@@ -4060,13 +4469,20 @@ function _simulate_discrete_households(report::CompilationReport,
                     g_rate_step = Inf
                 elseif p_g > 0.0
                     g_rate_step = -log1p(-p_g)
-                    A_glob += g_rate_step * I_eff_tot
+                    dgv, dge = _lr_me_mul(g_rate_step, 0, I_eff_tot_v_ref[], I_eff_tot_e_ref[])
+                    agv, age = _lr_me_add(A_glob_v_ref[], A_glob_e_ref[], dgv, dge)
+                    A_glob_v_ref[] = agv; A_glob_e_ref[] = age
+                    A_glob = _lr_me_to_f64(agv, age)
                 end
             else
                 g_rate_step = (hh.β_global / Float64(N)) * step_dt
-                A_glob += g_rate_step * I_eff_tot
+                dgv, dge = _lr_me_mul(g_rate_step, 0, I_eff_tot_v_ref[], I_eff_tot_e_ref[])
+                agv, age = _lr_me_add(A_glob_v_ref[], A_glob_e_ref[], dgv, dge)
+                A_glob_v_ref[] = agv; A_glob_e_ref[] = age
+                A_glob = _lr_me_to_f64(agv, age)
             end
         end
+        A_glob_log = A_glob_v_ref[] > 0.0 ? (log(A_glob_v_ref[]) + Float64(A_glob_e_ref[]) * log(2.0)) : -Inf
 
         empty!(pending_inf)
         empty!(pending_auto_events)
@@ -4078,9 +4494,9 @@ function _simulate_discrete_households(report::CompilationReport,
                 active_hh_pos[h] == 0 || continue
                 s_list = hh_susc_lists[h]
                 while hh_cursor[h] <= length(s_list)
-                    q_s = Q[s_list[hh_cursor[h]]]
-                    isfinite(q_s) || break
-                    push!(pending_inf, (h, s_list[hh_cursor[h]]))
+                    i_s = s_list[hh_cursor[h]]
+                    _hh_disc_reached(h, i_s, true) || break
+                    push!(pending_inf, (h, i_s))
                     hh_cursor[h] += 1
                 end
                 sync_inactive_key!(h)
@@ -4091,12 +4507,27 @@ function _simulate_discrete_households(report::CompilationReport,
                 (isfinite(val_top) && val_top <= A_glob) || break
                 s_list = hh_susc_lists[h_inact]
                 while hh_cursor[h_inact] <= length(s_list)
-                    q_s = Q[s_list[hh_cursor[h_inact]]]
-                    (isfinite(q_s) && q_s <= A_glob + A_hh[h_inact]) || break
-                    push!(pending_inf, (h_inact, s_list[hh_cursor[h_inact]]))
+                    i_s = s_list[hh_cursor[h_inact]]
+                    _hh_disc_reached(h_inact, i_s, false) || break
+                    push!(pending_inf, (h_inact, i_s))
                     hh_cursor[h_inact] += 1
                 end
                 sync_inactive_key!(h_inact)
+            end
+            while !isempty(ov_global_heap)
+                ov_top, h_ov = DataStructures.top_with_handle(ov_global_heap)
+                (isfinite(ov_top) && ov_top <= A_glob_log + 1e-12) || break
+                s_list = hh_susc_lists[h_ov]
+                if hh_cursor[h_ov] > length(s_list) || !_hh_disc_reached(h_ov, s_list[hh_cursor[h_ov]], false)
+                    break
+                end
+                while hh_cursor[h_ov] <= length(s_list)
+                    i_s = s_list[hh_cursor[h_ov]]
+                    _hh_disc_reached(h_ov, i_s, false) || break
+                    push!(pending_inf, (h_ov, i_s))
+                    hh_cursor[h_ov] += 1
+                end
+                sync_inactive_key!(h_ov)
             end
         end
 
@@ -4107,22 +4538,27 @@ function _simulate_discrete_households(report::CompilationReport,
             if hazard_mode === :probability
                 p_l = hh.β_local / hh_denom[h]
                 (0.0 <= p_l <= 1.0) || throw(DomainError(p_l, "Local per-contact probability must lie in [0, 1]; got $p_l."))
-                if I_eff_hh[h] > 0.0
+                if I_eff_hh_v[h] > 0.0
                     if p_l == 1.0
                         step_inf_h = true
                     elseif p_l > 0.0
-                        A_hh[h] += (-log1p(-p_l)) * I_eff_hh[h]
+                        dhv, dhe = _lr_me_mul(-log1p(-p_l), 0, I_eff_hh_v[h], I_eff_hh_e[h])
+                        A_hh_v[h], A_hh_e[h] = _lr_me_add(A_hh_v[h], A_hh_e[h], dhv, dhe)
+                        A_hh[h] = _lr_me_to_f64(A_hh_v[h], A_hh_e[h])
                     end
                 end
             else
-                A_hh[h] += (hh.β_local / hh_denom[h]) * I_eff_hh[h] * step_dt
+                if I_eff_hh_v[h] > 0.0
+                    dhv, dhe = _lr_me_mul((hh.β_local / hh_denom[h]) * step_dt, 0, I_eff_hh_v[h], I_eff_hh_e[h])
+                    A_hh_v[h], A_hh_e[h] = _lr_me_add(A_hh_v[h], A_hh_e[h], dhv, dhe)
+                    A_hh[h] = _lr_me_to_f64(A_hh_v[h], A_hh_e[h])
+                end
             end
             s_list = hh_susc_lists[h]
-            lim = step_inf_h ? Inf : (A_glob + A_hh[h])
             while hh_cursor[h] <= length(s_list)
-                q_s = Q[s_list[hh_cursor[h]]]
-                (isfinite(q_s) && q_s <= lim) || break
-                push!(pending_inf, (h, s_list[hh_cursor[h]]))
+                i_s = s_list[hh_cursor[h]]
+                _hh_disc_reached(h, i_s, step_inf_h) || break
+                push!(pending_inf, (h, i_s))
                 hh_cursor[h] += 1
             end
         end
@@ -4154,40 +4590,7 @@ function _simulate_discrete_households(report::CompilationReport,
                 push!(ev_times::Vector{Float64}, t_next)
                 push!(ev_rxs::Vector{Int}, fired_rx)
             end
-            rk_old = rel_κ_vec[ev.src_u]
-            if rk_old > 0.0
-                ci_old = comp_to_inf_idx[ev.src_u]
-                w_sub = rk_old * ev.infectivity
-                inf_cnt_hh_by_c[ci_old, h] = max(0, inf_cnt_hh_by_c[ci_old, h] - 1)
-                inf_cnt_tot_by_c[ci_old] = max(0, inf_cnt_tot_by_c[ci_old] - 1)
-                I_eff_hh_by_c[ci_old, h] = inf_cnt_hh_by_c[ci_old, h] == 0 ? 0.0 : max(0.0, I_eff_hh_by_c[ci_old, h] - w_sub)
-                if inf_cnt_hh_by_c[ci_old, h] > 0 && I_eff_hh_by_c[ci_old, h] <= 1e-12 * max(1.0, w_sub)
-                    acc_hc = 0.0
-                    for j_m in hh.members[h]
-                        (j_m != j && node_comp[j_m] == ev.src_u) && (acc_hc += rk_old * node_ι[j_m])
-                    end
-                    I_eff_hh_by_c[ci_old, h] = acc_hc
-                end
-                I_eff_tot_by_c[ci_old] = inf_cnt_tot_by_c[ci_old] == 0 ? 0.0 : max(0.0, I_eff_tot_by_c[ci_old] - w_sub)
-                if inf_cnt_tot_by_c[ci_old] > 0 && I_eff_tot_by_c[ci_old] <= 1e-12 * max(1.0, w_sub)
-                    I_eff_tot_by_c[ci_old] = sum(I_eff_hh_by_c[ci_old, ha] for ha in active_hhs_vec; init = 0.0)
-                end
-                I_eff_hh[h] = max(0.0, I_eff_hh[h] - w_sub)
-                if I_eff_hh[h] <= 1e-12 * max(1.0, w_sub)
-                    acc_h = 0.0
-                    for j_m in hh.members[h]
-                        j_m == j && continue
-                        cm = node_comp[j_m]
-                        (cm > 0 && rel_κ_vec[cm] > 0.0) && (acc_h += rel_κ_vec[cm] * node_ι[j_m])
-                    end
-                    I_eff_hh[h] = acc_h
-                end
-                I_eff_tot = max(0.0, I_eff_tot - w_sub)
-                if I_eff_tot <= 1e-12 * max(1.0, w_sub)
-                    I_eff_tot = sum(I_eff_hh[ha] for ha in active_hhs_vec; init = 0.0)
-                end
-                inf_cnt_hh[h] -= 1
-            end
+            _hh_sub_inf!(h, ev.src_u, ev.infectivity, j)
             dest = ev.dest_v
             if dest != 0 && is_auto[dest]
                 node_comp[j] = dest
@@ -4195,19 +4598,7 @@ function _simulate_discrete_households(report::CompilationReport,
                 d_inf = inf_dists[dest]
                 ι_new = d_inf === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_INF, d_inf, eid, dest, 1)
                 node_ι[j] = ι_new
-                rk_new = rel_κ_vec[dest]
-                if rk_new > 0.0
-                    ci_new = comp_to_inf_idx[dest]
-                    w_add = rk_new * ι_new
-                    I_eff_hh_by_c[ci_new, h] += w_add
-                    I_eff_tot_by_c[ci_new] += w_add
-                    inf_cnt_hh_by_c[ci_new, h] += 1
-                    inf_cnt_tot_by_c[ci_new] += 1
-                    I_eff_hh[h] += w_add
-                    I_eff_tot += w_add
-                    inf_cnt_hh[h] += 1
-                    _activate_hh!(h)
-                end
+                _hh_add_inf!(h, dest, ι_new)
                 spec = auto_exits_vec[dest]
                 if spec !== nothing && spec.policy !== :absorbing
                     next_hop = ev.hop_step + 1
@@ -4225,7 +4616,8 @@ function _simulate_discrete_households(report::CompilationReport,
             end
             if inf_cnt_hh[h] <= 0
                 inf_cnt_hh[h] = 0
-                I_eff_hh[h] = 0.0
+                I_eff_hh_v[h] = 0.0; I_eff_hh_e[h] = 0
+                I_eff_hh_peak_v[h] = 0.0; I_eff_hh_peak_e[h] = 0
                 @inbounds for ci in 1:n_inf_c
                     I_eff_hh_by_c[ci, h] = 0.0
                 end
@@ -4264,19 +4656,7 @@ function _simulate_discrete_households(report::CompilationReport,
                 d_inf = inf_dists[inf_dest]
                 ι_new = d_inf === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_INF, d_inf, eid, inf_dest, 1)
                 node_ι[i_star] = ι_new
-                rk = rel_κ_vec[inf_dest]
-                if rk > 0.0
-                    ci = comp_to_inf_idx[inf_dest]
-                    w_add = rk * ι_new
-                    I_eff_hh_by_c[ci, h] += w_add
-                    I_eff_tot_by_c[ci] += w_add
-                    inf_cnt_hh_by_c[ci, h] += 1
-                    inf_cnt_tot_by_c[ci] += 1
-                    I_eff_hh[h] += w_add
-                    I_eff_tot += w_add
-                    inf_cnt_hh[h] += 1
-                    _activate_hh!(h)
-                end
+                _hh_add_inf!(h, inf_dest, ι_new)
                 spec = auto_exits_vec[inf_dest]
                 if spec !== nothing && spec.policy !== :absorbing
                     τ_d, τ_raw, u_next, rx_next = _sample_discrete_hop_with_raw(noise, spec, eid, 1, dt, hazard_mode, dwell_rounding, t_next)
@@ -4292,15 +4672,12 @@ function _simulate_discrete_households(report::CompilationReport,
 
         # 6. Commit SIRS re-entries at end of step (so waned individuals don't cross in same step)
         for (h, j) in pending_hh_reentries
-            reentry_count[j] += 1
-            α = d_sus === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_SUS, d_sus, 1, reentry_count[j], j)
-            e = draw_exp(noise, LANE_REENTRY, 1, reentry_count[j], j)
-            Q[j] = α > 0.0 ? (A_glob + A_hh[h] + e / α) : Inf
-            _insert_hh_reentrant!(h, j)
+            _hh_set_reentrant!(h, j)
         end
 
         if isempty(active_hhs_vec)
-            I_eff_tot = 0.0
+            I_eff_tot_v_ref[] = 0.0; I_eff_tot_e_ref[] = 0
+            I_eff_tot_peak_v_ref[] = 0.0; I_eff_tot_peak_e_ref[] = 0
             fill!(I_eff_tot_by_c, 0.0)
         end
         for ev_new in pending_auto_events
@@ -4327,40 +4704,7 @@ function _simulate_discrete_households(report::CompilationReport,
                 push!(ev_times::Vector{Float64}, t_next)
                 push!(ev_rxs::Vector{Int}, fired_rx)
             end
-            rk_old = rel_κ_vec[ev.src_u]
-            if rk_old > 0.0
-                ci_old = comp_to_inf_idx[ev.src_u]
-                w_sub = rk_old * ev.infectivity
-                inf_cnt_hh_by_c[ci_old, h] = max(0, inf_cnt_hh_by_c[ci_old, h] - 1)
-                inf_cnt_tot_by_c[ci_old] = max(0, inf_cnt_tot_by_c[ci_old] - 1)
-                I_eff_hh_by_c[ci_old, h] = inf_cnt_hh_by_c[ci_old, h] == 0 ? 0.0 : max(0.0, I_eff_hh_by_c[ci_old, h] - w_sub)
-                if inf_cnt_hh_by_c[ci_old, h] > 0 && I_eff_hh_by_c[ci_old, h] <= 1e-12 * max(1.0, w_sub)
-                    acc_hc = 0.0
-                    for j_m in hh.members[h]
-                        (j_m != j && node_comp[j_m] == ev.src_u) && (acc_hc += rk_old * node_ι[j_m])
-                    end
-                    I_eff_hh_by_c[ci_old, h] = acc_hc
-                end
-                I_eff_tot_by_c[ci_old] = inf_cnt_tot_by_c[ci_old] == 0 ? 0.0 : max(0.0, I_eff_tot_by_c[ci_old] - w_sub)
-                if inf_cnt_tot_by_c[ci_old] > 0 && I_eff_tot_by_c[ci_old] <= 1e-12 * max(1.0, w_sub)
-                    I_eff_tot_by_c[ci_old] = sum(I_eff_hh_by_c[ci_old, ha] for ha in active_hhs_vec; init = 0.0)
-                end
-                I_eff_hh[h] = max(0.0, I_eff_hh[h] - w_sub)
-                if I_eff_hh[h] <= 1e-12 * max(1.0, w_sub)
-                    acc_h = 0.0
-                    for j_m in hh.members[h]
-                        j_m == j && continue
-                        cm = node_comp[j_m]
-                        (cm > 0 && rel_κ_vec[cm] > 0.0) && (acc_h += rel_κ_vec[cm] * node_ι[j_m])
-                    end
-                    I_eff_hh[h] = acc_h
-                end
-                I_eff_tot = max(0.0, I_eff_tot - w_sub)
-                if I_eff_tot <= 1e-12 * max(1.0, w_sub)
-                    I_eff_tot = sum(I_eff_hh[ha] for ha in active_hhs_vec; init = 0.0)
-                end
-                inf_cnt_hh[h] -= 1
-            end
+            _hh_sub_inf!(h, ev.src_u, ev.infectivity, j)
             dest = ev.dest_v
             if dest != 0 && is_auto[dest]
                 node_comp[j] = dest
@@ -4368,19 +4712,7 @@ function _simulate_discrete_households(report::CompilationReport,
                 d_inf = inf_dists[dest]
                 ι_new = d_inf === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_INF, d_inf, eid_j, dest, 1)
                 node_ι[j] = ι_new
-                rk_new = rel_κ_vec[dest]
-                if rk_new > 0.0
-                    ci_new = comp_to_inf_idx[dest]
-                    w_add = rk_new * ι_new
-                    I_eff_hh_by_c[ci_new, h] += w_add
-                    I_eff_tot_by_c[ci_new] += w_add
-                    inf_cnt_hh_by_c[ci_new, h] += 1
-                    inf_cnt_tot_by_c[ci_new] += 1
-                    I_eff_hh[h] += w_add
-                    I_eff_tot += w_add
-                    inf_cnt_hh[h] += 1
-                    _activate_hh!(h)
-                end
+                _hh_add_inf!(h, dest, ι_new)
                 spec = auto_exits_vec[dest]
                 if spec !== nothing && spec.policy !== :absorbing
                     next_hop = ev.hop_step + 1
@@ -4392,24 +4724,22 @@ function _simulate_discrete_households(report::CompilationReport,
                 end
             elseif dest == s_sp
                 node_comp[j] = s_sp
-                reentry_count[j] += 1
-                α = d_sus === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_SUS, d_sus, 1, reentry_count[j], j)
-                e = draw_exp(noise, LANE_REENTRY, 1, reentry_count[j], j)
-                Q[j] = α > 0.0 ? (A_glob + A_hh[h] + e / α) : Inf
-                _insert_hh_reentrant!(h, j)
+                _hh_set_reentrant!(h, j)
             else
                 node_comp[j] = 0
             end
             if inf_cnt_hh[h] <= 0
                 inf_cnt_hh[h] = 0
-                I_eff_hh[h] = 0.0
+                I_eff_hh_v[h] = 0.0; I_eff_hh_e[h] = 0
+                I_eff_hh_peak_v[h] = 0.0; I_eff_hh_peak_e[h] = 0
                 @inbounds for ci in 1:n_inf_c
                     I_eff_hh_by_c[ci, h] = 0.0
                 end
                 _deactivate_hh!(h)
             end
             if isempty(active_hhs_vec)
-                I_eff_tot = 0.0
+                I_eff_tot_v_ref[] = 0.0; I_eff_tot_e_ref[] = 0
+                I_eff_tot_peak_v_ref[] = 0.0; I_eff_tot_peak_e_ref[] = 0
                 fill!(I_eff_tot_by_c, 0.0)
             end
         end

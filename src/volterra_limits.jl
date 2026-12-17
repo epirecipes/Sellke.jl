@@ -98,6 +98,7 @@ struct _AutoVolterraKernel
     p_init_end::Matrix{Float64}                 # (n_steps × n_dests): right-endpoint atomic mass at exact age d * h
     p_mid::Matrix{Float64}                      # (n_steps × n_dests): exit prob to outcome k at lag d for cohort entering in step j
     K_init::Vector{Float64}                     # infectivity-weighted survival k(d * h) * S_init[d+1]
+    K_init_end::Vector{Float64}                 # infectivity-weighted right-endpoint atomic mass at exact age d * h
     K_mid::Vector{Float64}                      # infectivity-weighted survival k((d - 0.5) * h) * S_mid[d]
     has_inf_kernel::Bool
 end
@@ -105,6 +106,36 @@ end
 @inline function _dist_surv_at(d::UnivariateDistribution, a::Float64)::Float64
     a < 0.0 && return 1.0
     return _safe_ccdf(d, a)
+end
+
+# R24-M21: Cancellation-free interval probability P(a0 < D <= a1) = F(a1) - F(a0) = S(a0) - S(a1)
+@inline function _dist_interval_mass(d::UnivariateDistribution, a0::Float64, a1::Float64,
+                                     s0::Float64, s1::Float64)::Float64
+    a1 <= a0 && return 0.0
+    if s0 >= 0.5 && s1 >= 0.5
+        lf1 = _safe_logcdf(d, a1)
+        isfinite(lf1) || return 0.0
+        lf0 = a0 < 0.0 ? -Inf : _safe_logcdf(d, a0)
+        if !isfinite(lf0)
+            return clamp(exp(lf1), 0.0, 1.0)
+        elseif lf0 < lf1
+            return clamp(exp(lf1) * (-expm1(lf0 - lf1)), 0.0, 1.0)
+        end
+        return 0.0
+    end
+    diff = s0 - s1
+    if s0 > 0.0 && diff > 1e-6 * s0
+        return clamp(diff, 0.0, 1.0)
+    end
+    lc0 = a0 < 0.0 ? 0.0 : _safe_logccdf(d, a0)
+    isfinite(lc0) || return 0.0
+    lc1 = _safe_logccdf(d, a1)
+    if !isfinite(lc1)
+        return clamp(exp(lc0), 0.0, 1.0)
+    elseif lc1 < lc0
+        return clamp(exp(lc0) * (-expm1(lc1 - lc0)), 0.0, 1.0)
+    end
+    return 0.0
 end
 
 @inline function _is_purely_discrete_dist(d::UnivariateDistribution)::Bool
@@ -165,7 +196,7 @@ function _competing_interval_weights!(w::Vector{Float64},
         elseif d isa Distributions.Truncated
             lo = _bound_lo(d.lower); hi = _bound_hi(d.upper)
             (ta < lo || ta > hi) && return 0.0
-            tp = Float64(d.tp)
+            tp = _trunc_total_mass(d)
             if tp > 1e-200
                 return clamp(_atom_interval_prob_volterra(d.untruncated, ta, a0, a1, include_zero) / tp, 0.0, 1.0)
             end
@@ -297,7 +328,7 @@ function _build_auto_volterra_kernel(sp_idx::Int, spec::CompiledAutonomousExit,
         K_mid  = Float64[max(0.0, Float64(inf_fn(a_mid[d]))) for d in 1:n_steps]
         return _AutoVolterraKernel(sp_idx, Int[], Vector{Pair{Int, Int}}[], S_init, S_mid,
                                    Float64[], zeros(Float64, n_steps, 0), zeros(Float64, n_steps, 0), zeros(Float64, n_steps, 0),
-                                   K_init, K_mid, true)
+                                   K_init, zeros(Float64, n_steps), K_mid, true)
     end
 
     n_routes = length(dists)
@@ -349,20 +380,21 @@ function _build_auto_volterra_kernel(sp_idx::Int, spec::CompiledAutonomousExit,
             has_at_r = _dist_has_atoms(dr)
             si_r = [_dist_surv_at(dr, a_grid[d + 1]) for d in 0:n_steps]
             sm_r = [_dist_surv_at(dr, a_mid[d]) for d in 1:n_steps]
-            p_init0[dk] += pr * max(0.0, 1.0 - si_r[1])
+            p_init0[dk] += pr * clamp(exp(_safe_logcdf(dr, 0.0)), 0.0, 1.0)
             @inbounds for d in 0:n_steps
                 S_init[d + 1] += pr * si_r[d + 1]
             end
             @inbounds for d in 1:n_steps
                 S_mid[d] += pr * sm_r[d]
-                dp_i = pr * max(0.0, si_r[d] - si_r[d + 1])
+                dp_i = pr * _dist_interval_mass(dr, a_grid[d], a_grid[d + 1], si_r[d], si_r[d + 1])
                 p_init[d, dk] += dp_i
                 if has_at_r && dp_i > 0.0
                     p_end = pr * _atom_prob_comp(dr, a_grid[d + 1])
                     p_init_end[d, dk] += min(dp_i, p_end)
                 end
-                s_prev = d == 1 ? 1.0 : sm_r[d - 1]
-                p_mid[d, dk] += pr * max(0.0, s_prev - sm_r[d])
+                dp_m = d == 1 ? (pr * clamp(exp(_safe_logcdf(dr, a_mid[1])), 0.0, 1.0)) :
+                                (pr * _dist_interval_mass(dr, a_mid[d - 1], a_mid[d], sm_r[d - 1], sm_r[d]))
+                p_mid[d, dk] += dp_m
             end
         end
     else
@@ -428,21 +460,27 @@ function _build_auto_volterra_kernel(sp_idx::Int, spec::CompiledAutonomousExit,
 
     has_ik = inf_fn !== nothing
     K_init = Vector{Float64}(undef, n_steps + 1)
+    K_init_end = Vector{Float64}(undef, n_steps)
     K_mid  = Vector{Float64}(undef, n_steps)
     if has_ik
         for d in 0:n_steps
             K_init[d + 1] = max(0.0, Float64(inf_fn(a_grid[d + 1]))) * S_init[d + 1]
         end
         for d in 1:n_steps
+            pe_sum = sum(@view p_init_end[d, :])
+            K_init_end[d] = pe_sum > 0.0 ? (max(0.0, Float64(inf_fn(a_grid[d + 1]))) * pe_sum) : 0.0
             K_mid[d] = max(0.0, Float64(inf_fn(a_mid[d]))) * S_mid[d]
         end
     else
         copyto!(K_init, S_init)
+        for d in 1:n_steps
+            K_init_end[d] = sum(@view p_init_end[d, :])
+        end
         copyto!(K_mid, S_mid)
     end
 
     return _AutoVolterraKernel(sp_idx, uniq_dests, uniq_counters, S_init, S_mid, p_init0, p_init, p_init_end, p_mid,
-                               K_init, K_mid, has_ik)
+                               K_init, K_init_end, K_mid, has_ik)
 end
 
 function _volterra_ineligible_reason(prob::SellkeProblem)::Union{Nothing, String}
@@ -863,8 +901,37 @@ function _solve_volterra_flln(prob::SellkeProblem, st)
             end
 
             if pc == 1
-                u_eval_raw = 0.5 .* (u_cur .+ u_next)
-                u_eval_eff = 0.5 .* (u_eff .+ u_eff_next)
+                # R24-H5: Use left-limit state at t_n- (excluding right-endpoint atomic jumps at exact t_n)
+                # when averaging donor counts over the preceding open interval (t_{n-1}, t_n).
+                u_left = copy(u_next)
+                u_eff_left = copy(u_eff_next)
+                for a in auto_list
+                    k = kernels[a]
+                    u0a = u0_f[a]
+                    u0a > 0.0 || continue
+                    p_end_tot = sum(@view k.p_init_end[n, :])
+                    p_end_tot > 0.0 || continue
+                    u_left[a] += u0a * p_end_tot
+                    u_eff_left[a] += u0a * k.K_init_end[n]
+                    for (di, dest) in enumerate(k.dests)
+                        out_ad_end = u0a * k.p_init_end[n, di]
+                        out_ad_end > 0.0 || continue
+                        if dest > 0 && !is_active_auto[dest]
+                            u_left[dest] = max(0.0, u_left[dest] - out_ad_end)
+                            u_eff_left[dest] = max(0.0, u_eff_left[dest] - out_ad_end)
+                        elseif dest > 0 && is_active_auto[dest]
+                            k_d = kernels[dest]
+                            u_left[dest] = max(0.0, u_left[dest] - out_ad_end * k_d.S_mid[1])
+                            u_eff_left[dest] = max(0.0, u_eff_left[dest] - out_ad_end * k_d.K_mid[1])
+                        end
+                        for (c_sp, dn) in k.dest_counters[di]
+                            u_left[c_sp] = max(0.0, u_left[c_sp] - Float64(dn) * out_ad_end)
+                            u_eff_left[c_sp] = max(0.0, u_eff_left[c_sp] - Float64(dn) * out_ad_end)
+                        end
+                    end
+                end
+                u_eval_raw = 0.5 .* (u_cur .+ u_left)
+                u_eval_eff = 0.5 .* (u_eff .+ u_eff_left)
             end
         end
 
@@ -1039,7 +1106,7 @@ function to_volterra_fclt(prob::SellkeProblem;
             sp_i = k.S_init[d]
             pt_i = sum(@view k.p_init[d, :])
             si[d] = sp_i
-            qi[d] = sp_i > 1e-14 ? clamp(pt_i / sp_i, 0.0, 1.0) : 0.0
+            qi[d] = sp_i > 0.0 ? clamp(pt_i / sp_i, 0.0, 1.0) : 0.0
             if pt_i > 0.0
                 for di in 1:nd
                     dsi[d, di] = k.p_init[d, di] / pt_i
@@ -1049,7 +1116,7 @@ function to_volterra_fclt(prob::SellkeProblem;
             sp_m = d == 1 ? 1.0 : k.S_mid[d - 1]
             pt_m = sum(@view k.p_mid[d, :])
             sm[d] = sp_m
-            qm[d] = sp_m > 1e-14 ? clamp(pt_m / sp_m, 0.0, 1.0) : 0.0
+            qm[d] = sp_m > 0.0 ? clamp(pt_m / sp_m, 0.0, 1.0) : 0.0
             if pt_m > 0.0
                 for di in 1:nd
                     dsm[d, di] = k.p_mid[d, di] / pt_m
