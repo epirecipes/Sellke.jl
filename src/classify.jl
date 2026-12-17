@@ -1320,6 +1320,8 @@ function _classify_params_impl(sc::StructuralClassification, pmap;
         @inline function _dist_support_lo(d::UnivariateDistribution)::Float64
             if d isa Dirac
                 return Float64(d.value)
+            elseif d isa LogNormal && Float64(d.σ) == 0.0
+                return exp(Float64(d.μ))
             elseif d isa DiscreteNonParametric
                 xs = Distributions.support(d)
                 ps = Distributions.probs(d)
@@ -1338,6 +1340,8 @@ function _classify_params_impl(sc::StructuralClassification, pmap;
         @inline function _dist_support_hi(d::UnivariateDistribution)::Float64
             if d isa Dirac
                 return Float64(d.value)
+            elseif d isa LogNormal && Float64(d.σ) == 0.0
+                return exp(Float64(d.μ))
             elseif d isa DiscreteNonParametric
                 xs = Distributions.support(d)
                 ps = Distributions.probs(d)

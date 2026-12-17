@@ -1406,7 +1406,9 @@ function _eval_hybrid_hazards!(
     kernel_vec::K,
     active_inf_pool::AM,
     u_eff_exp::Union{Nothing, Vector{Int}} = nothing;
-    trial_stage::Bool = false
+    trial_stage::Bool = false,
+    h_exp::Union{Nothing, Vector{Int}} = nothing,
+    gh_exp::Union{Nothing, Vector{Int}} = nothing
 ) where {FH, FB, FE, CF, K, AM}
     _update_kernel_u_eff!(u_counts, u_eff, u, inf_dists, has_het_inf, kernel_vec, active_inf_pool, t_cur)
     if u_eff_exp !== nothing
@@ -1420,12 +1422,13 @@ function _eval_hybrid_hazards!(
     if has_driven_rxs
         if !has_het_inf && K === Nothing
             driven_h_eval.eval!(h_buf, u_counts, t_cur)
+            h_exp !== nothing && fill!(h_exp, 0)
         else
             # Preserve raw head-count denominators (e.g. N = S + I + R) under both
             # [infectivity = Dist] and @infectivity age-of-infection kernels!
             _eval_driven_hazards_het!(h_buf, h_alt_buf, driven_h_eval,
                                       driven_het_base_eval, het_rx_mode,
-                                      u_counts, u_eff, t_cur, u_eff_exp)
+                                      u_counts, u_eff, t_cur, u_eff_exp, h_exp)
         end
     end
     nG = length(groups)
@@ -1433,6 +1436,51 @@ function _eval_hybrid_hazards!(
         grp = groups[g_id]
         if u[grp.src_sp] == 0
             gh[g_id] = 0.0
+            gh_exp !== nothing && (gh_exp[g_id] = 0)
+        elseif gh_exp !== nothing
+            gv = 0.0
+            ge = 0
+            rpos = grp_rx_pos[g_id]
+            for k in eachindex(rpos)
+                idx_r = rpos[k]
+                hr = h_buf[idx_r]
+                if !isfinite(hr) || hr < -const_tol
+                    throw(DomainError(hr, "Invalid per-capita hazard $hr for reaction #$(grp.rx_idxs[k]) at t=$t_cur, u=$u."))
+                end
+                if hr > 0.0
+                    gv, ge = _lr_me_add(gv, ge, hr, h_exp === nothing ? 0 : h_exp[idx_r])
+                end
+            end
+            if CF !== Nothing && cflow.hazard_multiplier !== nothing
+                hm = cflow.hazard_multiplier
+                m = Float64(_eval_flow_hm_scaled(hm, xc_cur, u_counts, u_eff, u, u_eff_exp, g_id, t_cur, has_het_inf, K !== Nothing))
+                if !isfinite(m) || m < -const_tol
+                    if trial_stage
+                        gh[g_id] = NaN
+                        gh_exp[g_id] = 0
+                        return nothing
+                    end
+                    throw(DomainError(m, "Invalid ContinuousFlow hazard_multiplier $m for group $g_id at t=$t_cur."))
+                end
+                if m > 0.0 && gv > 0.0
+                    gv, ge = _lr_me_mul(gv, ge, m, 0)
+                else
+                    gv, ge = 0.0, 0
+                end
+            end
+            if gv == 0.0
+                gh[g_id] = 0.0
+                gh_exp[g_id] = 0
+            else
+                fval = _lr_me_to_f64(gv, ge)
+                if isfinite(fval) && fval > 0.0
+                    gh[g_id] = fval
+                    gh_exp[g_id] = 0
+                else
+                    gh[g_id] = gv
+                    gh_exp[g_id] = ge
+                end
+            end
         else
             acc = 0.0
             rpos = grp_rx_pos[g_id]
@@ -2120,7 +2168,10 @@ function _step_calendar_time!(
     active_inf_pool::AM,
     u_eff_exp::Union{Nothing, Vector{Int}} = nothing,
     Λ_val::Union{Nothing, Vector{Float64}} = nothing,
-    Λ_exp::Union{Nothing, Vector{Int}} = nothing
+    Λ_exp::Union{Nothing, Vector{Int}} = nothing,
+    has_time_dep::Bool = true,
+    h_exp::Union{Nothing, Vector{Int}} = nothing,
+    gh_exp::Union{Nothing, Vector{Int}} = nothing
 ) where {A, FH, FB, FE, CF, K, AM}
     n_xc = length(xc)
     nG = length(groups)
@@ -2156,11 +2207,99 @@ function _step_calendar_time!(
         rem_Q[g] = rq
         rq == 0.0 && (has_zero_rem = true)
     end
-    if has_zero_rem
+    # R26-M26: Exact analytical mantissa-exponent crossing for piecewise-constant overflowing/underflowing hazards
+    if CF === Nothing && !has_time_dep && K === Nothing && has_het_inf && h_exp !== nothing && gh_exp !== nothing
         _eval_hybrid_hazards!(gh_tmp, er_tmp, h_buf, h_alt_buf, u_counts, u_eff, u, xc, t,
                               driven_h_eval, driven_het_base_eval, het_rx_mode, entry_eval,
                               cflow, groups, grp_rx_pos, has_driven_rxs, has_entries,
-                              inf_dists, has_het_inf, kernel_vec, active_inf_pool, u_eff_exp)
+                              inf_dists, has_het_inf, kernel_vec, active_inf_pool, u_eff_exp;
+                              h_exp = h_exp, gh_exp = gh_exp)
+        if has_zero_rem
+            @inbounds for g in 1:nG
+                if rem_Q[g] == 0.0 && gh_tmp[g] > 0.0
+                    return (t_cross = t, event_kind = :driven, g_star = g, e_star = 0, g_star_is_ov = group_is_ov[g])
+                end
+            end
+        end
+        if any(!=(0), gh_exp)
+            span = t_limit - t
+            dt_best = span
+            ev_kind = :limit
+            g_win = 0
+            e_win = 0
+            @inbounds for g in 1:nG
+                hg = gh_tmp[g]
+                rq = rem_Q[g]
+                (hg > 0.0 && isfinite(rq)) || continue
+                dt_g = if rq == 0.0
+                    0.0
+                elseif group_is_ov[g]
+                    dv, de = _lr_me_mul(hg, gh_exp[g], ov_scale[g], 0)
+                    _lr_me_div_rate(rq, dv, de)
+                else
+                    _lr_me_div_rate(rq, hg, gh_exp[g])
+                end
+                if dt_g < dt_best || (dt_g == dt_best && ev_kind === :limit)
+                    dt_best = dt_g
+                    ev_kind = :driven
+                    g_win = g
+                    e_win = 0
+                end
+            end
+            @inbounds for e in 1:nE
+                re = entry_residuals[e]
+                rk = er_tmp[e]
+                (rk > 0.0 && isfinite(re)) || continue
+                dt_e = re / rk
+                if dt_e < dt_best || (dt_e == dt_best && ev_kind === :limit)
+                    dt_best = dt_e
+                    ev_kind = :entry
+                    e_win = e
+                    g_win = 0
+                end
+            end
+            dt_adv = min(max(0.0, dt_best), span)
+            t_cross_pc = ev_kind === :limit ? t_limit : min(t_limit, t + dt_adv)
+            if dt_adv > 0.0
+                @inbounds for g in 1:nG
+                    hg = gh_tmp[g]
+                    if hg > 0.0
+                        iv, ie = _lr_me_mul(hg, gh_exp[g], dt_adv, 0)
+                        if Λ_val !== nothing && Λ_exp !== nothing
+                            Λ_val[g], Λ_exp[g] = _lr_me_add(Λ_val[g], Λ_exp[g], iv, ie)
+                            Λ[g] = _lr_me_to_f64(Λ_val[g], Λ_exp[g])
+                        else
+                            Λ[g] += _lr_me_to_f64(iv, ie)
+                        end
+                    end
+                end
+                @inbounds for e in 1:nE
+                    val = entry_residuals[e] - er_tmp[e] * dt_adv
+                    entry_residuals[e] = val > 0.0 ? val : 0.0
+                end
+            end
+            if ev_kind === :driven && g_win > 0 && !group_is_ov[g_win]
+                grp_w = groups[g_win]
+                q_w = _peek_group_threshold(pools[grp_w.class_idx], grp_w.group_local)
+                if isfinite(q_w) && Λ[g_win] < q_w
+                    Λ[g_win] = q_w
+                end
+            end
+            g_win_is_ov = (ev_kind === :driven && g_win > 0) ? group_is_ov[g_win] : false
+            @inbounds for g in 1:nG
+                if !isfinite(Λ[g])
+                    grp_ov = groups[g]
+                    _rebase_pool_group!(pools[grp_ov.class_idx], grp_ov.group_local, g, Λ, nothing, Λ_val, Λ_exp)
+                end
+            end
+            return (t_cross = t_cross_pc, event_kind = ev_kind, g_star = g_win, e_star = e_win, g_star_is_ov = g_win_is_ov)
+        end
+    elseif has_zero_rem
+        _eval_hybrid_hazards!(gh_tmp, er_tmp, h_buf, h_alt_buf, u_counts, u_eff, u, xc, t,
+                              driven_h_eval, driven_het_base_eval, het_rx_mode, entry_eval,
+                              cflow, groups, grp_rx_pos, has_driven_rxs, has_entries,
+                              inf_dists, has_het_inf, kernel_vec, active_inf_pool, u_eff_exp;
+                              h_exp = h_exp, gh_exp = gh_exp)
         @inbounds for g in 1:nG
             if rem_Q[g] == 0.0 && gh_tmp[g] > 0.0
                 return (t_cross = t, event_kind = :driven, g_star = g, e_star = 0, g_star_is_ov = group_is_ov[g])
@@ -2345,7 +2484,9 @@ function _step_chv!(
     active_inf_pool::AM,
     u_eff_exp::Union{Nothing, Vector{Int}} = nothing,
     Λ_val::Union{Nothing, Vector{Float64}} = nothing,
-    Λ_exp::Union{Nothing, Vector{Int}} = nothing
+    Λ_exp::Union{Nothing, Vector{Int}} = nothing,
+    t_phys_limit::Float64 = t_limit,
+    st_chv = nothing
 ) where {A, FH, FB, FE, CF, K, AM}
     n_xc = length(xc)
     nG = length(groups)
@@ -2366,12 +2507,20 @@ function _step_chv!(
                 null_draw_seq = null_draw_seq)
     end
 
-    # R25-M9: Exact dynamic phantom-rate regularization on time-varying/kernel/PDMP/threshold hazards
-    # even when λ0 > 1e-12 so zero-hazard interior gaps never trigger h_floor * 1e14 calendar jumps.
+    # R25-M9 / R26-M27: Exact dynamic phantom-rate regularization on time-varying/kernel/PDMP/threshold hazards,
+    # keyed to physical horizon `t_phys_limit` and preserved across output-only `saveat` stops.
     pr_eff = pr
     if pr_eff == 0.0 && (has_time_dep || K !== Nothing || CF !== Nothing || n_th > 0)
-        span_t = max(1e-6, t_limit - t)
-        pr_eff = λ0 <= 1e-12 ? max(1e-2, 1.0 / max(1.0, span_t)) : clamp(1.0 / span_t, 1e-6, 1.0)
+        if st_chv !== nothing && st_chv.chv_pr_active
+            pr_eff = st_chv.chv_pr_eff
+        else
+            span_t = max(1e-6, t_phys_limit - t)
+            pr_eff = λ0 <= 1e-12 ? max(1e-2, 1.0 / max(1.0, span_t)) : clamp(1.0 / span_t, 1e-6, 1.0)
+            if st_chv !== nothing
+                st_chv.chv_pr_active = true
+                st_chv.chv_pr_eff = pr_eff
+            end
+        end
     end
 
     y0[1] = 0.0
@@ -2576,12 +2725,14 @@ mutable struct _HybridLoopCounters
     chv_budget_seq::Int
     retcode::SciMLBase.ReturnCode.T
     cur_epoch::Int
-    # Preserved ThinningInversion proposal state across output-only saveat checkpoints
+    # Preserved ThinningInversion & CHVInversion state across output-only saveat checkpoints
     thin_active::Bool
     thin_win_end::Float64
     thin_t_cand::Float64
     thin_λ_bar::Float64
     thin_draw_seq::Int
+    chv_pr_active::Bool
+    chv_pr_eff::Float64
 end
 
 struct _QuadGroupIntegrand{FH, FB, CF, K, AM}
@@ -3046,6 +3197,8 @@ function _hybrid_inner_loop!(
     is_aggregate_inverter = (IA <: CHVInversion) || (IA <: ThinningInversion)
     use_pools = !isempty(pools)
     quad_pts = Float64[]
+    h_exp_buf = zeros(Int, length(h_buf))
+    gh_exp_buf = zeros(Int, nG)
 
     while st.t <= t_end
         t = st.t
@@ -3088,7 +3241,7 @@ function _hybrid_inner_loop!(
                     driven_h_eval, driven_het_base_eval, het_rx_mode, entry_eval,
                     cflow, groups, grp_rx_pos, has_driven_rxs, has_entries,
                     inf_dists, has_het_inf, kernel_vec, active_inf_pool, u_eff_exp,
-                    Λ_val, Λ_exp
+                    Λ_val, Λ_exp, has_time_dep, h_exp_buf, gh_exp_buf
                 )
                 t_cross = step_r.t_cross
                 event_kind = step_r.event_kind
@@ -3328,7 +3481,8 @@ function _hybrid_inner_loop!(
                     gh_tmp, er_tmp, h_buf, h_alt_buf, u_counts, u_eff, u,
                     driven_h_eval, driven_het_base_eval, het_rx_mode, entry_eval,
                     cflow, groups, grp_rx_pos, has_driven_rxs, has_entries, has_time_dep,
-                    inf_dists, has_het_inf, kernel_vec, active_inf_pool, u_eff_exp, Λ_val, Λ_exp
+                    inf_dists, has_het_inf, kernel_vec, active_inf_pool, u_eff_exp, Λ_val, Λ_exp,
+                    t_phys_limit, st
                 )
                 t_cross = step_r.t_cross
                 event_kind = step_r.event_kind
@@ -3399,7 +3553,8 @@ function _hybrid_inner_loop!(
                 _eval_hybrid_hazards!(gh_tmp, er_tmp, h_buf, h_alt_buf, u_counts, u_eff, u, xc, t,
                                       driven_h_eval, driven_het_base_eval, het_rx_mode, entry_eval,
                                       cflow, groups, grp_rx_pos, has_driven_rxs, has_entries,
-                                      inf_dists, has_het_inf, kernel_vec, active_inf_pool, u_eff_exp)
+                                      inf_dists, has_het_inf, kernel_vec, active_inf_pool, u_eff_exp;
+                                      h_exp = h_exp_buf, gh_exp = gh_exp_buf)
                 for g in cand_gids
                     u[groups[g].src_sp] > 0 || continue
                     pool_g = pools[groups[g].class_idx]
@@ -3470,6 +3625,7 @@ function _hybrid_inner_loop!(
 
         if event_kind === :null
             st.n_null_jumps += 1
+            st.chv_pr_active = false
             continue
         end
 
@@ -3536,22 +3692,32 @@ function _hybrid_inner_loop!(
                 _eval_hybrid_hazards!(gh_tmp, er_tmp, h_buf, h_alt_buf, u_counts, u_eff, u, xc, t,
                                       driven_h_eval, driven_het_base_eval, het_rx_mode, entry_eval,
                                       cflow, groups, grp_rx_pos, has_driven_rxs, has_entries,
-                                      inf_dists, has_het_inf, kernel_vec, active_inf_pool, u_eff_exp)
+                                      inf_dists, has_het_inf, kernel_vec, active_inf_pool, u_eff_exp;
+                                      h_exp = h_exp_buf, gh_exp = gh_exp_buf)
                 h_eval_done = true
                 rpos = grp_rx_pos[g_star]
-                h_max_o = 0.0
+                max_he = typemin(Int)
                 for oi in 1:n_out
                     for local_ri in grp.outcome_rx_groups[oi]
-                        hv = h_buf[rpos[local_ri]]
-                        hv > h_max_o && (h_max_o = hv)
+                        idx_r = rpos[local_ri]
+                        hv = h_buf[idx_r]
+                        if hv > 0.0
+                            _, ev = frexp(hv)
+                            ef = ev + h_exp_buf[idx_r]
+                            ef > max_he && (max_he = ef)
+                        end
                     end
                 end
                 for oi in 1:n_out
                     w = 0.0
-                    if h_max_o > 0.0
+                    if max_he > typemin(Int)
                         for local_ri in grp.outcome_rx_groups[oi]
-                            hv = h_buf[rpos[local_ri]]
-                            hv > 0.0 && (w += hv / h_max_o)
+                            idx_r = rpos[local_ri]
+                            hv = h_buf[idx_r]
+                            if hv > 0.0
+                                mv, ev = frexp(hv)
+                                w += ldexp(mv, ev + h_exp_buf[idx_r] - max_he)
+                            end
                         end
                     end
                     outcome_w[oi] = w
@@ -3564,7 +3730,8 @@ function _hybrid_inner_loop!(
                     _eval_hybrid_hazards!(gh_tmp, er_tmp, h_buf, h_alt_buf, u_counts, u_eff, u, xc, t,
                                           driven_h_eval, driven_het_base_eval, het_rx_mode, entry_eval,
                                           cflow, groups, grp_rx_pos, has_driven_rxs, has_entries,
-                                          inf_dists, has_het_inf, kernel_vec, active_inf_pool, u_eff_exp)
+                                          inf_dists, has_het_inf, kernel_vec, active_inf_pool, u_eff_exp;
+                                          h_exp = h_exp_buf, gh_exp = gh_exp_buf)
                 end
                 rpos = grp_rx_pos[g_star]
                 _pick_fired_rx(noise, grp, rxs_oi, rpos, h_buf, eid, out_idx)
@@ -3820,10 +3987,12 @@ function _hybrid_inner_loop!(
                 end
                 if t_save == t_bp
                     st.thin_active = false
+                    st.chv_pr_active = false
                 end
                 continue
             elseif t_bp < t_end
                 st.thin_active = false
+                st.chv_pr_active = false
                 continue
             else
                 if n_xc > 0 && (isempty(xc_ts) || xc_ts[end] < t)
@@ -3846,6 +4015,7 @@ function _hybrid_inner_loop!(
 
         if state_changed
             st.thin_active = false
+            st.chv_pr_active = false
             st.n_events += 1
             if n_xc > 0
                 push!(xc_ts, t)
@@ -5070,7 +5240,7 @@ function _simulate_hybrid(report::CompilationReport,
     chv_budget = inv_alg isa CHVInversion ? draw_exp(noise, LANE_CHANNEL, 900_001, 0, 1) : 0.0
     st = _HybridLoopCounters(t0, ev_seq, 1, 1, 0, 0, 0, 0,
                              chv_budget, 1, SciMLBase.ReturnCode.Success, 1,
-                             false, 0.0, Inf, 0.0, 0)
+                             false, 0.0, Inf, 0.0, 0, false, 0.0)
     epoch_specs = Vector{Vector{Union{Nothing, CompiledAutonomousExit}}}([auto_exits_vec])
     epoch_times = Float64[t0]
     time_bps = _extract_time_breakpoints(adapted, active_report.param_values, t0, t_end)
@@ -5142,6 +5312,7 @@ function _simulate_hybrid(report::CompilationReport,
             st.iv_cursor += 1
             n_ivs_applied += 1
             st.thin_active = false
+            st.chv_pr_active = false
             if !isempty(iv.updates)
                 if cur_pvals === nothing
                     cur_pvals = copy(active_report.param_values)

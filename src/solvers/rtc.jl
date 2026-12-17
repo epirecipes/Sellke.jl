@@ -237,6 +237,127 @@ function _rtc_inner_loop!(cp::CompiledPropensities{F},
             end
         end
 
+        # R26-L12: Handle overflowing signed-interval spans (e.g. (-1e308, 1e308)) or waiting times in BigFloat
+        dt_rem_f64 = t_end - t
+        need_bf_rtc = !isfinite(dt_rem_f64) ||
+                      (j_star == 0 && any(j -> rates[j] > 0.0 && isfinite(residuals[j]), 1:n_rx)) ||
+                      (j_star != 0 && !isfinite(dt_min))
+        if need_bf_rtc && isfinite(t_end)
+            bf_res = setprecision(BigFloat, 128) do
+                t_bf = BigFloat(t)
+                tend_bf = BigFloat(t_end)
+                dt_rem_bf = tend_bf - t_bf
+                dt_min_bf = BigFloat(Inf)
+                j_bf = 0
+                for j in 1:n_rx
+                    rj = rates[j]
+                    if rj > 0.0 && isfinite(residuals[j])
+                        dtj_bf = BigFloat(residuals[j]) / BigFloat(rj)
+                        if dtj_bf < dt_min_bf
+                            dt_min_bf = dtj_bf
+                            j_bf = j
+                        end
+                    end
+                end
+                if j_bf == 0 || dt_min_bf > dt_rem_bf
+                    new_res = Vector{Float64}(undef, n_rx)
+                    for j in 1:n_rx
+                        rj = rates[j]
+                        if rj > 0.0 && dt_rem_bf > 0
+                            rv = BigFloat(residuals[j]) - BigFloat(rj) * dt_rem_bf
+                            rv_f = Float64(rv)
+                            if rv_f < 0.0
+                                tol_j = max(const_tol, 64.0 * eps(max(abs(residuals[j]), 1.0)))
+                                rv_f >= -tol_j || error("Negative residual $rv_f at horizon for channel $j.")
+                                rv_f = 0.0
+                            end
+                            new_res[j] = rv_f
+                        else
+                            new_res[j] = residuals[j]
+                        end
+                    end
+                    return (true, 0, t_end, new_res)
+                else
+                    t_nxt_f = Float64(t_bf + dt_min_bf)
+                    new_res = Vector{Float64}(undef, n_rx)
+                    for j in 1:n_rx
+                        if j == j_bf
+                            new_res[j] = 0.0
+                        elseif rates[j] > 0.0
+                            rv_f = Float64(BigFloat(residuals[j]) - BigFloat(rates[j]) * dt_min_bf)
+                            new_res[j] = rv_f > 0.0 ? rv_f : 0.0
+                        else
+                            new_res[j] = residuals[j]
+                        end
+                    end
+                    return (false, j_bf, t_nxt_f, new_res)
+                end
+            end
+            at_horizon_bf, j_bf, t_next_bf, res_bf = bf_res
+            if at_horizon_bf
+                copyto!(residuals, res_bf)
+                if save_grid !== nothing
+                    while save_cursor <= length(save_grid)
+                        push!(ts, save_grid[save_cursor])
+                        push!(us, copy(u))
+                        save_cursor += 1
+                    end
+                elseif ts[end] < t_end
+                    push!(ts, t_end)
+                    push!(us, copy(u))
+                end
+                t = t_end
+                break
+            end
+            j_star = j_bf
+            t_next = t_next_bf
+            if n_events >= maxevents
+                if save_grid !== nothing
+                    while save_cursor <= length(save_grid) && save_grid[save_cursor] <= t
+                        push!(ts, save_grid[save_cursor])
+                        push!(us, copy(u))
+                        save_cursor += 1
+                    end
+                    if isempty(ts) || ts[end] < t
+                        push!(ts, t)
+                        push!(us, copy(u))
+                    end
+                end
+                retcode = :MaxIters
+                break
+            end
+            if save_grid !== nothing
+                while save_cursor <= length(save_grid) && save_grid[save_cursor] < t_next
+                    push!(ts, save_grid[save_cursor])
+                    push!(us, copy(u))
+                    save_cursor += 1
+                end
+            end
+            copyto!(residuals, res_bf)
+            t = t_next
+            rx = @inbounds rxs[j_star]
+            @inbounds for (si, st) in rx.substrates
+                if u[si] < st
+                    error("Feasibility violation: reaction #$(j_star) (`$(rx.id)`) fired with u[$si]=$(u[si]) < $st at t=$t.")
+                end
+            end
+            _checked_apply_net!(u, rx.net)
+            n_events += 1
+            if save_events
+                push!(ev_times::Vector{Float64}, t)
+                push!(ev_rxs::Vector{Int}, j_star)
+            end
+            @inbounds begin
+                firing_idx[j_star] += 1
+                residuals[j_star] = _next_exp(source, j_star, firing_idx[j_star])
+            end
+            if save_grid === nothing
+                push!(ts, t)
+                push!(us, copy(u))
+            end
+            continue
+        end
+
         # Horizon or absorbing state reached
         if j_star == 0 || t + dt_min > t_end
             dt_rem = t_end - t

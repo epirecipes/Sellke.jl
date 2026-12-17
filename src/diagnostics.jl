@@ -886,6 +886,13 @@ end
         σ = d.σ
         T = promote_type(typeof(μ), typeof(σ), typeof(float(x)))
         xp = Float64(_primal_f64(x))
+        if _primal_f64(σ) == 0.0
+            vp = exp(Float64(_primal_f64(μ)))
+            if isinf(vp)
+                return (vp > 0.0 && isinf(xp) && xp > 0.0) ? zero(T) : T(-Inf)
+            end
+            return xp >= vp - tol ? zero(T) : T(-Inf)
+        end
         xp <= 0.0 && return T(-Inf)
         isinf(xp) && return zero(T)
         # F(x) = 0.5 * erfc(-z), where z = (log(x) - μ) / (σ * sqrt(2))
@@ -1156,7 +1163,9 @@ end
             kp = _primal_f64(k)
             return kp == 1.0 ? -log(T(λ)) : (kp < 1.0 ? T(Inf) : T(-Inf))
         end
-        log_z = log(T(x)) - log(T(λ))
+        λp = _primal_f64(λ)
+        log_z = (isfinite(xp) && isfinite(λp) && λp > 0.0 && abs(xp - λp) <= 0.25 * λp) ?
+                log1p((T(x) - T(λ)) / T(λ)) : (log(T(x)) - log(T(λ)))
         zk = exp(T(k) * log_z)
         return log(T(k)) - log(T(λ)) + (T(k) - one(T)) * log_z - zk
     elseif d isa Gamma || d isa Erlang
@@ -1187,11 +1196,6 @@ end
         lx = log(T(x))
         z = (lx - T(μ)) / T(σ)
         return -lx - log(T(σ)) - T(0.5 * log(2π)) - T(0.5) * z * z
-    elseif d isa LogNormal && _primal_f64(d.σ) == 0.0
-        vp = exp(Float64(_primal_f64(d.μ)))
-        isfinite(vp) || return (isinf(vp) && isinf(xp) && sign(vp) == sign(xp))
-        t_use = tol > 0.0 ? tol : 8.0 * eps(max(abs(vp), abs(xp), 0.0))
-        return abs(vp - xp) <= t_use
     elseif d isa Dirac
         v = d.value
         T = promote_type(typeof(v), typeof(float(x)))
@@ -1328,7 +1332,10 @@ end
         T = promote_type(typeof(k), typeof(λ), typeof(float(x)))
         xp <= 0.0 && return zero(T)
         isinf(xp) && return T(-Inf)
-        return -exp(T(k) * (log(T(x)) - log(T(λ))))
+        λp = _primal_f64(λ)
+        log_z = (isfinite(xp) && isfinite(λp) && λp > 0.0 && abs(xp - λp) <= 0.25 * λp) ?
+                log1p((T(x) - T(λ)) / T(λ)) : (log(T(x)) - log(T(λ)))
+        return -exp(T(k) * log_z)
     elseif d isa Gamma || d isa Erlang
         k = Distributions.shape(d)
         θ = Distributions.scale(d)
@@ -1345,7 +1352,12 @@ end
         T = promote_type(typeof(μ), typeof(σ), typeof(float(x)))
         if _primal_f64(σ) == 0.0
             vp = exp(Float64(_primal_f64(μ)))
-            return xp < vp - tol ? zero(T) : T(-Inf)
+            if isinf(vp)
+                return (vp > 0.0 && xp < Inf) ? zero(T) : T(-Inf)
+            elseif isnan(vp)
+                return T(-Inf)
+            end
+            return tol > 0.0 ? (xp < vp - tol ? zero(T) : T(-Inf)) : (xp < vp ? zero(T) : T(-Inf))
         end
         xp <= 0.0 && return zero(T)
         isinf(xp) && return T(-Inf)
@@ -1539,6 +1551,17 @@ end
             return T(-Inf)
         end
         return xp <= vp + tol ? zero(T) : T(-Inf)
+    elseif d isa LogNormal && _primal_f64(d.σ) == 0.0
+        μ = d.μ
+        σ = d.σ
+        T = promote_type(typeof(μ), typeof(σ), typeof(float(x)))
+        vp = exp(Float64(_primal_f64(μ)))
+        if isinf(vp)
+            return vp > 0.0 ? zero(T) : T(-Inf)
+        elseif isnan(vp)
+            return T(-Inf)
+        end
+        return xp <= vp + tol ? zero(T) : T(-Inf)
     elseif d isa Distributions.Censored
         lo = _bound_lo(d.lower)
         hi = _bound_hi(d.upper)
@@ -1714,7 +1737,17 @@ function _build_auto_spec_indices(adapted::AdaptedSystem)
             end
         end
     end
-    return (all_rx_tags = all_rx_tags, passage_by_tag = passage_by_tag,
+    bound_rx_tags = Set{Symbol}()
+    for k_t in keys(passage_by_tag)
+        k_t in all_rx_tags && push!(bound_rx_tags, k_t)
+    end
+    for b_v in values(branch_by_src)
+        for b_t in b_v.rx_tags
+            b_t in all_rx_tags && push!(bound_rx_tags, b_t)
+        end
+    end
+    return (all_rx_tags = all_rx_tags, bound_rx_tags = bound_rx_tags,
+            passage_by_tag = passage_by_tag,
             passage_by_pair = passage_by_pair, branch_by_src = branch_by_src)
 end
 
@@ -1752,6 +1785,7 @@ function _eval_auto_spec_generic(adapted::AdaptedSystem, sc::StructuralClassific
     )
 
     all_rx_tags = meta_idx.all_rx_tags
+    bound_rx_tags = meta_idx.bound_rx_tags
     passage_by_tag = meta_idx.passage_by_tag
     passage_by_pair = meta_idx.passage_by_pair
     bspec = get(meta_idx.branch_by_src, u_sym, nothing)
@@ -1793,7 +1827,8 @@ function _eval_auto_spec_generic(adapted::AdaptedSystem, sc::StructuralClassific
                 bdest = bspec.dests[bi]
                 for r_idx in out_rxs
                     r_idx in matched_rxs && continue
-                    _extract_rx_sellke_tag(adapted.reactions[r_idx].misc) === nothing || continue
+                    rtag_c = _extract_rx_sellke_tag(adapted.reactions[r_idx].misc)
+                    (rtag_c !== nothing && rtag_c in bound_rx_tags) && continue
                     d_idx = sc.reaction_dests[r_idx]
                     d_sym = d_idx === nothing ? nothing : adapted.species_names[d_idx]
                     if d_sym === bdest
@@ -1912,7 +1947,13 @@ end
 end
 
 @inline function _is_memoryless_exit_dist(d)::Bool
-    return d isa _ExpRateExit || d isa Exponential || (d isa Weibull && _primal_f64(Distributions.shape(d)) == 1.0)
+    if d isa _ExpRateExit || d isa Exponential
+        return true
+    elseif d isa Weibull
+        k = Distributions.shape(d)
+        return (k isa AbstractFloat || k isa Integer) && Float64(k) == 1.0
+    end
+    return false
 end
 
 function _score_autonomous_exit(gspec, rx_idx::Int, τ::Float64, init_age::Float64, ::Type{T};
@@ -2024,9 +2065,7 @@ end
         return _primal_f64(d.rate) > 0.0 ? T(-Inf) : zero(T)
     elseif d isa LogNormal && _primal_f64(d.σ) == 0.0
         vp = exp(Float64(_primal_f64(d.μ)))
-        isfinite(vp) || return (isinf(vp) && isinf(xp) && sign(vp) == sign(xp))
-        t_use = tol > 0.0 ? tol : 8.0 * eps(max(abs(vp), abs(xp), 0.0))
-        return abs(vp - xp) <= t_use
+        return (isinf(vp) && vp > 0.0) ? zero(T) : T(-Inf)
     elseif d isa Dirac
         vp = _primal_f64(d.value)
         return (isinf(vp) && vp > 0.0) ? zero(T) : T(-Inf)

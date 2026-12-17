@@ -1452,16 +1452,30 @@ function _eval_driven_hazards_het!(h_buf::Vector{Float64},
                                    u_counts::Vector{Float64},
                                    u_eff::Vector{Float64},
                                    t::Float64,
-                                   u_eff_exp::Union{Nothing, Vector{Int}} = nothing)
+                                   u_eff_exp::Union{Nothing, Vector{Int}} = nothing,
+                                   h_exp::Union{Nothing, Vector{Int}} = nothing)
     driven_het_base_eval.eval!(h_buf, u_counts, t)
+    h_exp !== nothing && fill!(h_exp, 0)
     need_eff = false
     @inbounds for k in eachindex(het_rx_mode)
         m = het_rx_mode[k]
         if m > 0
-            if u_eff_exp !== nothing && u_eff_exp[m] != 0
-                h_buf[k] = _scaled_prod_exp(h_buf[k], u_eff[m], u_eff_exp[m])
+            ue_e = u_eff_exp !== nothing ? u_eff_exp[m] : 0
+            hb_k = h_buf[k]
+            ue_m = u_eff[m]
+            if h_exp !== nothing && hb_k > 0.0 && isfinite(hb_k) && ue_m > 0.0 && isfinite(ue_m)
+                mv, me = _lr_me_mul(hb_k, 0, ue_m, ue_e)
+                fval = _lr_me_to_f64(mv, me)
+                if isfinite(fval) && fval > 0.0
+                    h_buf[k] = fval
+                else
+                    h_buf[k] = mv
+                    h_exp[k] = me
+                end
+            elseif ue_e != 0
+                h_buf[k] = _scaled_prod_exp(hb_k, ue_m, ue_e)
             else
-                h_buf[k] *= u_eff[m]
+                h_buf[k] *= ue_m
             end
         elseif m == -1
             need_eff = true
@@ -1579,6 +1593,7 @@ function _individual_inner_loop!(
     reactions = adapted.reactions
     species_names = adapted.species_names
     group_h_scale = ones(Float64, nG)
+    h_exp_buf = zeros(Int, length(h_buf))
     Λ_val = zeros(Float64, nG)
     Λ_exp = zeros(Int, nG)
 
@@ -1615,12 +1630,18 @@ function _individual_inner_loop!(
                     group_h[a] = 0.0
                 else
                     acc = 0.0
+                    has_pos_b = false
                     for c_col in 1:n_inf
                         sp_c = l1_inf[c_col]
-                        ue_e = u_eff_exp[sp_c]
-                        acc += ue_e == 0 ? (l1_B[a, c_col] * u_eff[sp_c]) : _scaled_prod_exp(l1_B[a, c_col], u_eff[sp_c], ue_e)
+                        b_c = l1_B[a, c_col]
+                        ue_c = u_eff[sp_c]
+                        if b_c > 0.0 && ue_c > 0.0
+                            has_pos_b = true
+                            ue_e = u_eff_exp[sp_c]
+                            acc += ue_e == 0 ? (b_c * ue_c) : _scaled_prod_exp(b_c, ue_c, ue_e)
+                        end
                     end
-                    if !isfinite(acc)
+                    if !isfinite(acc) || (acc == 0.0 && has_pos_b)
                         e_max = typemin(Int)
                         for c_col in 1:n_inf
                             sp_c = l1_inf[c_col]
@@ -1664,10 +1685,11 @@ function _individual_inner_loop!(
             if has_driven_rxs
                 if !has_het_inf
                     driven_h_eval.eval!(h_buf, u_counts, t)
+                    fill!(h_exp_buf, 0)
                 else
                     _eval_driven_hazards_het!(h_buf, h_alt_buf, driven_h_eval,
                                               driven_het_base_eval, het_rx_mode,
-                                              u_counts, u_eff, t, u_eff_exp)
+                                              u_counts, u_eff, t, u_eff_exp, h_exp_buf)
                 end
             end
             @inbounds for g_id in 1:nG
@@ -1678,18 +1700,38 @@ function _individual_inner_loop!(
                 else
                     acc = 0.0
                     h_max = 0.0
+                    any_he = false
                     rpos = grp_rx_pos[g_id]
                     for k in eachindex(rpos)
-                        hr = h_buf[rpos[k]]
+                        idx_k = rpos[k]
+                        hr = h_buf[idx_k]
+                        he = h_exp_buf[idx_k]
                         if !isfinite(hr) || hr < -const_tol
                             error("Invalid per-capita hazard $hr for reaction #$(grp.rx_idxs[k]) at t=$t, u=$u.")
                         end
-                        if hr > 0.0
+                        if he != 0
+                            any_he = true
+                        elseif hr > 0.0
                             acc += hr
                             hr > h_max && (h_max = hr)
                         end
                     end
-                    if !isfinite(acc) && h_max > 0.0
+                    if any_he
+                        hv, he_tot = 0.0, 0
+                        for k in eachindex(rpos)
+                            idx_k = rpos[k]
+                            hr = h_buf[idx_k]
+                            hr > 0.0 && ((hv, he_tot) = _lr_me_add(hv, he_tot, hr, h_exp_buf[idx_k]))
+                        end
+                        if hv > 0.0
+                            e1 = clamp(he_tot ÷ 2, -1020, 1023)
+                            e2 = he_tot - e1
+                            group_h[g_id] = ldexp(hv, e2)
+                            group_h_scale[g_id] = ldexp(1.0, e1)
+                        else
+                            group_h[g_id] = 0.0
+                        end
+                    elseif !isfinite(acc) && h_max > 0.0
                         acc_s = 0.0
                         for k in eachindex(rpos)
                             hr = h_buf[rpos[k]]
@@ -1725,7 +1767,8 @@ function _individual_inner_loop!(
             q_next = _peek_group_threshold(pool_g, grp.group_local)
             hs = group_h_scale[g_id]
             if isfinite(q_next)
-                dt_g = hs == 1.0 ? max(0.0, (q_next - Λ[g_id]) / hg) : max(0.0, ((q_next - Λ[g_id]) / hg) / hs)
+                q_rem_g = max(0.0, q_next - Λ[g_id])
+                dt_g = hs == 1.0 ? (q_rem_g / hg) : _fs_div_scaled_denom(q_rem_g, 1.0, hg, hs)
                 if dt_g < dt_drv
                     dt_drv = dt_g
                     g_star = g_id
@@ -1900,8 +1943,68 @@ function _individual_inner_loop!(
             if n_out > 1
                 if use_l1_B
                     u_entry = _choose_entry_compartment(noise, @view(l1.P[grp.class_idx, :]), l1.autonomous, eid)
-                    found_o = findfirst(==(u_entry), grp.outcome_dests)
-                    out_idx = found_o === nothing ? 1 : found_o
+                    n_match = 0
+                    first_match = 0
+                    for oi in 1:n_out
+                        if grp.outcome_dests[oi] == u_entry
+                            n_match += 1
+                            first_match == 0 && (first_match = oi)
+                        end
+                    end
+                    if n_match == 1
+                        out_idx = first_match
+                    elseif n_match > 1
+                        # R26-H5: Multiple counter-distinct reactions share canonical destination `u_entry`;
+                        # select among them using their relative hazards on an independent noise sub-coordinate (2)
+                        # so Level-1 destination selection remains 100% pathwise identical to `SellkeFinalSize`.
+                        if has_driven_rxs
+                            if !has_het_inf
+                                driven_h_eval.eval!(h_buf, u_counts, t)
+                                fill!(h_exp_buf, 0)
+                            else
+                                _eval_driven_hazards_het!(h_buf, h_alt_buf, driven_h_eval,
+                                                          driven_het_base_eval, het_rx_mode,
+                                                          u_counts, u_eff, t, u_eff_exp, h_exp_buf)
+                            end
+                        end
+                        rpos = grp_rx_pos[g_star]
+                        max_e_o = typemin(Int)
+                        for oi in 1:n_out
+                            grp.outcome_dests[oi] == u_entry || continue
+                            for local_ri in grp.outcome_rx_groups[oi]
+                                idx_k = rpos[local_ri]
+                                hv = h_buf[idx_k]
+                                if hv > 0.0
+                                    _, eh = frexp(hv)
+                                    et = eh + h_exp_buf[idx_k]
+                                    et > max_e_o && (max_e_o = et)
+                                end
+                            end
+                        end
+                        for oi in 1:n_out
+                            if grp.outcome_dests[oi] != u_entry
+                                outcome_w[oi] = 0.0
+                                continue
+                            end
+                            w = 0.0
+                            if max_e_o > typemin(Int)
+                                for local_ri in grp.outcome_rx_groups[oi]
+                                    idx_k = rpos[local_ri]
+                                    hv = h_buf[idx_k]
+                                    if hv > 0.0
+                                        mh, eh = frexp(hv)
+                                        sh = (eh + h_exp_buf[idx_k]) - max_e_o
+                                        sh >= -1074 && (w += ldexp(mh, sh))
+                                    end
+                                end
+                            end
+                            outcome_w[oi] = w
+                        end
+                        out_idx = sum(@view(outcome_w[1:n_out])) > 0.0 ?
+                                  draw_categorical(noise, @view(outcome_w[1:n_out]), eid, 2, 1) : first_match
+                    else
+                        out_idx = 1
+                    end
                 else
                     rpos = grp_rx_pos[g_star]
                     h_max_o = 0.0
@@ -2512,9 +2615,9 @@ function _simulate_individual(report::CompilationReport,
     end
 
     # Optional canonical Level-1 B matrix for exact floating-point parity with SellkeFinalSize
+    # R26-H5: Keep enabled even when counter-distinct reactions share a destination (two-stage draw)
     use_l1_B = (report.level === :final_size && report.level1 !== nothing &&
-                exit_grouping === :role && nG == nD &&
-                all(g -> allunique(g.outcome_dests), groups))
+                exit_grouping === :role && nG == nD)
     l1_arg = use_l1_B ? report.level1 : nothing
 
     # Prepare saveat schedule

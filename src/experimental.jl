@@ -204,21 +204,21 @@ function _dsa_survival_curve_internal(spec::DSASpec, t_grid::AbstractVector{<:Re
     @inline function rk4_log(h_cum, li, lH, h)
         i1 = exp(li);                 s1 = exp(-h_cum)
         k1h = β * i1;                 k1li = β * s1 - γ
-        h2 = h_cum + 0.5 * h * k1h;   li2 = li + 0.5 * h * k1li
+        h2 = h_cum + 0.5 * (h * k1h); li2 = li + 0.5 * (h * k1li)
         i2 = exp(li2);                s2 = exp(-h2)
         k2h = β * i2;                 k2li = β * s2 - γ
-        h3 = h_cum + 0.5 * h * k2h;   li3 = li + 0.5 * h * k2li
+        h3 = h_cum + 0.5 * (h * k2h); li3 = li + 0.5 * (h * k2li)
         i3 = exp(li3);                s3 = exp(-h3)
         k3h = β * i3;                 k3li = β * s3 - γ
         h4 = h_cum + h * k3h;         li4 = li + h * k3li
         i4 = exp(li4);                s4 = exp(-h4)
         k4h = β * i4;                 k4li = β * s4 - γ
-        h_new = h_cum + (h / 6.0) * (k1h + 2k2h + 2k3h + k4h)
-        li_new = li + (h / 6.0) * (k1li + 2k2li + 2k3li + k4li)
+        h_new = h_cum + (h * k1h) / 6.0 + (h * k2h) / 3.0 + (h * k3h) / 3.0 + (h * k4h) / 6.0
+        li_new = li + (h * k1li) / 6.0 + (h * k2li) / 3.0 + (h * k3li) / 3.0 + (h * k4li) / 6.0
         lH_new = if β > 0.0 && h > 0.0
             l2 = log(2.0)
             l_sum = _dsa_logaddexp(_dsa_logaddexp(li, li2 + l2), _dsa_logaddexp(li3 + l2, li4))
-            log_dH = log(h / 6.0) + log_β + l_sum
+            log_dH = log(h) - log(6.0) + log_β + l_sum
             _dsa_logaddexp(lH, log_dH)
         else
             lH
@@ -246,8 +246,18 @@ function _dsa_survival_curve_internal(spec::DSASpec, t_grid::AbstractVector{<:Re
                     throw(ArgumentError("dsa_survival_curve step size underflowed at t=$t (dt_max=$dt_max, t_target=$t_target); use a smaller time range or larger dt_max."))
                 end
                 h1, li1, lH1 = rk4_log(H, logI, logH, h)
-                hm, lim, lHm = rk4_log(H, logI, logH, 0.5 * h)
-                h2, li2, lH2 = rk4_log(hm, lim, lHm, 0.5 * h)
+                h_half = 0.5 * h
+                if h_half == 0.0
+                    valid_phys = isfinite(h1) && isfinite(li1) && h1 >= H - 1e-9
+                    if valid_phys
+                        h_acc = max(H, h1); li_acc = li1; lH_acc = lH1
+                        accepted = true
+                        continue
+                    end
+                    throw(ArgumentError("dsa_survival_curve step size underflowed at t=$t (dt_max=$dt_max, t_target=$t_target); use a smaller time range or larger dt_max."))
+                end
+                hm, lim, lHm = rk4_log(H, logI, logH, h_half)
+                h2, li2, lH2 = rk4_log(hm, lim, lHm, h_half)
                 valid_phys = isfinite(h1) && isfinite(li1) &&
                              isfinite(h2) && isfinite(li2) &&
                              h2 >= H - 1e-9

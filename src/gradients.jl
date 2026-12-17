@@ -196,7 +196,37 @@ function hybrid_saltation_sensitivity(a::Real, b::Real, β::Real, η::Real,
     else
         -sign(jump_vel) * exp(log(abs(jump_vel)) + log(Qf) - log_hdot - log(βf))
     end
-    dyT_dη = jump_vel == 0.0 ? 0.0 : (jump_vel * dt_star_dη)
+    dyT_dη = if jump_vel == 0.0
+        0.0
+    elseif isfinite(dt_star_dη) && isfinite(jump_vel * dt_star_dη)
+        jump_vel * dt_star_dη
+    else
+        # R26-L6: Factor jump_vel into dt_star_dη terms so tiny jump_vel * huge dt_star_dη stays finite
+        lj = log(abs(jump_vel))
+        sj = sign(jump_vel)
+        if k == 0.0 || (isfinite(rate0) && rate0 > 0.0 && (log(abs(k)) + log(Qf) - log_rate0) < -27.631021115928547)
+            term1 = (y0f == 0.0 || t_star == 0.0) ? 0.0 :
+                    (sj * sign(y0f) * exp(lj + log(abs(y0f)) + log(t_star)))
+            term2 = (af == 0.0 || t_star == 0.0) ? 0.0 :
+                    (0.5 * sj * sign(af) * exp(lj + log(abs(af)) + 2.0 * log(t_star)))
+            -(term1 + term2)
+        else
+            u_loc = k * t_star
+            if abs(u_loc) < 1e-3
+                ψ_loc = 0.5 + u_loc * (1.0 / 3.0 + u_loc * (0.125 + u_loc * (1.0 / 30.0 + u_loc / 144.0)))
+                term1 = y0f == 0.0 ? 0.0 : (sj * sign(y0f) * exp(lj + log(abs(y0f)) + log(Qf) - log_hdot))
+                term2 = (af == 0.0 || t_star == 0.0) ? 0.0 :
+                        (sj * sign(af) * sign(ψ_loc) * exp(lj + log(abs(af)) + 2.0 * log(t_star) + log(abs(ψ_loc)) - u_loc))
+                -(term1 + term2)
+            else
+                c_qoh = y0f - af / k
+                term1 = c_qoh == 0.0 ? 0.0 : (sj * sign(c_qoh) * exp(lj + log(abs(c_qoh)) + log(Qf) - log_hdot))
+                term2 = (af == 0.0 || t_star == 0.0) ? 0.0 :
+                        (sj * sign(af / k) * exp(lj + log(abs(af)) - log(abs(k)) + log(t_star)))
+                -(term1 + term2)
+            end
+        end
+    end
     dyT_dc = y_minus
     dyT_dd = 1.0
 
@@ -734,7 +764,7 @@ function coupled_fd_gradient(prob::SellkeProblem, param::Symbol, f;
             v_hi = Float64(f(u_hi))
             v_lo = Float64(f(u_lo))
             vals[r] = _safe_midpoint(v_lo, v_hi)
-            grads[r] = (v_hi - v_lo) / (2.0 * h)
+            grads[r] = (0.5 * v_hi - 0.5 * v_lo) / h
         end
         return _make_gradient_estimate(param, :coupled_fd_split, vals, grads, t0)
     elseif coupling === :sellke || coupling === :independent
@@ -749,7 +779,7 @@ function coupled_fd_gradient(prob::SellkeProblem, param::Symbol, f;
             v_hi = Float64(f(sol_hi))
             v_lo = Float64(f(sol_lo))
             vals[r] = _safe_midpoint(v_lo, v_hi)
-            grads[r] = (v_hi - v_lo) / (2.0 * h)
+            grads[r] = (0.5 * v_hi - 0.5 * v_lo) / h
         end
         meth = coupling === :sellke ? :coupled_fd_sellke : :coupled_fd_independent
         return _make_gradient_estimate(param, meth, vals, grads, t0)
@@ -1453,17 +1483,16 @@ function network_sir_message_passing(W::AbstractMatrix{<:Real},
         r_e = wij + γf[j] + in_sum
         r_e > max_rate && (max_rate = r_e)
     end
-    n_sub = max_rate > 0.0 ? max(1, ceil(Int, _lr_safe_prod2(h, max_rate) / 0.2)) : 1
-    n_sub <= 1_000_000 ||
-        throw(ArgumentError("network_sir_message_passing: step size dt=$dt requires $n_sub RK4 substeps per output step (max_rate=$max_rate); pass a smaller dt."))
+    sub_f = max_rate > 0.0 ? (_lr_safe_prod2(h, max_rate) / 0.2) : 1.0
+    (isfinite(sub_f) && sub_f <= 1_000_000.0) ||
+        throw(ArgumentError("network_sir_message_passing: step size dt=$dt requires too many RK4 substeps per output step (sub_f=$sub_f, max_rate=$max_rate); pass a smaller dt."))
+    n_sub = max_rate > 0.0 ? max(1, ceil(Int, sub_f)) : 1
     h_sub = h / n_sub
-    hs6 = h_sub / 6.0
-    hs3 = h_sub / 3.0
     k1 = similar(y); k2 = similar(y); k3 = similar(y); k4 = similar(y); yt = similar(y)
     for step in 1:n_steps
         for _ in 1:n_sub
             rhs!(k1, y)
-            # R25-M42: Scale each RK4 stage by h_sub before summing to prevent stage-sum overflow
+            # R25-M42 / R26-M19: Multiply by h_sub before dividing by 6/3 so subnormal h_sub never underflows
             @inbounds for idx_y in eachindex(y)
                 yt[idx_y] = y[idx_y] + 0.5 * (h_sub * k1[idx_y])
             end
@@ -1477,7 +1506,8 @@ function network_sir_message_passing(W::AbstractMatrix{<:Real},
             end
             rhs!(k4, yt)
             @inbounds for idx_y in eachindex(y)
-                y[idx_y] += hs6 * k1[idx_y] + hs3 * k2[idx_y] + hs3 * k3[idx_y] + hs6 * k4[idx_y]
+                y[idx_y] += (h_sub * k1[idx_y]) / 6.0 + (h_sub * k2[idx_y]) / 3.0 +
+                            (h_sub * k3[idx_y]) / 3.0 + (h_sub * k4[idx_y]) / 6.0
             end
         end
         record_row!(step + 1, y)

@@ -471,9 +471,16 @@ end
 function survival_laplace(m::MultiHitThreshold, H::Real)
     Hf = float(H)
     T = promote_type(typeof(Hf), Distributions.partype(m.dist))
-    _primal_f64(Hf) < 0.0 && return one(T)
+    Hp = _primal_f64(Hf)
+    Hp < 0.0 && return one(T)
     if Hf isa AbstractFloat && Distributions.partype(m.dist) <: AbstractFloat
         return convert(T, _safe_ccdf(m.dist, Float64(Hf)))
+    elseif m.dist isa Gamma || m.dist isa Erlang
+        Hp == 0.0 && return one(T)
+        isinf(Hp) && return zero(T)
+        α = convert(T, Distributions.shape(m.dist))
+        θ = convert(T, Distributions.scale(m.dist))
+        return convert(T, exp(_gamma_logq_ad(α, convert(T, Hf) / θ)))
     end
     return convert(T, Distributions.ccdf(m.dist, Hf))
 end
@@ -858,15 +865,43 @@ function effective_hazard(m::MultiHitThreshold, H::Real)
         α, θ = Distributions.shape(d), Distributions.scale(d)
         αp = _primal_f64(α)
         if Hp <= 0.0
-            if αp == 1.0
+            if αp == 1.0 && α isa Union{AbstractFloat, Integer}
+                return convert(T, inv(θ))
+            elseif αp == 1.0
                 return convert(T, inv(θ))
             elseif αp > 1.0
-                return convert(T, αp == 2.0 ? (2 / (θ * θ)) * Hf : zero(T))
+                return convert(T, αp == 2.0 ? (convert(T, 2.0) / (convert(T, θ) * convert(T, θ))) * convert(T, Hf) : zero(T))
             else
                 return convert(T, Inf)
             end
+        elseif isinf(Hp) && Hp > 0.0
+            if αp == 1.0 && α isa Union{AbstractFloat, Integer}
+                return convert(T, inv(θ))
+            elseif αp > 1.0
+                return convert(T, Inf)
+            elseif αp < 1.0
+                return zero(T)
+            else
+                return convert(T, inv(θ))
+            end
         end
         return convert(T, exp(log(convert(T, α)) - log(convert(T, θ)) + (convert(T, α) - one(T)) * (log(convert(T, Hf)) - log(convert(T, θ)))))
+    elseif d isa Gamma || d isa Erlang
+        α, θ = Distributions.shape(d), Distributions.scale(d)
+        αp = _primal_f64(α)
+        if Hp <= 0.0
+            return αp == 1.0 ? convert(T, inv(θ)) : (αp > 1.0 ? zero(T) : convert(T, Inf))
+        elseif isinf(Hp) && Hp > 0.0
+            return convert(T, inv(θ))
+        end
+        αT = convert(T, α)
+        θT = convert(T, θ)
+        z = convert(T, Hf) / θT
+        lp = (αT - one(T)) * log(z) - z - log(θT) - SpecialFunctions.loggamma(αT)
+        lc = (α isa Union{AbstractFloat, Integer} && θ isa Union{AbstractFloat, Integer} && Hf isa AbstractFloat) ?
+             convert(T, Float64(Distributions.logccdf(d, Hp))) :
+             _gamma_logq_ad(αT, z)
+        return convert(T, exp(lp - lc))
     end
     if Hf isa AbstractFloat && Distributions.partype(d) <: AbstractFloat
         # Log-domain hazard pdf / ccdf avoids underflow in deep survival tails (e.g. H = 800)
@@ -1277,31 +1312,63 @@ function remaining_susceptibility_var(m::MultiHitThreshold, H::Real)
         α, θ = Distributions.shape(d), Distributions.scale(d)
         αp = _primal_f64(α)
         if Hp <= 0.0
-            αp == 1.0 && return zero(T)
-            αp == 2.0 && return convert(T, -2 / (θ * θ))
-            αp == 3.0 && return convert(T, -(6 / (θ * θ * θ)) * Hf)
+            (αp == 1.0 && α isa Union{AbstractFloat, Integer}) && return zero(T)
+            αp == 2.0 && return convert(T, -exp(log(convert(T, 2.0)) - convert(T, 2.0) * log(convert(T, θ))))
+            αp == 3.0 && return convert(T, -exp(log(convert(T, 6.0)) - convert(T, 3.0) * log(convert(T, θ))) * convert(T, Hf))
             αp > 2.0 && return zero(T)
-            return convert(T, αp > 1.0 ? -Inf : Inf)
+            return convert(T, αp > 1.0 ? -Inf : (αp < 1.0 ? Inf : zero(T)))
+        elseif isinf(Hp) && Hp > 0.0
+            (αp == 1.0 && α isa Union{AbstractFloat, Integer}) && return zero(T)
+            αp == 2.0 && return convert(T, -exp(log(convert(T, 2.0)) - convert(T, 2.0) * log(convert(T, θ))))
+            return αp > 2.0 ? convert(T, -Inf) : zero(T)
         end
+        (α isa Union{AbstractFloat, Integer} && αp == 1.0) && return zero(T)
         # h(H) = (α / θ) * (H / θ)^(α - 1) => -h'(H) = -(α (α - 1) / θ^2) * (H / θ)^(α - 2)
-        return convert(T, -(α * (α - one(α)) / (θ * θ)) * (Hf / θ)^(α - 2))
+        # Compute magnitude in log space with (α - 1) factored out to prevent overflow/underflow and preserve Dual at α = 1.
+        αT = convert(T, α)
+        θT = convert(T, θ)
+        HT = convert(T, Hf)
+        log_mag = log(αT) - convert(T, 2.0) * log(θT) + (αT - convert(T, 2.0)) * (log(HT) - log(θT))
+        return convert(T, -(αT - one(T)) * exp(log_mag))
     elseif d isa Gamma || d isa Erlang
-        # R24-M31 / R25-M17: Exact cancellation-free -h'(H) for Gamma/Erlang
+        # R24-M31 / R25-M17 / R26-M10 / R26-M12: Exact cancellation-free -h'(H) for Gamma/Erlang
         # Using R(z) = Γ(α, z) / (z^(α-1) e^(-z)) so h(H) = 1/(θ R(z)) and -h'(H) = R'(z) / (θ^2 R(z)^2).
         α, θ = Distributions.shape(d), Distributions.scale(d)
         αp = _primal_f64(α)
         θp = _primal_f64(θ)
         if Hp <= 0.0
             αp == 1.0 && return zero(T)
-            αp == 2.0 && return convert(T, -one(T) / (θ * θ))
+            αp == 2.0 && return convert(T, -exp(-convert(T, 2.0) * log(convert(T, θ))))
             αp > 2.0 && return zero(T)
             return convert(T, αp > 1.0 ? -Inf : Inf)
+        elseif isinf(Hp) && Hp > 0.0
+            return zero(T)
         end
-        αp == 1.0 && return zero(T)
+        (α isa Union{AbstractFloat, Integer} && αp == 1.0) && return zero(T)
         z = convert(T, Hf) / convert(T, θ)
         zp = _primal_f64(z)
         if isinteger(αp) && 2.0 <= αp <= 25.0 && α isa Union{AbstractFloat, Integer}
             k_int = Int(αp)
+            if zp <= 1.0
+                # R26-M12: Multiply through by z^(k-1): P(z) = ∑_{j=0}^{k-1} ((k-1)!/j!) z^j,
+                # Q(z) = ∑_{j=0}^{k-2} (k-1-j)((k-1)!/j!) z^j => -h'(H) = -(z^(k-2) * Q(z)) / (θ^2 * P(z)^2)
+                c_j = one(T)
+                for m_i in 2:(k_int - 1)
+                    c_j *= convert(T, m_i)
+                end
+                P_val = c_j
+                Q_val = convert(T, k_int - 1) * c_j
+                for j in 1:(k_int - 1)
+                    c_j = c_j * z / convert(T, j)
+                    P_val += c_j
+                    if j <= k_int - 2
+                        Q_val += convert(T, k_int - 1 - j) * c_j
+                    end
+                end
+                log_mag = (k_int == 2 ? zero(T) : (convert(T, k_int - 2) * log(z))) +
+                          log(Q_val) - convert(T, 2.0) * (log(convert(T, θ)) + log(P_val))
+                return convert(T, -exp(log_mag))
+            end
             inv_z = inv(z)
             # Exact finite polynomial R(z) = ∑_{m=0}^{k-1} c_m z^{-m} and R'(z) = -∑_{m=1}^{k-1} m c_m z^{-(m+1)}
             R_val = one(T)
@@ -1392,25 +1459,56 @@ function _solve_laplace_fixed_point(m::AbstractSusceptibilityMap, scale_β::Floa
         end
         return _laplace_inf_drop(m, h)
     end
-    g(h) = scale_β * (s0f * delta_phi(h) + i0f * eb) - h
+    @inline function _rhs_h(h::Float64)::Float64
+        dphi = delta_phi(h)
+        t1 = (s0f > 0.0 && dphi > 0.0) ? _fs_safe_prod3(scale_β, s0f, dphi) : 0.0
+        t2 = (i0f > 0.0 && eb > 0.0) ? _fs_safe_prod3(scale_β, i0f, eb) : 0.0
+        return t1 + t2
+    end
+    g(h) = _rhs_h(h) - h
     h_bound = scale_β * (s0f + i0f) * eb
     if isnan(h_bound) || h_bound <= 0.0
         s_fin0 = s0f * Float64(survival_laplace(m, 0.0))
         z_fin0 = m isa MultiHitThreshold ? (s0f * _safe_cdf(m.dist, 0.0)) : (s0f * _laplace_surv_drop(m, 0.0))
         return (final_size = z_fin0, total_hazard = 0.0, susceptible_final = s_fin0)
     elseif isinf(h_bound)
-        # R25-H2: Unrepresentably large upper hazard bound -> check if positive branch diverges to Inf
-        if i0f > 0.0 || (is_completely_monotone(m) && (let eab = mean_sus_inf_product(m); !isfinite(eab) || scale_β * s0f * eab > 1.0 end))
+        # R25-H2 / R26-H12: Upper bound overflowed Float64, but an actual finite fixed point may still exist
+        # (e.g. tiny delta_phi(h) or small i0f * scale_β * eb on a non-monotone/multi-hit threshold map).
+        h_fin_cap = Inf
+        if g(floatmax(Float64)) <= 0.0
+            h_fin_cap = floatmax(Float64)
+        elseif i0f > 0.0 && !is_completely_monotone(m)
+            t2_base = _fs_safe_prod3(scale_β, i0f, eb)
+            if isfinite(t2_base) && t2_base > 0.0
+                h_try = t2_base
+                for _ in 1:1100
+                    if g(h_try) <= 0.0
+                        h_fin_cap = h_try
+                        break
+                    end
+                    h_next = h_try < 0.5 * floatmax(Float64) ? (2.0 * h_try) : floatmax(Float64)
+                    h_next == h_try && break
+                    h_try = h_next
+                end
+            end
+        end
+        if isfinite(h_fin_cap)
+            h_bound = h_fin_cap
+        elseif i0f > 0.0 || (is_completely_monotone(m) && (let eab = mean_sus_inf_product(m); !isfinite(eab) || scale_β * s0f * eab > 1.0 end))
             s_fin_inf = s0f * Float64(survival_laplace(m, Inf))
             z_fin_inf = m isa MultiHitThreshold ? (s0f * _safe_cdf(m.dist, Inf)) : (s0f * _laplace_surv_drop(m, Inf))
             return (final_size = z_fin_inf, total_hazard = Inf, susceptible_final = s_fin_inf)
+        else
+            h_bound = floatmax(Float64)
         end
-        h_bound = floatmax(Float64)
     end
     h_max_raw = h_bound * 1.01 + 4.0 * eps(h_bound)
     h_max = isfinite(h_max_raw) ? max(floatmin(Float64), h_max_raw) : floatmax(Float64)
     while g(h_max) > 0.0 && h_max < 1e300
         h_max *= 2.0
+    end
+    if g(h_max) > 0.0 && h_max < floatmax(Float64) && g(floatmax(Float64)) <= 0.0
+        h_max = floatmax(Float64)
     end
     if g(h_max) > 0.0
         # Root exceeds Float64 range
@@ -1794,7 +1892,8 @@ function laplace_sellke_ode(m::AbstractSusceptibilityMap, β::Real, γ::Real,
     # Sub-step for numerical stability when rates are large (guard non-finite E[AB] e.g. Weibull(0.5))
     eab = mean_sus_inf_product(m)
     rate_est = (isfinite(eab) && eab > 0.0) ? (βf * (s0f * eab + i0f * eb) + γf) : (βf * (s0f + i0f) * eb + γf)
-    sub = clamp(ceil(Int, h_grid * rate_est / 0.1), 1, 10_000)
+    sub_f = _lr_safe_prod2(h_grid, rate_est) / 0.1
+    sub = (!isfinite(sub_f) || sub_f >= 10_000.0) ? 10_000 : max(1, ceil(Int, sub_f))
     hs = h_grid / sub
 
     t_grid = range(t0, t1; length = n_steps + 1)
@@ -1816,12 +1915,10 @@ function laplace_sellke_ode(m::AbstractSusceptibilityMap, β::Real, γ::Real,
             k2H, k2Wc, k2We = rhs(max(0.0, H + 0.5 * (hs * k1H)), W_c + 0.5 * (hs * k1Wc), W_e + 0.5 * (hs * k1We))
             k3H, k3Wc, k3We = rhs(max(0.0, H + 0.5 * (hs * k2H)), W_c + 0.5 * (hs * k2Wc), W_e + 0.5 * (hs * k2We))
             k4H, k4Wc, k4We = rhs(max(0.0, H + hs * k3H), W_c + hs * k3Wc, W_e + hs * k3We)
-            # R25-M42: Scale each RK4 stage by hs/6 (or hs/3) BEFORE summing to prevent stage-sum overflow
-            hs6 = hs / 6.0
-            hs3 = hs / 3.0
-            H = max(H, H + (hs6 * k1H + hs3 * k2H + hs3 * k3H + hs6 * k4H))
-            W_c = W_c + (hs6 * k1Wc + hs3 * k2Wc + hs3 * k3Wc + hs6 * k4Wc)
-            W_e = W_e + (hs6 * k1We + hs3 * k2We + hs3 * k3We + hs6 * k4We)
+            # R25-M42 / R26-M19: Multiply by hs before dividing by 6/3 so subnormal hs never underflows
+            H = max(H, H + ((hs * k1H) / 6.0 + (hs * k2H) / 3.0 + (hs * k3H) / 3.0 + (hs * k4H) / 6.0))
+            W_c = W_c + ((hs * k1Wc) / 6.0 + (hs * k2Wc) / 3.0 + (hs * k3Wc) / 3.0 + (hs * k4Wc) / 6.0)
+            W_e = W_e + ((hs * k1We) / 6.0 + (hs * k2We) / 3.0 + (hs * k3We) / 3.0 + (hs * k4We) / 6.0)
         end
     end
     return (t = ts, S = S_vec, I = I_vec, I_eff = Ieff_vec, R = R_vec, H = H_vec, h_eff = heff_vec)
@@ -2065,6 +2162,12 @@ function dwell_laplace(d::UnivariateDistribution, s::Real)::Float64
         end
         denom = p - q * expm1(-sf)
         return denom > 0.0 ? exp(r * (log(p) - log(denom))) : Inf
+    elseif d isa LogNormal && Float64(d.σ) == 0.0
+        v = exp(Float64(d.μ))
+        if isinf(v)
+            return sf > 0.0 ? 0.0 : (sf < 0.0 ? Inf : 1.0)
+        end
+        return (sf == 0.0 || v == 0.0) ? 1.0 : exp(-sf * v)
     elseif d isa Uniform
         a, b = Float64(Distributions.minimum(d)), Float64(Distributions.maximum(d))
         Δ = b - a
@@ -2395,10 +2498,42 @@ function dwell_laplace(d::UnivariateDistribution, s::Real)::Float64
                         return exp(-sf * lo_eff) * (num_r / den_r)
                     end
                 end
-                # Large negative αΔ overflow guard in log space
-                log_num = αΔ < -40.0 ? (-αΔ - log(-αΔ)) : log(_phi_expm1(αΔ))
-                log_den = λΔ > 40.0 ? (-log(λΔ)) : log(_phi_expm1(λΔ))
-                return exp(-sf * lo_eff + log_num - log_den)
+                # R26-M13: Overflow-safe log-domain evaluation when λΔ or αΔ overflows Float64 or αΔ < -700
+                if sf >= 0.0 && (isinf(λΔ) || λΔ > 700.0)
+                    log_sθ = sf > 0.0 ? (log(sf) + log(θ)) : -Inf
+                    l1p = sf == 0.0 ? 0.0 : (log_sθ > 40.0 ? log_sθ : log1p(exp(log_sθ)))
+                    return exp(-sf * lo_eff - l1p)
+                end
+                log_λΔ = log(Δ) - log(θ)
+                log_den = (isinf(λΔ) || λΔ > 40.0) ? (-log_λΔ) : log(_phi_expm1(λΔ))
+                if sf >= 0.0
+                    # λΔ <= 700, so αΔ overflowed due to sf * Δ == Inf
+                    log_αΔ = log(sf) + log(Δ)
+                    return exp(-sf * lo_eff - log_αΔ - log_den)
+                end
+                # sf < 0.0
+                s_theta = sf * θ
+                if isinf(s_theta) || s_theta < -1.0
+                    # αΔ < 0: if -αΔ overflows Float64, (-αΔ) dominates log(-αΔ) and -log_den -> +Inf
+                    neg_αΔ = (-sf) * Δ - λΔ
+                    if !isfinite(neg_αΔ)
+                        return Inf
+                    elseif neg_αΔ > 40.0
+                        return exp(-sf * lo_eff + neg_αΔ - log(neg_αΔ) - log_den)
+                    else
+                        return exp(-sf * lo_eff + log(_phi_expm1(-neg_αΔ)) - log_den)
+                    end
+                elseif s_theta == -1.0
+                    return exp(-sf * lo_eff - log_den)
+                else
+                    # -1 < sf * θ < 0 => αΔ = λΔ * (1 + sf * θ) > 0
+                    log_1p = log1p(s_theta)
+                    log_αΔ = log_λΔ + log_1p
+                    if log_αΔ > 3.7
+                        return exp(-sf * lo_eff - log_αΔ - log_den)
+                    end
+                    return exp(-sf * lo_eff + log(_phi_expm1(exp(log_αΔ))) - log_den)
+                end
             end
         end
         return _dwell_laplace_generic(d, sf)
@@ -2462,7 +2597,7 @@ function _dwell_laplace_generic(d::UnivariateDistribution, sf::Float64)::Float64
             end
         end
         # Check known MGF divergence for s < 0 (heavy-tailed distributions)
-        if sf < 0.0 && (d isa LogNormal || d isa Pareto || d isa Cauchy)
+        if sf < 0.0 && ((d isa LogNormal && Float64(d.σ) > 0.0) || d isa Pareto || d isa Cauchy)
             return Inf
         end
         # Adaptive quadrature on bulk [0, 0.99] with scale-aware lower-tail breakpoints
@@ -2584,11 +2719,15 @@ function branching_extinction_prob(dwell_dist::UnivariateDistribution, β::Real)
     end
     _g_surv(p_lo) <= 0.0 && return 1.0
     p_star = Roots.find_zero(_g_surv, (p_lo, 1.0), Roots.Brent(); xatol = 0.0, xrtol = 1e-14)
+    if p_star >= 1.0 - 1e-12
+        # R26-M15: Avoid 1 - p_star cancellation for tiny extinction probabilities via fixed-point identity q = L(β p*)
+        return clamp(dwell_laplace(dwell_dist, βf * p_star), 0.0, 1.0)
+    end
     return clamp(1.0 - p_star, 0.0, 1.0)
 end
 
 function _has_zero_mgf_radius(d::UnivariateDistribution)::Bool
-    if d isa LogNormal || d isa Pareto || d isa Cauchy
+    if (d isa LogNormal && Float64(d.σ) > 0.0) || d isa Pareto || d isa Cauchy
         return true
     elseif d isa Weibull
         return Float64(Distributions.shape(d)) < 1.0

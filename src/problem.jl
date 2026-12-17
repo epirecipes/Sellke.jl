@@ -569,8 +569,13 @@ SymbolicIndexingInterface.symbolic_container(sol::SellkeSolution) = sol.report.s
 SymbolicIndexingInterface.is_timeseries(::Type{<:SellkeSolution}) = SymbolicIndexingInterface.Timeseries()
 SymbolicIndexingInterface.state_values(sol::SellkeSolution) = sol.u
 SymbolicIndexingInterface.current_time(sol::SellkeSolution) = sol.t
-SymbolicIndexingInterface.parameter_values(sol::SellkeSolution) = sol.prob.p
-SymbolicIndexingInterface.parameter_values(prob::SellkeProblem) = prob.p
+function _canonical_param_values(prob::SellkeProblem)::Vector{Float64}
+    ad = prob.report.structural.adapted
+    pv = prob.report.param_values
+    return Float64[pv[p] for p in ad.parameters]
+end
+SymbolicIndexingInterface.parameter_values(sol::SellkeSolution) = _canonical_param_values(sol.prob)
+SymbolicIndexingInterface.parameter_values(prob::SellkeProblem) = _canonical_param_values(prob)
 SymbolicIndexingInterface.state_values(prob::SellkeProblem) = prob.u0
 
 # ---------------------------------------------------------------------------

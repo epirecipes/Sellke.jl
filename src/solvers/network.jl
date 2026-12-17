@@ -15,7 +15,9 @@ Exact event-driven Sellke trajectory engine for structured populations (Mileston
 
 Supports arbitrary non-exponential autonomous passage times (`Gamma`, `Weibull`, `Dirac`,
 `@branch`, `CompetingRisks`), non-`:fresh` initial conditions, individual heterogeneity,
-re-entry (SIRS), and exact neighbor-weighted `save_transmission_tree = true`.
+re-entry (SIRS), and exact neighbor-weighted `save_transmission_tree = true` (supported for
+`NetworkContact`, `SpatialKernel`, and `MultiLayer`; `Households` does not record a
+transmission tree).
 """
 struct SellkeNetwork{C <: AbstractContactStructure} <: AbstractSellkeAlgorithm
     contact::C
@@ -387,7 +389,13 @@ function _simulate_network_graph(report::CompilationReport,
     in_inf_sub = _compute_network_inf_subsystem(sc, auto_exits_vec, nparams.κ_by_comp)
 
     has_global = β_global > 0.0
-    bg_per_N = β_global / Float64(N)
+    bg_per_N_v, bg_per_N_e = if has_global
+        mβ, eβ = frexp(β_global)
+        mN, eN = frexp(Float64(N))
+        _lr_me_norm(mβ / mN, eβ - eN)
+    else
+        (0.0, 0)
+    end
 
     # Structure-of-Arrays per-node state (Bootsma & van Boven 2026)
     Q = Vector{Float64}(undef, N)
@@ -765,7 +773,7 @@ function _simulate_network_graph(report::CompilationReport,
     while t <= t_end
         t_auto = isempty(event_heap) ? Inf : first(event_heap).time
         λ_glob_v, λ_glob_e = (has_global && I_glob_v_ref[] > 0.0) ?
-                             _lr_me_mul(bg_per_N, 0, I_glob_v_ref[], I_glob_e_ref[]) : (0.0, 0)
+                             _lr_me_mul(bg_per_N_v, bg_per_N_e, I_glob_v_ref[], I_glob_e_ref[]) : (0.0, 0)
         λ_glob = _lr_me_to_f64(λ_glob_v, λ_glob_e)
 
         t_inf = Inf
@@ -1420,14 +1428,24 @@ function _simulate_households(report::CompilationReport,
         c_chosen = if n_inf_c == 1
             inf_comps[1]
         else
-            bg_N = hh.β_global / Float64(N)
-            bl_h = hh.β_local / hh_denom[h]
+            bg_v, bg_e = if hh.β_global > 0.0
+                mβ, eβ = frexp(hh.β_global); mN, eN = frexp(Float64(N))
+                _lr_me_norm(mβ / mN, eβ - eN)
+            else
+                (0.0, 0)
+            end
+            bl_v, bl_e = if hh.β_local > 0.0
+                mβ, eβ = frexp(hh.β_local); md, ed = frexp(hh_denom[h])
+                _lr_me_norm(mβ / md, eβ - ed)
+            else
+                (0.0, 0)
+            end
             max_exp = typemin(Int)
             @inbounds for ci in 1:n_inf_c
-                wg_v, wg_e = (bg_N > 0.0 && I_eff_tot_by_c_v[ci] > 0.0) ?
-                             _lr_me_mul(bg_N, 0, I_eff_tot_by_c_v[ci], I_eff_tot_by_c_e[ci]) : (0.0, 0)
-                wl_v, wl_e = (bl_h > 0.0 && I_eff_hh_by_c_v[ci, h] > 0.0) ?
-                             _lr_me_mul(bl_h, 0, I_eff_hh_by_c_v[ci, h], I_eff_hh_by_c_e[ci, h]) : (0.0, 0)
+                wg_v, wg_e = (bg_v > 0.0 && I_eff_tot_by_c_v[ci] > 0.0) ?
+                             _lr_me_mul(bg_v, bg_e, I_eff_tot_by_c_v[ci], I_eff_tot_by_c_e[ci]) : (0.0, 0)
+                wl_v, wl_e = (bl_v > 0.0 && I_eff_hh_by_c_v[ci, h] > 0.0) ?
+                             _lr_me_mul(bl_v, bl_e, I_eff_hh_by_c_v[ci, h], I_eff_hh_by_c_e[ci, h]) : (0.0, 0)
                 wv, we = _lr_me_add(wg_v, wg_e, wl_v, wl_e)
                 if wv > 0.0 && we > max_exp
                     max_exp = we
@@ -1436,10 +1454,10 @@ function _simulate_households(report::CompilationReport,
             if max_exp > typemin(Int)
                 tot_w = 0.0
                 @inbounds for ci in 1:n_inf_c
-                    wg_v, wg_e = (bg_N > 0.0 && I_eff_tot_by_c_v[ci] > 0.0) ?
-                                 _lr_me_mul(bg_N, 0, I_eff_tot_by_c_v[ci], I_eff_tot_by_c_e[ci]) : (0.0, 0)
-                    wl_v, wl_e = (bl_h > 0.0 && I_eff_hh_by_c_v[ci, h] > 0.0) ?
-                                 _lr_me_mul(bl_h, 0, I_eff_hh_by_c_v[ci, h], I_eff_hh_by_c_e[ci, h]) : (0.0, 0)
+                    wg_v, wg_e = (bg_v > 0.0 && I_eff_tot_by_c_v[ci] > 0.0) ?
+                                 _lr_me_mul(bg_v, bg_e, I_eff_tot_by_c_v[ci], I_eff_tot_by_c_e[ci]) : (0.0, 0)
+                    wl_v, wl_e = (bl_v > 0.0 && I_eff_hh_by_c_v[ci, h] > 0.0) ?
+                                 _lr_me_mul(bl_v, bl_e, I_eff_hh_by_c_v[ci, h], I_eff_hh_by_c_e[ci, h]) : (0.0, 0)
                     wv, we = _lr_me_add(wg_v, wg_e, wl_v, wl_e)
                     ws = wv > 0.0 ? ldexp(wv, we - max_exp) : 0.0
                     comp_w_buf[ci] = ws

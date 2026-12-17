@@ -897,7 +897,7 @@ end
                     return 0.6931471805599453 * _harmonic_threshold(k, S0)
                 else # :midpoint
                     rem_k = Float64(S0 - k) + 0.5
-                    if 2 * k > S0
+                    if k > S0 ÷ 2
                         return log(Float64(S0)) - log(rem_k)
                     else
                         u = (Float64(k) - 0.5) / Float64(S0)

@@ -57,25 +57,25 @@ end
 
 @inline function _janon_s1(y_share::AbstractVector{Float64}, y_ab::AbstractVector{Float64})::Float64
     n = length(y_share)
-    # R25-M37: Scale inputs by max_abs so large constant/finite responses never overflow sums or squares
+    # R25-M37 / R26-M17 / R26-M18: Scale by max_abs via direct division (subnormal-safe) and propagate NaN
     s_max = 0.0
     @inbounds for i in 1:n
         a = abs(y_share[i]); b = abs(y_ab[i])
+        (isnan(a) || isnan(b)) && return NaN
         a > s_max && (s_max = a)
         b > s_max && (s_max = b)
     end
     (s_max == 0.0 || !isfinite(s_max)) && return isfinite(s_max) ? 0.0 : NaN
-    inv_s = 1.0 / s_max
     m = 0.0
     @inbounds for i in 1:n
-        m += y_share[i] * inv_s + y_ab[i] * inv_s
+        m += y_share[i] / s_max + y_ab[i] / s_max
     end
     m /= (2.0 * n)
     num = 0.0
     den = 0.0
     @inbounds for i in 1:n
-        a = y_share[i] * inv_s - m
-        b = y_ab[i] * inv_s - m
+        a = y_share[i] / s_max - m
+        b = y_ab[i] / s_max - m
         num += a * b
         den += 0.5 * (a * a + b * b)
     end
@@ -84,7 +84,10 @@ end
 
 @inline function _jansen_st(y_ref::AbstractVector{Float64}, y_ab::AbstractVector{Float64},
                             total_var::Float64)::Float64
-    total_var > 0.0 || return 0.0
+    isnan(total_var) && return NaN
+    if !(total_var > 0.0)
+        return (any(isnan, y_ref) || any(isnan, y_ab)) ? NaN : 0.0
+    end
     n = length(y_ref)
     acc = 0.0
     @inbounds for i in 1:n
@@ -289,11 +292,10 @@ function sellke_sobol(prob::SellkeProblem,
         for v in yAB[k]; av = abs(v); av > y_scale && (y_scale = av); end
     end
     if y_scale > 0.0 && isfinite(y_scale)
-        inv_ys = 1.0 / y_scale
-        yA_s = Float64[v * inv_ys for v in yA]
-        yB_s = Float64[v * inv_ys for v in yB]
-        y_swap_s = Float64[v * inv_ys for v in y_swap]
-        yAB_s = [Float64[v * inv_ys for v in yAB[k]] for k in 1:n_factors]
+        yA_s = Float64[v / y_scale for v in yA]
+        yB_s = Float64[v / y_scale for v in yB]
+        y_swap_s = Float64[v / y_scale for v in y_swap]
+        yAB_s = [Float64[v / y_scale for v in yAB[k]] for k in 1:n_factors]
     else
         y_scale = 1.0
         yA_s = yA; yB_s = yB; y_swap_s = y_swap; yAB_s = yAB

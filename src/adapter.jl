@@ -110,7 +110,8 @@ function (cp::CompiledPropensities)(out::AbstractVector{<:Real}, u::AbstractVect
 end
 
 function (cp::CompiledPropensities)(u::AbstractVector{<:Real}, t::Real)
-    out = Vector{Float64}(undef, length(cp.adapted.reactions))
+    T = promote_type(Float64, eltype(u), typeof(t))
+    out = Vector{T}(undef, length(cp.adapted.reactions))
     cp.eval!(out, u, t)
     return out
 end

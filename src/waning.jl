@@ -181,25 +181,23 @@ const _GL4_W = (0.3478548451374538, 0.6521451548625461, 0.6521451548625461, 0.34
     end
     e0 = exp(-wu0)
     avg_fac = if wdu < 1e-4
-        if wu0 == 0.0 && wdu == 0.0
-            # Pure subnormal small-argument regime: max_sus * ω * du * (u0 + 0.5 * du)
+        if wu0 < 1e-17 && wdu < 1e-17
+            # R26-M20: Small-argument exponent-safe path: max_sus * ω * du * (u0 + 0.5 * du)
+            # Covers both wu0 == wdu == 0 and tiny subnormal wdu where 0.5 * wdu flushes to 0.
             ms, es = frexp(max_sus)
-            # Compute u_mid = u0 + 0.5 * du without underflowing 0.5 * du on subnormal du
             if u0 <= 0.0
                 return ldexp(ms * mω * (mdu * mdu), es + eω + 2 * edu - 1)
+            elseif u0 >= 4.0 * floatmin(Float64)
+                u_mid = _safe_midpoint(u0, u1)
+                mm, em = frexp(u_mid)
+                return ldexp(ms * mω * mdu * mm, es + eω + edu + em)
             else
-                u_mid = 0.5 * u0 + 0.5 * u1
-                if u_mid > 0.0
-                    mm, em = frexp(u_mid)
-                    return ldexp(ms * mω * mdu * mm, es + eω + edu + em)
-                else
-                    # Both u0 and u1 are tiny subnormals: scale up via ldexp before averaging
-                    mu0, eu0 = frexp(u0); mu1, eu1 = frexp(u1)
-                    eh = max(eu0, eu1)
-                    u_mid_s = 0.5 * (ldexp(mu0, eu0 - eh) + ldexp(mu1, eu1 - eh))
-                    mm, em = frexp(u_mid_s)
-                    return ldexp(ms * mω * mdu * mm, es + eω + edu + eh + em)
-                end
+                # Tiny subnormal u0: scale up via ldexp before averaging to avoid 0.5*u0 flush
+                mu0, eu0 = frexp(u0); mu1, eu1 = frexp(u1)
+                eh = max(eu0, eu1)
+                u_mid_s = 0.5 * (ldexp(mu0, eu0 - eh) + ldexp(mu1, eu1 - eh))
+                mm, em = frexp(u_mid_s)
+                return ldexp(ms * mω * mdu * mm, es + eω + edu + eh + em)
             end
         end
         (-expm1(-wu0)) + e0 * (0.5 * wdu - (wdu * wdu) / 6.0 + (wdu * wdu * wdu) / 24.0)
@@ -221,7 +219,7 @@ end
 end
 @inline function _waning_interval_integral(w::AbstractWaningCurve, a0::Float64, a1::Float64)::Float64
     a1 <= a0 && return 0.0
-    mid = 0.5 * (a0 + a1)
+    mid = _safe_midpoint(a0, a1)
     half = 0.5 * (a1 - a0)
     acc = 0.0
     @inbounds for q in 1:4
@@ -478,10 +476,12 @@ function simulate_waning(S0::Integer, I0::Integer, β::Real,
                     # Exact subnormal small-argument integral: max_sus * ω * sp * (u1 - u0) * (u0 + u1) / 2
                     ms, es = frexp(waning_curve.max_sus)
                     m_du, e_du = frexp(u1 - u0)
-                    u_mid = 0.5 * u0 + 0.5 * u1
-                    if u_mid > 0.0
+                    if u0 >= 4.0 * floatmin(Float64)
+                        u_mid = _safe_midpoint(u0, u1)
                         m_su, e_su = frexp(u_mid)
                         ldexp(ms * mω * msp * m_du * m_su, es + eω + esp + e_du + e_su)
+                    elseif u0 <= 0.0
+                        ldexp(ms * mω * msp * (m_du * m_du), es + eω + esp + 2 * e_du - 1)
                     else
                         mu0, eu0 = frexp(u0); mu1, eu1 = frexp(u1)
                         eh = max(eu0, eu1)
@@ -497,7 +497,7 @@ function simulate_waning(S0::Integer, I0::Integer, β::Real,
                     # Safe normalized average (integral / da) * dt_ab avoids λ_const * boost / sp overflow
                     (_waning_interval_integral(waning_curve, a0, a1) / da) * dt_ab
                 else
-                    mid_u = 0.5 * (u0 + u1)
+                    mid_u = _safe_midpoint(u0, u1)
                     half_u = 0.5 * (u1 - u0)
                     acc_u = 0.0
                     @inbounds for q in 1:4
@@ -517,7 +517,7 @@ function simulate_waning(S0::Integer, I0::Integer, β::Real,
             end
             # Adaptive composite 4-point Gauss-Legendre fallback (independent of saveat!)
             function _gl4_panel(a::Float64, b::Float64)::Float64
-                mid_p = 0.5 * (a + b)
+                mid_p = _safe_midpoint(a, b)
                 half_p = 0.5 * (b - a)
                 s_p = 0.0
                 @inbounds for q in 1:4
@@ -526,7 +526,7 @@ function simulate_waning(S0::Integer, I0::Integer, β::Real,
                 return half_p * s_p
             end
             function _adapt_gl4(a::Float64, b::Float64, i1::Float64, depth::Int)::Float64
-                mid_p = 0.5 * (a + b)
+                mid_p = _safe_midpoint(a, b)
                 il = _gl4_panel(a, mid_p)
                 ir = _gl4_panel(mid_p, b)
                 i2 = il + ir
@@ -982,7 +982,7 @@ function waning_endemic_equilibrium(β::Real, dwell_dist::UnivariateDistribution
             u = k / n_sub
             a_cur = a_start + len_win * u * u
             Σ_cur = Σ_prev + _waning_interval_integral(waning_curve, a_prev, a_cur)
-            a_mid = 0.5 * (a_prev + a_cur)
+            a_mid = _safe_midpoint(a_prev, a_cur)
             Σ_mid = Σ_prev + _waning_interval_integral(waning_curve, a_prev, a_mid)
             acc += (a_cur - a_prev) / 6.0 * (exp(-λ * Σ_prev) + 4.0 * exp(-λ * Σ_mid) + exp(-λ * Σ_cur))
             a_prev = a_cur
@@ -1061,7 +1061,7 @@ function waning_flln(β::Real, dwell_dist::UnivariateDistribution,
     h = (t1 - t0) / n_steps
     ts = collect(Float64, range(t0, t1; length = n_steps + 1))
     a_grid = collect(Float64, range(0.0, t1 - t0; length = n_steps + 1))
-    a_mid = [0.5 * (a_grid[d] + a_grid[d + 1]) for d in 1:n_steps]
+    a_mid = [_safe_midpoint(a_grid[d], a_grid[d + 1]) for d in 1:n_steps]
 
     amax_f = if a_max === nothing
         t1 - t0 + 2h

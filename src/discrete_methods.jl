@@ -543,12 +543,21 @@ function discrete_weak_derivative_gradient(S0::Int, I0::Int, β::Real, γ::Real,
             sm -= cm; im += cm - dm; rm += dm
         end
 
-        df_val = Float64(f((sp, ip, rp))) - Float64(f((sm, im, rm)))
+        fp_val = Float64(f((sp, ip, rp)))
+        fm_val = Float64(f((sm, im, rm)))
+        df_val = fp_val - fm_val
         if df_val == 0.0
             grads[r] = 0.0
-        else
+        elseif isfinite(df_val)
             mdf, edf = frexp(df_val)
             grads[r] = ldexp((Wt_m * sgn) * mdf, Wt_e + edf)
+        elseif isfinite(fp_val) && isfinite(fm_val)
+            # R26-L3: Opposite-sign large outcomes overflow fp - fm before multiplying small weight
+            df_half = 0.5 * fp_val - 0.5 * fm_val
+            mdf, edf = frexp(df_half)
+            grads[r] = ldexp((Wt_m * sgn) * mdf, Wt_e + edf + 1)
+        else
+            grads[r] = (Wt_m == 0.0) ? 0.0 : (ldexp(Wt_m * sgn, Wt_e) * df_val)
         end
     end
 
@@ -789,7 +798,8 @@ function discrete_episode_mcmc(prob::SellkeProblem,
         acc = false
         if isfinite(lp_prop)
             ll_prop = eval_ll(θ_prop, z_cur)
-            log_α = (ll_prop + lp_prop + lj_prop) - (ll_cur + lp_cur + lj_cur)
+            # R26-H10: Difference each log-density term separately so huge log-likelihoods never swallow prior/Jacobian deltas
+            log_α = (ll_prop - ll_cur) + (lp_prop - lp_cur) + (lj_prop - lj_cur)
             if isfinite(log_α) && log(rand(rng)) < log_α
                 η_cur = η_prop
                 θ_cur = θ_prop

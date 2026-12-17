@@ -534,54 +534,17 @@ function _exact_sum_f64(vals::Vector{Float64})::Float64
         end
         isfinite(res) && return res
     end
-    # R24-M16: When shift=0 overflows, split into large (|x| >= 1e-200) and small (|x| < 1e-200)
-    # so the -64 overflow retry never flushes subnormal terms before large terms cancel.
-    large = Float64[]
-    small = Float64[]
-    for x in vals
-        ax = abs(x)
-        if ax >= 1e-200
-            push!(large, x)
-        elseif ax > 0.0
-            push!(small, x)
+    # R24-M16 / R26-M29: When shift=0 Shewchuk overflows (including sums just below floatmax
+    # with tiny opposite-sign corrections), evaluate the exact sum in BigFloat across the full
+    # 2098-bit IEEE-754 Float64 exponent span and perform a single final rounding to Float64.
+    prec = 2200 + max(0, ceil(Int, log2(Float64(length(vals) + 2))))
+    return setprecision(BigFloat, prec) do
+        acc = BigFloat(0)
+        @inbounds for x in vals
+            acc += BigFloat(x)
         end
+        return Float64(acc)
     end
-    ok_l, expan_l = _shewchuk_compress(large, -64)
-    if ok_l
-        combined = Float64[]
-        all_finite_l = true
-        for x in expan_l
-            xr = ldexp(x, 64)
-            if !isfinite(xr)
-                all_finite_l = false
-                break
-            end
-            push!(combined, xr)
-        end
-        if all_finite_l
-            append!(combined, small)
-            ok_c, expan_c = _shewchuk_compress(combined, 0)
-            if ok_c
-                isempty(expan_c) && return 0.0
-                res_c = 0.0
-                for x in expan_c
-                    res_c += x
-                end
-                isfinite(res_c) && return res_c
-            end
-        else
-            res_l = 0.0
-            for x in expan_l
-                res_l += x
-            end
-            return ldexp(res_l, 64)
-        end
-    end
-    s = 0.0
-    for x in vals
-        s += x
-    end
-    return s
 end
 
 function _apply_param_atoms_to_value(base_val::Float64, atoms::Vector{InterventionAtom},

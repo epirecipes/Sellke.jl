@@ -176,7 +176,8 @@ function _competing_interval_weights!(w::Vector{Float64},
                 dl = dists[l]
                 other *= 0.5 * (_dist_surv_at(dl, a0) + _dist_surv_at(dl, a1))
             end
-            w[r] = max(0.0, s0 - s1) * other
+            dm_r = _dist_interval_mass(dr, a0, a1, s0, s1)
+            w[r] = dm_r * other
         end
         return nothing
     end
@@ -283,7 +284,7 @@ function _competing_interval_weights!(w::Vector{Float64},
         lo_k = knots[ki]
         hi_k = knots[ki + 1]
         hi_k <= lo_k && continue
-        mid_k = 0.5 * (lo_k + hi_k)
+        mid_k = _safe_midpoint(lo_k, hi_k)
         # Purely discrete survival is constant on (lo_k, hi_k)
         disc_surv = 1.0
         for j in 1:n_routes
@@ -301,7 +302,11 @@ function _competing_interval_weights!(w::Vector{Float64},
                 (l == r || _is_purely_discrete_dist(dists[l])) && continue
                 other *= 0.5 * (_surv_strict_comp(dists[l], lo_k) + _surv_inclusive_comp(dists[l], hi_k))
             end
-            w[r] += max(0.0, s0 - s1) * other
+            dm_r = max(0.0, s0 - s1)
+            if dm_r == 0.0 && !_dist_has_atoms(dists[r])
+                dm_r = _dist_interval_mass(dists[r], lo_k, hi_k, s0, s1)
+            end
+            w[r] += dm_r * other
         end
     end
     return nothing
@@ -319,7 +324,7 @@ function _build_auto_volterra_kernel(sp_idx::Int, spec::CompiledAutonomousExit,
     rx_raw = is_branch ? spec.branch_rx_idxs : spec.rx_idxs
     probs = is_branch ? spec.branch_probs : ones(Float64, length(dists))
     a_grid = collect(Float64, range(0.0, t_span; length = n_steps + 1))
-    a_mid = [0.5 * (a_grid[d] + a_grid[d + 1]) for d in 1:n_steps]
+    a_mid = [_safe_midpoint(a_grid[d], a_grid[d + 1]) for d in 1:n_steps]
     if isempty(dists)
         inf_fn === nothing && return nothing
         S_init = ones(Float64, n_steps + 1)
@@ -425,6 +430,13 @@ function _build_auto_volterra_kernel(sp_idx::Int, spec::CompiledAutonomousExit,
             a0_m = d == 1 ? 0.0 : a_mid[d - 1]
             _competing_interval_weights!(w_m, dists, a0_m, a_mid[d]; include_zero = true)
             sw_i = sum(w_i); sw_m = sum(w_m)
+            if tot_i == 0.0 && sw_i > 0.0 && S_init[d] >= 1.0 - 1e-12
+                # R26-L5: When 1 - S_init[d+1] rounds to 0, preserve exact tiny competing exit mass
+                tot_i = min(S_init[d], sw_i)
+            end
+            if tot_m == 0.0 && sw_m > 0.0 && s_prev_m >= 1.0 - 1e-12
+                tot_m = min(s_prev_m, sw_m)
+            end
             if tot_i > 1e-12 && sw_i <= 0.0
                 throw(ErrorException("Volterra competing-clock weights vanished despite positive initial-cohort exit mass ($tot_i) on [$(a_grid[d]), $(a_grid[d + 1])]."))
             end

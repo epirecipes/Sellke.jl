@@ -57,7 +57,8 @@ end
         return zero(T)
     end
     e_tot = floor(Int, Lp / log(2.0))
-    rem_scale = exp(-(Lp - Float64(e_tot) * log(2.0)))
+    # R26-L11: Preserve Dual derivative w.r.t. L in rem_scale while using primal Lp for e_tot
+    rem_scale = exp(-(convert(T, L) - convert(T, Float64(e_tot) * log(2.0))))
     ew = (wp > 0.0 && isfinite(wp)) ? clamp(exponent(wp), -1000, 1000) : 0
     em = (mp > 0.0 && isfinite(mp)) ? clamp(exponent(mp), -1000, 1000) : 0
     sh_w = -ew

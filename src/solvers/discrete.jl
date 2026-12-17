@@ -64,8 +64,10 @@ Exact discrete-time Sellke simulation engine supporting:
 - **Non-exponential & discrete dwell times** (`Dirac`, `DiscreteNonParametric`, `Geometric`,
   `Gamma`, `Weibull`, `@branch`, `CompetingRisks`), `@infectivity` discrete renewal kernels,
   time-varying hazards, `ScheduledIntervention`, open populations (births/deaths/SIRS),
-  individual susceptibility/infectivity heterogeneity, `save_transmission_tree = true`,
-  and structured contact populations (`NetworkContact`, `Households`, `MultiLayer`, `SpatialKernel`).
+  individual susceptibility/infectivity heterogeneity, `save_transmission_tree = true`
+  (supported for `WellMixed`, `NetworkContact`, `SpatialKernel`, and `MultiLayer`; `Households`
+  does not record a transmission tree), and structured contact populations (`NetworkContact`,
+  `Households`, `MultiLayer`, `SpatialKernel`).
 """
 struct SellkeDiscrete{C <: AbstractContactStructure} <: AbstractSellkeAlgorithm
     dt::Float64
@@ -2635,15 +2637,28 @@ function _simulate_discrete_network_graph(report::CompilationReport,
     in_inf_sub = _compute_network_inf_subsystem(sc, auto_exits_vec, nparams.κ_by_comp)
 
     has_glob = β_global > 0.0
-    w_glob = has_glob ? (β_global / Float64(N)) : 0.0
-    h_glob_base = if !has_glob
-        0.0
+    h_glob_base_v, h_glob_base_e, h_glob_base_is_inf = if !has_glob
+        (0.0, 0, false)
     elseif hazard_mode === :probability
-        (0.0 <= w_glob <= 1.0) ||
-            throw(DomainError(w_glob, "SellkeDiscrete(hazard_mode=:probability): global per-contact probability must lie in [0, 1]; got $w_glob."))
-        w_glob == 1.0 ? Inf : (w_glob > 0.0 ? -log1p(-w_glob) : 0.0)
+        mβ, eβ = frexp(β_global)
+        mN, eN = frexp(Float64(N))
+        wg_v, wg_e = _lr_me_norm(mβ / mN, eβ - eN)
+        (wg_v >= 0.0 && !_lr_me_gt(wg_v, wg_e, 1.0, 0)) ||
+            throw(DomainError(_lr_me_to_f64(wg_v, wg_e), "SellkeDiscrete(hazard_mode=:probability): global per-contact probability must lie in [0, 1]; got $(_lr_me_to_f64(wg_v, wg_e))."))
+        w_glob = _lr_me_to_f64(wg_v, wg_e)
+        if w_glob == 1.0
+            (Inf, 0, true)
+        elseif w_glob > 0.0
+            hv_p, he_p = _lr_me_norm(-log1p(-w_glob), 0)
+            (hv_p, he_p, false)
+        else
+            (wg_v, wg_e, false)
+        end
     else
-        w_glob
+        mβ, eβ = frexp(β_global)
+        mN, eN = frexp(Float64(N))
+        wg_v, wg_e = _lr_me_norm(mβ / mN, eβ - eN)
+        (wg_v, wg_e, false)
     end
     λ_glob_tot_ref = Ref(0.0)
     λ_glob_v_ref = Ref(0.0)
@@ -2652,21 +2667,34 @@ function _simulate_discrete_network_graph(report::CompilationReport,
     λ_glob_peak_e_ref = Ref(0)
     inf_glob_count_ref = Ref(0)
     inf_glob_inf_count_ref = Ref(0)
+    glob_ov_count_ref = Ref(0)
     glob_fenwick = has_glob ? _FenwickPool(max(16, min(N, 256))) : nothing
+    glob_donor_w_v = has_glob ? zeros(Float64, N) : Float64[]
+    glob_donor_w_e = has_glob ? zeros(Int, N) : Int[]
+    glob_donor_ov = has_glob ? falses(N) : falses(0)
     glob_inf_nodes = Int[]
     glob_inf_pos = has_glob ? zeros(Int, N) : Int[]
 
-    @inline function _glob_donor_add!(j::Int, hg::Float64)
-        if isinf(hg)
+    @inline function _glob_donor_add!(j::Int, hv::Float64, he::Int)
+        if isinf(hv)
             if glob_inf_pos[j] == 0
                 push!(glob_inf_nodes, j)
                 glob_inf_pos[j] = length(glob_inf_nodes)
                 inf_glob_inf_count_ref[] += 1
                 inf_glob_count_ref[] += 1
             end
-        elseif hg > 0.0
-            _fenwick_insert!(glob_fenwick::_FenwickPool, j, hg)
-            tv, te = _lr_me_add(λ_glob_v_ref[], λ_glob_e_ref[], hg, 0)
+        elseif hv > 0.0
+            glob_donor_w_v[j] = hv
+            glob_donor_w_e[j] = he
+            hg_f = _lr_me_to_f64(hv, he)
+            if isfinite(hg_f) && hg_f > 0.0
+                _fenwick_insert!(glob_fenwick::_FenwickPool, j, hg_f)
+                glob_donor_ov[j] = false
+            else
+                glob_donor_ov[j] = true
+                glob_ov_count_ref[] += 1
+            end
+            tv, te = _lr_me_add(λ_glob_v_ref[], λ_glob_e_ref[], hv, he)
             λ_glob_v_ref[] = tv; λ_glob_e_ref[] = te
             if _lr_me_gt(tv, te, λ_glob_peak_v_ref[], λ_glob_peak_e_ref[])
                 λ_glob_peak_v_ref[] = tv; λ_glob_peak_e_ref[] = te
@@ -2676,8 +2704,8 @@ function _simulate_discrete_network_graph(report::CompilationReport,
         end
     end
 
-    @inline function _glob_donor_remove!(j::Int, hg_old::Float64)
-        if isinf(hg_old)
+    @inline function _glob_donor_remove!(j::Int, hv_old::Float64, he_old::Int)
+        if isinf(hv_old)
             pos = glob_inf_pos[j]
             if pos > 0
                 last_j = glob_inf_nodes[end]
@@ -2690,8 +2718,15 @@ function _simulate_discrete_network_graph(report::CompilationReport,
                 inf_glob_inf_count_ref[] = max(0, inf_glob_inf_count_ref[] - 1)
                 inf_glob_count_ref[] = max(0, inf_glob_count_ref[] - 1)
             end
-        elseif hg_old > 0.0
-            _fenwick_remove!(glob_fenwick::_FenwickPool, j)
+        elseif hv_old > 0.0
+            if glob_donor_ov[j]
+                glob_donor_ov[j] = false
+                glob_ov_count_ref[] = max(0, glob_ov_count_ref[] - 1)
+            else
+                _fenwick_remove!(glob_fenwick::_FenwickPool, j)
+            end
+            glob_donor_w_v[j] = 0.0
+            glob_donor_w_e[j] = 0
             c_new = max(0, inf_glob_count_ref[] - 1)
             inf_glob_count_ref[] = c_new
             if c_new == 0
@@ -2699,11 +2734,12 @@ function _simulate_discrete_network_graph(report::CompilationReport,
                 λ_glob_peak_v_ref[] = 0.0; λ_glob_peak_e_ref[] = 0
                 λ_glob_tot_ref[] = 0.0
             else
-                tv, te = _lr_me_sub_nonneg(λ_glob_v_ref[], λ_glob_e_ref[], hg_old, 0)
+                tv, te = _lr_me_sub_nonneg(λ_glob_v_ref[], λ_glob_e_ref[], hv_old, he_old)
                 if _lr_me_small_ratio(tv, te, λ_glob_peak_v_ref[], λ_glob_peak_e_ref[])
                     tv = 0.0; te = 0
-                    @inbounds for w_g in (glob_fenwick::_FenwickPool).raw_weights
-                        w_g > 0.0 && ((tv, te) = _lr_me_add(tv, te, w_g, 0))
+                    @inbounds for k_g in 1:N
+                        wv_k = glob_donor_w_v[k_g]
+                        wv_k > 0.0 && ((tv, te) = _lr_me_add(tv, te, wv_k, glob_donor_w_e[k_g]))
                     end
                     λ_glob_peak_v_ref[] = tv; λ_glob_peak_e_ref[] = te
                 end
@@ -2928,9 +2964,28 @@ function _simulate_discrete_network_graph(report::CompilationReport,
         return _draw_weighted_cand(noise, cands, eid, 1, 1)
     end
 
-    @inline function glob_step_hazard(κ_c::Float64, ι::Float64)::Float64
-        (κ_c <= 0.0 || h_glob_base <= 0.0 || ι <= 0.0) && return 0.0
-        return isinf(h_glob_base) ? Inf : (κ_c * ι * h_glob_base)
+    @inline function glob_step_hazard_me(κ_c::Float64, ι::Float64)::Tuple{Float64, Int}
+        (κ_c <= 0.0 || (!h_glob_base_is_inf && h_glob_base_v <= 0.0) || ι <= 0.0) && return (0.0, 0)
+        h_glob_base_is_inf && return (Inf, 0)
+        kv, ke = _lr_me_mul(κ_c, 0, ι, 0)
+        return _lr_me_mul(kv, ke, h_glob_base_v, h_glob_base_e)
+    end
+
+    @inline function _sample_glob_donor_me(u_g::Float64, gv::Float64, ge::Int)::Int
+        if glob_ov_count_ref[] == 0
+            return _fenwick_sample(glob_fenwick::_FenwickPool, u_g)
+        end
+        target = u_g * gv
+        acc = 0.0
+        last_j = 0
+        @inbounds for k_g in 1:N
+            wv = glob_donor_w_v[k_g]
+            wv > 0.0 || continue
+            last_j = k_g
+            acc += ldexp(wv, glob_donor_w_e[k_g] - ge)
+            target <= acc && return k_g
+        end
+        return last_j
     end
 
     # Track currently exposed susceptibles (λ_in[i] > 0) for O(|exposed|) local steps,
@@ -3044,8 +3099,8 @@ function _simulate_discrete_network_graph(report::CompilationReport,
         κ_c = κ_vec[c]
         if κ_c > 0.0
             if has_glob
-                hg = glob_step_hazard(κ_c, ι)
-                _glob_donor_add!(j, hg)
+                hgv, hge = glob_step_hazard_me(κ_c, ι)
+                _glob_donor_add!(j, hgv, hge)
             end
             for (i, w) in net.out_neighbors[j]
                 if node_comp[i] == s_sp
@@ -3155,7 +3210,8 @@ function _simulate_discrete_network_graph(report::CompilationReport,
             end
             if κ_old > 0.0
                 if has_glob
-                    _glob_donor_remove!(j, glob_step_hazard(κ_old, ev.infectivity))
+                    hgv_o, hge_o = glob_step_hazard_me(κ_old, ev.infectivity)
+                    _glob_donor_remove!(j, hgv_o, hge_o)
                 end
                 for (nb, w) in net.out_neighbors[j]
                     node_comp[nb] == s_sp || continue
@@ -3167,7 +3223,8 @@ function _simulate_discrete_network_graph(report::CompilationReport,
                 κ_new = κ_vec[dest]
                 ι_j = node_ι[j]
                 if has_glob
-                    _glob_donor_add!(j, glob_step_hazard(κ_new, ι_j))
+                    hgv_n, hge_n = glob_step_hazard_me(κ_new, ι_j)
+                    _glob_donor_add!(j, hgv_n, hge_n)
                 end
                 for (nb, w) in net.out_neighbors[j]
                     node_comp[nb] == s_sp || continue
@@ -3221,7 +3278,7 @@ function _simulate_discrete_network_graph(report::CompilationReport,
                 if u[s_sp] == 0
                     break
                 end
-                can_local = any(i -> node_comp[i] == s_sp && λ_in[i] > 0.0 &&
+                can_local = any(i -> node_comp[i] == s_sp && (λ_in_v[i] > 0.0 || inf_edge_cnt[i] > 0) &&
                                      (isfinite(Q[i]) || (node_α[i] > 0.0 && isfinite(node_e[i]))), exposed_nodes)
                 can_global = has_glob && inf_glob_count_ref[] > 0 &&
                              ((!isempty(glob_heap::MutableBinaryMinHeap{Float64}) &&
@@ -3336,7 +3393,9 @@ function _simulate_discrete_network_graph(report::CompilationReport,
                     else
                         dlv, dle = _lr_me_mul(λ_in_v[i], λ_in_e[i], scale_dt, 0)
                         A_val[i], A_exp[i] = _lr_me_add(A_val[i], A_exp[i], dlv, dle)
-                        A[i] = _lr_me_to_f64(A_val[i], A_exp[i])
+                        A[i] = A_glob_base_v[i] > 0.0 ?
+                               (_lr_me_to_f64(A_val[i], A_exp[i]) - _lr_me_to_f64(A_glob_base_v[i], A_glob_base_e[i])) :
+                               _lr_me_to_f64(A_val[i], A_exp[i])
                         if isfinite(Q[i]) && isfinite(A[i]) && isfinite(Q[i] - A[i]) && isfinite(A_glob)
                             update!(gh, i, Q[i] - A[i])
                         elseif node_α[i] > 0.0 && isfinite(node_e[i])
@@ -3402,24 +3461,24 @@ function _simulate_discrete_network_graph(report::CompilationReport,
 
         # 2. Attribute donors & apply new infections using start-of-step node_comp / active_tree_nid
         for i_star in newly_infected
-            tot_w = 0.0
+            loc_v, loc_e = 0.0, 0
             n_inf_nbs = 0
             @inbounds for (j, w) in net.in_neighbors[i_star]
                 c_j = node_comp[j]
                 κ_j = c_j > 0 ? κ_vec[c_j] : 0.0
                 if κ_j > 0.0
-                    h_ji = edge_step_hazard(c_j, w, node_ι[j])
-                    if isinf(h_ji)
+                    hv_ji, he_ji = edge_step_hazard_me(c_j, w, node_ι[j])
+                    if isinf(hv_ji)
                         n_inf_nbs += 1
-                    elseif h_ji > 0.0
-                        tot_w += h_ji
+                    elseif hv_ji > 0.0
+                        loc_v, loc_e = _lr_me_add(loc_v, loc_e, hv_ji, he_ji)
                     end
                 end
             end
             n_glob_inf = has_glob ? inf_glob_inf_cur : 0
-            tot_w_glob = has_glob ? λ_glob_cur : 0.0
+            gv, ge = has_glob ? (λ_glob_v_cur, λ_glob_e_cur) : (0.0, 0)
             n_inf_all = n_inf_nbs + n_glob_inf
-            tot_w_all = tot_w + tot_w_glob
+            tv, te = _lr_me_add(loc_v, loc_e, gv, ge)
             donor_j = 0
             donor_c = 0
             donor_w = NaN
@@ -3431,7 +3490,8 @@ function _simulate_discrete_network_graph(report::CompilationReport,
                         c_j = node_comp[j]
                         κ_j = c_j > 0 ? κ_vec[c_j] : 0.0
                         κ_j > 0.0 || continue
-                        if isinf(edge_step_hazard(c_j, w, node_ι[j]))
+                        hv_ji, _ = edge_step_hazard_me(c_j, w, node_ι[j])
+                        if isinf(hv_ji)
                             seen_k += 1
                             if seen_k == pick_k
                                 donor_j = j
@@ -3449,8 +3509,12 @@ function _simulate_discrete_network_graph(report::CompilationReport,
                         donor_c = node_comp[j_g]
                     end
                 end
-            elseif tot_w_all > 0.0
-                if isfinite(tot_w_all)
+            elseif tv > 0.0
+                tot_w = _lr_me_to_f64(loc_v, loc_e)
+                tot_w_glob = has_glob ? λ_glob_cur : 0.0
+                tot_w_all = tot_w + tot_w_glob
+                if isfinite(tot_w_all) && tot_w_all > 0.0 && (loc_v == 0.0 || tot_w > 0.0) &&
+                   (gv == 0.0 || tot_w_glob > 0.0) && glob_ov_count_ref[] == 0
                     u_pick = draw_uniform(noise, LANE_DONOR, n_events + 1, 0, 1) * tot_w_all
                     if u_pick <= tot_w
                         acc = 0.0
@@ -3477,45 +3541,32 @@ function _simulate_discrete_network_graph(report::CompilationReport,
                         end
                     end
                 else
-                    # Overflow-safe mantissa-exponent split between local and global finite donors
-                    loc_v, loc_e = 0.0, 0
-                    @inbounds for (j, w) in net.in_neighbors[i_star]
-                        c_j = node_comp[j]
-                        κ_j = c_j > 0 ? κ_vec[c_j] : 0.0
-                        if κ_j > 0.0
+                    # Overflow/underflow-safe mantissa-exponent split between local and global finite donors
+                    p_loc = loc_v > 0.0 ? clamp(ldexp(loc_v / tv, loc_e - te), 0.0, 1.0) : 0.0
+                    u_raw = draw_uniform(noise, LANE_DONOR, n_events + 1, 0, 1)
+                    if u_raw < p_loc && loc_v > 0.0
+                        u_loc = (u_raw / p_loc) * loc_v
+                        acc_l = 0.0
+                        @inbounds for (j, w) in net.in_neighbors[i_star]
+                            c_j = node_comp[j]
+                            κ_j = c_j > 0 ? κ_vec[c_j] : 0.0
+                            κ_j > 0.0 || continue
                             hv_ji, he_ji = edge_step_hazard_me(c_j, w, node_ι[j])
-                            (isfinite(hv_ji) && hv_ji > 0.0) && ((loc_v, loc_e) = _lr_me_add(loc_v, loc_e, hv_ji, he_ji))
+                            (isfinite(hv_ji) && hv_ji > 0.0) || continue
+                            acc_l += ldexp(hv_ji, he_ji - loc_e)
+                            if u_loc <= acc_l
+                                donor_j = j
+                                donor_c = c_j
+                                donor_w = w
+                                break
+                            end
                         end
-                    end
-                    gv, ge = has_glob ? (λ_glob_v_cur, λ_glob_e_cur) : (0.0, 0)
-                    tv, te = _lr_me_add(loc_v, loc_e, gv, ge)
-                    if tv > 0.0
-                        p_loc = loc_v > 0.0 ? clamp(ldexp(loc_v / tv, loc_e - te), 0.0, 1.0) : 0.0
-                        u_raw = draw_uniform(noise, LANE_DONOR, n_events + 1, 0, 1)
-                        if u_raw < p_loc && loc_v > 0.0
-                            u_loc = (u_raw / p_loc) * loc_v
-                            acc_l = 0.0
-                            @inbounds for (j, w) in net.in_neighbors[i_star]
-                                c_j = node_comp[j]
-                                κ_j = c_j > 0 ? κ_vec[c_j] : 0.0
-                                κ_j > 0.0 || continue
-                                hv_ji, he_ji = edge_step_hazard_me(c_j, w, node_ι[j])
-                                (isfinite(hv_ji) && hv_ji > 0.0) || continue
-                                acc_l += ldexp(hv_ji, he_ji - loc_e)
-                                if u_loc <= acc_l
-                                    donor_j = j
-                                    donor_c = c_j
-                                    donor_w = w
-                                    break
-                                end
-                            end
-                        elseif gv > 0.0
-                            u_g = p_loc < 1.0 ? clamp((u_raw - p_loc) / (1.0 - p_loc), 0.0, prevfloat(1.0)) : 0.0
-                            j_g = _fenwick_sample(glob_fenwick::_FenwickPool, u_g)
-                            if j_g > 0
-                                donor_j = j_g
-                                donor_c = node_comp[j_g]
-                            end
+                    elseif gv > 0.0
+                        u_g = p_loc < 1.0 ? clamp((u_raw - p_loc) / (1.0 - p_loc), 0.0, prevfloat(1.0)) : 0.0
+                        j_g = _sample_glob_donor_me(u_g, gv, ge)
+                        if j_g > 0
+                            donor_j = j_g
+                            donor_c = node_comp[j_g]
                         end
                     end
                 end
@@ -3653,8 +3704,8 @@ function _simulate_discrete_network_graph(report::CompilationReport,
             # Remove outgoing hazard from j if it left an infectious compartment
             if κ_old > 0.0
                 if has_glob
-                    hg_old = glob_step_hazard(κ_old, ev.infectivity)
-                    _glob_donor_remove!(j, hg_old)
+                    hgv_o, hge_o = glob_step_hazard_me(κ_old, ev.infectivity)
+                    _glob_donor_remove!(j, hgv_o, hge_o)
                 end
                 for (nb, w) in net.out_neighbors[j]
                     node_comp[nb] == s_sp || continue
@@ -3667,8 +3718,8 @@ function _simulate_discrete_network_graph(report::CompilationReport,
                 κ_new = κ_vec[dest]
                 ι_j = node_ι[j]
                 if has_glob
-                    hg_new = glob_step_hazard(κ_new, ι_j)
-                    _glob_donor_add!(j, hg_new)
+                    hgv_n, hge_n = glob_step_hazard_me(κ_new, ι_j)
+                    _glob_donor_add!(j, hgv_n, hge_n)
                 end
                 for (nb, w) in net.out_neighbors[j]
                     node_comp[nb] == s_sp || continue
@@ -3709,8 +3760,8 @@ function _simulate_discrete_network_graph(report::CompilationReport,
             if dest > 0 && κ_vec[dest] > 0.0
                 κ_new = κ_vec[dest]
                 if has_glob
-                    hg_new = glob_step_hazard(κ_new, ι_new)
-                    _glob_donor_add!(i_star, hg_new)
+                    hgv_n, hge_n = glob_step_hazard_me(κ_new, ι_new)
+                    _glob_donor_add!(i_star, hgv_n, hge_n)
                 end
                 for (nb, w) in net.out_neighbors[i_star]
                     node_comp[nb] == s_sp || continue
@@ -3787,8 +3838,8 @@ function _simulate_discrete_network_graph(report::CompilationReport,
             κ_old = κ_vec[ev.src_u]
             if κ_old > 0.0
                 if has_glob
-                    hg_old = glob_step_hazard(κ_old, ev.infectivity)
-                    _glob_donor_remove!(j, hg_old)
+                    hgv_o, hge_o = glob_step_hazard_me(κ_old, ev.infectivity)
+                    _glob_donor_remove!(j, hgv_o, hge_o)
                 end
                 for (nb, w_edge) in net.out_neighbors[j]
                     node_comp[nb] == s_sp || continue
@@ -3801,8 +3852,8 @@ function _simulate_discrete_network_graph(report::CompilationReport,
                 κ_new = κ_vec[dest]
                 ι_j = node_ι[j]
                 if has_glob
-                    hg_new = glob_step_hazard(κ_new, ι_j)
-                    _glob_donor_add!(j, hg_new)
+                    hgv_n, hge_n = glob_step_hazard_me(κ_new, ι_j)
+                    _glob_donor_add!(j, hgv_n, hge_n)
                 end
                 for (nb, w_edge) in net.out_neighbors[j]
                     node_comp[nb] == s_sp || continue
@@ -4246,7 +4297,8 @@ function _simulate_discrete_households(report::CompilationReport,
     step_I_hh_c_e = zeros(Int, max(1, n_inf_c), H)
 
     @inline function _pick_disc_hh_infection_rx(h::Int, eid::UInt64, ev_num::Int,
-                                                g_rate::Float64, l_rate::Float64)
+                                                g_rate_v::Float64, g_rate_e::Int, g_rate_inf::Bool,
+                                                l_rate_v::Float64, l_rate_e::Int, l_rate_inf::Bool)
         c_chosen = if n_inf_c == 1
             inf_comps[1]
         else
@@ -4255,12 +4307,12 @@ function _simulate_discrete_households(report::CompilationReport,
             @inbounds for ci in 1:n_inf_c
                 it_v, it_e = step_I_tot_c_v[ci], step_I_tot_c_e[ci]
                 ih_v, ih_e = step_I_hh_c_v[ci, h], step_I_hh_c_e[ci, h]
-                if (it_v > 0.0 && isinf(g_rate)) || (ih_v > 0.0 && isinf(l_rate))
+                if (it_v > 0.0 && g_rate_inf) || (ih_v > 0.0 && l_rate_inf)
                     n_inf += 1
                     comp_w_buf[ci] = Inf
                 else
-                    wg_v, wg_e = (it_v > 0.0 && g_rate > 0.0) ? _lr_me_mul(g_rate, 0, it_v, it_e) : (0.0, 0)
-                    wl_v, wl_e = (ih_v > 0.0 && l_rate > 0.0) ? _lr_me_mul(l_rate, 0, ih_v, ih_e) : (0.0, 0)
+                    wg_v, wg_e = (it_v > 0.0 && g_rate_v > 0.0) ? _lr_me_mul(g_rate_v, g_rate_e, it_v, it_e) : (0.0, 0)
+                    wl_v, wl_e = (ih_v > 0.0 && l_rate_v > 0.0) ? _lr_me_mul(l_rate_v, l_rate_e, ih_v, ih_e) : (0.0, 0)
                     wv, we = _lr_me_add(wg_v, wg_e, wl_v, wl_e)
                     if wv > 0.0
                         we > max_exp && (max_exp = we)
@@ -4287,8 +4339,8 @@ function _simulate_discrete_households(report::CompilationReport,
                 @inbounds for ci in 1:n_inf_c
                     it_v, it_e = step_I_tot_c_v[ci], step_I_tot_c_e[ci]
                     ih_v, ih_e = step_I_hh_c_v[ci, h], step_I_hh_c_e[ci, h]
-                    wg_v, wg_e = (it_v > 0.0 && g_rate > 0.0) ? _lr_me_mul(g_rate, 0, it_v, it_e) : (0.0, 0)
-                    wl_v, wl_e = (ih_v > 0.0 && l_rate > 0.0) ? _lr_me_mul(l_rate, 0, ih_v, ih_e) : (0.0, 0)
+                    wg_v, wg_e = (it_v > 0.0 && g_rate_v > 0.0) ? _lr_me_mul(g_rate_v, g_rate_e, it_v, it_e) : (0.0, 0)
+                    wl_v, wl_e = (ih_v > 0.0 && l_rate_v > 0.0) ? _lr_me_mul(l_rate_v, l_rate_e, ih_v, ih_e) : (0.0, 0)
                     wv, we = _lr_me_add(wg_v, wg_e, wl_v, wl_e)
                     ws = wv > 0.0 ? ldexp(wv, we - max_exp) : 0.0
                     comp_w_buf[ci] = ws
@@ -4481,24 +4533,27 @@ function _simulate_discrete_households(report::CompilationReport,
 
         # 1. Advance global and active-household pressures (mantissa-exponent + finite Float64 shadow)
         step_inf_glob = false
-        g_rate_step = 0.0
-        if I_eff_tot_v_ref[] > 0.0
+        g_rate_v, g_rate_e = 0.0, 0
+        if I_eff_tot_v_ref[] > 0.0 && hh.β_global > 0.0
+            mβg, eβg = frexp(hh.β_global)
+            mNg, eNg = frexp(Float64(N))
+            pg_v, pg_e = _lr_me_norm(mβg / mNg, eβg - eNg)
             if hazard_mode === :probability
-                p_g = hh.β_global / Float64(N)
-                (0.0 <= p_g <= 1.0) || throw(DomainError(p_g, "Global per-contact probability must lie in [0, 1]; got $p_g."))
+                (pg_v >= 0.0 && !_lr_me_gt(pg_v, pg_e, 1.0, 0)) ||
+                    throw(DomainError(_lr_me_to_f64(pg_v, pg_e), "Global per-contact probability must lie in [0, 1]; got $(_lr_me_to_f64(pg_v, pg_e))."))
+                p_g = _lr_me_to_f64(pg_v, pg_e)
                 if p_g == 1.0
                     step_inf_glob = true
-                    g_rate_step = Inf
-                elseif p_g > 0.0
-                    g_rate_step = -log1p(-p_g)
-                    dgv, dge = _lr_me_mul(g_rate_step, 0, I_eff_tot_v_ref[], I_eff_tot_e_ref[])
+                else
+                    g_rate_v, g_rate_e = p_g > 0.0 ? _lr_me_norm(-log1p(-p_g), 0) : (pg_v, pg_e)
+                    dgv, dge = _lr_me_mul(g_rate_v, g_rate_e, I_eff_tot_v_ref[], I_eff_tot_e_ref[])
                     agv, age = _lr_me_add(A_glob_v_ref[], A_glob_e_ref[], dgv, dge)
                     A_glob_v_ref[] = agv; A_glob_e_ref[] = age
                     A_glob = _lr_me_to_f64(agv, age)
                 end
             else
-                g_rate_step = (hh.β_global / Float64(N)) * step_dt
-                dgv, dge = _lr_me_mul(g_rate_step, 0, I_eff_tot_v_ref[], I_eff_tot_e_ref[])
+                g_rate_v, g_rate_e = _lr_me_mul(pg_v, pg_e, step_dt, 0)
+                dgv, dge = _lr_me_mul(g_rate_v, g_rate_e, I_eff_tot_v_ref[], I_eff_tot_e_ref[])
                 agv, age = _lr_me_add(A_glob_v_ref[], A_glob_e_ref[], dgv, dge)
                 A_glob_v_ref[] = agv; A_glob_e_ref[] = age
                 A_glob = _lr_me_to_f64(agv, age)
@@ -4558,20 +4613,29 @@ function _simulate_discrete_households(report::CompilationReport,
             h = active_hhs_vec[idx_a]
             step_inf_h = step_inf_glob
             if hazard_mode === :probability
-                p_l = hh.β_local / hh_denom[h]
-                (0.0 <= p_l <= 1.0) || throw(DomainError(p_l, "Local per-contact probability must lie in [0, 1]; got $p_l."))
-                if I_eff_hh_v[h] > 0.0
-                    if p_l == 1.0
-                        step_inf_h = true
-                    elseif p_l > 0.0
-                        dhv, dhe = _lr_me_mul(-log1p(-p_l), 0, I_eff_hh_v[h], I_eff_hh_e[h])
-                        A_hh_v[h], A_hh_e[h] = _lr_me_add(A_hh_v[h], A_hh_e[h], dhv, dhe)
-                        A_hh[h] = _lr_me_to_f64(A_hh_v[h], A_hh_e[h])
+                if hh.β_local > 0.0
+                    mβl, eβl = frexp(hh.β_local); mdl, edl = frexp(hh_denom[h])
+                    pl_v, pl_e = _lr_me_norm(mβl / mdl, eβl - edl)
+                    (pl_v >= 0.0 && !_lr_me_gt(pl_v, pl_e, 1.0, 0)) ||
+                        throw(DomainError(_lr_me_to_f64(pl_v, pl_e), "Local per-contact probability must lie in [0, 1]; got $(_lr_me_to_f64(pl_v, pl_e))."))
+                    if I_eff_hh_v[h] > 0.0
+                        p_l = _lr_me_to_f64(pl_v, pl_e)
+                        if p_l == 1.0
+                            step_inf_h = true
+                        else
+                            lrv, lre = p_l > 0.0 ? _lr_me_norm(-log1p(-p_l), 0) : (pl_v, pl_e)
+                            dhv, dhe = _lr_me_mul(lrv, lre, I_eff_hh_v[h], I_eff_hh_e[h])
+                            A_hh_v[h], A_hh_e[h] = _lr_me_add(A_hh_v[h], A_hh_e[h], dhv, dhe)
+                            A_hh[h] = _lr_me_to_f64(A_hh_v[h], A_hh_e[h])
+                        end
                     end
                 end
             else
-                if I_eff_hh_v[h] > 0.0
-                    dhv, dhe = _lr_me_mul((hh.β_local / hh_denom[h]) * step_dt, 0, I_eff_hh_v[h], I_eff_hh_e[h])
+                if I_eff_hh_v[h] > 0.0 && hh.β_local > 0.0
+                    mβl, eβl = frexp(hh.β_local); mdl, edl = frexp(hh_denom[h])
+                    pl_v, pl_e = _lr_me_norm(mβl / mdl, eβl - edl)
+                    lrv, lre = _lr_me_mul(pl_v, pl_e, step_dt, 0)
+                    dhv, dhe = _lr_me_mul(lrv, lre, I_eff_hh_v[h], I_eff_hh_e[h])
                     A_hh_v[h], A_hh_e[h] = _lr_me_add(A_hh_v[h], A_hh_e[h], dhv, dhe)
                     A_hh[h] = _lr_me_to_f64(A_hh_v[h], A_hh_e[h])
                 end
@@ -4660,13 +4724,29 @@ function _simulate_discrete_households(report::CompilationReport,
                 break
             end
             eid = _pack_node_visit_eid(1 + reentry_count[i_star], i_star)
-            l_rate_h = if hazard_mode === :probability
-                p_l = hh.β_local / hh_denom[h]
-                p_l == 1.0 ? Inf : (p_l > 0.0 ? -log1p(-p_l) : 0.0)
+            l_rate_v, l_rate_e, l_rate_inf = if hh.β_local <= 0.0
+                (0.0, 0, false)
             else
-                (hh.β_local / hh_denom[h]) * step_dt
+                mβl, eβl = frexp(hh.β_local); mdl, edl = frexp(hh_denom[h])
+                pl_v, pl_e = _lr_me_norm(mβl / mdl, eβl - edl)
+                if hazard_mode === :probability
+                    p_l = _lr_me_to_f64(pl_v, pl_e)
+                    if p_l == 1.0
+                        (Inf, 0, true)
+                    elseif p_l > 0.0
+                        lrv, lre = _lr_me_norm(-log1p(-p_l), 0)
+                        (lrv, lre, false)
+                    else
+                        (pl_v, pl_e, false)
+                    end
+                else
+                    lrv, lre = _lr_me_mul(pl_v, pl_e, step_dt, 0)
+                    (lrv, lre, false)
+                end
             end
-            inf_rx, _, inf_dest = _pick_disc_hh_infection_rx(h, eid, n_events + 1, g_rate_step, l_rate_h)
+            inf_rx, _, inf_dest = _pick_disc_hh_infection_rx(h, eid, n_events + 1,
+                                                             g_rate_v, g_rate_e, step_inf_glob,
+                                                             l_rate_v, l_rate_e, l_rate_inf)
             _checked_apply_net!(u, adapted.reactions[inf_rx].net)
             n_events += 1
             if save_events

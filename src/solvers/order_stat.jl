@@ -84,7 +84,8 @@ function _order_stat_inner_loop!(
     rebase_count = 0
     retcode = SciMLBase.ReturnCode.Success
     entry_agent_seq = 0
-    group_h_scale = ones(Float64, nG)
+    group_h_exp = zeros(Int, nG)
+    h_exp_buf = zeros(Int, length(h_buf))
 
     while t <= t_end
         if !has_het_inf
@@ -110,42 +111,34 @@ function _order_stat_inner_loop!(
         if has_driven_rxs
             if !has_het_inf
                 driven_h_eval.eval!(h_buf, u_counts, t)
+                fill!(h_exp_buf, 0)
             else
                 _eval_driven_hazards_het!(h_buf, h_alt_buf, driven_h_eval,
                                           driven_het_base_eval, het_rx_mode,
-                                          u_counts, u_eff, t, u_eff_exp)
+                                          u_counts, u_eff, t, u_eff_exp, h_exp_buf)
             end
         end
         @inbounds for g_id in 1:nG
-            group_h_scale[g_id] = 1.0
             grp = groups[g_id]
             if u[grp.src_sp] == 0
                 group_h[g_id] = 0.0
+                group_h_exp[g_id] = 0
             else
-                acc = 0.0
-                h_max = 0.0
+                gv = 0.0
+                ge = 0
                 rpos = grp_rx_pos[g_id]
                 for k in eachindex(rpos)
-                    hr = h_buf[rpos[k]]
+                    idx_r = rpos[k]
+                    hr = h_buf[idx_r]
                     if !isfinite(hr) || hr < -const_tol
                         error("Invalid per-capita hazard $hr for reaction #$(grp.rx_idxs[k]) at t=$t, u=$u.")
                     end
                     if hr > 0.0
-                        acc += hr
-                        hr > h_max && (h_max = hr)
+                        gv, ge = _lr_me_add(gv, ge, hr, h_exp_buf[idx_r])
                     end
                 end
-                if !isfinite(acc) && h_max > 0.0
-                    acc_s = 0.0
-                    for k in eachindex(rpos)
-                        hr = h_buf[rpos[k]]
-                        hr > 0.0 && (acc_s += hr / h_max)
-                    end
-                    group_h[g_id] = acc_s
-                    group_h_scale[g_id] = h_max
-                else
-                    group_h[g_id] = acc
-                end
+                group_h[g_id] = gv
+                group_h_exp[g_id] = ge
             end
         end
 
@@ -166,8 +159,13 @@ function _order_stat_inner_loop!(
                 grp_l = groups[g_id]
                 group_B[g_id] = draw_exp(noise, LANE_Q_ORD, group_noise_cls[g_id], grp_l.group_local - 1, group_fire_idx[g_id])
             end
-            hs = group_h_scale[g_id]
-            dt_g = hs == 1.0 ? ((group_B[g_id] / Float64(na)) / hg) : (((group_B[g_id] / Float64(na)) / hg) / hs)
+            he = group_h_exp[g_id]
+            dt_g = if he == 0
+                (group_B[g_id] / Float64(na)) / hg
+            else
+                dv, de = _lr_me_mul(Float64(na), 0, hg, he)
+                _lr_me_div_rate(group_B[g_id], dv, de)
+            end
             if dt_g < dt_drv
                 dt_drv = dt_g
                 g_star = g_id
@@ -203,8 +201,8 @@ function _order_stat_inner_loop!(
                     @inbounds for g_id in 1:nG
                         hg = group_h[g_id]
                         if hg > 0.0
-                            hs = group_h_scale[g_id]
-                            group_Λ[g_id] += hs == 1.0 ? (hg * dt_rem) : ((hs * dt_rem) * hg)
+                            he = group_h_exp[g_id]
+                            group_Λ[g_id] += he == 0 ? (hg * dt_rem) : _scaled_prod_exp(dt_rem, hg, he)
                         end
                     end
                     @inbounds for u_idx in auto_list
@@ -263,8 +261,8 @@ function _order_stat_inner_loop!(
             @inbounds for g_id in 1:nG
                 hg = group_h[g_id]
                 if hg > 0.0
-                    hs = group_h_scale[g_id]
-                    dΛ_g = hs == 1.0 ? (hg * dt_min) : ((hs * dt_min) * hg)
+                    he = group_h_exp[g_id]
+                    dΛ_g = he == 0 ? (hg * dt_min) : _scaled_prod_exp(dt_min, hg, he)
                     group_Λ[g_id] += dΛ_g
                     na = u[groups[g_id].src_sp]
                     if na > 0 && isfinite(group_B[g_id])
@@ -304,19 +302,28 @@ function _order_stat_inner_loop!(
             out_idx = 1
             if n_out > 1
                 rpos = grp_rx_pos[g_star]
-                h_max_o = 0.0
+                max_he = typemin(Int)
                 for oi in 1:n_out
                     for local_ri in grp.outcome_rx_groups[oi]
-                        hv = h_buf[rpos[local_ri]]
-                        hv > h_max_o && (h_max_o = hv)
+                        idx_r = rpos[local_ri]
+                        hv = h_buf[idx_r]
+                        if hv > 0.0
+                            _, ev = frexp(hv)
+                            ef = ev + h_exp_buf[idx_r]
+                            ef > max_he && (max_he = ef)
+                        end
                     end
                 end
                 for oi in 1:n_out
                     w = 0.0
-                    if h_max_o > 0.0
+                    if max_he > typemin(Int)
                         for local_ri in grp.outcome_rx_groups[oi]
-                            hv = h_buf[rpos[local_ri]]
-                            hv > 0.0 && (w += hv / h_max_o)
+                            idx_r = rpos[local_ri]
+                            hv = h_buf[idx_r]
+                            if hv > 0.0
+                                mv, ev = frexp(hv)
+                                w += ldexp(mv, ev + h_exp_buf[idx_r] - max_he)
+                            end
                         end
                     end
                     outcome_w[oi] = w

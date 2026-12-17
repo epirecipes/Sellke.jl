@@ -465,6 +465,7 @@ end
     nyf = ny_exact !== nothing ? convert(T, ny_exact) : (nf - yf)
     nyp = ny_exact !== nothing ? Float64(ny_exact) : _primal_val(nyf)
     @inline _log_q_val() = (q !== nothing && qp < 0.5) ? log(qf) : log1p(-pf)
+    @inline _log_p_val() = (q !== nothing && qp < 0.5) ? log1p(-qf) : log(pf)
     if yp == 0
         if qp <= 0
             return np == 0 ? zero(T) : convert(T, -Inf)
@@ -474,31 +475,31 @@ end
         if pp <= 0
             return convert(T, -Inf)
         end
-        return nf * log(pf)
+        return nf * _log_p_val()
     end
     if pp <= 0 || qp <= 0
         return convert(T, -Inf)
     end
     if yp > 1024 && nyp > 1024
-        δ = nf * pf - yf
-        t1 = _primal_f64(δ) > -0.5 * yp ? yf * _l1mx(δ / yf) : (yf * (log(nf * pf) - log(yf)) - δ)
-        t2 = _primal_f64(-δ) > -0.5 * nyp ? nyf * _l1mx(-δ / nyf) : (nyf * (log(nf * qf) - log(nyf)) + δ)
+        δ = (q !== nothing && qp < 0.5) ? (nyf - nf * qf) : (nf * pf - yf)
+        t1 = _primal_f64(δ) > -0.5 * yp ? yf * _l1mx(δ / yf) : (yf * (log(nf) + _log_p_val() - log(yf)) - δ)
+        t2 = _primal_f64(-δ) > -0.5 * nyp ? nyf * _l1mx(-δ / nyf) : (nyf * (log(nf) + _log_q_val() - log(nyf)) + δ)
         dev = t1 + t2
-        half_log = T(0.5) * (log(T(2π)) + log(yf) + log(nyf) - log(nf))
+        half_log = convert(T, 0.5) * (log(convert(T, 2π)) + log(yf) + log(nyf) - log(nf))
         return dev - half_log + _stirling_B(nf) - _stirling_B(yf) - _stirling_B(nyf)
     elseif _primal_f64(nf) > 1024.0 && min(yp, nyp) <= 1024.0
         # Exact cancellation-free log-binomial coefficient for large n with a small tail k = min(y, n-y)
         ki = Int(min(yp, nyp))
         log_bc = zero(T)
         for j in 0:(ki - 1)
-            log_bc += log(nf - T(j)) - log(T(j + 1))
+            log_bc += log(nf - convert(T, j)) - log(convert(T, j + 1))
         end
-        return log_bc + yf * log(pf) + nyf * _log_q_val()
+        return log_bc + yf * _log_p_val() + nyf * _log_q_val()
     end
     return SpecialFunctions.loggamma(nf + one(T)) -
            SpecialFunctions.loggamma(yf + one(T)) -
            SpecialFunctions.loggamma(nyf + one(T)) +
-           yf * log(pf) + nyf * _log_q_val()
+           yf * _log_p_val() + nyf * _log_q_val()
 end
 
 @inline function _logpmf_poisson(y::Real, λ::Real)
@@ -580,42 +581,46 @@ end
     yf, lμ, ϕf = convert(T, y), convert(T, log_μ), convert(T, ϕ)
     if isinf(ϕp) && ϕp > 0
         μ_lim = exp(lμ)
+        if yp > 0 && _primal_val(μ_lim) <= floatmin(Float64) * 1e6
+            return yf * lμ - μ_lim - SpecialFunctions.loggamma(yf + one(T))
+        end
         return _logpmf_poisson(yf, μ_lim)
     end
     lϕ = log(ϕf)
     diff_l = lμ - lϕ
     # lϕ - log_sum = -log1p(exp(diff_l)) = -(diff_l + log1p(exp(-diff_l))) when diff_l >= 0
     neg_l1p = _primal_val(diff_l) >= 0 ? -(diff_l + log1p(exp(-diff_l))) : -log1p(exp(diff_l))
+    phi_neg_l1p = _primal_val(diff_l) < -36.0 ? -exp(lμ) : (ϕf * neg_l1p)
     if yp == 0
-        return ϕf * neg_l1p
+        return phi_neg_l1p
     end
     lμ_minus_sum = _primal_val(diff_l) >= 0 ? -log1p(exp(-diff_l)) : (diff_l - log1p(exp(diff_l)))
     if yp <= 1024 && ϕp > 1e5 * max(one(yp), yp)
         yi = Int(yp)
         # Rising-factorial form: ∑_{j=0}^{y-1} log(ϕ + j) - loggamma(y+1) = y*log(ϕ) + ∑ log1p(j/ϕ) - loggamma(y+1)
-        # Combined with ϕ*(lϕ - log_sum) + y*(lμ - log_sum) = y*lμ + (ϕ+y)*neg_l1p + ∑ log1p(j/ϕ) - loggamma(y+1)
-        acc = yf * lμ - SpecialFunctions.loggamma(yf + one(T)) + (ϕf + yf) * neg_l1p
+        # Combined with ϕ*(lϕ - log_sum) + y*(lμ - log_sum) = y*lμ + ϕ*neg_l1p + y*neg_l1p + ∑ log1p(j/ϕ) - loggamma(y+1)
+        acc = yf * lμ - SpecialFunctions.loggamma(yf + one(T)) + phi_neg_l1p + yf * neg_l1p
         for j in 0:(yi - 1)
-            acc += log1p(T(j) / ϕf)
+            acc += log1p(convert(T, j) / ϕf)
         end
         return acc
     elseif yp > 1024 && ϕp > 1e5 * yp
         # Stirling rising-factorial log(Γ(ϕ+y)/Γ(ϕ)) = y*log(ϕ) + (ϕ+y-1/2)*log1p(y/ϕ) - y + _stirling_B(ϕ+y) - _stirling_B(ϕ)
         r_yϕ = yf / ϕf
-        log_rf = yf * lϕ + (ϕf + yf - T(0.5)) * log1p(r_yϕ) - yf +
+        log_rf = yf * lϕ + (ϕf + yf - convert(T, 0.5)) * log1p(r_yϕ) - yf +
                  _stirling_B(ϕf + yf) - _stirling_B(ϕf)
-        return log_rf - SpecialFunctions.loggamma(yf + one(T)) + ϕf * neg_l1p + yf * lμ_minus_sum
+        return log_rf - SpecialFunctions.loggamma(yf + one(T)) + phi_neg_l1p + yf * lμ_minus_sum
     elseif yp > 1024 && ϕp <= 1e5 * yp
         # Cancellation-free Stirling log(Γ(y+ϕ)/Γ(y+1)) avoids loggamma(y+ϕ) - loggamma(y+1) rounding to 0 at huge y
         r_ϕy = ϕf / yf
         r_1y = one(T) / yf
         log_gamma_ratio = (ϕf - one(T)) * log(yf) + yf * (_l1mx(r_ϕy) - _l1mx(r_1y)) +
-                          (ϕf - T(0.5)) * log1p(r_ϕy) - T(0.5) * log1p(r_1y) +
+                          (ϕf - convert(T, 0.5)) * log1p(r_ϕy) - convert(T, 0.5) * log1p(r_1y) +
                           _stirling_B(yf + ϕf) - _stirling_B(yf + one(T))
-        return log_gamma_ratio - SpecialFunctions.loggamma(ϕf) + ϕf * neg_l1p + yf * lμ_minus_sum
+        return log_gamma_ratio - SpecialFunctions.loggamma(ϕf) + phi_neg_l1p + yf * lμ_minus_sum
     end
     return SpecialFunctions.loggamma(ϕf + yf) - SpecialFunctions.loggamma(ϕf) -
-           SpecialFunctions.loggamma(yf + one(T)) + ϕf * neg_l1p + yf * lμ_minus_sum
+           SpecialFunctions.loggamma(yf + one(T)) + phi_neg_l1p + yf * lμ_minus_sum
 end
 
 @inline function _logpmf_negbin_mean_disp(y::Real, μ::Real, ϕ::Real)
@@ -643,9 +648,9 @@ end
         # ∑_{j=0}^{y-1} log((ϕ + j) / (ϕ + μ)) + y*log(μ) - loggamma(y+1) - ϕ*log(1 + μ/ϕ)
         # Note: log((ϕ + j)/(ϕ + μ)) = log1p(j/ϕ) - log1p(μ/ϕ) (overflow-free even at ϕ = μ = 1e308!)
         l1p_r = _log1p_ratio(μf, ϕf)
-        acc = yf * log(μf) - SpecialFunctions.loggamma(yf + one(T)) - (ϕf + yf) * l1p_r
+        acc = yf * log(μf) - SpecialFunctions.loggamma(yf + one(T)) - _phi_log1p_ratio(μf, ϕf) - yf * l1p_r
         for j in 0:(yi - 1)
-            acc += log1p(T(j) / ϕf)
+            acc += log1p(convert(T, j) / ϕf)
         end
         return acc
     elseif yp > 1024
@@ -688,8 +693,6 @@ end
                       _stirling_B(yϕ) - _stirling_B(yf)
             return lg_diff - SpecialFunctions.loggamma(ϕf) - ϕf * _log1p_ratio(μf, ϕf) - yf * _log1p_ratio(ϕf, μf)
         end
-    elseif log(ϕp) > log(1e12) + 2.0 * log(max(1.0, yp, μp))
-        return yf * log(μf) - μf - SpecialFunctions.loggamma(yf + one(T))
     end
     return SpecialFunctions.loggamma(yf + ϕf) -
            SpecialFunctions.loggamma(ϕf) -
@@ -880,7 +883,7 @@ function _loglik_from_base(obs::NegativeBinomialReporting, sig::AbstractVector{<
         prod_k = ρ_T * sig_T
         μ_k = prod_k + bg_T
         is_ovf = isinf(_primal_val(μ_k)) && _primal_val(μ_k) > 0
-        is_unf = _primal_val(μ_k) == 0 && _primal_val(obs.background) == 0 && _primal_val(y_obs[k]) != 0
+        is_unf = _primal_val(μ_k) <= floatmin(Float64) * 1e6 && _primal_val(obs.background) == 0 && _primal_val(y_obs[k]) != 0
         if (is_ovf || is_unf) &&
            isfinite(_primal_val(obs.ρ)) && isfinite(_primal_val(sig[k])) &&
            _primal_val(obs.ρ) > 0 && _primal_val(sig[k]) > 0

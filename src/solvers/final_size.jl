@@ -1073,6 +1073,8 @@ function beta_interval(unit_report::CompilationReport, u0map, z_obs::Int, noise:
         raw_sev = zeros(Float64, n_sp)
         eff_sev = zeros(Float64, n_sp)
         ΔS = zeros(Float64, 1)
+        ΔS_val = zeros(Float64, 1)
+        ΔS_exp = zeros(Int, 1)
 
         S_val = 0.0
         S_exp = 0
@@ -1092,10 +1094,11 @@ function beta_interval(unit_report::CompilationReport, u0map, z_obs::Int, noise:
                 _accumulate_autonomous_case!(ΔS, raw_sev, eff_sev, u_idx, eid,
                                              l1, inf_pos, auto_exits, inf_dists, noise;
                                              first_hop = fhop, auto_pos = auto_pos,
-                                             can_reach_inf_or_abs = can_reach_inf_or_abs)
-                if ΔS[1] > 0.0
-                    S_val, S_exp = isinf(ΔS[1]) ? (Inf, 0) :
-                        (isinf(S_val) ? (Inf, 0) : _lr_me_add(S_val, S_exp, ΔS[1], 0))
+                                             can_reach_inf_or_abs = can_reach_inf_or_abs,
+                                             ΔΛ_val = ΔS_val, ΔΛ_exp = ΔS_exp)
+                if ΔS_val[1] > 0.0
+                    S_val, S_exp = isinf(ΔS_val[1]) ? (Inf, 0) :
+                        (isinf(S_val) ? (Inf, 0) : _lr_me_add(S_val, S_exp, ΔS_val[1], ΔS_exp[1]))
                 end
             end
         end
@@ -1167,10 +1170,11 @@ function beta_interval(unit_report::CompilationReport, u0map, z_obs::Int, noise:
             _accumulate_autonomous_case!(ΔS, raw_sev, eff_sev, u_entry, eid,
                                          l1, inf_pos, auto_exits, inf_dists, noise;
                                          auto_pos = auto_pos,
-                                         can_reach_inf_or_abs = can_reach_inf_or_abs)
-            if ΔS[1] > 0.0
-                S_val, S_exp = isinf(ΔS[1]) ? (Inf, 0) :
-                    (isinf(S_val) ? (Inf, 0) : _lr_me_add(S_val, S_exp, ΔS[1], 0))
+                                         can_reach_inf_or_abs = can_reach_inf_or_abs,
+                                         ΔΛ_val = ΔS_val, ΔΛ_exp = ΔS_exp)
+            if ΔS_val[1] > 0.0
+                S_val, S_exp = isinf(ΔS_val[1]) ? (Inf, 0) :
+                    (isinf(S_val) ? (Inf, 0) : _lr_me_add(S_val, S_exp, ΔS_val[1], ΔS_exp[1]))
             end
         end
 
@@ -1189,6 +1193,8 @@ function beta_interval(unit_report::CompilationReport, u0map, z_obs::Int, noise:
         Λ_founder_v = zeros(Float64, nD)
         Λ_founder_e = zeros(Int, nD)
         ΔΛ_tmp = zeros(Float64, nD)
+        ΔΛ_tmp_v = zeros(Float64, nD)
+        ΔΛ_tmp_e = zeros(Int, nD)
 
         founder_seq = 0
         for u_idx in l1.autonomous
@@ -1206,12 +1212,13 @@ function beta_interval(unit_report::CompilationReport, u0map, z_obs::Int, noise:
                 _accumulate_autonomous_case!(ΔΛ_tmp, raw_sev_0, eff_sev_0, u_idx, eid,
                                              l1, inf_pos, auto_exits, inf_dists, noise;
                                              first_hop = fhop, auto_pos = auto_pos,
-                                             can_reach_inf_or_abs = can_reach_inf_or_abs)
+                                             can_reach_inf_or_abs = can_reach_inf_or_abs,
+                                             ΔΛ_val = ΔΛ_tmp_v, ΔΛ_exp = ΔΛ_tmp_e)
                 @inbounds for b in 1:nD
-                    db = ΔΛ_tmp[b]
-                    if db > 0.0
-                        Λ_founder_v[b], Λ_founder_e[b] = isinf(db) || isinf(Λ_founder_v[b]) ? (Inf, 0) :
-                            _lr_me_add(Λ_founder_v[b], Λ_founder_e[b], db, 0)
+                    dbv = ΔΛ_tmp_v[b]
+                    if dbv > 0.0
+                        Λ_founder_v[b], Λ_founder_e[b] = isinf(dbv) || isinf(Λ_founder_v[b]) ? (Inf, 0) :
+                            _lr_me_add(Λ_founder_v[b], Λ_founder_e[b], dbv, ΔΛ_tmp_e[b])
                     end
                 end
             end
@@ -1250,7 +1257,7 @@ function beta_interval(unit_report::CompilationReport, u0map, z_obs::Int, noise:
         # Lazily cache per-case thresholds Q[a][k] and unit-scale pressure increments ΔΛ[a][k]
         # across all bisection probes (eliminates redundant Philox/quantile/hop work — 50-200x faster!)
         cached_Q = [Float64[] for _ in 1:nD]
-        cached_ΔΛ = [Vector{Vector{Float64}}() for _ in 1:nD]
+        cached_ΔΛ = [Vector{Tuple{Vector{Float64}, Vector{Int}}}() for _ in 1:nD]
 
         @inline function _get_ea(a::Int, k::Int)::Tuple{Float64, Float64}
             if is_het[a]
@@ -1277,7 +1284,7 @@ function beta_interval(unit_report::CompilationReport, u0map, z_obs::Int, noise:
             end
         end
 
-        @inline function _get_dlam(a::Int, k::Int)::Vector{Float64}
+        @inline function _get_dlam(a::Int, k::Int)::Tuple{Vector{Float64}, Vector{Int}}
             nca = @inbounds noise_cls_vec[a]
             ds = @inbounds cached_ΔΛ[a]
             while length(ds) < k
@@ -1293,8 +1300,9 @@ function beta_interval(unit_report::CompilationReport, u0map, z_obs::Int, noise:
                 _accumulate_autonomous_case!(ΔΛ_tmp, raw_scratch, eff_scratch, u_entry, eid,
                                              l1, inf_pos, auto_exits, inf_dists, noise;
                                              auto_pos = auto_pos, B_scale = 1.0,
-                                             can_reach_inf_or_abs = can_reach_inf_or_abs)
-                push!(ds, copy(ΔΛ_tmp))
+                                             can_reach_inf_or_abs = can_reach_inf_or_abs,
+                                             ΔΛ_val = ΔΛ_tmp_v, ΔΛ_exp = ΔΛ_tmp_e)
+                push!(ds, (copy(ΔΛ_tmp_v), copy(ΔΛ_tmp_e)))
             end
             return @inbounds ds[k]
         end
@@ -1330,14 +1338,14 @@ function beta_interval(unit_report::CompilationReport, u0map, z_obs::Int, noise:
                         changed = true
                         Z_buf[a] += 1
                         k = Z_buf[a]
-                        dlam = _get_dlam(a, k)
+                        dlam_v, dlam_e = _get_dlam(a, k)
                         @inbounds for b in 1:nD
-                            db = dlam[b]
-                            if db > 0.0 && c > 0.0
-                                if isinf(c) || isinf(db) || isinf(Λ_buf_v[b])
+                            dbv = dlam_v[b]
+                            if dbv > 0.0 && c > 0.0
+                                if isinf(c) || isinf(dbv) || isinf(Λ_buf_v[b])
                                     Λ_buf_v[b] = Inf; Λ_buf_e[b] = 0
                                 else
-                                    dv, de = _lr_me_mul(c, 0, db, 0)
+                                    dv, de = _lr_me_mul(c, 0, dbv, dlam_e[b])
                                     Λ_buf_v[b], Λ_buf_e[b] = _lr_me_add(Λ_buf_v[b], Λ_buf_e[b], dv, de)
                                 end
                             end

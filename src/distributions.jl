@@ -1174,18 +1174,26 @@ end
         t >= hi && return 1.0
         s = _safe_ccdf(d, t)
         if s >= 0.5
-            # R25-M18: Avoid 1 - s cancellation on small lower-tail truncated CDFs
+            # R25-M18 / R26-M5: Avoid 1 - s cancellation on small lower-tail truncated CDFs,
+            # and avoid c_t - c_lo cancellation when c_lo >= 0.5 by using log-space _safe_logcdf.
             tp = _trunc_total_mass(d)
             if tp > 1e-12
-                c_t = _safe_cdf(d.untruncated, t)
                 c_lo = if isfinite(lo)
                     lc_lo = _safe_logcdf_strict(d.untruncated, lo)
                     isfinite(lc_lo) ? exp(lc_lo) : 0.0
                 else
                     0.0
                 end
-                if isfinite(c_t) && isfinite(c_lo) && c_t >= c_lo
-                    return clamp((c_t - c_lo) / tp, 0.0, 1.0)
+                if c_lo < 0.5
+                    c_t = _safe_cdf(d.untruncated, t)
+                    if isfinite(c_t) && isfinite(c_lo) && c_t >= c_lo
+                        return clamp((c_t - c_lo) / tp, 0.0, 1.0)
+                    end
+                else
+                    lc_t = _safe_logcdf(d, t)
+                    if isfinite(lc_t)
+                        return clamp(exp(lc_t), 0.0, 1.0)
+                    end
                 end
             else
                 lc_t = _safe_logcdf(d, t)
@@ -1393,7 +1401,9 @@ end
         isinf(t) && return -Inf
         α = Float64(Distributions.shape(d))
         θ = Float64(Distributions.scale(d))
-        return -exp(α * (log(t) - log(θ)))
+        log_z = (isfinite(θ) && θ > 0.0 && abs(t - θ) <= 0.25 * θ) ?
+                log1p((t - θ) / θ) : (log(t) - log(θ))
+        return -exp(α * log_z)
     elseif d isa DiscreteUnivariateDistribution && !(d isa Distributions.DiscreteNonParametric) && t >= Float64(typemax(Int) - 1024)
         if d isa Geometric
             p = Float64(Distributions.succprob(d))
@@ -1875,44 +1885,65 @@ function surrogate_rates_competing(dists::AbstractVector{<:UnivariateDistributio
             b = pts[idx_p + 1]
             b <= a && continue
             la = log(a); lb = log(b)
-            α_act = 0.0
+            α_max = 0.0
             log_sa = 0.0
             for k in p_idxs
                 if θs[k] <= a
-                    α_act += αs[k]
+                    αs[k] > α_max && (α_max = αs[k])
                     log_sa += αs[k] * (log_θs[k] - la)
                 end
             end
+            α_max > 0.0 || continue
+            α_act_s = 0.0
+            for k in p_idxs
+                if θs[k] <= a
+                    α_act_s += αs[k] / α_max
+                end
+            end
+            α_act = α_max * α_act_s
             sa = exp(log_sa)
             dl = lb - la
             ΔS = -sa * expm1(-α_act * dl)
             for k in p_idxs
                 if θs[k] <= a
-                    probs_p[k] += (αs[k] / α_act) * ΔS
+                    probs_p[k] += ((αs[k] / α_max) / α_act_s) * ΔS
                 end
             end
             if abs(α_act - 1.0) < 1e-12
-                mean_p += a * sa * dl
+                mean_p += exp(la + log_sa + log(dl))
+            elseif α_act < 1.0
+                arg_m = (1.0 - α_act) * dl
+                log_em = arg_m > 40.0 ? arg_m : log(expm1(arg_m))
+                mean_p += exp(la + log_sa + log_em - log(1.0 - α_act))
             else
-                mean_p += a * sa * (-expm1((1.0 - α_act) * dl)) / (α_act - 1.0)
+                arg_m = (1.0 - α_act) * dl
+                log_em = arg_m < -40.0 ? 0.0 : log(-expm1(arg_m))
+                log_am1 = isfinite(α_act) ? log(α_act - 1.0) : (log(α_max) + log(α_act_s))
+                mean_p += exp(la + log_sa + log_em - log_am1)
             end
         end
         t_last = pts[end]
         lt_last = log(t_last)
-        α_tot = 0.0
+        α_tot_max = 0.0
         log_slast = 0.0
         for k in p_idxs
-            α_tot += αs[k]
+            αs[k] > α_tot_max && (α_tot_max = αs[k])
             log_slast += αs[k] * (log_θs[k] - lt_last)
         end
+        α_tot_s = 0.0
+        for k in p_idxs
+            α_tot_s += αs[k] / α_tot_max
+        end
+        α_tot = α_tot_max * α_tot_s
         s_last = exp(log_slast)
         for k in p_idxs
-            probs_p[k] += (αs[k] / α_tot) * s_last
+            probs_p[k] += ((αs[k] / α_tot_max) / α_tot_s) * s_last
         end
         if α_tot <= 1.0
             mean_p = Inf
         else
-            mean_p += (t_last * s_last) / (α_tot - 1.0)
+            log_am1 = isfinite(α_tot) ? log(α_tot - 1.0) : (log(α_tot_max) + log(α_tot_s))
+            mean_p += exp(lt_last + log_slast - log_am1)
         end
         ps_p = sum(probs_p)
         ps_p > 0.0 && (probs_p ./= ps_p)
@@ -2062,6 +2093,8 @@ function surrogate_rates_competing(dists::AbstractVector{<:UnivariateDistributio
     narrow_cont = falses(K)
     for k in cont_idxs
         dk = dists[k]
+        # R26-H2: Mixed continuous+atom clocks (e.g. Censored) have atoms scored separately; never double-count via narrow_cont
+        _dist_has_atoms(dk) && continue
         q_lo = try Float64(Distributions.quantile(dk, 1e-6)) catch; NaN end
         q_md = try Float64(Distributions.quantile(dk, 0.5)) catch; NaN end
         q_hi = try Float64(Distributions.quantile(dk, 1.0 - 1e-6)) catch; NaN end
@@ -2198,6 +2231,7 @@ function surrogate_rates_competing(dists::AbstractVector{<:UnivariateDistributio
             if all(j -> _is_plain_pareto_or_never(dists[j], t_hi), 1:K)
                 mean_min += (t_hi * tail_surv) / (alpha_sum - 1.0)
                 for k in cont_idxs
+                    narrow_cont[k] && continue
                     if dists[k] isa Pareto
                         probs[k] += (Float64(Distributions.shape(dists[k])) / alpha_sum) * tail_surv
                     end
@@ -2228,6 +2262,7 @@ function surrogate_rates_competing(dists::AbstractVector{<:UnivariateDistributio
                         isfinite(val) ? val : 0.0
                     end, u_ovf, 1.0)
                     for k in cont_idxs
+                        narrow_cont[k] && continue
                         dk = dists[k]
                         probs[k] += _adapt_gl_quad(u -> begin
                             u <= 0.0 && return 0.0
@@ -2277,6 +2312,7 @@ function surrogate_rates_competing(dists::AbstractVector{<:UnivariateDistributio
                         s_ovf = exp(log_s_ovf)
                         if s_ovf > 0.0
                             for k in cont_idxs
+                                narrow_cont[k] && continue
                                 ak = _pareto_tail_alpha(dists[k])
                                 if isfinite(ak) && ak > 0.0
                                     probs[k] += (ak / alpha_sum) * s_ovf
@@ -2315,6 +2351,7 @@ function surrogate_rates_competing(dists::AbstractVector{<:UnivariateDistributio
             end
             s_tail_p = t_hi > 0.0 ? (t_hi * 0.25) : 1.0
             for k in cont_idxs
+                narrow_cont[k] && continue
                 dk = dists[k]
                 probs[k] += _adapt_gl_quad(u -> begin
                     u >= 1.0 - 1e-14 && return 0.0
@@ -2708,6 +2745,7 @@ function carry_conditional_residual(d_old::UnivariateDistribution, d_new::Univar
         rem_old == 0.0 && return a
         s_old = Float64(Distributions.scale(d_old))
         s_new = Float64(Distributions.scale(d_new))
+        (isinf(s_new) && s_new > 0.0 && isfinite(s_old) && s_old > 0.0) && return Inf
         (isfinite(s_old) && s_old > 0.0 && isfinite(s_new)) || return max(a, τ_old)
         mr, er = frexp(rem_old); mn, en = frexp(s_new); mo, eo = frexp(s_old)
         return a + ldexp((mr * mn) / mo, er + en - eo)
@@ -3160,12 +3198,15 @@ function sample_conditional_residual(noise::AbstractSellkeNoise, d::UnivariateDi
             return sample_conditional_residual(noise, Exponential(θ_w), age, lane, entity_id, sub_id, step;
                                                inclusive = inclusive, _allow_neg_age = _allow_neg_age)
         elseif age > 0.0 && isfinite(α_w) && isfinite(θ_w) && θ_w > 0.0
-            # R25-M28: Cancellation-free relative Weibull residual avoids (a + res) - a = 0 at huge age
+            # R25-M28 / R26-M6 / R26-M7: Cancellation-free relative Weibull residual avoiding underflow & near-unity log cancellation
             e = draw_exp(noise, lane, entity_id, sub_id, step)
             e == 0.0 && return 0.0
-            log_H = α_w * (log(age) - log(θ_w))
+            log_z = abs(age - θ_w) <= 0.25 * θ_w ? log1p((age - θ_w) / θ_w) : (log(age) - log(θ_w))
+            log_H = α_w * log_z
             log_r = log(e) - log_H
-            if log_r < 200.0
+            if log_r < -36.0
+                return exp(log(age) + log_r - log(α_w))
+            elseif log_r < 200.0
                 r = exp(log_r)
                 return age * expm1(log1p(r) / α_w)
             else
@@ -3845,10 +3886,10 @@ function _sample_euler_lotka_single(noise::AbstractSellkeNoise, d::UnivariateDis
         u = draw_uniform(noise, LANE_INIT, entity_id, sub_id, 1)
         p_lo = (α_p - 1.0) / α_p
         if u <= p_lo
-            return min(prevfloat(θ_p), u * (θ_p * (α_p / (α_p - 1.0))))
+            return min(prevfloat(θ_p), (u / p_lo) * θ_p)
         else
             rem_u = max(nextfloat(0.0), 1.0 - u)
-            return θ_p * exp(-log(α_p * rem_u) / (α_p - 1.0))
+            return exp(log(θ_p) - (log(α_p) + log(rem_u)) / (α_p - 1.0))
         end
     elseif d isa Distributions.DiscreteNonParametric
         # Exact piecewise-exponential density f_A(a) ∝ exp(-r*a) * P(D > a) across sorted support atoms
@@ -3882,7 +3923,9 @@ function _sample_euler_lotka_single(noise::AbstractSellkeNoise, d::UnivariateDis
                 elseif r == 0.0
                     surv * (xi - prev_x)
                 else
-                    surv * exp(-r * prev_x) * (-expm1(-r * (xi - prev_x))) / r
+                    Δ = xi - prev_x
+                    rΔ = r * Δ
+                    surv * exp(-r * prev_x) * (rΔ < 1e-8 ? (Δ * (1.0 - 0.5 * rΔ)) : (-expm1(-rΔ) / r))
                 end
                 if wk > 0.0 && isfinite(wk)
                     push!(lo_v, prev_x)
@@ -3919,7 +3962,10 @@ function _sample_euler_lotka_single(noise::AbstractSellkeNoise, d::UnivariateDis
         age = if r == 0.0
             a_lo + v_loc * (a_hi - a_lo)
         else
-            a_lo - log1p(v_loc * expm1(-r * (a_hi - a_lo))) / r
+            Δ = a_hi - a_lo
+            rΔ = r * Δ
+            rΔ < 1e-8 ? (a_lo + v_loc * Δ * (1.0 - 0.5 * rΔ * (1.0 - v_loc))) :
+                        (a_lo - log1p(v_loc * expm1(-rΔ)) / r)
         end
         return age >= a_hi ? prevfloat(a_hi) : max(a_lo, age)
     else
@@ -3963,7 +4009,8 @@ function _integrate_exp_surv(d::UnivariateDistribution, r::Float64)::Float64
             pi > 0.0 || continue
             xi = Float64(xs[i])
             xi > 0.0 || continue
-            acc += pi * (isinf(xi) ? (1.0 / r) : (-expm1(-r * xi) / r))
+            rxi = r * xi
+            acc += pi * (isinf(xi) ? (1.0 / r) : (rxi < 1e-8 ? (xi * (1.0 - 0.5 * rxi)) : (-expm1(-rxi) / r)))
         end
         return acc
     end

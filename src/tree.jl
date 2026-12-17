@@ -19,13 +19,14 @@ mutable struct _FenwickPool
     node_to_slot::Dict{Int, Int}  # active node_id => slot
     free_slots::Vector{Int}
     total::Float64
+    peak_total::Float64
     scale_exp::Int
 end
 
 function _FenwickPool(init_cap::Int = 64)
     cap = max(16, nextpow(2, init_cap))
     return _FenwickPool(zeros(Float64, cap), zeros(Float64, cap), zeros(Float64, cap), zeros(Int, cap),
-                        Dict{Int, Int}(), Int[], 0.0, 0)
+                        Dict{Int, Int}(), Int[], 0.0, 0.0, 0)
 end
 
 function _fenwick_add!(tree::Vector{Float64}, idx::Int, delta::Float64)
@@ -74,6 +75,7 @@ function _fenwick_rebuild_total!(fp::_FenwickPool)::Float64
         tot += wi
     end
     fp.total = tot
+    fp.peak_total = tot
     return tot
 end
 
@@ -127,6 +129,9 @@ function _fenwick_insert!(fp::_FenwickPool, node_id::Int, weight::Float64)
     else
         _fenwick_add!(fp.tree, slot, w_s)
         fp.total += w_s
+        if fp.total > fp.peak_total
+            fp.peak_total = fp.total
+        end
     end
     return slot
 end
@@ -145,13 +150,16 @@ function _fenwick_remove!(fp::_FenwickPool, node_id::Int)
     _fenwick_add!(fp.tree, slot, -old_w)
     if isempty(fp.node_to_slot)
         fp.total = 0.0
+        fp.peak_total = 0.0
         fp.scale_exp = 0
     else
         fp.total = max(0.0, fp.total - old_w)
-        # Rebuild / rescale from exact raw weights whenever removing a dominant donor
-        # drops the residual total sharply (guards both cancellation drift and subnormal underflow).
-        if fp.total <= 1e-4 * prev_tot || fp.tree[end] <= 1e-4 * prev_tree
-            if fp.scale_exp != 0
+        # R26-M21: Rebuild / rescale from exact raw weights whenever cumulative drop from peak_total
+        # or non-finite total/root indicates cancellation drift, subnormal underflow, or Inf-Inf NaN.
+        if !isfinite(fp.total) || !isfinite(fp.tree[end]) ||
+           fp.total <= 1e-4 * fp.peak_total || fp.tree[end] <= 1e-4 * fp.peak_total ||
+           fp.total <= 1e-4 * prev_tot || fp.tree[end] <= 1e-4 * prev_tree
+            if fp.scale_exp != 0 || !isfinite(fp.total) || !isfinite(fp.tree[end])
                 _fenwick_rescale_from_raw!(fp)
             else
                 _fenwick_rebuild_total!(fp)

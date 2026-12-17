@@ -551,15 +551,13 @@ function _mcmc_ess(x::AbstractVector{Float64})::Float64
     max_x = maximum(abs, x)
     max_x == 0.0 && return 0.0
     isfinite(max_x) || return NaN
-    inv_sx = 1.0 / max_x
-    m = sum(xi * inv_sx for xi in x) / n
-    z = Float64[xi * inv_sx - m for xi in x]
+    m = sum(xi / max_x for xi in x) / n
+    z = Float64[xi / max_x - m for xi in x]
     max_z = maximum(abs, z)
     max_z == 0.0 && return 0.0
     if max_z != 1.0
-        inv_sz = 1.0 / max_z
         @inbounds for i in 1:n
-            z[i] *= inv_sz
+            z[i] /= max_z
         end
     end
     v = sum(zi * zi for zi in z) / n
