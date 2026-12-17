@@ -85,37 +85,36 @@ Symbolics.@register_derivative _safe_scaled_prod(w, m, L) 3 -_safe_scaled_prod(w
     end
     ap = _primal_f64(a)
     e_tot = floor(Int, Lp / log(2.0))
-    rem_scale = exp(-(Lp - Float64(e_tot) * log(2.0)))
     ea = (ap != 0.0 && isfinite(ap)) ? clamp(exponent(ap), -1074, 1023) : 0
     eb = (bp != 0.0 && isfinite(bp)) ? clamp(exponent(bp), -1074, 1023) : 0
-    if a isa Union{AbstractFloat, Integer} && b isa Union{AbstractFloat, Integer}
+    if a isa Union{AbstractFloat, Integer} && b isa Union{AbstractFloat, Integer} &&
+       L isa Union{AbstractFloat, Integer}
+        rem_scale = exp(-(Lp - Float64(e_tot) * log(2.0)))
         a_norm = _safe_ldexp_scale(convert(T, a), -ea)
         b_norm = _safe_ldexp_scale(convert(T, b), -eb)
-        q = a_norm / b_norm
-        return convert(T, _safe_ldexp_scale(q, (ea - eb) - e_tot) * rem_scale)
+        # Apply fractional rem_scale ∈ (0.5, 1.0] BEFORE restoring exponent to avoid
+        # spurious intermediate overflow near floatmax(Float64).
+        q_rem = (a_norm / b_norm) * rem_scale
+        return convert(T, _safe_ldexp_scale(q_rem, (ea - eb) - e_tot))
     end
-    # Dual-safe path: only distribute the required shift -e_tot (plus overflow avoidance)
-    # without amplifying tiny-primal Dual partials when e_tot == 0.
-    sh_total = -e_tot
-    if sh_total == 0 && abs(ea - eb) < 1000
-        return convert(T, (convert(T, a) / convert(T, b)) * rem_scale)
+    rem_scale_T = exp(-(convert(T, L) - Float64(e_tot) * log(2.0)))
+    if b isa Union{AbstractFloat, Integer}
+        b_norm = _safe_ldexp_scale(convert(T, b), -eb)
+        inv_b_rem = rem_scale_T / b_norm # magnitude ∈ (0.25, 1.0]
+        sh = -eb - e_tot
+        sh1 = (ea < -900 && sh > 0) ? min(sh, -900 - ea) : 0
+        a_mid = sh1 == 0 ? convert(T, a) : _safe_ldexp_scale(convert(T, a), sh1)
+        return convert(T, _safe_ldexp_scale(a_mid * inv_b_rem, sh - sh1))
     end
-    sh_a = if sh_total >= 0
-        clamp(sh_total, 0, max(0, 500 - ea))
-    else
-        clamp(sh_total, min(0, -500 - ea), 0)
-    end
-    rem1 = sh_total - sh_a
-    sh_b = if rem1 >= 0
-        clamp(-rem1, min(0, -500 - eb), 0)
-    else
-        clamp(-rem1, 0, max(0, 500 - eb))
-    end
-    rem2 = rem1 + sh_b
-    a_s = sh_a == 0 ? convert(T, a) : _safe_ldexp_scale(convert(T, a), sh_a)
+    # Both or `b` may carry Dual partials: normalize conservatively without amplifying tiny-primal Duals
+    sh_b = eb < -500 ? min(-eb, 500) : (eb > 500 ? max(-eb, -500) : 0)
     b_s = sh_b == 0 ? convert(T, b) : _safe_ldexp_scale(convert(T, b), sh_b)
-    q = a_s / b_s
-    return convert(T, _safe_ldexp_scale(q, rem2) * rem_scale)
+    inv_b_rem = rem_scale_T / b_s
+    sh = sh_b - e_tot
+    sh1 = (ea < -900 && sh > 0) ? min(sh, -900 - ea) :
+          (ea > 900 && sh < 0) ? max(sh, 900 - ea) : 0
+    a_mid = sh1 == 0 ? convert(T, a) : _safe_ldexp_scale(convert(T, a), sh1)
+    return convert(T, _safe_ldexp_scale(a_mid * inv_b_rem, sh - sh1))
 end
 Symbolics.@register_symbolic _safe_scaled_div(a, b, L)
 Symbolics.@register_derivative _safe_scaled_div(a, b, L) 1 _safe_scaled_div(1.0, b, L)
@@ -1410,8 +1409,12 @@ function _parse_sellke_block(block_ex::Expr)
             # q_k = w_k / sum_j(w_j * E[D_j])
             # Guard against literal `:Inf` (which Catalyst would parse as an undeclared parameter)
             # or literal `0` mean (which would produce `1 / 0 = Inf` -> `0 * Inf = NaN` at u = 0).
-            has_lit_inf_br = any(m -> (m === :Inf) || (m isa Real && isinf(Float64(m))), b_mean_exprs)
-            has_lit_zero_br = all(m -> (m isa Real && Float64(m) == 0.0), b_mean_exprs)
+            # Exclude zero-weight infinite-mean branches from zeroing out the remaining branches.
+            _is_lit_pos_w(ex) = (ex isa Real && Float64(ex) > 0.0)
+            _is_lit_inf_m(ex) = (ex === :Inf) || (ex isa Real && isinf(Float64(ex)))
+            has_lit_inf_br = any(i -> _is_lit_inf_m(b_mean_exprs[i]) && _is_lit_pos_w(b_w_exprs[i]), eachindex(b_tags))
+            b_mean_clean = Any[_is_lit_inf_m(m) ? Inf : m for m in b_mean_exprs]
+            has_lit_zero_br = all(m -> (m isa Real && Float64(m) == 0.0), b_mean_clean)
 
             for i in eachindex(b_tags)
                 q_ex = if has_lit_inf_br
@@ -1419,14 +1422,14 @@ function _parse_sellke_block(block_ex::Expr)
                 elseif has_lit_zero_br
                     1.0
                 elseif length(b_tags) == 1
-                    :(ifelse(($(b_w_exprs[i])) > 0.0, 1.0 / ($(b_mean_exprs[i])), 0.0))
+                    :(ifelse(($(b_w_exprs[i])) > 0.0, 1.0 / ($(b_mean_clean[i])), 0.0))
                 else
                     # Jointly log-exponent-scaled equivalent of w_i / sum_j(w_j * m_j):
                     # overflow-free, underflow-free, infinite-mean-safe, ForwardDiff-safe at w_i = 0,
                     # and Symbolics-7 differentiable via @register_derivative.
-                    L_terms = Any[:(__sellke_lprod__($(b_w_exprs[j]), $(b_mean_exprs[j]))) for j in eachindex(b_tags)]
+                    L_terms = Any[:(__sellke_lprod__($(b_w_exprs[j]), $(b_mean_clean[j]))) for j in eachindex(b_tags)]
                     L_max_ex = foldl((a, b) -> :(max($a, $b)), L_terms)
-                    d_terms = Any[:(__sellke_sprod__($(b_w_exprs[j]), $(b_mean_exprs[j]), $L_max_ex)) for j in eachindex(b_tags)]
+                    d_terms = Any[:(__sellke_sprod__($(b_w_exprs[j]), $(b_mean_clean[j]), $L_max_ex)) for j in eachindex(b_tags)]
                     denom_ex = Expr(:call, :+, d_terms...)
                     :(__sellke_sdivL__($(b_w_exprs[i]), $denom_ex, $L_max_ex))
                 end
@@ -1704,8 +1707,10 @@ Strict superset of `Catalyst.@reaction_network` adding:
 - Parameter `[bounds = (lo, hi)]`, `@description "..."`, and embedded `@interventions`
 
 Returns a genuine `Catalyst.ReactionSystem` whose reaction rates form a
-moment-and-routing-matched Markovian surrogate (ADR-001), carrying typed
-`SellkeSystemMetadata` for exact simulation in `Sellke.jl`.
+moment-and-routing-matched Markovian surrogate for single-exit and `@branch`
+compartments (ADR-001; for simultaneous competing non-exponential exits, use
+`surrogate_rates_competing` or the `approximate = :markov_surrogate` converters),
+carrying typed `SellkeSystemMetadata` for exact simulation in `Sellke.jl`.
 """
 macro sellke_network(ex)
     parsed = _parse_sellke_block(ex)

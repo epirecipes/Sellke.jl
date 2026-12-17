@@ -177,6 +177,90 @@ end
     return ldexp((ma * mb) * (mc * md), ea + eb + ec + ed)
 end
 
+@inline function _fs_safe_prod3_exp(a::Float64, b::Float64, c::Float64, c_exp::Int)::Float64
+    (a == 0.0 || b == 0.0 || c == 0.0) && return 0.0
+    if c_exp == 0
+        return _fs_safe_prod3(a, b, c)
+    end
+    (!isfinite(a) || !isfinite(b) || !isfinite(c)) && return (a * b) * c
+    ma, ea = frexp(a)
+    mb, eb = frexp(b)
+    mc, ec = frexp(c)
+    return ldexp((ma * mb) * mc, ea + eb + ec + c_exp)
+end
+
+@inline function _fs_add_scaled!(val::Vector{Float64}, ex::Vector{Int}, b::Int, m_in::Float64, e_in::Int)
+    m_in > 0.0 || return nothing
+    if isinf(m_in)
+        val[b] = Inf
+        ex[b] = 0
+        return nothing
+    end
+    cur = val[b]
+    isinf(cur) && return nothing
+    if cur == 0.0
+        val[b] = m_in
+        ex[b] = e_in
+        return nothing
+    end
+    ce = ex[b]
+    if e_in >= ce
+        sh = ce - e_in
+        s = m_in + (sh >= -1074 ? ldexp(cur, sh) : 0.0)
+        ms, es = frexp(s)
+        val[b] = ms
+        ex[b] = e_in + es
+    else
+        sh = e_in - ce
+        s = cur + (sh >= -1074 ? ldexp(m_in, sh) : 0.0)
+        ms, es = frexp(s)
+        val[b] = ms
+        ex[b] = ce + es
+    end
+    return nothing
+end
+
+@inline function _fs_add_prod4!(val::Vector{Float64}, ex::Vector{Int}, b::Int,
+                                a::Float64, bb::Float64, c::Float64, d::Float64)
+    (a > 0.0 && bb > 0.0 && c > 0.0 && d > 0.0) || return nothing
+    if isinf(a) || isinf(bb) || isinf(c) || isinf(d)
+        val[b] = Inf
+        ex[b] = 0
+        return nothing
+    end
+    ma, ea = frexp(a)
+    mb, eb = frexp(bb)
+    mc, ec = frexp(c)
+    md, ed = frexp(d)
+    mp, ep = frexp((ma * mb) * (mc * md))
+    _fs_add_scaled!(val, ex, b, mp, ea + eb + ec + ed + ep)
+    return nothing
+end
+
+@inline function _fs_pressure_reaches_het(λ_v::Float64, λ_e::Int, α::Float64, e::Float64)::Bool
+    α > 0.0 || return false
+    e <= 0.0 && return true
+    isinf(λ_v) && return true
+    λ_v > 0.0 || return false
+    mα, eα = frexp(α)
+    mp, ep = frexp(mα * λ_v)
+    e_lhs = eα + λ_e + ep
+    me, ee = frexp(e)
+    return e_lhs > ee || (e_lhs == ee && mp >= me)
+end
+
+@inline function _fs_div_scaled_denom(e_rem::Float64, α::Float64, h::Float64, h_scale::Float64)::Float64
+    e_rem <= 0.0 && return 0.0
+    (α > 0.0 && h > 0.0 && h_scale > 0.0) || return Inf
+    (!isfinite(α) || !isfinite(h) || !isfinite(h_scale)) && return 0.0
+    me, ee = frexp(e_rem)
+    mα, eα = frexp(α)
+    mh, eh = frexp(h)
+    ms, es = frexp(h_scale)
+    denom = (mα * mh) * ms
+    return ldexp(me / denom, ee - (eα + eh + es))
+end
+
 """
 Simulate one individual's complete autonomous sojourn through `U` starting from
 `u_start`, accumulating raw and infectivity-weighted severity into `raw_sev` and
@@ -198,8 +282,14 @@ function _accumulate_autonomous_case!(ΔΛ::Vector{Float64},
                                       B_scale::Float64 = 1.0,
                                       max_hops::Int = 10_000_000,
                                       can_reach_inf_or_abs::Union{Nothing, BitVector} = nothing,
-                                      closed_noninf_scc::Union{Nothing, Vector{Vector{Int}}} = nothing)
+                                      closed_noninf_scc::Union{Nothing, Vector{Vector{Int}}} = nothing,
+                                      ΔΛ_val::Union{Nothing, Vector{Float64}} = nothing,
+                                      ΔΛ_exp::Union{Nothing, Vector{Int}} = nothing)
     fill!(ΔΛ, 0.0)
+    if ΔΛ_val !== nothing && ΔΛ_exp !== nothing
+        fill!(ΔΛ_val, 0.0)
+        fill!(ΔΛ_exp, 0)
+    end
     u = _dest_to_int(u_start)
     hop = 1
     nD = length(l1.classes)
@@ -234,6 +324,9 @@ function _accumulate_autonomous_case!(ΔΛ::Vector{Float64},
                 B_bc = B[b, c_col]
                 if B_bc > 0.0
                     ΔΛ[b] += _fs_safe_prod4(B_bc, B_scale, ι, τ)
+                    if ΔΛ_val !== nothing && ΔΛ_exp !== nothing
+                        _fs_add_prod4!(ΔΛ_val, ΔΛ_exp, b, B_bc, B_scale, ι, τ)
+                    end
                 end
             end
         end
@@ -258,6 +351,9 @@ function _accumulate_autonomous_case!(ΔΛ::Vector{Float64},
                                 B_bw = B[b, w_col]
                                 if B_bw > 0.0
                                     ΔΛ[b] += B_bw * scaled_L
+                                    if ΔΛ_val !== nothing && ΔΛ_exp !== nothing
+                                        _fs_add_prod4!(ΔΛ_val, ΔΛ_exp, b, B_bw, B_scale, L_tot, 1.0)
+                                    end
                                 end
                             end
                         end
@@ -470,6 +566,10 @@ function final_size(report::CompilationReport, u0map;
     eff_sev = zeros(Float64, n_sp)
     Λ = zeros(Float64, nD)
     ΔΛ = zeros(Float64, nD)
+    Λ_val = zeros(Float64, nD)
+    Λ_exp = zeros(Int, nD)
+    ΔΛ_val = zeros(Float64, nD)
+    ΔΛ_exp = zeros(Int, nD)
 
     # Precompute autonomous states that can reach an infectious, shedding, or absorbing state (so closed
     # post-recovery cycles like R1 <--> R2 terminate cleanly without infinite hops!).
@@ -496,14 +596,16 @@ function final_size(report::CompilationReport, u0map;
                                          l1, inf_pos, auto_exits, inf_dists, tape;
                                          first_hop = fhop, auto_pos = auto_pos,
                                          can_reach_inf_or_abs = can_reach_inf_or_abs,
-                                         closed_noninf_scc = closed_noninf_scc)
+                                         closed_noninf_scc = closed_noninf_scc,
+                                         ΔΛ_val = ΔΛ_val, ΔΛ_exp = ΔΛ_exp)
             @inbounds for b in 1:nD
                 Λ[b] += ΔΛ[b]
+                _fs_add_scaled!(Λ_val, Λ_exp, b, ΔΛ_val[b], ΔΛ_exp[b])
             end
         end
     end
 
-    # 2. Prepare per-class threshold streams (lazy O(Z) Rényi for homogeneous; sorted for heterogeneous)
+    # 2. Prepare per-class threshold streams (lazy O(Z) Rényi for homogeneous; log-sorted for heterogeneous)
     n_init = [u0[d_sp] for d_sp in l1.classes]
     noise_cls = [something(findfirst(==(d_sp), sc.driven), a) for (a, d_sp) in enumerate(l1.classes)]
     Z = zeros(Int, nD)
@@ -511,30 +613,33 @@ function final_size(report::CompilationReport, u0map;
 
     # Homogeneous lazy state
     Q_next = fill(Inf, nD)
-    # Heterogeneous pre-sorted (Q, agent_id) pairs
-    het_pairs = Vector{Vector{Tuple{Float64, Int}}}(undef, nD)
+    # Heterogeneous pre-sorted (log_key, e, α, agent_id) tuples (only α > 0; avoids e/α overflow to Inf)
+    het_pairs = Vector{Vector{Tuple{Float64, Float64, Float64, Int}}}(undef, nD)
 
     for a in 1:nD
         na = n_init[a]
         nc_a = noise_cls[a]
         if na == 0
-            het_pairs[a] = Tuple{Float64, Int}[]
+            het_pairs[a] = Tuple{Float64, Float64, Float64, Int}[]
             continue
         end
         if is_het[a]
             d_sus = sus_dists[l1.classes[a]]
-            pairs = Vector{Tuple{Float64, Int}}(undef, na)
+            pairs = Tuple{Float64, Float64, Float64, Int}[]
+            sizehint!(pairs, na)
             for ag in 1:na
                 α = draw_from_dist(tape, LANE_HET_SUS, d_sus, nc_a, 0, ag)
                 e = draw_exp(tape, LANE_Q_IND, nc_a, 0, ag)
-                q = α > 0.0 ? e / α : Inf
-                pairs[ag] = (q, ag)
+                if α > 0.0
+                    key = e > 0.0 ? (log(e) - log(α)) : -Inf
+                    push!(pairs, (key, e, α, ag))
+                end
             end
-            sort!(pairs)
+            sort!(pairs; by = first)
             het_pairs[a] = pairs
-            Q_next[a] = pairs[1][1]
+            Q_next[a] = isempty(pairs) ? Inf : (pairs[1][2] / pairs[1][3])
         else
-            het_pairs[a] = Tuple{Float64, Int}[]
+            het_pairs[a] = Tuple{Float64, Float64, Float64, Int}[]
             e1 = draw_exp(tape, LANE_Q_ORD, nc_a, 0, 1)
             Q_next[a] = e1 / Float64(na)
         end
@@ -557,38 +662,63 @@ function final_size(report::CompilationReport, u0map;
         changed = false
         for a in 1:nD
             nc_a = noise_cls[a]
-            while Z[a] < n_init[a] && isfinite(Q_next[a]) && Q_next[a] <= Λ[a]
-                changed = true
-                min_margin = min(min_margin, abs(Λ[a] - Q_next[a]))
-                Z[a] += 1
-                k = Z[a]
-                eid = if is_het[a]
-                    pack_entity_id(nc_a, het_pairs[a][k][2])
-                elseif label_perms[a] !== nothing
-                    pack_entity_id(nc_a, (label_perms[a]::Vector{Int})[k])
-                else
-                    pack_entity_id(nc_a, k)
+            if is_het[a]
+                pairs_a = het_pairs[a]
+                n_pos_a = length(pairs_a)
+                while Z[a] < n_pos_a
+                    _, e_k, α_k, ag_k = pairs_a[Z[a] + 1]
+                    _fs_pressure_reaches_het(Λ_val[a], Λ_exp[a], α_k, e_k) || break
+                    changed = true
+                    q_k = e_k / α_k
+                    if isfinite(q_k) && isfinite(Λ[a])
+                        min_margin = min(min_margin, abs(Λ[a] - q_k))
+                    end
+                    Z[a] += 1
+                    eid = pack_entity_id(nc_a, ag_k)
+                    u_entry = _choose_entry_compartment(tape, @view(l1.P[a, :]), l1.autonomous, eid)
+                    _accumulate_autonomous_case!(ΔΛ, raw_sev, eff_sev, u_entry, eid,
+                                                 l1, inf_pos, auto_exits, inf_dists, tape;
+                                                 auto_pos = auto_pos,
+                                                 can_reach_inf_or_abs = can_reach_inf_or_abs,
+                                                 closed_noninf_scc = closed_noninf_scc,
+                                                 ΔΛ_val = ΔΛ_val, ΔΛ_exp = ΔΛ_exp)
+                    @inbounds for b in 1:nD
+                        Λ[b] += ΔΛ[b]
+                        _fs_add_scaled!(Λ_val, Λ_exp, b, ΔΛ_val[b], ΔΛ_exp[b])
+                    end
+                    Q_next[a] = Z[a] < n_pos_a ? (pairs_a[Z[a] + 1][2] / pairs_a[Z[a] + 1][3]) : Inf
                 end
-                u_entry = _choose_entry_compartment(tape, @view(l1.P[a, :]), l1.autonomous, eid)
-                _accumulate_autonomous_case!(ΔΛ, raw_sev, eff_sev, u_entry, eid,
-                                             l1, inf_pos, auto_exits, inf_dists, tape;
-                                             auto_pos = auto_pos,
-                                             can_reach_inf_or_abs = can_reach_inf_or_abs,
-                                             closed_noninf_scc = closed_noninf_scc)
-                @inbounds for b in 1:nD
-                    Λ[b] += ΔΛ[b]
-                end
-
-                # Advance next threshold lazily
-                if k < n_init[a]
-                    if is_het[a]
-                        Q_next[a] = het_pairs[a][k + 1][1]
+            else
+                while Z[a] < n_init[a] && isfinite(Q_next[a]) &&
+                      _fs_pressure_reaches_het(Λ_val[a], Λ_exp[a], 1.0, Q_next[a])
+                    changed = true
+                    if isfinite(Λ[a])
+                        min_margin = min(min_margin, abs(Λ[a] - Q_next[a]))
+                    end
+                    Z[a] += 1
+                    k = Z[a]
+                    eid = if label_perms[a] !== nothing
+                        pack_entity_id(nc_a, (label_perms[a]::Vector{Int})[k])
                     else
+                        pack_entity_id(nc_a, k)
+                    end
+                    u_entry = _choose_entry_compartment(tape, @view(l1.P[a, :]), l1.autonomous, eid)
+                    _accumulate_autonomous_case!(ΔΛ, raw_sev, eff_sev, u_entry, eid,
+                                                 l1, inf_pos, auto_exits, inf_dists, tape;
+                                                 auto_pos = auto_pos,
+                                                 can_reach_inf_or_abs = can_reach_inf_or_abs,
+                                                 closed_noninf_scc = closed_noninf_scc,
+                                                 ΔΛ_val = ΔΛ_val, ΔΛ_exp = ΔΛ_exp)
+                    @inbounds for b in 1:nD
+                        Λ[b] += ΔΛ[b]
+                        _fs_add_scaled!(Λ_val, Λ_exp, b, ΔΛ_val[b], ΔΛ_exp[b])
+                    end
+                    if k < n_init[a]
                         ek = draw_exp(tape, LANE_Q_ORD, nc_a, 0, k + 1)
                         Q_next[a] = Q_next[a] + ek / Float64(n_init[a] - k)
+                    else
+                        Q_next[a] = Inf
                     end
-                else
-                    Q_next[a] = Inf
                 end
             end
         end
@@ -596,7 +726,7 @@ function final_size(report::CompilationReport, u0map;
 
     # Include margins to first uninfected threshold in each class
     for a in 1:nD
-        if Z[a] < n_init[a] && isfinite(Q_next[a])
+        if Z[a] < n_init[a] && isfinite(Q_next[a]) && isfinite(Λ[a])
             min_margin = min(min_margin, abs(Q_next[a] - Λ[a]))
         end
     end
@@ -1236,9 +1366,10 @@ function beta_interval(unit_report::CompilationReport, u0map, z_obs::Int, noise:
                 if z_of_c(Inf) < z_obs
                     return BetaInterval(Inf, 0.0, false, z_obs, noise)
                 end
-                # Finite crossing exists above max_beta: keep expanding up to float range
-                while isfinite(hi_search) && hi_search < 1e300 && z_of_c(hi_search) < z_obs
-                    hi_search *= 2.0
+                # Finite crossing exists above max_beta: keep expanding up to floatmax(Float64)
+                fmax = floatmax(Float64)
+                while hi_search < fmax && z_of_c(hi_search) < z_obs
+                    hi_search = hi_search >= 0.5 * fmax ? fmax : (hi_search * 2.0)
                 end
                 if z_of_c(hi_search) < z_obs
                     return BetaInterval(Inf, 0.0, false, z_obs, noise)
@@ -1250,21 +1381,22 @@ function beta_interval(unit_report::CompilationReport, u0map, z_obs::Int, noise:
         hi = if z_obs == n_total
             Inf
         else
-            hi_search = max(1.0, lo * 2.0)
+            hi_search = max(1.0, lo >= 0.5 * floatmax(Float64) ? floatmax(Float64) : (lo * 2.0))
             if isfinite(max_beta)
                 hi_search = min(max_beta, hi_search)
             end
             while hi_search < max_beta && z_of_c(hi_search) <= z_obs
-                hi_search = min(max_beta, hi_search * 2.0)
+                hi_search = min(max_beta, hi_search >= 0.5 * floatmax(Float64) ? floatmax(Float64) : (hi_search * 2.0))
             end
             if z_of_c(hi_search) <= z_obs
                 # Check if even c = Inf cannot exceed z_obs (e.g. immune α=0 or unreachable susceptible class)
                 if z_of_c(Inf) <= z_obs
                     Inf
                 else
-                    # Finite upper bound exists above max_beta: expand beyond max_beta instead of clamping
-                    while isfinite(hi_search) && hi_search < 1e300 && z_of_c(hi_search) <= z_obs
-                        hi_search *= 2.0
+                    # Finite upper bound exists above max_beta: expand up to floatmax(Float64)
+                    fmax = floatmax(Float64)
+                    while hi_search < fmax && z_of_c(hi_search) <= z_obs
+                        hi_search = hi_search >= 0.5 * fmax ? fmax : (hi_search * 2.0)
                     end
                     if z_of_c(hi_search) <= z_obs
                         Inf
@@ -1277,7 +1409,7 @@ function beta_interval(unit_report::CompilationReport, u0map, z_obs::Int, noise:
             end
         end
 
-        mid_probe = isfinite(hi) ? (0.5 * (lo + hi)) : max(lo + 1.0, 2.0 * lo)
+        mid_probe = isfinite(hi) ? (lo + 0.5 * (hi - lo)) : (lo >= 0.5 * floatmax(Float64) ? floatmax(Float64) : max(lo + 1.0, 2.0 * lo))
         nonempty = (lo < hi) && (z_of_c(mid_probe) == z_obs || z_of_c(lo) == z_obs)
         return BetaInterval(lo, hi, nonempty, z_obs, noise)
     end
@@ -1391,6 +1523,60 @@ function _prior_interval_mass_and_sample(prior::UnivariateDistribution, lo::Floa
         w_u, s_u = _prior_interval_mass_and_sample(prior.untruncated, eff_lo, eff_hi, u)
         if tp > 0.0 && w_u > 0.0
             return (clamp(w_u / tp, 0.0, 1.0), clamp(s_u, lo_t, hi_t))
+        end
+        # Exact bounded discrete log-PMF normalization restricted strictly to [eff_lo, eff_hi)
+        if prior.untruncated isa DiscreteUnivariateDistribution
+            ok_bd, k_lo_t, k_hi_t = _bounded_discrete_trunc_bounds(prior)
+            if ok_bd
+                k_lo_e = max(k_lo_t, ceil(Int, eff_lo))
+                k_hi_e = if isfinite(eff_hi)
+                    min(k_hi_t, isinteger(eff_hi) ? (Int(eff_hi) - 1) : floor(Int, eff_hi))
+                else
+                    k_hi_t
+                end
+                k_lo_e <= k_hi_e || return (0.0, NaN)
+                lmax_t = -Inf
+                for k in k_lo_t:k_hi_t
+                    lp = Float64(Distributions.logpdf(prior.untruncated, k))
+                    lp > lmax_t && (lmax_t = lp)
+                end
+                isfinite(lmax_t) || return (0.0, NaN)
+                sum_tot = 0.0
+                lmax_e = -Inf
+                for k in k_lo_t:k_hi_t
+                    lp = Float64(Distributions.logpdf(prior.untruncated, k))
+                    if isfinite(lp)
+                        sum_tot += exp(lp - lmax_t)
+                        if k_lo_e <= k <= k_hi_e && lp > lmax_e
+                            lmax_e = lp
+                        end
+                    end
+                end
+                (sum_tot > 0.0 && isfinite(lmax_e)) || return (0.0, NaN)
+                sum_e_t = 0.0
+                sum_e_loc = 0.0
+                for k in k_lo_e:k_hi_e
+                    lp = Float64(Distributions.logpdf(prior.untruncated, k))
+                    if isfinite(lp)
+                        sum_e_t += exp(lp - lmax_t)
+                        sum_e_loc += exp(lp - lmax_e)
+                    end
+                end
+                w_cond = clamp(sum_e_t / sum_tot, 0.0, 1.0)
+                w_cond > 0.0 || return (0.0, NaN)
+                target = u * sum_e_loc
+                acc = 0.0
+                picked = k_lo_e
+                for k in k_lo_e:k_hi_e
+                    lp = Float64(Distributions.logpdf(prior.untruncated, k))
+                    if isfinite(lp)
+                        picked = k
+                        acc += exp(lp - lmax_e)
+                        acc >= target && break
+                    end
+                end
+                return (w_cond, Float64(picked))
+            end
         end
         # Far-tail log-space conditional mass & sample when tp or w_u underflowed Float64
         lc_lo_t = isfinite(lo_t) ? _safe_logsurv_inclusive(prior.untruncated, lo_t) : 0.0

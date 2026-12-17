@@ -91,11 +91,39 @@ function stratify_map(rn::ReactionSystem, strata::Pair{Symbol, <:AbstractVector}
     end
 
     tmap = Dict{Symbol, Vector{Symbol}}()
+    seen_sp = Set{Symbol}()
     for s in adapted.species_names
-        tmap[s] = Symbol[Symbol(s, :_, l) for l in labels]
+        vec = Symbol[]
+        for l in labels
+            nm = Symbol(s, :_, l)
+            if nm in seen_sp
+                throw(ArgumentError("Stratified species name collision: `:$nm` is produced by multiple `(species, stratum)` pairs."))
+            end
+            push!(seen_sp, nm)
+            push!(vec, nm)
+        end
+        tmap[s] = vec
+    end
+    seen_p = Set{Symbol}()
+    for p in adapted.parameter_names
+        if !(p in split_set)
+            if p in seen_sp
+                throw(ArgumentError("Stratified name collision: retained parameter `:$p` collides with a generated species name."))
+            end
+            push!(seen_p, p)
+        end
     end
     for p in split_set
-        tmap[p] = Symbol[Symbol(p, :_, l) for l in labels]
+        vec = Symbol[]
+        for l in labels
+            nm = Symbol(p, :_, l)
+            if nm in seen_p || nm in seen_sp
+                throw(ArgumentError("Stratified parameter name collision: `:$nm` collides with another parameter or species name."))
+            end
+            push!(seen_p, nm)
+            push!(vec, nm)
+        end
+        tmap[p] = vec
     end
     return tmap
 end
@@ -156,10 +184,15 @@ function stratify(rn::ReactionSystem, strata::Pair{Symbol, <:AbstractVector};
     sp_mat = Matrix{Any}(undef, n_sp, K)
     sp_name_mat = Matrix{Symbol}(undef, n_sp, K)
     new_sps = Any[]
+    seen_sp = Set{Symbol}()
     for i in 1:n_sp
         base_nm = adapted.species_names[i]
         for k in 1:K
             nm = Symbol(base_nm, :_, labels[k])
+            if nm in seen_sp
+                throw(ArgumentError("Stratified species name collision: `:$nm` is produced by multiple `(species, stratum)` pairs."))
+            end
+            push!(seen_sp, nm)
             sp_v = _make_strat_species(nm, iv)
             sp_mat[i, k] = sp_v
             sp_name_mat[i, k] = nm
@@ -171,11 +204,25 @@ function stratify(rn::ReactionSystem, strata::Pair{Symbol, <:AbstractVector};
     p_mat = Matrix{Any}(undef, n_p, K)
     new_ps = Any[]
     split_maps = [Dict{Symbol, Symbol}() for _ in 1:K]
+    seen_p = Set{Symbol}()
+    for j in 1:n_p
+        p_nm = adapted.parameter_names[j]
+        if !(p_nm in split_set)
+            if p_nm in seen_sp
+                throw(ArgumentError("Stratified name collision: retained parameter `:$p_nm` collides with a generated species name."))
+            end
+            push!(seen_p, p_nm)
+        end
+    end
     for j in 1:n_p
         p_nm = adapted.parameter_names[j]
         if p_nm in split_set
             for k in 1:K
                 nm = Symbol(p_nm, :_, labels[k])
+                if nm in seen_p || nm in seen_sp
+                    throw(ArgumentError("Stratified parameter name collision: `:$nm` collides with another parameter or species name."))
+                end
+                push!(seen_p, nm)
                 pv = _make_strat_param(nm)
                 p_mat[j, k] = pv
                 split_maps[k][p_nm] = nm
@@ -197,6 +244,10 @@ function stratify(rn::ReactionSystem, strata::Pair{Symbol, <:AbstractVector};
     elseif mixing isa Symbol
         for s in 1:K, i in 1:K
             mnm = Symbol(mixing, :_, labels[s], :_, labels[i])
+            if mnm in seen_p || mnm in seen_sp
+                throw(ArgumentError("Stratified mixing parameter name collision: `:$mnm` collides with another parameter or species name."))
+            end
+            push!(seen_p, mnm)
             mv = _make_strat_param(mnm)
             mix_mat[s, i] = mv
             push!(new_ps, mv)

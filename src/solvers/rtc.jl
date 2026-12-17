@@ -129,10 +129,11 @@ function (sol::RTCSolution)(t_query::Real)
     isempty(sol.t) && error("Empty RTCSolution.")
     tq = Float64(t_query)
     isnan(tq) && throw(DomainError(tq, "Query time must not be NaN."))
+    tq == 0.0 && (tq = 0.0)
     if tq < sol.t[1]
         throw(DomainError(tq, "Query time $tq precedes simulation start $(sol.t[1])."))
     end
-    idx = searchsortedlast(sol.t, tq)
+    idx = max(1, searchsortedlast(sol.t, tq))
     return copy(sol.u[idx])
 end
 
@@ -278,6 +279,10 @@ function _rtc_inner_loop!(cp::CompiledPropensities{F},
                     push!(us, copy(u))
                     save_cursor += 1
                 end
+                if isempty(ts) || ts[end] < t
+                    push!(ts, t)
+                    push!(us, copy(u))
+                end
             end
             retcode = :MaxIters
             break
@@ -320,10 +325,8 @@ function _rtc_inner_loop!(cp::CompiledPropensities{F},
             end
         end
 
-        # Atomic net stoichiometry update
-        @inbounds for (si, dn) in rx.net
-            u[si] += dn
-        end
+        # Atomic net stoichiometry update (checked against Int overflow)
+        _checked_apply_net!(u, rx.net)
 
         n_events += 1
         if save_events

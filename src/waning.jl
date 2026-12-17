@@ -948,7 +948,9 @@ function waning_flln(β::Real, dwell_dist::UnivariateDistribution,
 
     n_steps = max(1, ceil(Int, (t1 - t0) / dtf))
     h = (t1 - t0) / n_steps
-    ts = [t0 + n * h for n in 0:n_steps]
+    ts = collect(Float64, range(t0, t1; length = n_steps + 1))
+    a_grid = collect(Float64, range(0.0, t1 - t0; length = n_steps + 1))
+    a_mid = [0.5 * (a_grid[d] + a_grid[d + 1]) for d in 1:n_steps]
 
     amax_f = if a_max === nothing
         t1 - t0 + 2h
@@ -958,21 +960,21 @@ function waning_flln(β::Real, dwell_dist::UnivariateDistribution,
         af
     end
     n_age = max(2, min(n_steps + 2, ceil(Int, min(amax_f, (n_steps + 2) * h) / h)))
-    # Exact per-bin waning integrals ∫_{(k-1)h}^{k h} σ(a) da for k = 1..n_age (exact even for StepWaning!)
-    σ_int = [_waning_interval_integral(waning_curve, (k - 1) * h, k * h) for k in 1:n_age]
+    # Exact per-bin waning integrals ∫_{a_{k-1}}^{a_k} σ(a) da for k = 1..n_age (exact even for StepWaning!)
+    @inline age_edge(k::Int) = k <= n_steps ? a_grid[k + 1] : Float64(k) * h
+    σ_int = [_waning_interval_integral(waning_curve, age_edge(k - 1), age_edge(k)) for k in 1:n_age]
     σ_tail = _waning_asymptotic_sus(waning_curve; scale_ref = max(amax_f, t1 - t0))
 
-    # Precompute dwell survival kernel:
-    # - Initial cohort I0 has exact age d * h at step d: S_init[d+1] = F̄_τ(d * h)
-    # - Newly infected cohorts entering during step j have midpoint age (d - 0.5) * h after d = n - j + 1 steps
-    #   (exact O(h^2) mean sojourn preservation AND exact machine-precision mass conservation!)
+    # Precompute dwell survival kernel on the exact TwicePrecision age grid:
+    # - Initial cohort I0 has exact age a_grid[d+1] at step d: S_init[d+1] = F̄_τ(a_grid[d+1])
+    # - Newly infected cohorts entering during step j have midpoint age a_mid[d] after d = n - j + 1 steps
     @inline function surv_τ(a::Float64)::Float64
         a < 0.0 && return 1.0
         return _safe_ccdf(dwell_dist, a)
     end
-    S_init = [surv_τ(d * h) for d in 0:n_steps]
+    S_init = [surv_τ(a_grid[d + 1]) for d in 0:n_steps]
     p_rec_init = [max(0.0, S_init[d] - S_init[d + 1]) for d in 1:n_steps]
-    S_mid = [surv_τ((d - 0.5) * h) for d in 1:n_steps]
+    S_mid = [surv_τ(a_mid[d]) for d in 1:n_steps]
     p_rec_mid = Vector{Float64}(undef, n_steps)
     p_rec_mid[1] = max(0.0, 1.0 - S_mid[1])
     for d in 2:n_steps

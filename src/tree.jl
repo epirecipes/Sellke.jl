@@ -135,6 +135,8 @@ function _fenwick_remove!(fp::_FenwickPool, node_id::Int)
     slot = get(fp.node_to_slot, node_id, 0)
     slot == 0 && return
     old_w = fp.weights[slot]
+    prev_tot = fp.total
+    prev_tree = fp.tree[end]
     fp.weights[slot] = 0.0
     fp.raw_weights[slot] = 0.0
     fp.slot_to_node[slot] = 0
@@ -146,6 +148,15 @@ function _fenwick_remove!(fp::_FenwickPool, node_id::Int)
         fp.scale_exp = 0
     else
         fp.total = max(0.0, fp.total - old_w)
+        # Rebuild / rescale from exact raw weights whenever removing a dominant donor
+        # drops the residual total sharply (guards both cancellation drift and subnormal underflow).
+        if fp.total <= 1e-4 * prev_tot || fp.tree[end] <= 1e-4 * prev_tree
+            if fp.scale_exp != 0
+                _fenwick_rescale_from_raw!(fp)
+            else
+                _fenwick_rebuild_total!(fp)
+            end
+        end
     end
 end
 
@@ -156,7 +167,7 @@ function _fenwick_sample(fp::_FenwickPool, u::Float64)::Int
     isempty(fp.node_to_slot) && return 0
     n = length(fp.tree)
     tree_tot = fp.tree[n] # exact Fenwick root sum (power-of-two capacity)
-    if !isfinite(tree_tot)
+    if !isfinite(tree_tot) || (fp.scale_exp != 0 && tree_tot < 1e-100)
         tree_tot = _fenwick_rescale_from_raw!(fp)
     elseif tree_tot <= 0.0
         tree_tot = _fenwick_rebuild_total!(fp)

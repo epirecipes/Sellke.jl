@@ -110,42 +110,109 @@ end
     return grp.rx_idxs[rxs_oi[draw_categorical(noise, rx_ws, eid, 2, 1)]]
 end
 
+@inline function _add_u_eff_scaled!(u_eff::Vector{Float64}, u_eff_exp::Vector{Int}, sp::Int, ι::Float64)
+    ι == 0.0 && return nothing
+    e = @inbounds u_eff_exp[sp]
+    if e == 0
+        s = @inbounds u_eff[sp] + ι
+        if isfinite(s)
+            @inbounds u_eff[sp] = s
+            return nothing
+        end
+        @inbounds u_eff_exp[sp] = 64
+        @inbounds u_eff[sp] = ldexp(u_eff[sp], -64) + ldexp(ι, -64)
+    else
+        s = @inbounds u_eff[sp] + ldexp(ι, -e)
+        if !isfinite(s)
+            @inbounds u_eff_exp[sp] = e + 64
+            @inbounds u_eff[sp] = ldexp(u_eff[sp], -64) + ldexp(ι, -(e + 64))
+        else
+            @inbounds u_eff[sp] = s
+        end
+    end
+    return nothing
+end
+
+@inline function _scaled_prod_exp(a::Float64, b::Float64, b_exp::Int)::Float64
+    (a == 0.0 || b == 0.0) && return 0.0
+    b_exp == 0 && return a * b
+    (!isfinite(a) || !isfinite(b)) && return a * b
+    ma, ea = frexp(a)
+    mb, eb = frexp(b)
+    return ldexp(ma * mb, ea + eb + b_exp)
+end
+
 @inline function _sub_u_eff_exact!(u_eff::Vector{Float64}, sp::Int, u_after::Int, w_sub::Float64,
                                    event_heap, chronic_or_abs, driven_inf_weights = nothing,
-                                   pending_auto_events = nothing, deferred_partial = nothing)
+                                   pending_auto_events = nothing, deferred_partial = nothing,
+                                   u_eff_exp::Union{Nothing, Vector{Int}} = nothing)
     if u_after <= 0
         u_eff[sp] = 0.0
+        u_eff_exp !== nothing && (u_eff_exp[sp] = 0)
         return nothing
     end
-    ue_new = max(0.0, u_eff[sp] - w_sub)
-    if ue_new <= 1e-12 * max(1.0, w_sub)
-        acc = 0.0
-        for ev_live in event_heap.valtree
-            ev_live.src_u == sp && (acc += ev_live.infectivity)
-        end
-        if chronic_or_abs isa Vector{Float64}
-            acc += chronic_or_abs[sp]
-        elseif chronic_or_abs !== nothing
-            for occ_a in chronic_or_abs[sp]
-                acc += occ_a[2]
+    e_cur = u_eff_exp === nothing ? 0 : @inbounds u_eff_exp[sp]
+    w_s = e_cur == 0 ? w_sub : ldexp(w_sub, -e_cur)
+    ue_new = max(0.0, u_eff[sp] - w_s)
+    if ue_new <= 1e-12 * max(1.0, w_s) || (e_cur != 0 && ue_new < 1e200)
+        u_eff[sp] = 0.0
+        u_eff_exp !== nothing && (u_eff_exp[sp] = 0)
+        if u_eff_exp !== nothing
+            for ev_live in event_heap.valtree
+                ev_live.src_u == sp && _add_u_eff_scaled!(u_eff, u_eff_exp, sp, ev_live.infectivity)
             end
-        end
-        if driven_inf_weights !== nothing
-            for w_dr in values(driven_inf_weights[sp])
-                acc += w_dr
+            if chronic_or_abs isa Vector{Float64}
+                _add_u_eff_scaled!(u_eff, u_eff_exp, sp, chronic_or_abs[sp])
+            elseif chronic_or_abs !== nothing
+                for occ_a in chronic_or_abs[sp]
+                    _add_u_eff_scaled!(u_eff, u_eff_exp, sp, occ_a[2])
+                end
             end
-        end
-        if pending_auto_events !== nothing
-            for ev_p in pending_auto_events
-                ev_p.src_u == sp && (acc += ev_p.infectivity)
+            if driven_inf_weights !== nothing
+                for w_dr in values(driven_inf_weights[sp])
+                    _add_u_eff_scaled!(u_eff, u_eff_exp, sp, w_dr)
+                end
             end
-        end
-        if deferred_partial !== nothing
-            for ev_d in deferred_partial
-                ev_d.src_u == sp && (acc += ev_d.infectivity)
+            if pending_auto_events !== nothing
+                for ev_p in pending_auto_events
+                    ev_p.src_u == sp && _add_u_eff_scaled!(u_eff, u_eff_exp, sp, ev_p.infectivity)
+                end
             end
+            if deferred_partial !== nothing
+                for ev_d in deferred_partial
+                    ev_d.src_u == sp && _add_u_eff_scaled!(u_eff, u_eff_exp, sp, ev_d.infectivity)
+                end
+            end
+            return nothing
+        else
+            acc = 0.0
+            for ev_live in event_heap.valtree
+                ev_live.src_u == sp && (acc += ev_live.infectivity)
+            end
+            if chronic_or_abs isa Vector{Float64}
+                acc += chronic_or_abs[sp]
+            elseif chronic_or_abs !== nothing
+                for occ_a in chronic_or_abs[sp]
+                    acc += occ_a[2]
+                end
+            end
+            if driven_inf_weights !== nothing
+                for w_dr in values(driven_inf_weights[sp])
+                    acc += w_dr
+                end
+            end
+            if pending_auto_events !== nothing
+                for ev_p in pending_auto_events
+                    ev_p.src_u == sp && (acc += ev_p.infectivity)
+                end
+            end
+            if deferred_partial !== nothing
+                for ev_d in deferred_partial
+                    ev_d.src_u == sp && (acc += ev_d.infectivity)
+                end
+            end
+            ue_new = acc
         end
-        ue_new = acc
     end
     u_eff[sp] = ue_new
     return nothing
@@ -827,6 +894,9 @@ mutable struct _DrivenClassPool
     track_active_list::Bool
     active_agents::Vector{Int}
     active_pos::Vector{Int}
+    # Overflow-safe threshold tracking when α > 0 is tiny enough that e / α == Inf in Float64
+    overflow_heaps::Vector{BinaryMinHeap{Tuple{Float64, Int}}}
+    overflow_draw::Vector{Dict{Int, Tuple{Float64, Float64}}}
 end
 
 @inline function _pool_track_add!(pool::_DrivenClassPool, ag::Int)
@@ -881,28 +951,36 @@ function _init_driven_pools(active_driven::Vector{Int},
                 noise_c, d_sp, :lazy_ord, nothing,
                 na, 0, q1, BinaryMinHeap{Tuple{Float64, Int}}(), 0, perm,
                 0, BitVector(), g_is_inf, g_thresh, BinaryMinHeap{Tuple{Float64, Int}}[],
-                false, Int[], Int[]
+                false, Int[], Int[],
+                BinaryMinHeap{Tuple{Float64, Int}}[], Dict{Int, Tuple{Float64, Float64}}[]
             )
         else
             n_loc = length(g_ids)
             active_mask = trues(na)
             bufs = [Vector{Tuple{Float64, Int}}(undef, na) for _ in 1:n_loc]
+            ov_bufs = [Tuple{Float64, Int}[] for _ in 1:n_loc]
+            ov_draw = [Dict{Int, Tuple{Float64, Float64}}() for _ in 1:n_loc]
             @inbounds for ag in 1:na
                 α = d_sus === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_SUS, d_sus, noise_c, 0, ag)
                 for g_loc in 1:n_loc
                     td = g_thresh[g_loc]
-                    q = if td !== nothing
-                        m_draw = draw_from_dist(noise, LANE_THRESH, td, pack_entity_id(noise_c, ag), g_loc - 1, 1)
-                        g_is_inf[g_loc] ? (α > 0.0 ? m_draw / α : Inf) : m_draw
+                    raw_draw = if td !== nothing
+                        draw_from_dist(noise, LANE_THRESH, td, pack_entity_id(noise_c, ag), g_loc - 1, 1)
                     else
-                        e = draw_exp(noise, LANE_Q_IND, noise_c, g_loc - 1, ag)
-                        g_is_inf[g_loc] ? (α > 0.0 ? e / α : Inf) : e
+                        draw_exp(noise, LANE_Q_IND, noise_c, g_loc - 1, ag)
+                    end
+                    q = g_is_inf[g_loc] ? (α > 0.0 ? raw_draw / α : Inf) : raw_draw
+                    if g_is_inf[g_loc] && α > 0.0 && isinf(q) && isfinite(raw_draw)
+                        key_ov = raw_draw > 0.0 ? (log(raw_draw) - log(α)) : -Inf
+                        push!(ov_bufs[g_loc], (key_ov, ag))
+                        ov_draw[g_loc][ag] = (raw_draw, α)
                     end
                     bufs[g_loc][ag] = (q, ag)
                 end
             end
             # O(N) Floyd heapify instead of O(N log N) incremental push!
             g_heaps = [BinaryMinHeap(bufs[g_loc]) for g_loc in 1:n_loc]
+            ov_heaps = [BinaryMinHeap(ov_bufs[g_loc]) for g_loc in 1:n_loc]
             do_track = (track_active_for_thresh && has_thresh) || force_pa
             act_agents = do_track ? collect(1:na) : Int[]
             act_pos = do_track ? collect(1:na) : Int[]
@@ -910,7 +988,8 @@ function _init_driven_pools(active_driven::Vector{Int},
                 noise_c, d_sp, :per_agent, d_sus,
                 na, 0, Inf, BinaryMinHeap{Tuple{Float64, Int}}(), 0, nothing,
                 na, active_mask, g_is_inf, g_thresh, g_heaps,
-                do_track, act_agents, act_pos
+                do_track, act_agents, act_pos,
+                ov_heaps, ov_draw
             )
         end
     end
@@ -937,6 +1016,27 @@ end
         _clean_heap!(h, pool.active_mask)
         return isempty(h) ? Inf : first(h)[1]
     end
+end
+
+@inline function _peek_overflow_agent(pool::_DrivenClassPool, g_loc::Int)::Tuple{Int, Float64, Float64}
+    pool.mode === :per_agent || return (0, Inf, 0.0)
+    isempty(pool.overflow_heaps) && return (0, Inf, 0.0)
+    oh = pool.overflow_heaps[g_loc]
+    _clean_heap!(oh, pool.active_mask)
+    isempty(oh) && return (0, Inf, 0.0)
+    _, ag = first(oh)
+    e_ov, α_ov = pool.overflow_draw[g_loc][ag]
+    return (ag, e_ov, α_ov)
+end
+
+function _pop_overflow_individual!(pool::_DrivenClassPool, g_loc::Int)::UInt64
+    oh = pool.overflow_heaps[g_loc]
+    _clean_heap!(oh, pool.active_mask)
+    _, ag = pop!(oh)
+    delete!(pool.overflow_draw[g_loc], ag)
+    @inbounds pool.active_mask[ag] = false
+    _pool_track_remove!(pool, ag)
+    return pack_entity_id(pool.class_idx, ag)
 end
 
 function _pop_group_individual!(pool::_DrivenClassPool, g_loc::Int, tape::AbstractSellkeNoise)::Tuple{Float64, UInt64}
@@ -999,12 +1099,17 @@ function _insert_reentrant!(pool::_DrivenClassPool, Λ::Vector{Float64},
         _pool_track_add!(pool, ag)
         @inbounds for g_loc in eachindex(pool.group_heaps)
             td = pool.group_thresh_dists[g_loc]
-            q = if td !== nothing
-                m_draw = draw_from_dist(tape, LANE_THRESH, td, pack_entity_id(pool.class_idx, ag), g_loc - 1, 1)
-                Λ[gids[g_loc]] + (pool.group_is_inf[g_loc] ? (α > 0.0 ? m_draw / α : Inf) : m_draw)
+            raw_draw = if td !== nothing
+                draw_from_dist(tape, LANE_THRESH, td, pack_entity_id(pool.class_idx, ag), g_loc - 1, 1)
             else
-                e = draw_exp(tape, LANE_REENTRY, pool.class_idx, g_loc - 1, ag)
-                pool.group_is_inf[g_loc] ? (α > 0.0 ? Λ[gids[g_loc]] + e / α : Inf) : (Λ[gids[g_loc]] + e)
+                draw_exp(tape, LANE_REENTRY, pool.class_idx, g_loc - 1, ag)
+            end
+            inc_q = pool.group_is_inf[g_loc] ? (α > 0.0 ? raw_draw / α : Inf) : raw_draw
+            q = Λ[gids[g_loc]] + inc_q
+            if pool.group_is_inf[g_loc] && α > 0.0 && isinf(inc_q) && isfinite(raw_draw)
+                key_ov = raw_draw > 0.0 ? (log(raw_draw) - log(α)) : -Inf
+                push!(pool.overflow_heaps[g_loc], (key_ov, ag))
+                pool.overflow_draw[g_loc][ag] = (raw_draw, α)
             end
             push!(pool.group_heaps[g_loc], (q, ag))
         end
@@ -1249,19 +1354,27 @@ function _eval_driven_hazards_het!(h_buf::Vector{Float64},
                                    het_rx_mode::Vector{Int},
                                    u_counts::Vector{Float64},
                                    u_eff::Vector{Float64},
-                                   t::Float64)
+                                   t::Float64,
+                                   u_eff_exp::Union{Nothing, Vector{Int}} = nothing)
     driven_het_base_eval.eval!(h_buf, u_counts, t)
     need_eff = false
     @inbounds for k in eachindex(het_rx_mode)
         m = het_rx_mode[k]
         if m > 0
-            h_buf[k] *= u_eff[m]
+            if u_eff_exp !== nothing && u_eff_exp[m] != 0
+                h_buf[k] = _scaled_prod_exp(h_buf[k], u_eff[m], u_eff_exp[m])
+            else
+                h_buf[k] *= u_eff[m]
+            end
         elseif m == -1
             need_eff = true
         end
     end
     if need_eff
-        driven_h_eval.eval!(h_alt_buf, u_eff, t)
+        ue_eval = (u_eff_exp !== nothing && any(!=(0), u_eff_exp)) ?
+            Float64[u_eff_exp[i] == 0 ? u_eff[i] : ldexp(u_eff[i], u_eff_exp[i]) for i in eachindex(u_eff)] :
+            u_eff
+        driven_h_eval.eval!(h_alt_buf, ue_eval, t)
         @inbounds for k in eachindex(het_rx_mode)
             if het_rx_mode[k] == -1
                 h_buf[k] = h_alt_buf[k]
@@ -1269,7 +1382,10 @@ function _eval_driven_hazards_het!(h_buf::Vector{Float64},
         end
     end
     if driven_het_base_eval.eval! isa _DualHetBaseEval
-        _eval_dual_het_entries!(driven_het_base_eval.eval!, h_buf, u_counts, u_eff, t)
+        ue_eval = (u_eff_exp !== nothing && any(!=(0), u_eff_exp)) ?
+            Float64[u_eff_exp[i] == 0 ? u_eff[i] : ldexp(u_eff[i], u_eff_exp[i]) for i in eachindex(u_eff)] :
+            u_eff
+        _eval_dual_het_entries!(driven_het_base_eval.eval!, h_buf, u_counts, ue_eval, t)
     end
     return h_buf
 end
@@ -1336,7 +1452,8 @@ function _individual_inner_loop!(
     ev_seq::Int,
     maxevents::Int,
     rebase_every::Int,
-    driven_inf_weights::Vector{Dict{UInt64, Float64}}
+    driven_inf_weights::Vector{Dict{UInt64, Float64}},
+    u_eff_exp::Vector{Int}
 ) where {FH, FB, FE, T <: Union{Nothing, _TreeTracker}, L1 <: Union{Nothing, Level1Data}}
     n_sp = length(u)
     groups = plan.groups
@@ -1364,6 +1481,8 @@ function _individual_inner_loop!(
     reactions = adapted.reactions
     species_names = adapted.species_names
     group_h_scale = ones(Float64, nG)
+    Λ_val = zeros(Float64, nG)
+    Λ_exp = zeros(Int, nG)
 
     while t <= t_end
         if !has_het_inf
@@ -1378,8 +1497,10 @@ function _individual_inner_loop!(
                 u_counts[i] = fv
                 if u[i] == 0
                     u_eff[i] = 0.0
+                    u_eff_exp[i] = 0
                 elseif inf_dists[i] === nothing
                     u_eff[i] = fv
+                    u_eff_exp[i] = 0
                 end
             end
         end
@@ -1397,35 +1518,39 @@ function _individual_inner_loop!(
                 else
                     acc = 0.0
                     for c_col in 1:n_inf
-                        acc += l1_B[a, c_col] * u_eff[l1_inf[c_col]]
+                        sp_c = l1_inf[c_col]
+                        ue_e = u_eff_exp[sp_c]
+                        acc += ue_e == 0 ? (l1_B[a, c_col] * u_eff[sp_c]) : _scaled_prod_exp(l1_B[a, c_col], u_eff[sp_c], ue_e)
                     end
                     if !isfinite(acc)
                         e_max = typemin(Int)
                         for c_col in 1:n_inf
-                            ue_c = u_eff[l1_inf[c_col]]
+                            sp_c = l1_inf[c_col]
+                            ue_c = u_eff[sp_c]
                             b_c = l1_B[a, c_col]
                             if ue_c > 0.0 && b_c > 0.0
                                 _, eb = frexp(b_c)
                                 _, eu = frexp(ue_c)
-                                et = eb + eu
+                                et = eb + eu + u_eff_exp[sp_c]
                                 et > e_max && (e_max = et)
                             end
                         end
                         if e_max > typemin(Int)
                             s_tot = 0.0
                             for c_col in 1:n_inf
-                                ue_c = u_eff[l1_inf[c_col]]
+                                sp_c = l1_inf[c_col]
+                                ue_c = u_eff[sp_c]
                                 b_c = l1_B[a, c_col]
                                 if ue_c > 0.0 && b_c > 0.0
                                     mb, eb = frexp(b_c)
                                     mu, eu = frexp(ue_c)
-                                    sh = (eb + eu) - e_max
+                                    sh = (eb + eu + u_eff_exp[sp_c]) - e_max
                                     sh >= -1074 && (s_tot += ldexp(mb * mu, sh))
                                 end
                             end
                             ms, es = frexp(s_tot)
                             e_tot = e_max + es
-                            e1 = clamp(e_tot ÷ 2, -1020, 1022)
+                            e1 = clamp(e_tot ÷ 2, -1020, 1023)
                             e2 = e_tot - e1
                             group_h[a] = ldexp(ms, e2)
                             group_h_scale[a] = ldexp(1.0, e1)
@@ -1444,7 +1569,7 @@ function _individual_inner_loop!(
                 else
                     _eval_driven_hazards_het!(h_buf, h_alt_buf, driven_h_eval,
                                               driven_het_base_eval, het_rx_mode,
-                                              u_counts, u_eff, t)
+                                              u_counts, u_eff, t, u_eff_exp)
                 end
             end
             @inbounds for g_id in 1:nG
@@ -1493,17 +1618,33 @@ function _individual_inner_loop!(
         # 2. Earliest driven threshold crossing
         dt_drv = Inf
         g_star = 0
+        g_star_is_ov = false
         @inbounds for g_id in 1:nG
             hg = group_h[g_id]
             hg > 0.0 || continue
             grp = groups[g_id]
-            q_next = _peek_group_threshold(pools[grp.class_idx], grp.group_local)
-            isfinite(q_next) || continue
+            pool_g = pools[grp.class_idx]
+            q_next = _peek_group_threshold(pool_g, grp.group_local)
             hs = group_h_scale[g_id]
-            dt_g = hs == 1.0 ? max(0.0, (q_next - Λ[g_id]) / hg) : max(0.0, ((q_next - Λ[g_id]) / hg) / hs)
-            if dt_g < dt_drv
-                dt_drv = dt_g
-                g_star = g_id
+            if isfinite(q_next)
+                dt_g = hs == 1.0 ? max(0.0, (q_next - Λ[g_id]) / hg) : max(0.0, ((q_next - Λ[g_id]) / hg) / hs)
+                if dt_g < dt_drv
+                    dt_drv = dt_g
+                    g_star = g_id
+                    g_star_is_ov = false
+                end
+            else
+                ag_ov, e_ov, α_ov = _peek_overflow_agent(pool_g, grp.group_local)
+                if ag_ov != 0
+                    acc_dose = Λ_val[g_id] == 0.0 ? 0.0 : _fs_safe_prod3_exp(α_ov, Λ_val[g_id], 1.0, Λ_exp[g_id])
+                    e_rem = max(0.0, e_ov - acc_dose)
+                    dt_g = _fs_div_scaled_denom(e_rem, α_ov, hg, hs)
+                    if dt_g < dt_drv
+                        dt_drv = dt_g
+                        g_star = g_id
+                        g_star_is_ov = true
+                    end
+                end
             end
         end
 
@@ -1540,11 +1681,12 @@ function _individual_inner_loop!(
                         if hg > 0.0
                             hs = group_h_scale[g_id]
                             Λ[g_id] += hs == 1.0 ? (hg * dt_rem) : ((hs * dt_rem) * hg)
+                            _fs_add_prod4!(Λ_val, Λ_exp, g_id, hg, hs, dt_rem, 1.0)
                         end
                     end
                     @inbounds for u_idx in auto_list
                         raw_sev[u_idx] += Float64(u[u_idx]) * dt_rem
-                        eff_sev[u_idx] += u_eff[u_idx] * dt_rem
+                        eff_sev[u_idx] += _scaled_prod_exp(dt_rem, u_eff[u_idx], u_eff_exp[u_idx])
                     end
                 end
                 if save_grid !== nothing
@@ -1607,12 +1749,13 @@ function _individual_inner_loop!(
                 if hg > 0.0
                     hs = group_h_scale[g_id]
                     Λ[g_id] += hs == 1.0 ? (hg * dt_min) : ((hs * dt_min) * hg)
+                    _fs_add_prod4!(Λ_val, Λ_exp, g_id, hg, hs, dt_min, 1.0)
                 end
             end
             @inbounds for u_idx in auto_list
                 if u[u_idx] > 0
                     raw_sev[u_idx] += Float64(u[u_idx]) * dt_min
-                    eff_sev[u_idx] += u_eff[u_idx] * dt_min
+                    eff_sev[u_idx] += _scaled_prod_exp(dt_min, u_eff[u_idx], u_eff_exp[u_idx])
                 end
             end
             if has_entries
@@ -1636,11 +1779,12 @@ function _individual_inner_loop!(
         if g_star != 0 && dt_drv <= dt_auto && dt_drv <= dt_ent
             grp = groups[g_star]
             pool = pools[grp.class_idx]
-            _, eid = _pop_group_individual!(pool, grp.group_local, noise)
+            eid = g_star_is_ov ? _pop_overflow_individual!(pool, grp.group_local) :
+                                 _pop_group_individual!(pool, grp.group_local, noise)[2]
             fired_eid = eid
             if has_het_inf && inf_dists[grp.src_sp] !== nothing
                 w_old = pop!(driven_inf_weights[grp.src_sp], eid, 1.0)
-                _sub_u_eff_exact!(u_eff, grp.src_sp, u[grp.src_sp] - 1, w_old, event_heap, chronic_u_eff, driven_inf_weights)
+                _sub_u_eff_exact!(u_eff, grp.src_sp, u[grp.src_sp] - 1, w_old, event_heap, chronic_u_eff, driven_inf_weights, nothing, nothing, u_eff_exp)
             end
 
             n_out = length(grp.outcome_nets)
@@ -1693,7 +1837,7 @@ function _individual_inner_loop!(
                         else
                             _eval_driven_hazards_het!(h_buf, h_alt_buf, driven_h_eval,
                                                       driven_het_base_eval, het_rx_mode,
-                                                      u_counts, u_eff, t)
+                                                      u_counts, u_eff, t, u_eff_exp)
                         end
                         h_eval_l1_done = true
                     end
@@ -1747,16 +1891,14 @@ function _individual_inner_loop!(
                     else
                         _eval_driven_hazards_het!(h_buf, h_alt_buf, driven_h_eval,
                                                   driven_het_base_eval, het_rx_mode,
-                                                  u_counts, u_eff, t)
+                                                  u_counts, u_eff, t, u_eff_exp)
                     end
                 end
                 fired_rx = _pick_fired_rx(noise, grp, rxs_oi, grp_rx_pos[g_star], h_buf, eid, out_idx)
             end
 
-            # Apply atomic net stoichiometry
-            @inbounds for (si, dn) in net
-                u[si] += dn
-            end
+            # Apply atomic net stoichiometry (checked against Int overflow)
+            _checked_apply_net!(u, net)
 
             if dest !== nothing
                 if is_auto[dest]
@@ -1769,7 +1911,7 @@ function _individual_inner_loop!(
                             ι = 1.0
                         else
                             ι = draw_from_dist(noise, LANE_HET_INF, d_inf, eid, dest, 1)
-                            u_eff[dest] += ι
+                            _add_u_eff_scaled!(u_eff, u_eff_exp, dest, ι)
                         end
                     end
                     if track_tree && is_inf_out && tree.in_inf_subsystem[dest]
@@ -1807,7 +1949,7 @@ function _individual_inner_loop!(
                         if has_het_inf && inf_dists[dest] !== nothing
                             ι_d = draw_from_dist(noise, LANE_HET_INF, inf_dists[dest], eid_d, dest, 1)
                             driven_inf_weights[dest][eid_d] = ι_d
-                            u_eff[dest] += ι_d
+                            _add_u_eff_scaled!(u_eff, u_eff_exp, dest, ι_d)
                         end
                     end
                 end
@@ -1820,11 +1962,9 @@ function _individual_inner_loop!(
             fired_enter = ev.enter_time - ev.init_age
             fired_init_age = ev.init_age
             rx = reactions[fired_rx]
-            @inbounds for (si, dn) in rx.net
-                u[si] += dn
-            end
+            _checked_apply_net!(u, rx.net)
             if has_het_inf && inf_dists[ev.src_u] !== nothing
-                _sub_u_eff_exact!(u_eff, ev.src_u, u[ev.src_u], ev.infectivity, event_heap, chronic_u_eff, driven_inf_weights)
+                _sub_u_eff_exact!(u_eff, ev.src_u, u[ev.src_u], ev.infectivity, event_heap, chronic_u_eff, driven_inf_weights, nothing, nothing, u_eff_exp)
             end
 
             ev_nid = 0
@@ -1847,7 +1987,7 @@ function _individual_inner_loop!(
                             ι = 1.0
                         else
                             ι = draw_from_dist(noise, LANE_HET_INF, d_inf, ev.entity_id, dest, 1)
-                            u_eff[dest] += ι
+                            _add_u_eff_scaled!(u_eff, u_eff_exp, dest, ι)
                         end
                     end
                     if track_tree && ev_nid > 0
@@ -1886,7 +2026,7 @@ function _individual_inner_loop!(
                         if has_het_inf && inf_dists[dest] !== nothing
                             ι_d = draw_from_dist(noise, LANE_HET_INF, inf_dists[dest], eid_d, dest, 1)
                             driven_inf_weights[dest][eid_d] = ι_d
-                            u_eff[dest] += ι_d
+                            _add_u_eff_scaled!(u_eff, u_eff_exp, dest, ι_d)
                         end
                     end
                 end
@@ -1902,9 +2042,7 @@ function _individual_inner_loop!(
             r_idx = entry_rxs[e_star]
             fired_rx = r_idx
             rx = reactions[r_idx]
-            @inbounds for (si, dn) in rx.net
-                u[si] += dn
-            end
+            _checked_apply_net!(u, rx.net)
             entry_fire_idx[e_star] += 1
             entry_residuals[e_star] = draw_exp(noise, LANE_CHANNEL, r_idx, 0, entry_fire_idx[e_star])
 
@@ -1916,7 +2054,7 @@ function _individual_inner_loop!(
                     if has_het_inf && inf_dists[dest] !== nothing
                         ι_d = draw_from_dist(noise, LANE_HET_INF, inf_dists[dest], eid_d, dest, 1)
                         driven_inf_weights[dest][eid_d] = ι_d
-                        u_eff[dest] += ι_d
+                        _add_u_eff_scaled!(u_eff, u_eff_exp, dest, ι_d)
                     end
                 elseif is_auto[dest]
                     entry_agent_seq += 1
@@ -1930,7 +2068,7 @@ function _individual_inner_loop!(
                             ι = 1.0
                         else
                             ι = draw_from_dist(noise, LANE_HET_INF, d_inf, eid, dest, 1)
-                            u_eff[dest] += ι
+                            _add_u_eff_scaled!(u_eff, u_eff_exp, dest, ι)
                         end
                     end
                     if track_tree && tree.in_inf_subsystem[dest]
@@ -1986,14 +2124,16 @@ function _individual_inner_loop!(
                 for u_idx in auto_list
                     spec = auto_exits_vec[u_idx]
                     if inf_dists[u_idx] !== nothing && spec !== nothing && spec.policy !== :absorbing
-                        u_eff[u_idx] = chronic_u_eff[u_idx]
+                        u_eff[u_idx] = 0.0
+                        u_eff_exp[u_idx] = 0
+                        _add_u_eff_scaled!(u_eff, u_eff_exp, u_idx, chronic_u_eff[u_idx])
                     end
                 end
                 for ev_i in event_heap.valtree
                     if inf_dists[ev_i.src_u] !== nothing
                         spec = auto_exits_vec[ev_i.src_u]
                         if spec !== nothing && spec.policy !== :absorbing
-                            u_eff[ev_i.src_u] += ev_i.infectivity
+                            _add_u_eff_scaled!(u_eff, u_eff_exp, ev_i.src_u, ev_i.infectivity)
                         end
                     end
                 end
@@ -2070,6 +2210,7 @@ function _simulate_individual(report::CompilationReport,
     u = copy(u0)
     u_counts = Vector{Float64}(undef, n_sp)
     u_eff = Vector{Float64}(undef, n_sp)
+    u_eff_exp = zeros(Int, n_sp)
     chronic_u_eff = zeros(Float64, n_sp)
     @inbounds for i in 1:n_sp
         fv = Float64(u0[i])
@@ -2115,7 +2256,7 @@ function _simulate_individual(report::CompilationReport,
                 eid_ag = pack_entity_id(nc_pool, ag)
                 ι_ag = draw_from_dist(noise, LANE_HET_INF, d_inf, eid_ag, d_sp, 1)
                 driven_inf_weights[d_sp][eid_ag] = ι_ag
-                u_eff[d_sp] += ι_ag
+                _add_u_eff_scaled!(u_eff, u_eff_exp, d_sp, ι_ag)
             end
         end
     end
@@ -2189,13 +2330,19 @@ function _simulate_individual(report::CompilationReport,
             end
             continue
         end
+        d_inf_u = has_het_inf ? inf_dists[u_idx] : nothing
+        if (spec === nothing || spec.policy === :absorbing) && d_inf_u === nothing &&
+           (tree === nothing || !tree.in_inf_subsystem[u_idx]) && !(save_events && track_absorbing[u_idx])
+            founder_seq += u0[u_idx]
+            continue
+        end
         for occ_idx in 1:u0[u_idx]
             founder_seq += 1
             eid = pack_entity_id(0, founder_seq)
             d_inf = has_het_inf ? inf_dists[u_idx] : nothing
             ι = d_inf === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_INF, d_inf, eid, u_idx, 1)
             if d_inf !== nothing
-                u_eff[u_idx] += ι
+                _add_u_eff_scaled!(u_eff, u_eff_exp, u_idx, ι)
             end
             if tree !== nothing && tree.in_inf_subsystem[u_idx]
                 nid = length(tree.t_node_ids) + 1
@@ -2283,7 +2430,7 @@ function _simulate_individual(report::CompilationReport,
         Λ, total_Λ, group_h, h_buf, h_alt_buf, entry_rates, entry_residuals, entry_fire_idx,
         outcome_w, ts, us, save_grid, save_cursor, save_events, ev_times, ev_rxs,
         ev_eids, ev_enters, ev_init_ages, absorbing_cens, track_absorbing,
-        t0, t_end, ev_seq, maxevents, rebase_every, driven_inf_weights
+        t0, t_end, ev_seq, maxevents, rebase_every, driven_inf_weights, u_eff_exp
     )
 
     # Combine total accumulated pressure (rebased + residual)

@@ -360,6 +360,7 @@ function (sol::SellkeSolution)(t_query::Real)
     isempty(sol.t) && error("Empty SellkeSolution.")
     tq = Float64(t_query)
     isnan(tq) && throw(DomainError(tq, "Query time must not be NaN."))
+    tq == 0.0 && (tq = 0.0)
     if tq < sol.t[1]
         throw(DomainError(tq, "Query time $tq precedes simulation start $(sol.t[1])."))
     end
@@ -367,7 +368,7 @@ function (sol::SellkeSolution)(t_query::Real)
     if isfinite(t_end) && tq > t_end + 1e-12
         throw(DomainError(tq, "Query time $tq exceeds simulation horizon $t_end."))
     end
-    idx = searchsortedlast(sol.t, tq)
+    idx = max(1, searchsortedlast(sol.t, tq))
     return copy(sol.u[idx])
 end
 
@@ -467,8 +468,7 @@ function _eval_observed_series(sol::SellkeSolution, name::Symbol)
             else
                 # Advance epoch parameter values in-place across intervention timestamps (zero recompilation!)
                 iv_idx = 1
-                tol_0 = 16.0 * eps(max(abs(sol.t[1]), 0.0))
-                while iv_idx <= length(ivs) && ivs[iv_idx].time <= sol.t[1] + tol_0
+                while iv_idx <= length(ivs) && ivs[iv_idx].time <= sol.t[1]
                     for (psym, pval) in ivs[iv_idx].updates
                         pi = findfirst(==(psym), adapted.parameter_names)
                         pi !== nothing && (p_vec[pi] = pval)
@@ -477,8 +477,7 @@ function _eval_observed_series(sol::SellkeSolution, name::Symbol)
                 end
                 @inbounds for k in eachindex(sol.t)
                     tk = sol.t[k]
-                    tol_k = 16.0 * eps(max(abs(tk), 0.0))
-                    while iv_idx <= length(ivs) && ivs[iv_idx].time <= tk + tol_k
+                    while iv_idx <= length(ivs) && ivs[iv_idx].time <= tk
                         for (psym, pval) in ivs[iv_idx].updates
                             pi = findfirst(==(psym), adapted.parameter_names)
                             pi !== nothing && (p_vec[pi] = pval)

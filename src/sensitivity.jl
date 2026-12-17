@@ -188,6 +188,8 @@ function sellke_sobol(prob::SellkeProblem,
 
     n_p = length(param_priors)
     p_names = Symbol[first(pr) for pr in param_priors]
+    allunique(p_names) ||
+        throw(ArgumentError("sellke_sobol `param_priors` contains duplicate parameter names: $p_names."))
     p_dists = UnivariateDistribution[last(pr) for pr in param_priors]
     n_l = length(lane_list)
     n_factors = n_p + n_l
@@ -382,32 +384,71 @@ end
 function _summarize_counterfactual(base_vals::Vector{Float64}, alt_vals::Vector{Float64})::CounterfactualResult
     M = length(base_vals)
     diffs = alt_vals .- base_vals
-    @inline function _cf_mean_var_scale(xs::Vector{Float64})
+    @inline function _cf_stats(xs::Vector{Float64})
         n = length(xs)
-        any(x -> !isfinite(x), xs) && return (sum(xs) / Float64(n), NaN, 0.0)
+        if any(x -> !isfinite(x), xs)
+            return (m = sum(xs) / Float64(n), m_s = NaN, scale = NaN, sd_norm = NaN, finite = false)
+        end
         max_a = maximum(abs, xs)
-        max_a == 0.0 && return (0.0, 0.0, 0.0)
+        max_a == 0.0 && return (m = 0.0, m_s = 0.0, scale = 0.0, sd_norm = 0.0, finite = true)
         m_s = sum(x / max_a for x in xs) / Float64(n)
         m = m_s * max_a
-        n <= 1 && return (m, 0.0, 0.0)
+        n <= 1 && return (m = m, m_s = m_s, scale = max_a, sd_norm = 0.0, finite = true)
         max_d = maximum(abs(x / max_a - m_s) for x in xs)
-        max_d == 0.0 && return (m, 0.0, 0.0)
+        max_d == 0.0 && return (m = m, m_s = m_s, scale = max_a, sd_norm = 0.0, finite = true)
         ss = sum(((x / max_a - m_s) / max_d)^2 for x in xs)
-        sd_scaled = max_d * sqrt(ss / Float64(n - 1))
-        sd = sd_scaled * max_a
-        return (m, sd * sd, sd)
+        sd_norm = max_d * sqrt(ss / Float64(n - 1))
+        return (m = m, m_s = m_s, scale = max_a, sd_norm = sd_norm, finite = true)
     end
-    mb, vb, sdb = _cf_mean_var_scale(base_vals)
-    ma, va, sda = _cf_mean_var_scale(alt_vals)
-    md, vd, sdd = _cf_mean_var_scale(diffs)
-    se = sdd / sqrt(Float64(M))
-    corr = if M > 1 && sdb > 0.0 && sda > 0.0 && isfinite(mb) && isfinite(ma)
-        max_db = maximum(abs(x - mb) for x in base_vals)
-        max_da = maximum(abs(x - ma) for x in alt_vals)
+    @inline function _ratio_scaled(n1::Float64, s1::Float64, n2::Float64, s2::Float64)::Float64
+        (n1 == 0.0 || s1 == 0.0) && return 0.0
+        mn1, en1 = frexp(n1); ms1, es1 = frexp(s1)
+        mn2, en2 = frexp(n2); ms2, es2 = frexp(s2)
+        return ldexp((mn1 * ms1) / (mn2 * ms2), (en1 + es1) - (en2 + es2))
+    end
+    sb = _cf_stats(base_vals)
+    sa = _cf_stats(alt_vals)
+    mb = sb.m
+    ma = sa.m
+
+    md = NaN
+    se = NaN
+    sd_d_scale = NaN
+    sd_d_norm = NaN
+    if sb.finite && sa.finite
+        if all(isfinite, diffs)
+            sd_d = _cf_stats(diffs)
+            md = sd_d.m
+            sd_d_scale = sd_d.scale
+            sd_d_norm = sd_d.sd_norm
+            se = (sd_d_norm / sqrt(Float64(M))) * sd_d_scale
+        else
+            # alt_vals[i] - base_vals[i] overflowed Float64; compute stats in common normalized scale
+            s_both = max(sb.scale, sa.scale)
+            ds = Float64[alt_vals[i] / s_both - base_vals[i] / s_both for i in 1:M]
+            md_s = sum(ds) / Float64(M)
+            md = md_s * s_both
+            max_dd = M > 1 ? maximum(abs(d - md_s) for d in ds) : 0.0
+            sd_d_scale = s_both
+            sd_d_norm = max_dd > 0.0 ? max_dd * sqrt(sum(((d - md_s) / max_dd)^2 for d in ds) / Float64(M - 1)) : 0.0
+            se = (sd_d_norm / sqrt(Float64(M))) * sd_d_scale
+        end
+    else
+        md = sum(diffs) / Float64(M)
+        se = NaN
+    end
+
+    corr = if !sb.finite || !sa.finite
+        NaN
+    elseif M > 1 && sb.sd_norm > 0.0 && sa.sd_norm > 0.0
+        db = Float64[base_vals[i] / sb.scale - sb.m_s for i in 1:M]
+        da = Float64[alt_vals[i] / sa.scale - sa.m_s for i in 1:M]
+        max_db = maximum(abs, db)
+        max_da = maximum(abs, da)
         if max_db > 0.0 && max_da > 0.0
-            sb_s = sum(((x - mb) / max_db)^2 for x in base_vals)
-            sa_s = sum(((x - ma) / max_da)^2 for x in alt_vals)
-            cov_s = sum(((base_vals[i] - mb) / max_db) * ((alt_vals[i] - ma) / max_da) for i in 1:M)
+            sb_s = sum((x / max_db)^2 for x in db)
+            sa_s = sum((x / max_da)^2 for x in da)
+            cov_s = sum((db[i] / max_db) * (da[i] / max_da) for i in 1:M)
             (sb_s > 0.0 && sa_s > 0.0) ? clamp(cov_s / (sqrt(sb_s) * sqrt(sa_s)), -1.0, 1.0) : 0.0
         else
             0.0
@@ -415,13 +456,19 @@ function _summarize_counterfactual(base_vals::Vector{Float64}, alt_vals::Vector{
     else
         0.0
     end
-    vrf = if sdd > 0.0
-        (sdb / sdd)^2 + (sda / sdd)^2
+
+    vrf = if !sb.finite || !sa.finite
+        NaN
+    elseif sd_d_norm > 0.0
+        rb = _ratio_scaled(sb.sd_norm, sb.scale, sd_d_norm, sd_d_scale)
+        ra = _ratio_scaled(sa.sd_norm, sa.scale, sd_d_norm, sd_d_scale)
+        rb * rb + ra * ra
     else
-        (sdb == 0.0 && sda == 0.0) ? 1.0 : Inf
+        (sb.sd_norm == 0.0 && sa.sd_norm == 0.0) ? 1.0 : Inf
     end
-    return CounterfactualResult(mb, ma, md, se, (md - 1.96 * se, md + 1.96 * se),
-                                corr, vrf, base_vals, alt_vals, diffs, M)
+
+    ci95 = (isfinite(md) && isfinite(se)) ? (md - 1.96 * se, md + 1.96 * se) : (NaN, NaN)
+    return CounterfactualResult(mb, ma, md, se, ci95, corr, vrf, base_vals, alt_vals, diffs, M)
 end
 
 function _has_state_pulse_interventions(prob::SellkeProblem)::Bool

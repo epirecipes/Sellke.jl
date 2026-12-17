@@ -66,6 +66,12 @@ function lowrank_final_size(lr::LowRankMixing,
     H_exp = zeros(Int, R)
     @inline function _add_scaled_h!(hv::Vector{Float64}, he::Vector{Int}, r::Int, w::Float64, τ::Float64)
         (w > 0.0 && τ > 0.0) || return nothing
+        isinf(hv[r]) && return nothing
+        if isinf(w) || isinf(τ)
+            hv[r] = Inf
+            he[r] = 0
+            return nothing
+        end
         mw, ew = frexp(w)
         mτ, eτ = frexp(τ)
         mp, ep = frexp(mw * mτ)
@@ -131,7 +137,7 @@ function lowrank_final_size(lr::LowRankMixing,
     end
 
     total_inf = count(infected)
-    H_out = Float64[H_val[r] == 0.0 ? 0.0 : ldexp(H_val[r], H_exp[r] + col_shifts[r]) for r in 1:R]
+    H_out = Float64[H_val[r] == 0.0 ? 0.0 : (isinf(H_val[r]) ? Inf : ldexp(H_val[r], H_exp[r] + col_shifts[r])) for r in 1:R]
     return (final_size = total_inf - n_init,
             total_ever_infected = total_inf,
             infected_mask = infected,
@@ -162,14 +168,6 @@ struct DSASpec
     end
 end
 
-"""
-    dsa_survival_curve(spec::DSASpec, t_grid::AbstractVector{<:Real}; dt_max = 1e-3)
-
-Compute the exact mean-field DSA susceptible survival curve `S(t)` and infection
-density `f_T(t) = -dS/dt = β * S(t) * I(t)` on `t_grid` via RK4 integration of the
-limiting Sellke survival ODE:
-`dS/dt = -β S I`, `dI/dt = β S I - γ I` with `S(0) = 1`, `I(0) = ρ`.
-"""
 function _dsa_survival_curve_internal(spec::DSASpec, t_grid::AbstractVector{<:Real};
                                       dt_max::Float64 = 1e-3)
     (isfinite(dt_max) && dt_max > 0.0) ||
@@ -182,9 +180,8 @@ function _dsa_survival_curve_internal(spec::DSASpec, t_grid::AbstractVector{<:Re
     end
 
     β, γ = spec.β, spec.γ
-    S = 1.0
-    logI = log(spec.ρ)
     H = 0.0
+    logI = log(spec.ρ)
     t = 0.0
 
     S_out = Vector{Float64}(undef, length(ts))
@@ -193,19 +190,22 @@ function _dsa_survival_curve_internal(spec::DSASpec, t_grid::AbstractVector{<:Re
     f_out = Vector{Float64}(undef, length(ts))
     logf_out = Vector{Float64}(undef, length(ts))
 
-    # Propagate (S, logI, H) so d(logI)/dt = β*S - γ stays smooth and exact even when I < 1e-308
-    @inline function rk4_log(s, li, h_cum, h)
-        i1 = exp(li)
-        k1s = -β * s * i1;                      k1li = β * s - γ;                    k1h = β * i1
-        s2 = clamp(s + 0.5 * h * k1s, 0.0, s);  li2 = li + 0.5 * h * k1li;           i2 = exp(li2)
-        k2s = -β * s2 * i2;                     k2li = β * s2 - γ;                   k2h = β * i2
-        s3 = clamp(s + 0.5 * h * k2s, 0.0, s);  li3 = li + 0.5 * h * k2li;           i3 = exp(li3)
-        k3s = -β * s3 * i3;                     k3li = β * s3 - γ;                   k3h = β * i3
-        s4 = clamp(s + h * k3s, 0.0, s);        li4 = li + h * k3li;                 i4 = exp(li4)
-        k4s = -β * s4 * i4;                     k4li = β * s4 - γ;                   k4h = β * i4
-        return (s + (h / 6.0) * (k1s + 2k2s + 2k3s + k4s),
-                li + (h / 6.0) * (k1li + 2k2li + 2k3li + k4li),
-                h_cum + (h / 6.0) * (k1h + 2k2h + 2k3h + k4h))
+    # Propagate (H, logI) directly: S(t) = exp(-H(t)), dH/dt = β*exp(logI), d(logI)/dt = β*exp(-H) - γ.
+    # Eliminates both S underflow and subnormal S stalling when H >> 709.
+    @inline function rk4_log(h_cum, li, h)
+        i1 = exp(li);                 s1 = exp(-h_cum)
+        k1h = β * i1;                 k1li = β * s1 - γ
+        h2 = h_cum + 0.5 * h * k1h;   li2 = li + 0.5 * h * k1li
+        i2 = exp(li2);                s2 = exp(-h2)
+        k2h = β * i2;                 k2li = β * s2 - γ
+        h3 = h_cum + 0.5 * h * k2h;   li3 = li + 0.5 * h * k2li
+        i3 = exp(li3);                s3 = exp(-h3)
+        k3h = β * i3;                 k3li = β * s3 - γ
+        h4 = h_cum + h * k3h;         li4 = li + h * k3li
+        i4 = exp(li4);                s4 = exp(-h4)
+        k4h = β * i4;                 k4li = β * s4 - γ
+        return (h_cum + (h / 6.0) * (k1h + 2k2h + 2k3h + k4h),
+                li + (h / 6.0) * (k1li + 2k2li + 2k3li + k4li))
     end
 
     # Adaptive RK4 with step-doubling error & physical-bounds rejection
@@ -216,32 +216,33 @@ function _dsa_survival_curve_internal(spec::DSASpec, t_grid::AbstractVector{<:Re
             rem = t_target - t
             h = min(h_cur, dt_max, rem)
             I_now = exp(logI)
-            rate_scale = β * (S + I_now) + γ
+            S_now = exp(-H)
+            rate_scale = β * (S_now + I_now) + γ
             if rate_scale > 0.0 && h * rate_scale > 0.25
                 h = min(h, 0.25 / rate_scale)
             end
             accepted = false
-            s_acc = S; li_acc = logI; h_acc = H
+            h_acc = H; li_acc = logI
             while !accepted
                 if !(isfinite(h) && h > 0.0) || (t + h <= t)
                     throw(ArgumentError("dsa_survival_curve step size underflowed at t=$t (dt_max=$dt_max, t_target=$t_target); use a smaller time range or larger dt_max."))
                 end
-                s1, li1, h1 = rk4_log(S, logI, H, h)
-                sm, lim, hm = rk4_log(S, logI, H, 0.5 * h)
-                s2, li2, h2 = rk4_log(sm, lim, hm, 0.5 * h)
-                valid_phys = isfinite(s1) && isfinite(li1) && isfinite(h1) &&
-                             isfinite(s2) && isfinite(li2) && isfinite(h2) &&
-                             s2 >= -1e-9 && s2 <= S + 1e-9 &&
+                h1, li1 = rk4_log(H, logI, h)
+                hm, lim = rk4_log(H, logI, 0.5 * h)
+                h2, li2 = rk4_log(hm, lim, 0.5 * h)
+                valid_phys = isfinite(h1) && isfinite(li1) &&
+                             isfinite(h2) && isfinite(li2) &&
                              h2 >= H - 1e-9
-                err = valid_phys ? max(abs(s2 - s1), abs(li2 - li1) / max(1.0, abs(li2)), abs(exp(li2) - exp(li1))) : Inf
-                scale = max(1.0, S, I_now)
-                if valid_phys && err <= tol_abs * scale
-                    s_acc = clamp(s2, 0.0, S)
-                    li_acc = li2
+                err = valid_phys ? max(abs(h2 - h1) / max(1.0, abs(h2)),
+                                       abs(exp(-h2) - exp(-h1)),
+                                       abs(li2 - li1) / max(1.0, abs(li2)),
+                                       abs(exp(li2) - exp(li1)) / max(1.0, I_now)) : Inf
+                if valid_phys && err <= tol_abs
                     h_acc = max(H, h2)
+                    li_acc = li2
                     accepted = true
                     if h < rem
-                        if err < 0.05 * tol_abs * scale && h < dt_max
+                        if err < 0.05 * tol_abs && h < dt_max
                             h_cur = min(dt_max, 1.5 * h)
                         else
                             h_cur = min(dt_max, h)
@@ -251,20 +252,30 @@ function _dsa_survival_curve_internal(spec::DSASpec, t_grid::AbstractVector{<:Re
                     h *= 0.5
                 end
             end
-            S, logI, H = s_acc, li_acc, h_acc
+            H, logI = h_acc, li_acc
             t = (h == rem) ? t_target : (t + h)
         end
+        S_cur = exp(-H)
         I_cur = exp(logI)
-        S_out[idx] = S
+        S_out[idx] = S_cur
         I_out[idx] = I_cur
         H_out[idx] = H
-        f_out[idx] = β * S * I_cur
-        logf_out[idx] = (β > 0.0 && S > 0.0) ? (log(β) + log(S) + logI) : -Inf
+        logf_val = β > 0.0 ? (log(β) - H + logI) : -Inf
+        logf_out[idx] = logf_val
+        f_out[idx] = β > 0.0 ? exp(logf_val) : 0.0
     end
 
     return (t = ts, S = S_out, I = I_out, cum_hazard = H_out, infection_density = f_out, log_infection_density = logf_out)
 end
 
+"""
+    dsa_survival_curve(spec::DSASpec, t_grid::AbstractVector{<:Real}; dt_max = 1e-3)
+
+Compute the exact mean-field DSA susceptible survival curve `S(t)` and infection
+density `f_T(t) = -dS/dt = β * S(t) * I(t)` on `t_grid` via RK4 integration of the
+limiting Sellke survival ODE:
+`dS/dt = -β S I`, `dI/dt = β S I - γ I` with `S(0) = 1`, `I(0) = ρ`.
+"""
 function dsa_survival_curve(spec::DSASpec, t_grid::AbstractVector{<:Real};
                             dt_max::Float64 = 1e-3)
     res = _dsa_survival_curve_internal(spec, t_grid; dt_max = dt_max)

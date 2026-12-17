@@ -228,23 +228,64 @@ function _is_exact_erlang(d::UnivariateDistribution)
     return (ok = false, k = 0, rate = 0.0)
 end
 
+function _dist_cv2_safe(d::UnivariateDistribution, μ::Float64)::Float64
+    if d isa Distributions.Dirac
+        return 0.0
+    elseif d isa Distributions.Exponential
+        return 1.0
+    elseif d isa Distributions.Gamma || d isa Distributions.Erlang
+        return 1.0 / Float64(Distributions.shape(d))
+    elseif d isa Distributions.Weibull
+        α = Float64(Distributions.shape(d))
+        g1 = SpecialFunctions.loggamma(1.0 + 1.0 / α)
+        g2 = SpecialFunctions.loggamma(1.0 + 2.0 / α)
+        return expm1(g2 - 2.0 * g1)
+    elseif d isa Distributions.LogNormal
+        σ = Float64(Distributions.scale(d))
+        return expm1(σ * σ)
+    elseif d isa Distributions.InverseGaussian
+        return Float64(d.μ) / Float64(d.λ)
+    elseif d isa Distributions.Uniform
+        a = Float64(Distributions.minimum(d))
+        b = Float64(Distributions.maximum(d))
+        m = max(abs(a), abs(b))
+        m == 0.0 && return 0.0
+        as, bs = a / m, b / m
+        s = as + bs
+        s == 0.0 && return Inf
+        diff = bs - as
+        return (diff * diff) / (3.0 * s * s)
+    end
+    v = _dist_var_safe(d)
+    if !isfinite(v) || v < 0.0
+        return Inf
+    elseif v == 0.0
+        return 0.0
+    end
+    sd = sqrt(v)
+    r = sd / μ
+    return r * r
+end
+
 function _moment_matched_erlang(d::UnivariateDistribution; max_stages::Int = 50)
     ex = _is_exact_erlang(d)
     ex.ok && return (k = ex.k, rate = ex.rate, exact = true)
     μ = _dist_mean_safe(d)
     (isfinite(μ) && μ > 0.0) ||
         throw(ArgumentError("Cannot approximate distribution `$d` with an Erlang chain: requires finite positive mean (got $μ)."))
-    v = _dist_var_safe(d)
-    if !isfinite(v) || v < 0.0
-        return (k = 1, rate = 1.0 / μ, exact = false)
-    elseif v == 0.0
-        k = max(1, max_stages)
-        return (k = k, rate = k / μ, exact = false)
+    cv2 = _dist_cv2_safe(d, μ)
+    k = if !isfinite(cv2) || cv2 < 0.0
+        1
+    elseif cv2 == 0.0
+        max(1, max_stages)
     else
-        ratio = (μ * μ) / v
-        k = (!isfinite(ratio) || ratio >= max_stages) ? max(1, max_stages) : clamp(round(Int, ratio), 1, max(1, max_stages))
-        return (k = k, rate = k / μ, exact = false)
+        ratio = 1.0 / cv2
+        (!isfinite(ratio) || ratio >= max_stages) ? max(1, max_stages) : clamp(round(Int, ratio), 1, max(1, max_stages))
     end
+    rate = Float64(k) / μ
+    (isfinite(rate) && rate > 0.0) ||
+        throw(ArgumentError("Cannot approximate distribution `$d` with an Erlang($k) chain: resulting stage rate $rate is non-finite or non-positive."))
+    return (k = k, rate = rate, exact = false)
 end
 
 struct _BranchChainPlan
@@ -2438,7 +2479,7 @@ function SciMLBase.DiscreteProblem(prob::SellkeProblem;
     )
 
     init_cb = SciMLBase.DiscreteCallback(
-        (u, t, integrator) -> false,
+        _ChainBinomialInitCond(),
         integrator -> nothing;
         initialize = (c, u, t, integrator) -> (integrator.p.last_t[] = Float64(t); SciMLBase.u_modified!(integrator, false); nothing),
         save_positions = (false, false),
@@ -2446,6 +2487,17 @@ function SciMLBase.DiscreteProblem(prob::SellkeProblem;
     kw_rest = haskey(kwargs, :callback) ? Base.structdiff(NamedTuple(kwargs), (callback = nothing,)) : NamedTuple(kwargs)
     cb_use = (haskey(kwargs, :callback) && kwargs[:callback] !== nothing) ? SciMLBase.CallbackSet(init_cb, kwargs[:callback]) : init_cb
     return SciMLBase.DiscreteProblem(_chain_binomial_step!, u0_vec, prob.tspan, cb; dt = dtf, callback = cb_use, kw_rest...)
+end
+
+struct _ChainBinomialInitCond end
+(::_ChainBinomialInitCond)(u, t, integrator) = false
+
+function _is_internal_cb_only(cb)::Bool
+    cb === nothing && return true
+    if cb isa SciMLBase.DiscreteCallback
+        return cb.condition isa _ChainBinomialInitCond
+    end
+    return false
 end
 
 """
@@ -2499,6 +2551,19 @@ function SciMLBase.solve(dprob::SciMLBase.DiscreteProblem, alg::SellkeChainBinom
                          kwargs...)
     p = dprob.p
     dp_kwargs = dprob.kwargs
+    allowed_cb_kws = (:save_events, :save_transmission_tree, :maxevents)
+    for k in keys(kwargs)
+        if k === :callback
+            if kwargs[:callback] !== nothing
+                throw(ArgumentError("User `callback`s are not supported by `SellkeChainBinomial`; solve the `DiscreteProblem` with `FunctionMap()` or use `SellkeDiscrete()` / `SellkeHybrid()`."))
+            end
+        elseif !(k in allowed_cb_kws)
+            throw(ArgumentError("Unsupported keyword argument `:$k` for `solve(::DiscreteProblem, ::SellkeChainBinomial)`."))
+        end
+    end
+    if haskey(dp_kwargs, :callback) && !_is_internal_cb_only(dp_kwargs[:callback])
+        throw(ArgumentError("User `callback`s stored on `DiscreteProblem` are not supported by `SellkeChainBinomial`; solve the `DiscreteProblem` with `FunctionMap()` or use `SellkeDiscrete()` / `SellkeHybrid()`."))
+    end
     save_ev_eff = haskey(kwargs, :save_events) ? kwargs[:save_events] : get(dp_kwargs, :save_events, false)
     save_tt_eff = haskey(kwargs, :save_transmission_tree) ? kwargs[:save_transmission_tree] : get(dp_kwargs, :save_transmission_tree, false)
     maxev_eff = haskey(kwargs, :maxevents) ? kwargs[:maxevents] : get(dp_kwargs, :maxevents, nothing)

@@ -626,14 +626,26 @@ end
     if isfinite(b.lo) && isfinite(b.hi)
         dx_lo = x - b.lo
         dx_hi = b.hi - x
+        if !isfinite(dx_lo) || !isfinite(dx_hi)
+            dx_lo = 0.5 * x - 0.5 * b.lo
+            dx_hi = 0.5 * b.hi - 0.5 * x
+        end
         dx_lo = dx_lo > 0.0 ? dx_lo : nextfloat(0.0)
         dx_hi = dx_hi > 0.0 ? dx_hi : nextfloat(0.0)
         return log(dx_lo) - log(dx_hi)
     elseif isfinite(b.lo)
         dx = x - b.lo
+        if !isfinite(dx)
+            dx_h = 0.5 * x - 0.5 * b.lo
+            return log(dx_h > 0.0 ? dx_h : nextfloat(0.0)) + log(2.0)
+        end
         return log(dx > 0.0 ? dx : nextfloat(0.0))
     elseif isfinite(b.hi)
         dx = b.hi - x
+        if !isfinite(dx)
+            dx_h = 0.5 * b.hi - 0.5 * x
+            return log(dx_h > 0.0 ? dx_h : nextfloat(0.0)) + log(2.0)
+        end
         return log(dx > 0.0 ? dx : nextfloat(0.0))
     else
         return x

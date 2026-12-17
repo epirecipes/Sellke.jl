@@ -280,6 +280,16 @@ end
         θ0 = Float64(Distributions.scale(d_orig))
         θ1 = Float64(Distributions.scale(d_tilt))
         return α * log(θ1 / θ0) - ((x / θ0) - (x / θ1))
+    elseif d_orig isa Weibull && d_tilt isa Weibull &&
+           Float64(Distributions.shape(d_orig)) == Float64(Distributions.shape(d_tilt))
+        α = Float64(Distributions.shape(d_orig))
+        θ0 = Float64(Distributions.scale(d_orig))
+        θ1 = Float64(Distributions.scale(d_tilt))
+        x == 0.0 && return α * log(θ1 / θ0)
+        r0 = x / θ0
+        r1 = x / θ1
+        diff = r0 >= r1 ? (r0^α * (-expm1(α * log(θ0 / θ1)))) : -(r1^α * (-expm1(α * log(θ1 / θ0))))
+        return α * log(θ1 / θ0) - diff
     else
         return Float64(Distributions.logpdf(d_orig, x)) - Float64(Distributions.logpdf(d_tilt, x))
     end
@@ -321,6 +331,9 @@ end
 function _summarize_rare_estimates(log_est::Vector{Float64}, method::Symbol,
                                    tilt_param::Float64, k::Int)::RareEventResult
     M = length(log_est)
+    if any(isnan, log_est)
+        return RareEventResult(NaN, NaN, (NaN, NaN), NaN, NaN, M, method, tilt_param, NaN, k)
+    end
     # Work in log-space shifted by max to avoid Float64 underflow when prob ~ 1e-100
     lmax = maximum(log_est)
     if !isfinite(lmax)
@@ -341,7 +354,7 @@ function _summarize_rare_estimates(log_est::Vector{Float64}, method::Symbol,
     sum_w2 = sum(x * x for x in scaled)
     ess = sum_w2 > 0.0 ? (sum_w * sum_w) / sum_w2 : 0.0
     vrf = if se > 0.0 && prob > 0.0 && prob < 1.0
-        (prob * (1.0 - prob)) / (M * se * se)
+        exp(log1p(-prob) + log(s_mean) - log(Float64(M)) - lmax - 2.0 * log(s_se))
     elseif se == 0.0 && prob > 0.0 && method !== :naive_mc
         Inf
     else

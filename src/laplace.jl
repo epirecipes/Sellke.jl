@@ -342,8 +342,25 @@ end
     if isfinite(prod_p) && (prod_p > 0.0 || ap <= 0.0 || Hp <= 0.0)
         return _log1p_ratio_safe(af * Hf, kf)
     end
+    # Avoid differentiating log(subnormal) when a*H underflows by re-associating via /k first
+    ak = ap / kp
+    if isfinite(ak) && ak > 0.0 && isfinite(ak * Hp) &&
+       (kf isa Union{AbstractFloat, Integer} || isfinite(ap / (kp * kp)))
+        return log1p((af / kf) * Hf)
+    end
+    Hk = Hp / kp
+    if isfinite(Hk) && Hk > 0.0 && isfinite(ap * Hk) &&
+       (kf isa Union{AbstractFloat, Integer} || isfinite(Hp / (kp * kp)))
+        return log1p(af * (Hf / kf))
+    end
     log_r = log(af) + log(Hf) - log(kf)
-    return _primal_f64(log_r) > 0.0 ? (log_r + log1p(exp(-log_r))) : log1p(exp(log_r))
+    lr_p = _primal_f64(log_r)
+    if lr_p > 40.0
+        return log_r
+    elseif lr_p > 0.0
+        return log_r + log1p(exp(-log_r))
+    end
+    return log1p(exp(log_r))
 end
 
 @inline function _binom_pgf_pow(p::Real, Hf::Real, m::Int, ::Type{T}) where {T <: Real}
@@ -479,7 +496,11 @@ function survival_laplace_deriv(m::GammaFrailty, H::Real)
     Hf = float(H)
     T = promote_type(typeof(Hf), typeof(m.mean_a), typeof(m.k))
     (isinf(_primal_f64(Hf)) && _primal_f64(Hf) > 0.0) && return zero(T)
-    return convert(T, -m.mean_a * exp(-(m.k + one(m.k)) * _log1p_prod_ratio_safe(m.mean_a, Hf, m.k)))
+    lp = _log1p_prod_ratio_safe(m.mean_a, Hf, m.k)
+    if _primal_f64(m.mean_a) > 0.0
+        return convert(T, -exp(log(convert(T, m.mean_a)) - (m.k + one(m.k)) * lp))
+    end
+    return convert(T, -m.mean_a * exp(-(m.k + one(m.k)) * lp))
 end
 function survival_laplace_deriv(m::InverseGaussianFrailty, H::Real)
     Hf = float(H)
@@ -497,7 +518,11 @@ function survival_laplace_deriv(m::TweedieFrailty, H::Real)
     Hf = float(H)
     T = promote_type(typeof(Hf), typeof(m.p_immune), typeof(m.k), typeof(m.mean_active))
     (isinf(_primal_f64(Hf)) && _primal_f64(Hf) > 0.0) && return zero(T)
-    return convert(T, -(one(m.p_immune) - m.p_immune) * m.mean_active * exp(-(m.k + one(m.k)) * _log1p_prod_ratio_safe(m.mean_active, Hf, m.k)))
+    lp = _log1p_prod_ratio_safe(m.mean_active, Hf, m.k)
+    if _primal_f64(m.mean_active) > 0.0
+        return convert(T, -(one(m.p_immune) - m.p_immune) * exp(log(convert(T, m.mean_active)) - (m.k + one(m.k)) * lp))
+    end
+    return convert(T, -(one(m.p_immune) - m.p_immune) * m.mean_active * exp(-(m.k + one(m.k)) * lp))
 end
 function survival_laplace_deriv(m::AllOrNothingVaccine, H::Real)
     p0 = m.coverage * m.efficacy
@@ -1538,6 +1563,94 @@ end
 # Exact Macroscopic Laplace-Sellke ODE & Non-Markovian Renewal Solvers
 # ---------------------------------------------------------------------------
 
+@inline function _laplace_surv_drop(map_s::AbstractSusceptibilityMap, h_val::Float64)::Float64
+    h_val <= 0.0 && return 0.0
+    if map_s isa HomogeneousSusceptibility
+        return -expm1(-h_val)
+    elseif map_s isa GammaFrailty
+        return -expm1(-Float64(map_s.k) * Float64(_log1p_prod_ratio_safe(map_s.mean_a, h_val, map_s.k)))
+    elseif map_s isa InverseGaussianFrailty
+        isinf(h_val) && return 1.0
+        log_r = _ig_log_r(map_s, h_val)
+        log_1pr = log_r + log1p(exp(-log_r))
+        log_neg_exp = log(2.0) + log(Float64(map_s.mean_a)) + log(h_val) - log_1pr
+        log_neg_exp > 709.78 && return 1.0
+        return -expm1(-exp(log_neg_exp))
+    elseif map_s isa TweedieFrailty
+        return (1.0 - Float64(map_s.p_immune)) * (-expm1(-Float64(map_s.k) * Float64(_log1p_prod_ratio_safe(map_s.mean_active, h_val, map_s.k))))
+    elseif map_s isa AllOrNothingVaccine
+        return (1.0 - Float64(map_s.coverage * map_s.efficacy)) * (-expm1(-h_val))
+    elseif map_s isa LeakyVaccine
+        c = Float64(map_s.coverage); av = 1.0 - Float64(map_s.efficacy)
+        t2 = (av == 0.0 && isinf(h_val)) ? 0.0 : c * (-expm1(-av * h_val))
+        return (1.0 - c) * (-expm1(-h_val)) + t2
+    elseif map_s isa MultiHitThreshold
+        c0 = _safe_cdf(map_s.dist, 0.0)
+        return max(0.0, _safe_cdf(map_s.dist, h_val) - c0)
+    elseif map_s isa BivariateTraitLaplace
+        if map_s.kind === :discrete
+            acc = 0.0
+            @inbounds for i in eachindex(map_s.probs)
+                map_s.probs[i] == 0.0 && continue
+                acc += map_s.probs[i] * (-expm1(-map_s.sus_vals[i] * h_val))
+            end
+            return acc
+        end
+        return -expm1(-Float64(map_s.sus_shape) * Float64(_log1p_ratio_safe(h_val, map_s.sus_shape)))
+    elseif map_s isa DegreePGF
+        d_p = map_s.dist
+        if d_p isa Poisson
+            return -expm1(-Float64(Distributions.rate(d_p)) * (-expm1(-h_val)))
+        elseif d_p isa NegativeBinomial
+            r_nb, p_nb = Distributions.params(d_p)
+            pf = Float64(p_nb)
+            pf == 1.0 && return 0.0
+            em = -expm1(-h_val)
+            return -expm1(-Float64(r_nb) * Float64(_log1p_ratio_safe((1.0 - pf) * em, pf)))
+        elseif d_p isa Binomial
+            n_b, p_b = Distributions.params(d_p)
+            n_b == 0 && return 0.0
+            dec = Float64(p_b) * expm1(-h_val)
+            return dec > -0.5 ? -expm1(Float64(n_b) * log1p(dec)) : max(0.0, 1.0 - Float64(survival_laplace(map_s, h_val)))
+        elseif d_p isa Geometric
+            pf = Float64(Distributions.succprob(d_p))
+            qf = 1.0 - pf
+            em = -expm1(-h_val)
+            return (qf * em) / (pf + qf * em)
+        else # DiscreteNonParametric
+            xs = Distributions.support(d_p)
+            ps = Distributions.probs(d_p)
+            acc = 0.0
+            @inbounds for i in eachindex(xs)
+                pi = Float64(ps[i])
+                pi == 0.0 && continue
+                acc += pi * (-expm1(-Float64(xs[i]) * h_val))
+            end
+            return acc
+        end
+    end
+    return max(0.0, Float64(survival_laplace(map_s, 0.0)) - Float64(survival_laplace(map_s, h_val)))
+end
+
+@inline function _laplace_inf_drop(map_s::AbstractSusceptibilityMap, h_val::Float64)::Float64
+    h_val <= 0.0 && return 0.0
+    if map_s isa BivariateTraitLaplace
+        if map_s.kind === :discrete
+            acc = 0.0
+            @inbounds for i in eachindex(map_s.probs)
+                map_s.probs[i] == 0.0 && continue
+                acc += map_s.probs[i] * map_s.inf_vals[i] * (-expm1(-map_s.sus_vals[i] * h_val))
+            end
+            return acc
+        end
+        k_b = Float64(map_s.sus_shape)
+        lg = Float64(_log1p_ratio_safe(h_val, k_b))
+        return Float64(map_s.inf_mean) * ((1.0 - Float64(map_s.corr)) * (-expm1(-k_b * lg)) +
+                                          Float64(map_s.corr) * (-expm1(-(k_b + 1.0) * lg)))
+    end
+    return _laplace_surv_drop(map_s, h_val)
+end
+
 """
     laplace_sellke_ode(m::AbstractSusceptibilityMap, β::Real, γ::Real, tspan;
                        S0 = 1.0, I0 = 1e-3, dt = 0.05)
@@ -1580,66 +1693,12 @@ function laplace_sellke_ode(m::AbstractSusceptibilityMap, β::Real, γ::Real,
     #   W_c(t) = I_count(t) - S0 * (L_A(0) - L_A(H(t)))    => dW_c/dt = -γ * I_count,  W_c(0) = I0
     #   W_e(t) = I_eff(t)   - S0 * (Φ(0)   - Φ(H(t)))      => dW_e/dt = -γ * I_eff,    W_e(0) = I0 * E[B]
     #   dH/dt  = β * I_eff
-    @inline function _surv_drop(map_s::AbstractSusceptibilityMap, h_val::Float64)::Float64
-        h_val <= 0.0 && return 0.0
-        if map_s isa HomogeneousSusceptibility
-            return -expm1(-h_val)
-        elseif map_s isa GammaFrailty
-            return -expm1(-Float64(map_s.k) * Float64(_log1p_prod_ratio_safe(map_s.mean_a, h_val, map_s.k)))
-        elseif map_s isa TweedieFrailty
-            return (1.0 - Float64(map_s.p_immune)) * (-expm1(-Float64(map_s.k) * Float64(_log1p_prod_ratio_safe(map_s.mean_active, h_val, map_s.k))))
-        elseif map_s isa AllOrNothingVaccine
-            return (1.0 - Float64(map_s.coverage * map_s.efficacy)) * (-expm1(-h_val))
-        elseif map_s isa LeakyVaccine
-            c = Float64(map_s.coverage); av = 1.0 - Float64(map_s.efficacy)
-            return (1.0 - c) * (-expm1(-h_val)) + c * (-expm1(-av * h_val))
-        elseif map_s isa BivariateTraitLaplace
-            if map_s.kind === :discrete
-                acc = 0.0
-                @inbounds for i in eachindex(map_s.probs)
-                    map_s.probs[i] == 0.0 && continue
-                    acc += map_s.probs[i] * (-expm1(-map_s.sus_vals[i] * h_val))
-                end
-                return acc
-            end
-            return -expm1(-Float64(map_s.sus_shape) * Float64(_log1p_ratio_safe(h_val, map_s.sus_shape)))
-        elseif map_s isa DegreePGF
-            d_p = map_s.dist
-            if d_p isa Poisson
-                return -expm1(-Float64(Distributions.rate(d_p)) * (-expm1(-h_val)))
-            elseif d_p isa Binomial
-                n_b, p_b = Distributions.params(d_p)
-                n_b == 0 && return 0.0
-                dec = Float64(p_b) * expm1(-h_val)
-                return dec > -0.5 ? -expm1(Float64(n_b) * log1p(dec)) : max(0.0, 1.0 - Float64(survival_laplace(map_s, h_val)))
-            end
-        end
-        return max(0.0, Float64(survival_laplace(map_s, 0.0)) - Float64(survival_laplace(map_s, h_val)))
-    end
-    @inline function _inf_drop(map_s::AbstractSusceptibilityMap, h_val::Float64)::Float64
-        h_val <= 0.0 && return 0.0
-        if map_s isa BivariateTraitLaplace
-            if map_s.kind === :discrete
-                acc = 0.0
-                @inbounds for i in eachindex(map_s.probs)
-                    map_s.probs[i] == 0.0 && continue
-                    acc += map_s.probs[i] * map_s.inf_vals[i] * (-expm1(-map_s.sus_vals[i] * h_val))
-                end
-                return acc
-            end
-            k_b = Float64(map_s.sus_shape)
-            lg = Float64(_log1p_ratio_safe(h_val, k_b))
-            return Float64(map_s.inf_mean) * ((1.0 - Float64(map_s.corr)) * (-expm1(-k_b * lg)) +
-                                              Float64(map_s.corr) * (-expm1(-(k_b + 1.0) * lg)))
-        end
-        return _surv_drop(map_s, h_val)
-    end
     W_c = i0f
     W_e = i0f * eb
 
     @inline function rhs(h_val, wc_val, we_val)
-        ic = max(0.0, wc_val + s0f * _surv_drop(m, h_val))
-        ie = max(0.0, we_val + s0f * _inf_drop(m, h_val))
+        ic = max(0.0, wc_val + s0f * _laplace_surv_drop(m, h_val))
+        ie = max(0.0, we_val + s0f * _laplace_inf_drop(m, h_val))
         return βf * ie, -γf * ic, -γf * ie
     end
 
@@ -1649,13 +1708,13 @@ function laplace_sellke_ode(m::AbstractSusceptibilityMap, β::Real, γ::Real,
     sub = clamp(ceil(Int, h_grid * rate_est / 0.1), 1, 10_000)
     hs = h_grid / sub
 
+    t_grid = range(t0, t1; length = n_steps + 1)
     for n in 0:n_steps
-        t_cur = t0 + n * h_grid
-        ts[n + 1] = t_cur
+        ts[n + 1] = t_grid[n + 1]
         S_cur = s0f * Float64(survival_laplace(m, H))
-        drop_cur = s0f * _surv_drop(m, H)
+        drop_cur = s0f * _laplace_surv_drop(m, H)
         I_cur = max(0.0, W_c + drop_cur)
-        Ieff_cur = max(0.0, W_e + s0f * _inf_drop(m, H))
+        Ieff_cur = max(0.0, W_e + s0f * _laplace_inf_drop(m, H))
         S_vec[n + 1] = S_cur
         I_vec[n + 1] = I_cur
         Ieff_vec[n + 1] = Ieff_cur
@@ -1711,7 +1770,7 @@ function laplace_renewal_trajectory(m::AbstractSusceptibilityMap, β::Real,
 
     n_steps = max(1, ceil(Int, (t1 - t0) / dtf))
     h = (t1 - t0) / n_steps
-    ts = [t0 + n * h for n in 0:n_steps]
+    ts = collect(range(t0, t1; length = n_steps + 1))
 
     # Precompute survival kernel F̄_τ(a) and infectivity-weighted kernel K(a) at grid & half-grid lags
     @inline function surv_at(a::Float64)::Float64
@@ -1727,11 +1786,13 @@ function laplace_renewal_trajectory(m::AbstractSusceptibilityMap, β::Real,
         return sv * Float64(infectivity(a))
     end
 
-    # Half-grid lag arrays: lag_half[d] = (d - 0.5) * h for d = 1..n_steps
-    S_kern_half = [surv_at((d - 0.5) * h) for d in 1:n_steps]
-    K_kern_half = [inf_kern((d - 0.5) * h) for d in 1:n_steps]
-    S_init = [surv_at(n * h) for n in 0:n_steps]
-    K_init = [inf_kern(n * h) for n in 0:n_steps]
+    # Half-grid and full-grid lag arrays via TwicePrecision range
+    a_grid = range(0.0, t1 - t0; length = n_steps + 1)
+    a_mid = range(0.5 * h, (t1 - t0) - 0.5 * h; length = n_steps)
+    S_kern_half = Float64[surv_at(a) for a in a_mid]
+    K_kern_half = Float64[inf_kern(a) for a in a_mid]
+    S_init = Float64[surv_at(a) for a in a_grid]
+    K_init = Float64[inf_kern(a) for a in a_grid]
 
     eb = mean_infectivity(m)
     S_vec = Vector{Float64}(undef, n_steps + 1)
@@ -1773,21 +1834,21 @@ function laplace_renewal_trajectory(m::AbstractSusceptibilityMap, β::Real,
         dCc = 0.0
         dCe = 0.0
         for _ in 1:30
-            C_count_cur = s0f * (1.0 - Float64(survival_laplace(m, H_cur)))
-            C_eff_cur = s0f * (eb - Float64(infectivity_laplace(m, H_cur)))
+            C_count_cur = s0f * _laplace_surv_drop(m, H_cur)
+            C_eff_cur = s0f * _laplace_inf_drop(m, H_cur)
             dCc = max(0.0, C_count_cur - C_count_prev)
             dCe = max(0.0, C_eff_cur - C_eff_prev)
             I_cur = hist_I + dCc * S_kern_half[1]
             Ieff_cur = hist_Ieff + dCe * K_kern_half[1]
             H_next = H_prev + 0.5 * h * βf * (Ieff_prev + Ieff_cur)
-            if abs(H_next - H_cur) <= 1e-12 * max(1.0, H_next)
+            if abs(H_next - H_cur) <= 1e-12 * max(H_next, floatmin(Float64))
                 H_cur = H_next
                 break
             end
             H_cur = H_next
         end
-        C_count_cur = s0f * (1.0 - Float64(survival_laplace(m, H_cur)))
-        C_eff_cur = s0f * (eb - Float64(infectivity_laplace(m, H_cur)))
+        C_count_cur = s0f * _laplace_surv_drop(m, H_cur)
+        C_eff_cur = s0f * _laplace_inf_drop(m, H_cur)
         dCc = max(0.0, C_count_cur - C_count_prev)
         dCe = max(0.0, C_eff_cur - C_eff_prev)
         dC_count[n] = dCc
@@ -1796,10 +1857,10 @@ function laplace_renewal_trajectory(m::AbstractSusceptibilityMap, β::Real,
         C_eff_prev = C_eff_cur
 
         H_vec[n + 1] = H_cur
-        S_vec[n + 1] = s0f - C_count_cur
+        S_vec[n + 1] = s0f * Float64(survival_laplace(m, H_cur))
         I_vec[n + 1] = max(0.0, hist_I + dCc * S_kern_half[1])
         Ieff_vec[n + 1] = max(0.0, hist_Ieff + dCe * K_kern_half[1])
-        R_vec[n + 1] = max(0.0, (s0f + i0f + r0f) - S_vec[n + 1] - I_vec[n + 1])
+        R_vec[n + 1] = max(0.0, r0f + (i0f + C_count_cur) - I_vec[n + 1])
         heff_vec[n + 1] = Float64(effective_hazard(m, H_cur))
     end
     return (t = ts, S = S_vec, I = I_vec, I_eff = Ieff_vec, R = R_vec, H = H_vec, h_eff = heff_vec)

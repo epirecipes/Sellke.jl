@@ -748,7 +748,10 @@ function draw_correlated_traits(traits::AbstractCorrelatedTraits, N::Integer;
             B[i] = traits.inf_vals[idx]
         end
     end
-    ma = sum(a / Nf for a in A); mb = sum(b / Nf for b in B)
+    max_a_abs = maximum(abs, A)
+    max_b_abs = maximum(abs, B)
+    ma = max_a_abs > 0.0 ? (sum(a / max_a_abs for a in A) / Nf) * max_a_abs : 0.0
+    mb = max_b_abs > 0.0 ? (sum(b / max_b_abs for b in B) / Nf) * max_b_abs : 0.0
     max_da = Nf > 1 ? maximum(abs(a - ma) for a in A) : 0.0
     max_db = Nf > 1 ? maximum(abs(b - mb) for b in B) : 0.0
     corr = if Nf > 1 && max_da > 0.0 && max_db > 0.0
@@ -870,6 +873,7 @@ function simulate_correlated_traits(traits::AbstractCorrelatedTraits,
     # Balance binary exponent of (β / N) across W_sus and W_inf to avoid intermediate overflow/underflow
     W_sus = Matrix{Float64}(undef, N_tot, 1)
     W_inf = Matrix{Float64}(undef, N_tot, 1)
+    k_sus = 0
     if βf == 0.0
         @inbounds for i in 1:N_tot
             W_sus[i, 1] = tr.A[i]
@@ -892,13 +896,18 @@ function simulate_correlated_traits(traits::AbstractCorrelatedTraits,
         k_inf = e_ratio - k_sus
         @inbounds for i in 1:N_tot
             W_sus[i, 1] = ldexp(tr.A[i], k_sus)
-            W_inf[i, 1] = ldexp(m_ratio * tr.B[i], k_inf)
+            W_inf[i, 1] = ldexp(tr.B[i], k_inf) * m_ratio
         end
     end
     lr = LowRankContact(W_sus, W_inf)
     init_inf = collect((s0 + 1):N_tot)
-    return simulate_lowrank(lr, init_inf, dwell_dist, tspan;
-                            mode = :channel_exact, saveat = saveat, noise = noise)
+    sol = simulate_lowrank(lr, init_inf, dwell_dist, tspan;
+                           mode = :channel_exact, saveat = saveat, noise = noise)
+    if k_sus != 0
+        # Restore cumulative hazard H to unshifted units W_inf[j, 1] = (β / N) * B_j
+        sol.H .= ldexp.(sol.H, k_sus)
+    end
+    return sol
 end
 
 # ---------------------------------------------------------------------------

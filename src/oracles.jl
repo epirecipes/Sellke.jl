@@ -694,6 +694,9 @@ function _ball_laplace_bigfloat(dwell::UnivariateDistribution)
     elseif dwell isa Distributions.LocationScale
         μb = BigFloat(dwell.μ)
         σb = BigFloat(dwell.σ)
+        if σb == zero(BigFloat)
+            return (θ -> (θ == zero(BigFloat) ? one(BigFloat) : exp(-θ * μb)), true)
+        end
         ρ = dwell.ρ
         if ρ isa Dirac
             vb = μb + σb * BigFloat(ρ.value)

@@ -270,7 +270,8 @@ function _has_nonsmooth_on_var(ex, x)::Bool
         return _has_nonsmooth_on_var(args[2], x) || _has_nonsmooth_on_var(args[3], x)
     elseif op === min || op === max || op === abs || op === sign || op === clamp ||
            op === floor || op === ceil || op === round || op === trunc ||
-           op === div || op === rem || op === mod || op === fld || op === cld
+           op === div || op === rem || op === mod || op === fld || op === cld ||
+           op === (<) || op === (<=) || op === (>) || op === (>=) || op === (==) || op === (!=)
         return any(a -> _depends_on_var(a, x), args)
     end
     return any(a -> _has_nonsmooth_on_var(a, x), args)
@@ -1040,15 +1041,28 @@ function _classify_params_impl(sc::StructuralClassification, pmap;
                 push!(reasons, "L1.1/L1.4: spontaneous (non-infectious) exit `$(rx.id)` from driven compartment `$(sp_names[src_r])`.")
             end
             # Level-1 final_size has a single threshold per susceptible class and cannot combine
-            # `[susceptibility]` heterogeneity with a non-infection role-tagged driven exit.
-            if adapted.system_metadata !== nothing && haskey(adapted.system_metadata.species_specs, sp_names[src_r])
-                sv_r = adapted.system_metadata.species_specs[sp_names[src_r]]
-                rx_m = rx.misc
-                if sv_r isa SpeciesSellkeSpec && sv_r.susceptibility !== nothing &&
-                   rx_m isa NamedTuple && haskey(rx_m, :sellke_role) &&
-                   Symbol(rx_m.sellke_role) in _NON_INFECTION_ROLES
-                    l1_ok = false
-                    push!(reasons, "L1.4: `[susceptibility]` heterogeneity on `$(sp_names[src_r])` cannot combine with non-infection role-tagged exit `$(rx.id)` in Level-1 `final_size`.")
+            # `[susceptibility]` or donor `[infectivity]` heterogeneity with a non-infection role-tagged driven exit.
+            rx_m = rx.misc
+            if adapted.system_metadata !== nothing &&
+               rx_m isa NamedTuple && haskey(rx_m, :sellke_role) &&
+               Symbol(rx_m.sellke_role) in _NON_INFECTION_ROLES
+                sp_specs = adapted.system_metadata.species_specs
+                if haskey(sp_specs, sp_names[src_r])
+                    sv_r = sp_specs[sp_names[src_r]]
+                    if sv_r isa SpeciesSellkeSpec && sv_r.susceptibility !== nothing
+                        l1_ok = false
+                        push!(reasons, "L1.4: `[susceptibility]` heterogeneity on `$(sp_names[src_r])` cannot combine with non-infection role-tagged exit `$(rx.id)` in Level-1 `final_size`.")
+                    end
+                end
+                for sp_idx in eachindex(sps)
+                    if haskey(sp_specs, sp_names[sp_idx])
+                        sv_j = sp_specs[sp_names[sp_idx]]
+                        if sv_j isa SpeciesSellkeSpec && sv_j.infectivity !== nothing &&
+                           _depends_on_var(sub_hs_kept[r], sps[sp_idx])
+                            l1_ok = false
+                            push!(reasons, "L1.4: `[infectivity]` heterogeneity on `$(sp_names[sp_idx])` cannot combine with non-infection role-tagged exit `$(rx.id)` in Level-1 `final_size`.")
+                        end
+                    end
                 end
             end
         end
@@ -1158,6 +1172,12 @@ function _classify_params_impl(sc::StructuralClassification, pmap;
         end
 
         h = sub_hs[r]
+        # Reject nonsmooth/piecewise species-dependent expressions before symbolic differentiation
+        if any(sp -> _has_nonsmooth_on_var(h, sp), sps)
+            l1_ok = false
+            push!(reasons, "L1.4: per-capita hazard of `$(rx.id)` contains a nonsmooth species-dependent expression.")
+            continue
+        end
         # Must vanish when all species = 0 (no constant/spontaneous term)
         zero_dict = Dict(sp => 0 for sp in sps)
         if !_is_symbolically_zero(Symbolics.substitute(h, zero_dict))
@@ -1247,7 +1267,10 @@ function _classify_params_impl(sc::StructuralClassification, pmap;
                     rmax = maximum(@view K[r, :])
                     rsum_s = sum(K[r, d] / rmax for d in 1:(nU + 1))
                     for d in 1:(nU + 1)
-                        if abs((K[r, d] / rmax) / rsum_s - P_mat[a_local, d]) > 1e-10
+                        p_ref = P_mat[a_local, d]
+                        p_row = (K[r, d] / rmax) / rsum_s
+                        if (p_ref == 0.0) != (p_row == 0.0) ||
+                           abs(p_row - p_ref) > 1e-10 * max(p_ref, p_row)
                             rank1_ok = false
                             break
                         end

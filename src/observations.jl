@@ -476,11 +476,9 @@ end
     if yp > 1024 && nyp > 1024
         qf = one(T) - pf
         δ = nf * pf - yf
-        dev = if abs(_primal_f64(δ)) < 1e-3 * min(yp, nyp)
-            yf * _l1mx(δ / yf) + nyf * _l1mx(-δ / nyf)
-        else
-            yf * (log(nf * pf) - log(yf)) + nyf * (log(nf * qf) - log(nyf))
-        end
+        t1 = _primal_f64(δ) > -0.5 * yp ? yf * _l1mx(δ / yf) : (yf * (log(nf * pf) - log(yf)) - δ)
+        t2 = _primal_f64(-δ) > -0.5 * nyp ? nyf * _l1mx(-δ / nyf) : (nyf * (log(nf * qf) - log(nyf)) + δ)
+        dev = t1 + t2
         half_log = T(0.5) * (log(T(2π)) + log(yf) + log(nyf) - log(nf))
         return dev - half_log + _stirling_B(nf) - _stirling_B(yf) - _stirling_B(nyf)
     elseif _primal_f64(nf) > 1024.0 && min(yp, nyp) <= 1024.0
@@ -614,6 +612,9 @@ end
     ϕp = _primal_val(ϕf)
     μp = _primal_val(μf)
     (yp < 0 || isnan(μp) || isnan(ϕp) || ϕp <= 0) && return convert(T, -Inf)
+    if isinf(ϕp) && ϕp > 0
+        return _logpmf_poisson(yf, μf)
+    end
     if yp == 0
         return μp < 0 ? convert(T, -Inf) : (isinf(μp) ? convert(T, -Inf) : (-ϕf * _log1p_ratio(μf, ϕf)))
     end
@@ -837,11 +838,11 @@ function _loglik_from_base(obs::PoissonReporting, sig::AbstractVector{<:Real},
             if !isfinite(yp) || !isinteger(yp) || yp < 0
                 return convert(T, -Inf)
             elseif yp == 0
-                ll += zero(T)
+                ll += -λ_k
             else
                 yf = convert(T, y_obs[k])
                 log_λ = log(ρ_T) + log(sig_T)
-                ll += yf * log_λ - SpecialFunctions.loggamma(yf + one(T))
+                ll += yf * log_λ - SpecialFunctions.loggamma(yf + one(T)) - λ_k
             end
         else
             ll += _logpmf_poisson(y_obs[k], λ_k)
@@ -860,8 +861,9 @@ function _loglik_from_base(obs::NegativeBinomialReporting, sig::AbstractVector{<
         sig_T = convert(T, sig[k])
         prod_k = ρ_T * sig_T
         μ_k = prod_k + bg_T
-        if ((isinf(_primal_val(μ_k)) && _primal_val(μ_k) > 0) ||
-            (_primal_val(μ_k) == 0 && _primal_val(obs.background) == 0)) &&
+        is_ovf = isinf(_primal_val(μ_k)) && _primal_val(μ_k) > 0
+        is_unf = _primal_val(μ_k) == 0 && _primal_val(obs.background) == 0 && _primal_val(y_obs[k]) != 0
+        if (is_ovf || is_unf) &&
            isfinite(_primal_val(obs.ρ)) && isfinite(_primal_val(sig[k])) &&
            _primal_val(obs.ρ) > 0 && _primal_val(sig[k]) > 0
             log_prod = log(ρ_T) + log(sig_T)

@@ -598,7 +598,32 @@ function _gamma_logq_ad(a::Real, z::Real)
     end
 
     if z_primal < a_primal + 1.0
-        # Series for P(a, z), then log1p(-P)
+        # For small a and small z <= 0.5, compute Q(a, z) = 1 - P(a, z) without 1 - P cancellation:
+        # Q(a, z) = -expm1(a*log(z) - loggamma(a+1)) - a*exp(a*log(z) - loggamma(a+1)) * ∑_{k>=1} (-z)^k / (k!*(a+k))
+        if a_primal < 0.5 && z_primal <= 0.5
+            lg1pa = if a_primal < 1e-4
+                aa * (-T(0.5772156649015329) + aa * (T(0.8224670334241132) +
+                      aa * (-T(0.4006856343865314) + aa * (T(0.2705808084277845) -
+                      aa * T(0.2073855510286740)))))
+            else
+                SpecialFunctions.loggamma(aa + one(T))
+            end
+            log_c = aa * log(zz) - lg1pa
+            c_val = exp(log_c)
+            term = -zz
+            s1 = term / (aa + one(T))
+            for k in 2:60
+                term *= -zz / T(k)
+                add_k = term / (aa + T(k))
+                s1 += add_k
+                if _dual_abs_le(add_k, 1e-16 * max(1.0, abs(_primal_f64(s1))))
+                    break
+                end
+            end
+            q_val = -expm1(log_c) - aa * c_val * s1
+            return _primal_f64(q_val) > 0.0 ? log(q_val) : T(-Inf)
+        end
+        # Series for P(a, z), then log1p(-P); fall through to Lentz CF when P is close to 1
         max_iters = max(1200, ceil(Int, 14.0 * sqrt(max(1.0, a_primal))) + 600)
         ap = aa
         term = inv(aa)
@@ -617,39 +642,40 @@ function _gamma_logq_ad(a::Real, z::Real)
         converged || error("_gamma_logq_ad series did not converge for a=$a_primal, z=$z_primal within $max_iters iterations.")
         log_pref = -zz + aa * log(zz) - SpecialFunctions.loggamma(aa)
         p_val = exp(log_pref) * sum_s
-        return p_val >= one(T) ? T(-Inf) : log1p(-p_val)
-    else
-        # Modified Lentz continued fraction for Q(a, z) directly in log space (tail-safe!)
-        tiny = 1e-300
-        min_iters = max(2, ceil(Int, a_primal) + 2)
-        max_iters = max(1200, ceil(Int, a_primal) + 1000)
-        b = zz + one(T) - aa
-        c = T(1.0 / tiny)
-        d = inv(b)
-        h = d
-        converged = false
-        for i in 1:max_iters
-            an = -T(i) * (T(i) - aa)
-            b += T(2)
-            d = an * d + b
-            if abs(_primal_f64(d)) < tiny
-                d = T(tiny)
-            end
-            c = b + an / c
-            if abs(_primal_f64(c)) < tiny
-                c = T(tiny)
-            end
-            d = inv(d)
-            del = d * c
-            h *= del
-            if i >= min_iters && _dual_abs_le(del - one(T), 1e-15)
-                converged = true
-                break
-            end
+        if _primal_f64(p_val) <= 0.75
+            return log1p(-p_val)
         end
-        converged || error("_gamma_logq_ad continued fraction did not converge for a=$a_primal, z=$z_primal within $max_iters iterations.")
-        return -zz + aa * log(zz) - SpecialFunctions.loggamma(aa) + log(h)
     end
+    # Modified Lentz continued fraction for Q(a, z) directly in log space (tail-safe!)
+    tiny = 1e-300
+    min_iters = max(2, ceil(Int, a_primal) + 2)
+    max_iters = max(z_primal < 1.0 ? 4000 : 1200, ceil(Int, a_primal) + 1000)
+    b = zz + one(T) - aa
+    c = T(1.0 / tiny)
+    d = inv(b)
+    h = d
+    converged = false
+    for i in 1:max_iters
+        an = -T(i) * (T(i) - aa)
+        b += T(2)
+        d = an * d + b
+        if abs(_primal_f64(d)) < tiny
+            d = T(tiny)
+        end
+        c = b + an / c
+        if abs(_primal_f64(c)) < tiny
+            c = T(tiny)
+        end
+        d = inv(d)
+        del = d * c
+        h *= del
+        if i >= min_iters && _dual_abs_le(del - one(T), 1e-15)
+            converged = true
+            break
+        end
+    end
+    converged || error("_gamma_logq_ad continued fraction did not converge for a=$a_primal, z=$z_primal within $max_iters iterations.")
+    return -zz + aa * log(zz) - SpecialFunctions.loggamma(aa) + log(h)
 end
 
 # Lightweight rate-form wrapper for autonomous Exponential exits so zero-primal Dual numbers
@@ -839,7 +865,15 @@ end
     if Distributions.partype(d) <: AbstractFloat && x isa AbstractFloat
         x_eff = tol > 0.0 ? _snap_discrete_x(d, Float64(x), tol) : Float64(x)
         p = _safe_cdf(d, x_eff)
-        return p > 0.0 ? log(p) : -Inf
+        if p > 0.0
+            return log(p)
+        end
+        return try
+            Float64(Distributions.logcdf(d, x_eff))
+        catch e
+            e isa MethodError || rethrow()
+            -Inf
+        end
     end
     if d isa LogNormal
         μ = d.μ

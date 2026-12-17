@@ -266,6 +266,11 @@ function SciMLBase.solve(prob::Sellke.SellkeProblem,
                        :seed, :replicate, :equivalence, :exit_grouping,
                        :initial_condition, :counter_species, :allow_shed_species,
                        :continuous_flow, :interventions)
+    for k_prob in (:initial_condition, :equivalence, :exit_grouping, :counter_species, :allow_shed_species)
+        if haskey(kwargs, k_prob)
+            throw(ArgumentError("Keyword `:$k_prob` is a `SellkeProblem` construction option and cannot be overridden in `solve(prob, $(typeof(alg)))`; use `remake(prob; $k_prob = ...)` or construct a new `SellkeProblem`."))
+        end
+    end
     if haskey(kwargs, :interventions) && kwargs[:interventions] !== nothing
         ivs_kw = kwargs[:interventions]
         has_iv_kw = ivs_kw isa Sellke.InterventionProgram ? !isempty(ivs_kw.atoms) :

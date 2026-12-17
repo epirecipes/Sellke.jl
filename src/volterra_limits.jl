@@ -166,8 +166,12 @@ function _competing_interval_weights!(w::Vector{Float64},
             lo = _bound_lo(d.lower); hi = _bound_hi(d.upper)
             (ta < lo || ta > hi) && return 0.0
             tp = Float64(d.tp)
-            tp > 0.0 || return 0.0
-            return clamp(_atom_interval_prob_volterra(d.untruncated, ta, a0, a1, include_zero) / tp, 0.0, 1.0)
+            if tp > 1e-200
+                return clamp(_atom_interval_prob_volterra(d.untruncated, ta, a0, a1, include_zero) / tp, 0.0, 1.0)
+            end
+            in_direct = (ta <= a1) && ((a0 == 0.0 && include_zero) ? (ta >= 0.0) : (ta > a0))
+            in_direct || return 0.0
+            return clamp(_atom_prob_comp(d, ta), 0.0, 1.0)
         elseif d isa Distributions.Censored
             lo_c = _bound_lo(d.lower); hi_c = _bound_hi(d.upper)
             p = 0.0
@@ -283,12 +287,14 @@ function _build_auto_volterra_kernel(sp_idx::Int, spec::CompiledAutonomousExit,
     dest_raw = is_branch ? spec.branch_dest_idxs : spec.dest_idxs
     rx_raw = is_branch ? spec.branch_rx_idxs : spec.rx_idxs
     probs = is_branch ? spec.branch_probs : ones(Float64, length(dists))
+    a_grid = collect(Float64, range(0.0, t_span; length = n_steps + 1))
+    a_mid = [0.5 * (a_grid[d] + a_grid[d + 1]) for d in 1:n_steps]
     if isempty(dists)
         inf_fn === nothing && return nothing
         S_init = ones(Float64, n_steps + 1)
         S_mid  = ones(Float64, n_steps)
-        K_init = Float64[max(0.0, Float64(inf_fn(d * h))) for d in 0:n_steps]
-        K_mid  = Float64[max(0.0, Float64(inf_fn((d - 0.5) * h))) for d in 1:n_steps]
+        K_init = Float64[max(0.0, Float64(inf_fn(a_grid[d + 1]))) for d in 0:n_steps]
+        K_mid  = Float64[max(0.0, Float64(inf_fn(a_mid[d]))) for d in 1:n_steps]
         return _AutoVolterraKernel(sp_idx, Int[], Vector{Pair{Int, Int}}[], S_init, S_mid,
                                    Float64[], zeros(Float64, n_steps, 0), zeros(Float64, n_steps, 0), zeros(Float64, n_steps, 0),
                                    K_init, K_mid, true)
@@ -331,9 +337,6 @@ function _build_auto_volterra_kernel(sp_idx::Int, spec::CompiledAutonomousExit,
     p_init = zeros(Float64, n_steps, n_dest)
     p_init_end = zeros(Float64, n_steps, n_dest)
     p_mid  = zeros(Float64, n_steps, n_dest)
-
-    a_grid = collect(Float64, range(0.0, t_span; length = n_steps + 1))
-    a_mid = [0.5 * (a_grid[d] + a_grid[d + 1]) for d in 1:n_steps]
 
     if is_branch || n_routes == 1
         # Exact mixture of routes (each route j has probability probs[j] and dwell dists[j])
@@ -428,10 +431,10 @@ function _build_auto_volterra_kernel(sp_idx::Int, spec::CompiledAutonomousExit,
     K_mid  = Vector{Float64}(undef, n_steps)
     if has_ik
         for d in 0:n_steps
-            K_init[d + 1] = max(0.0, Float64(inf_fn(d * h))) * S_init[d + 1]
+            K_init[d + 1] = max(0.0, Float64(inf_fn(a_grid[d + 1]))) * S_init[d + 1]
         end
         for d in 1:n_steps
-            K_mid[d] = max(0.0, Float64(inf_fn((d - 0.5) * h))) * S_mid[d]
+            K_mid[d] = max(0.0, Float64(inf_fn(a_mid[d]))) * S_mid[d]
         end
     else
         copyto!(K_init, S_init)

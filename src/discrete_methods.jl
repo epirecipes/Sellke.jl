@@ -583,6 +583,7 @@ function discrete_episode_mcmc(prob::SellkeProblem,
     sρ = sqrt(1.0 - ρ * ρ)
 
     p_names = Symbol[first(pr) for pr in priors]
+    allunique(p_names) || throw(ArgumentError("Duplicate parameter names in `priors`: $p_names."))
     p_dists = UnivariateDistribution[last(pr) for pr in priors]
     bijs = [_make_bijection(d) for d in p_dists]
     rng = Random.Xoshiro((seed % UInt64) ⊻ 0x94d049bb133111eb)

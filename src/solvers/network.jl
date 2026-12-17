@@ -470,12 +470,31 @@ function _simulate_network_graph(report::CompilationReport,
     end
 
     d_sus = sus_dists[s_sp]
+    node_α = ones(Float64, N)
+    node_e = zeros(Float64, N)
+    A_val = zeros(Float64, N)
+    A_exp = zeros(Int, N)
     for i in 1:N
         α = d_sus === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_SUS, d_sus, 1, 0, i)
         e = draw_exp(noise, LANE_Q_IND, 1, 0, i)
+        node_α[i] = α
+        node_e[i] = e
         Q[i] = α > 0.0 ? e / α : Inf
         handles[i] = push!(heap, Inf)
         node_eid[i] = pack_entity_id(0, i)
+    end
+    @inline function _node_dt_from_hazard(i::Int, λ_i::Float64, A_g::Float64 = 0.0)::Float64
+        λ_i > 0.0 || return Inf
+        if isfinite(Q[i])
+            rem_q = max(0.0, Q[i] - A_g - A[i])
+            return κ_scale == 1.0 ? (rem_q / λ_i) : ((rem_q / λ_i) / κ_scale)
+        elseif node_α[i] > 0.0 && isfinite(node_e[i])
+            acc_dose = (A_val[i] == 0.0 ? 0.0 : _fs_safe_prod3_exp(node_α[i], A_val[i], 1.0, A_exp[i])) +
+                       (A_g > 0.0 ? _fs_safe_prod3(node_α[i], A_g, 1.0) : 0.0)
+            e_rem = max(0.0, node_e[i] - acc_dose)
+            return _fs_div_scaled_denom(e_rem, node_α[i], λ_i, κ_scale)
+        end
+        return Inf
     end
 
     # TransmissionTree state (exact neighbor-weighted donor attribution!)
@@ -501,11 +520,11 @@ function _simulate_network_graph(report::CompilationReport,
         ι = d_inf === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_INF, d_inf, eid, c, 1)
         node_ι[j] = ι
         κ_c = κ_vec[c]
-        if κ_c * ι > 0.0
+        if κ_c > 0.0 && ι > 0.0
             _set_glob_inf!(j, κ_c * ι)
             for (i, w) in net.out_neighbors[j]
                 if node_comp[i] == s_sp && w > 0.0
-                    λ_in[i] += κ_c * w * ι
+                    λ_in[i] += _fs_safe_prod3(κ_c, w, ι)
                     inf_nb_count[i] += 1
                 end
             end
@@ -535,14 +554,14 @@ function _simulate_network_graph(report::CompilationReport,
     # Populate initial heap / active_local_nodes
     if !has_global
         for i in 1:N
-            if node_comp[i] == s_sp && λ_in[i] > 0.0 && isfinite(Q[i])
-                dt_i = κ_scale == 1.0 ? (Q[i] / λ_in[i]) : ((Q[i] / λ_in[i]) / κ_scale)
+            if node_comp[i] == s_sp && λ_in[i] > 0.0 && (isfinite(Q[i]) || (node_α[i] > 0.0 && isfinite(node_e[i])))
+                dt_i = _node_dt_from_hazard(i, λ_in[i])
                 update!(heap, handles[i], t0 + dt_i)
             end
         end
     else
         for i in 1:N
-            if node_comp[i] == s_sp && isfinite(Q[i])
+            if node_comp[i] == s_sp && (isfinite(Q[i]) || (node_α[i] > 0.0 && isfinite(node_e[i])))
                 if inf_nb_count[i] > 0 && λ_in[i] > 0.0
                     _add_active_local!(i)
                 else
@@ -558,23 +577,28 @@ function _simulate_network_graph(report::CompilationReport,
             c_nb = node_comp[nb]
             if c_nb > 0
                 κ_nb = κ_vec[c_nb]
-                if κ_nb > 0.0
-                    s += κ_nb * w * node_ι[nb]
+                ι_nb = node_ι[nb]
+                if κ_nb > 0.0 && ι_nb > 0.0 && w > 0.0
+                    s += _fs_safe_prod3(κ_nb, w, ι_nb)
                 end
             end
         end
         return s
     end
 
-    # Helper: update all susceptible neighbors of node `j` when its infectious output changes by `Δrate`
-    @inline function update_neighbors!(j::Int, Δrate::Float64, Δcnt::Int, t_now::Float64)
-        (Δrate == 0.0 && Δcnt == 0) && return
+    # Helper: update all susceptible neighbors of node `j` using scaled 3-factor products (no κ * ι underflow!)
+    @inline function update_neighbors!(j::Int, κ_old::Float64, ι_old::Float64,
+                                       κ_new::Float64, ι_new::Float64, Δcnt::Int, t_now::Float64)
+        has_old = (κ_old > 0.0 && ι_old > 0.0)
+        has_new = (κ_new > 0.0 && ι_new > 0.0)
+        (!has_old && !has_new && Δcnt == 0) && return
         for (i, w) in net.out_neighbors[j]
             node_comp[i] == s_sp || continue
             if !has_global
                 dt_i = t_now - t_last[i]
                 if dt_i > 0.0 && λ_in[i] > 0.0
                     A[i] += κ_scale == 1.0 ? (λ_in[i] * dt_i) : ((κ_scale * dt_i) * λ_in[i])
+                    _fs_add_prod4!(A_val, A_exp, i, λ_in[i], κ_scale, dt_i, 1.0)
                 end
                 t_last[i] = t_now
             end
@@ -583,14 +607,15 @@ function _simulate_network_graph(report::CompilationReport,
                 inf_nb_count[i] = 0
                 λ_in[i] = 0.0
             else
-                Δw = Δrate * w
+                w_old = has_old && w > 0.0 ? _fs_safe_prod3(κ_old, w, ι_old) : 0.0
+                w_new = has_new && w > 0.0 ? _fs_safe_prod3(κ_new, w, ι_new) : 0.0
+                Δw = w_new - w_old
                 λ_new = λ_in[i] + Δw
                 λ_in[i] = (λ_new > 0.0 && !(Δw < 0.0 && λ_new <= 1e-12 * max(1.0, -Δw))) ? λ_new : _recompute_λ_in(i)
             end
             if !has_global
-                t_proj = if λ_in[i] > 0.0 && isfinite(Q[i])
-                    rem_q = max(0.0, Q[i] - A[i])
-                    t_now + (κ_scale == 1.0 ? (rem_q / λ_in[i]) : ((rem_q / λ_in[i]) / κ_scale))
+                t_proj = if λ_in[i] > 0.0 && (isfinite(Q[i]) || (node_α[i] > 0.0 && isfinite(node_e[i])))
+                    t_now + _node_dt_from_hazard(i, λ_in[i])
                 else
                     Inf
                 end
@@ -646,9 +671,8 @@ function _simulate_network_graph(report::CompilationReport,
             @inbounds for idx_l in eachindex(active_local_nodes)
                 i_l = active_local_nodes[idx_l]
                 λ_i = λ_glob + λ_in[i_l]
-                if λ_i > 0.0 && isfinite(Q[i_l])
-                    rem_l = max(0.0, Q[i_l] - A_glob - A[i_l])
-                    t_l = t + (κ_scale == 1.0 ? (rem_l / λ_i) : ((rem_l / λ_i) / κ_scale))
+                if λ_i > 0.0 && (isfinite(Q[i_l]) || (node_α[i_l] > 0.0 && isfinite(node_e[i_l])))
+                    t_l = t + _node_dt_from_hazard(i_l, λ_i, A_glob)
                     if t_l < t_inf
                         t_inf = t_l
                         i_star = i_l
@@ -709,6 +733,7 @@ function _simulate_network_graph(report::CompilationReport,
                 @inbounds for idx_l in eachindex(active_local_nodes)
                     i_l = active_local_nodes[idx_l]
                     A[i_l] += κ_scale == 1.0 ? (λ_in[i_l] * dt_step) : ((κ_scale * dt_step) * λ_in[i_l])
+                    _fs_add_prod4!(A_val, A_exp, i_l, λ_in[i_l], κ_scale, dt_step, 1.0)
                 end
             end
         end
@@ -728,8 +753,9 @@ function _simulate_network_graph(report::CompilationReport,
             @inbounds for (j, w) in net.in_neighbors[i_star]
                 c_j = node_comp[j]
                 κ_j = c_j > 0 ? κ_vec[c_j] : 0.0
-                if κ_j > 0.0
-                    tot_local += κ_j * w * node_ι[j]
+                ι_j = node_ι[j]
+                if κ_j > 0.0 && ι_j > 0.0 && w > 0.0
+                    tot_local += _fs_safe_prod3(κ_j, w, ι_j)
                 end
             end
             tot_w = tot_local + λ_glob
@@ -742,8 +768,9 @@ function _simulate_network_graph(report::CompilationReport,
                     @inbounds for (j, w) in net.in_neighbors[i_star]
                         c_j = node_comp[j]
                         κ_j = c_j > 0 ? κ_vec[c_j] : 0.0
-                        κ_j > 0.0 || continue
-                        acc += κ_j * w * node_ι[j]
+                        ι_j = node_ι[j]
+                        (κ_j > 0.0 && ι_j > 0.0 && w > 0.0) || continue
+                        acc += _fs_safe_prod3(κ_j, w, ι_j)
                         if u_pick <= acc
                             donor_j = j
                             donor_c = c_j
@@ -781,9 +808,7 @@ function _simulate_network_graph(report::CompilationReport,
             chosen_rx, _, dest = _draw_weighted_cand(noise, cands, eid, 1, 1)
 
             fired_rx = chosen_rx
-            @inbounds for (si, dn) in adapted.reactions[fired_rx].net
-                u[si] += dn
-            end
+            _checked_apply_net!(u, adapted.reactions[fired_rx].net)
 
             if dest !== nothing && is_auto[dest]
                 node_comp[i_star] = dest
@@ -792,9 +817,9 @@ function _simulate_network_graph(report::CompilationReport,
                 ι_new = d_inf === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_INF, d_inf, eid, dest, 1)
                 node_ι[i_star] = ι_new
                 κ_new = κ_vec[dest]
-                if κ_new * ι_new > 0.0
+                if κ_new > 0.0 && ι_new > 0.0
                     _set_glob_inf!(i_star, κ_new * ι_new)
-                    update_neighbors!(i_star, κ_new * ι_new, 1, t)
+                    update_neighbors!(i_star, 0.0, 0.0, κ_new, ι_new, 1, t)
                 end
                 spec = auto_exits_vec[dest]
                 if save_transmission_tree && in_inf_sub[dest]
@@ -823,20 +848,17 @@ function _simulate_network_graph(report::CompilationReport,
             ev = pop!(event_heap)
             j = ev.node
             fired_rx = ev.rx_idx
-            for (si, dn) in adapted.reactions[fired_rx].net
-                u[si] += dn
-            end
+            _checked_apply_net!(u, adapted.reactions[fired_rx].net)
 
             κ_old = κ_vec[ev.src_u]
-            old_out = κ_old * ev.infectivity
-            was_inf = old_out > 0.0
+            was_inf = (κ_old > 0.0 && ev.infectivity > 0.0)
             dest = ev.dest_v
 
             if dest == 0
                 node_comp[j] = 0
                 if was_inf
                     _set_glob_inf!(j, 0.0)
-                    update_neighbors!(j, -old_out, -1, t)
+                    update_neighbors!(j, κ_old, ev.infectivity, 0.0, 0.0, -1, t)
                 end
                 if save_transmission_tree && active_tree_nid[j] > 0
                     t_rec_time[active_tree_nid[j]] = t
@@ -847,7 +869,7 @@ function _simulate_network_graph(report::CompilationReport,
                 node_comp[j] = s_sp
                 if was_inf
                     _set_glob_inf!(j, 0.0)
-                    update_neighbors!(j, -old_out, -1, t)
+                    update_neighbors!(j, κ_old, ev.infectivity, 0.0, 0.0, -1, t)
                 end
                 if save_transmission_tree && active_tree_nid[j] > 0
                     t_rec_time[active_tree_nid[j]] = t
@@ -856,9 +878,13 @@ function _simulate_network_graph(report::CompilationReport,
                 reentry_count[j] += 1
                 α = d_sus === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_SUS, d_sus, 1, reentry_count[j], j)
                 e = draw_exp(noise, LANE_REENTRY, 1, reentry_count[j], j)
+                node_α[j] = α
+                node_e[j] = e
                 q_fresh = α > 0.0 ? e / α : Inf
                 Q[j] = has_global ? (A_glob + q_fresh) : q_fresh
                 A[j] = 0.0
+                A_val[j] = 0.0
+                A_exp[j] = 0
                 t_last[j] = t
                 # Recompute incoming neighbor hazard & active infectious neighbor count on node j
                 λ_j = 0.0
@@ -866,18 +892,19 @@ function _simulate_network_graph(report::CompilationReport,
                 @inbounds for (nb, w) in net.in_neighbors[j]
                     c_nb = node_comp[nb]
                     κ_nb = c_nb > 0 ? κ_vec[c_nb] : 0.0
-                    if κ_nb > 0.0 && w * node_ι[nb] > 0.0
-                        λ_j += κ_nb * w * node_ι[nb]
+                    ι_nb = node_ι[nb]
+                    if κ_nb > 0.0 && w > 0.0 && ι_nb > 0.0
+                        λ_j += _fs_safe_prod3(κ_nb, w, ι_nb)
                         cnt_j += 1
                     end
                 end
                 λ_in[j] = λ_j
                 inf_nb_count[j] = cnt_j
                 if !has_global
-                    t_re = (λ_j > 0.0 && isfinite(Q[j])) ? (t + (κ_scale == 1.0 ? (Q[j] / λ_j) : ((Q[j] / λ_j) / κ_scale))) : Inf
+                    t_re = (λ_j > 0.0 && (isfinite(Q[j]) || (α > 0.0 && isfinite(e)))) ? (t + _node_dt_from_hazard(j, λ_j)) : Inf
                     update!(heap, handles[j], t_re)
                 else
-                    if cnt_j > 0 && λ_j > 0.0 && isfinite(Q[j])
+                    if cnt_j > 0 && λ_j > 0.0 && (isfinite(Q[j]) || (α > 0.0 && isfinite(e)))
                         _add_active_local!(j)
                     else
                         _rem_active_local!(j)
@@ -893,12 +920,11 @@ function _simulate_network_graph(report::CompilationReport,
                 node_ι[j] = ι_new
                 κ_new = κ_vec[dest]
                 new_out = κ_new * ι_new
-                now_inf = new_out > 0.0
-                Δout = new_out - old_out
+                now_inf = (κ_new > 0.0 && ι_new > 0.0)
                 Δcnt = (now_inf ? 1 : 0) - (was_inf ? 1 : 0)
                 if was_inf || now_inf
                     _set_glob_inf!(j, new_out)
-                    update_neighbors!(j, Δout, Δcnt, t)
+                    update_neighbors!(j, κ_old, ev.infectivity, κ_new, ι_new, Δcnt, t)
                 end
 
                 spec = auto_exits_vec[dest]
@@ -1279,9 +1305,7 @@ function _simulate_households(report::CompilationReport,
 
             eid = _pack_node_visit_eid(1 + reentry_count[i_star], i_star)
             fired_rx, _, dest = _pick_hh_infection_rx(h, eid, n_events + 1)
-            @inbounds for (si, dn) in adapted.reactions[fired_rx].net
-                u[si] += dn
-            end
+            _checked_apply_net!(u, adapted.reactions[fired_rx].net)
             if dest !== nothing && is_auto[dest]
                 node_comp[i_star] = dest
                 node_eid[i_star] = eid
@@ -1318,9 +1342,7 @@ function _simulate_households(report::CompilationReport,
             j = ev.node
             h = hh.household_of[j]
             fired_rx = ev.rx_idx
-            @inbounds for (si, dn) in adapted.reactions[fired_rx].net
-                u[si] += dn
-            end
+            _checked_apply_net!(u, adapted.reactions[fired_rx].net)
             rk_old = rel_κ_vec[ev.src_u]
             if rk_old > 0.0
                 ci_old = comp_to_inf_idx[ev.src_u]

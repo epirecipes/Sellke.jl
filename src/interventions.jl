@@ -454,6 +454,97 @@ function epochize(prog::InterventionProgram)
     return (epochs = epochs, pulses = pulses)
 end
 
+@inline function _two_sum(a::Float64, b::Float64)
+    s = a + b
+    bv = s - a
+    err = (a - (s - bv)) + (b - bv)
+    return s, err
+end
+
+function _exact_sum_f64(vals::Vector{Float64})::Float64
+    isempty(vals) && return 0.0
+    if any(!isfinite, vals)
+        s = 0.0
+        for x in vals
+            s += x
+        end
+        return s
+    end
+    for shift in (0, -64)
+        expan = Float64[]
+        overflowed = false
+        for raw in vals
+            q = shift == 0 ? raw : ldexp(raw, shift)
+            q == 0.0 && continue
+            k = 1
+            @inbounds for i in 1:length(expan)
+                q, h = _two_sum(q, expan[i])
+                if !isfinite(q) || !isfinite(h)
+                    overflowed = true
+                    break
+                end
+                if h != 0.0
+                    expan[k] = h
+                    k += 1
+                end
+            end
+            overflowed && break
+            resize!(expan, k - 1)
+            if q != 0.0
+                push!(expan, q)
+            end
+        end
+        overflowed && continue
+        isempty(expan) && return 0.0
+        n = length(expan)
+        if n > 1
+            q = expan[n]
+            bottom = n
+            for i in (n - 1):-1:1
+                q, h = _two_sum(q, expan[i])
+                if !isfinite(q) || !isfinite(h)
+                    overflowed = true
+                    break
+                end
+                if h != 0.0
+                    expan[bottom] = q
+                    bottom -= 1
+                    q = h
+                end
+            end
+            overflowed && continue
+            expan[bottom] = q
+            top = 1
+            for i in (bottom + 1):n
+                q, h = _two_sum(expan[i], q)
+                if !isfinite(q) || !isfinite(h)
+                    overflowed = true
+                    break
+                end
+                if h != 0.0
+                    expan[top] = h
+                    top += 1
+                end
+            end
+            overflowed && continue
+            expan[top] = q
+            resize!(expan, top)
+        end
+        res = 0.0
+        for x in expan
+            res += x
+        end
+        if isfinite(res)
+            return shift == 0 ? res : ldexp(res, -shift)
+        end
+    end
+    s = 0.0
+    for x in vals
+        s += x
+    end
+    return s
+end
+
 function _apply_param_atoms_to_value(base_val::Float64, atoms::Vector{InterventionAtom},
                                      policy::Symbol)::Float64
     isempty(atoms) && return base_val
@@ -484,13 +575,13 @@ function _apply_param_atoms_to_value(base_val::Float64, atoms::Vector{Interventi
     end
     # Exponent-scaled multiplication of base value `v` and all ScaleEffect factors prevents
     # intermediate underflow/overflow (e.g., 1e300 * 1e-200 * 1e-200 == 1e-100).
-    add_sum = 0.0
+    add_terms = Float64[]
     has_scale = false
     for a in atoms
         if a.effect isa ScaleEffect
             has_scale = true
         elseif a.effect isa AddEffect
-            add_sum += a.effect.delta
+            push!(add_terms, a.effect.delta)
         end
     end
     if has_scale
@@ -530,7 +621,10 @@ function _apply_param_atoms_to_value(base_val::Float64, atoms::Vector{Interventi
             v = zero_scale ? 0.0 : ldexp(m_acc, e_acc)
         end
     end
-    v = v + add_sum
+    if !isempty(add_terms)
+        push!(add_terms, v)
+        v = _exact_sum_f64(add_terms)
+    end
     for a in atoms
         if a.effect isa FloorEffect
             v = max(v, a.effect.limit)

@@ -550,10 +550,38 @@ end
     if v isa Integer
         return v >= 0 && v <= typemax(Int)
     elseif v isa Real
-        vf = Float64(v)
-        return isfinite(vf) && isinteger(v) && vf >= 0.0 && vf < ldexp(1.0, 63)
+        if !isfinite(v) || !isinteger(v) || v < 0
+            return false
+        end
+        if v isa AbstractFloat && !(v isa BigFloat)
+            vf = Float64(v)
+            return vf < ldexp(1.0, 63)
+        end
+        return v <= typemax(Int)
     end
     return false
+end
+
+@inline function _checked_apply_stoich!(u::Vector{Int}, net::Vector{Int})
+    @inbounds for k in eachindex(u)
+        dk = net[k]
+        dk == 0 && continue
+        Base.Checked.checked_add(u[k], dk)
+    end
+    @inbounds for k in eachindex(u)
+        u[k] += net[k]
+    end
+    return u
+end
+
+@inline function _checked_apply_net!(u::Vector{Int}, net::Vector{Pair{Int, Int}})
+    @inbounds for (si, dn) in net
+        Base.Checked.checked_add(u[si], dn)
+    end
+    @inbounds for (si, dn) in net
+        u[si] += dn
+    end
+    return u
 end
 
 """

@@ -796,14 +796,21 @@ function auxiliary_path_gradient(prob::SellkeProblem, param::Symbol, f_state;
             da = Vector{Float64}(undef, n_rx)
             w_seg = 0.0
             @inbounds for j in 1:n_rx
-                rj = ra[j] > 0.0 ? ra[j] : 0.0
+                en_j = _is_rx_enabled(ad.reactions[j], u)
+                rj_raw = en_j ? ra[j] : 0.0
+                if !isfinite(rj_raw) || rj_raw < -1e-12
+                    throw(DomainError(rj_raw, "Invalid propensity $rj_raw for reaction $j in auxiliary_path_gradient at t=$t, u=$u."))
+                end
+                rj = rj_raw > 0.0 ? rj_raw : 0.0
                 ra[j] = rj
                 rj > r_max && (r_max = rj)
                 tot_rate += rj
                 daj = if rj > 0.0
+                    isfinite(dra[j]) || throw(DomainError(dra[j], "Non-finite propensity derivative $(dra[j]) for reaction $j in auxiliary_path_gradient at t=$t, u=$u."))
                     dra[j]
-                elseif dra[j] != 0.0 && _is_rx_substrate_feasible(u, ad.reactions[j]) &&
+                elseif dra[j] != 0.0 && en_j && _is_rx_substrate_feasible(u, ad.reactions[j]) &&
                        all(k -> u[k] + net_stoich[j][k] >= 0, 1:n_sp)
+                    isfinite(dra[j]) || throw(DomainError(dra[j], "Non-finite propensity derivative $(dra[j]) for reaction $j in auxiliary_path_gradient at t=$t, u=$u."))
                     dra[j]
                 else
                     0.0

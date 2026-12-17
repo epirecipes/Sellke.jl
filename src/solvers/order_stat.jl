@@ -61,7 +61,8 @@ function _order_stat_inner_loop!(
     t_end::Float64,
     ev_seq::Int,
     maxevents::Int,
-    rebase_every::Int
+    rebase_every::Int,
+    u_eff_exp::Vector{Int}
 ) where {FH, FB, FE}
     n_sp = length(u)
     groups = plan.groups
@@ -97,8 +98,10 @@ function _order_stat_inner_loop!(
                 u_counts[i] = fv
                 if u[i] == 0
                     u_eff[i] = 0.0
+                    u_eff_exp[i] = 0
                 elseif inf_dists[i] === nothing
                     u_eff[i] = fv
+                    u_eff_exp[i] = 0
                 end
             end
         end
@@ -109,7 +112,7 @@ function _order_stat_inner_loop!(
             else
                 _eval_driven_hazards_het!(h_buf, h_alt_buf, driven_h_eval,
                                           driven_het_base_eval, het_rx_mode,
-                                          u_counts, u_eff, t)
+                                          u_counts, u_eff, t, u_eff_exp)
             end
         end
         @inbounds for g_id in 1:nG
@@ -205,7 +208,7 @@ function _order_stat_inner_loop!(
                     end
                     @inbounds for u_idx in auto_list
                         raw_sev[u_idx] += Float64(u[u_idx]) * dt_rem
-                        eff_sev[u_idx] += u_eff[u_idx] * dt_rem
+                        eff_sev[u_idx] += _scaled_prod_exp(dt_rem, u_eff[u_idx], u_eff_exp[u_idx])
                     end
                 end
                 if save_grid !== nothing
@@ -268,7 +271,7 @@ function _order_stat_inner_loop!(
             @inbounds for u_idx in auto_list
                 if u[u_idx] > 0
                     raw_sev[u_idx] += Float64(u[u_idx]) * dt_min
-                    eff_sev[u_idx] += u_eff[u_idx] * dt_min
+                    eff_sev[u_idx] += _scaled_prod_exp(dt_min, u_eff[u_idx], u_eff_exp[u_idx])
                 end
             end
             if has_entries
@@ -322,9 +325,7 @@ function _order_stat_inner_loop!(
                        grp.rx_idxs[rxs_oi[1]]
             net = grp.outcome_nets[out_idx]
             dest = grp.outcome_dests[out_idx]
-            @inbounds for (si, dn) in net
-                u[si] += dn
-            end
+            _checked_apply_net!(u, net)
             # Draw next Rényi spacing only while susceptible pool remains non-empty
             if u[grp.src_sp] > 0
                 group_B[g_star] = draw_exp(noise, LANE_Q_ORD, group_noise_cls[g_star], grp.group_local - 1, group_fire_idx[g_star])
@@ -342,7 +343,7 @@ function _order_stat_inner_loop!(
                         ι = 1.0
                     else
                         ι = draw_from_dist(noise, LANE_HET_INF, d_inf, eid, dest, 1)
-                        u_eff[dest] += ι
+                        _add_u_eff_scaled!(u_eff, u_eff_exp, dest, ι)
                     end
                 end
                 if spec !== nothing && spec.policy !== :absorbing
@@ -360,11 +361,9 @@ function _order_stat_inner_loop!(
             ev = pop!(event_heap)
             fired_rx = ev.rx_idx
             rx = reactions[fired_rx]
-            @inbounds for (si, dn) in rx.net
-                u[si] += dn
-            end
+            _checked_apply_net!(u, rx.net)
             if has_het_inf && inf_dists[ev.src_u] !== nothing
-                _sub_u_eff_exact!(u_eff, ev.src_u, u[ev.src_u], ev.infectivity, event_heap, chronic_u_eff)
+                _sub_u_eff_exact!(u_eff, ev.src_u, u[ev.src_u], ev.infectivity, event_heap, chronic_u_eff, nothing, nothing, nothing, u_eff_exp)
             end
             dest = ev.dest_v
             if dest != 0 && is_auto[dest]
@@ -377,7 +376,7 @@ function _order_stat_inner_loop!(
                         ι = 1.0
                     else
                         ι = draw_from_dist(noise, LANE_HET_INF, d_inf, ev.entity_id, dest, 1)
-                        u_eff[dest] += ι
+                        _add_u_eff_scaled!(u_eff, u_eff_exp, dest, ι)
                     end
                 end
                 if spec !== nothing && spec.policy !== :absorbing
@@ -395,9 +394,7 @@ function _order_stat_inner_loop!(
             r_idx = entry_rxs[e_star]
             fired_rx = r_idx
             rx = reactions[r_idx]
-            @inbounds for (si, dn) in rx.net
-                u[si] += dn
-            end
+            _checked_apply_net!(u, rx.net)
             entry_fire_idx[e_star] += 1
             entry_residuals[e_star] = draw_exp(noise, LANE_CHANNEL, r_idx, 0, entry_fire_idx[e_star])
             dest = sc.reaction_dests[r_idx]
@@ -413,7 +410,7 @@ function _order_stat_inner_loop!(
                         ι = 1.0
                     else
                         ι = draw_from_dist(noise, LANE_HET_INF, d_inf, eid, dest, 1)
-                        u_eff[dest] += ι
+                        _add_u_eff_scaled!(u_eff, u_eff_exp, dest, ι)
                     end
                 end
                 if spec !== nothing && spec.policy !== :absorbing
@@ -433,13 +430,15 @@ function _order_stat_inner_loop!(
             @inbounds for u_idx in auto_list
                 spec = auto_exits_vec[u_idx]
                 if inf_dists[u_idx] !== nothing && spec !== nothing && spec.policy !== :absorbing
-                    u_eff[u_idx] = chronic_u_eff[u_idx]
+                    u_eff[u_idx] = 0.0
+                    u_eff_exp[u_idx] = 0
+                    _add_u_eff_scaled!(u_eff, u_eff_exp, u_idx, chronic_u_eff[u_idx])
                 end
             end
             @inbounds for ev_h in event_heap.valtree
                 spec = auto_exits_vec[ev_h.src_u]
                 if inf_dists[ev_h.src_u] !== nothing && spec !== nothing && spec.policy !== :absorbing
-                    u_eff[ev_h.src_u] += ev_h.infectivity
+                    _add_u_eff_scaled!(u_eff, u_eff_exp, ev_h.src_u, ev_h.infectivity)
                 end
             end
             rebase_count += 1
@@ -534,6 +533,7 @@ function _simulate_order_stat(report::CompilationReport,
 
     u = copy(u0)
     u_eff = Vector{Float64}(undef, n_sp)
+    u_eff_exp = zeros(Int, n_sp)
     chronic_u_eff = zeros(Float64, n_sp)
     @inbounds for i in 1:n_sp
         u_eff[i] = Float64(u0[i])
@@ -560,13 +560,18 @@ function _simulate_order_stat(report::CompilationReport,
            (!has_het_inf || inf_dists[u_idx] === nothing)
             continue
         end
+        d_inf_u = has_het_inf ? inf_dists[u_idx] : nothing
+        if (spec === nothing || spec.policy === :absorbing) && d_inf_u === nothing
+            founder_seq += u0[u_idx]
+            continue
+        end
         for occ_idx in 1:u0[u_idx]
             founder_seq += 1
             eid = pack_entity_id(0, founder_seq)
             d_inf = has_het_inf ? inf_dists[u_idx] : nothing
             ι = d_inf === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_INF, d_inf, eid, u_idx, 1)
             if d_inf !== nothing
-                u_eff[u_idx] += ι
+                _add_u_eff_scaled!(u_eff, u_eff_exp, u_idx, ι)
             end
             if spec !== nothing && spec.policy !== :absorbing
                 τ, u_next, rx_idx = sample_initial_autonomous_hop(
@@ -604,7 +609,7 @@ function _simulate_order_stat(report::CompilationReport,
         group_B, group_fire_idx, group_noise_cls, group_h, group_Λ,
         h_buf, h_alt_buf, entry_rates, entry_residuals, entry_fire_idx,
         outcome_w, ts, us, save_grid, save_cursor, save_events, ev_times, ev_rxs,
-        t0, t_end, ev_seq, maxevents, rebase_every
+        t0, t_end, ev_seq, maxevents, rebase_every, u_eff_exp
     )
 
     sps_names = adapted.species_names
