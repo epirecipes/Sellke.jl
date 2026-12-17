@@ -223,7 +223,8 @@ function gamma_mean_sd(μ::Real, σ::Real)
     σp = _primal_val(σ)
     (isfinite(μp) && μp > 0) || throw(DomainError(μ, "gamma_mean_sd requires mean μ > 0."))
     (isfinite(σp) && σp > 0) || throw(DomainError(σ, "gamma_mean_sd requires sd σ > 0."))
-    return gamma_mean_cv(μ, float(σ) / float(μ))
+    T = promote_type(typeof(float(μ)), typeof(float(σ)))
+    return gamma_mean_cv(convert(T, μ), _safe_div_ad(convert(T, σ), convert(T, μ)))
 end
 
 """
@@ -314,7 +315,8 @@ function weibull_mean_sd(μ::Real, σ::Real)
     σ0 = _primal_f64(σ)
     (isfinite(μ0) && μ0 > 0.0) || throw(DomainError(μ, "weibull_mean_sd requires mean μ > 0."))
     (isfinite(σ0) && σ0 > 0.0) || throw(DomainError(σ, "weibull_mean_sd requires sd σ > 0."))
-    return weibull_mean_cv(μ, σ / μ)
+    T = promote_type(typeof(float(μ)), typeof(float(σ)))
+    return weibull_mean_cv(convert(T, μ), _safe_div_ad(convert(T, σ), convert(T, μ)))
 end
 
 """
@@ -333,18 +335,18 @@ function lognormal_mean_cv(μ::Real, cv::Real)
     cvf = convert(T, cv)
     F = typeof(_primal_val(cvf))
     if cvp > sqrt(floatmax(F)) / 4
-        inv_cv = inv(cvf)
-        s2 = 2 * log(cvf) + log1p(inv_cv * inv_cv)
+        lcv = _safe_log_ad(cvf)
+        s2 = 2 * lcv + (2.0 * _primal_f64(lcv) > 40.0 ? zero(T) : log1p(exp(-2 * lcv)))
         σ_ln = sqrt(s2)
-        μ_ln = log(μf) - convert(T, 0.5) * s2
+        μ_ln = _safe_log_ad(μf) - convert(T, 0.5) * s2
     elseif cvp < sqrt(eps(F))
         c2 = cvf * cvf
         σ_ln = cvf * (one(T) - convert(T, 0.25) * c2)
-        μ_ln = log(μf) - convert(T, 0.5) * c2
+        μ_ln = _safe_log_ad(μf) - convert(T, 0.5) * c2
     else
         s2 = log1p(cvf * cvf)
         σ_ln = sqrt(s2)
-        μ_ln = log(μf) - convert(T, 0.5) * s2
+        μ_ln = _safe_log_ad(μf) - convert(T, 0.5) * s2
     end
     return LogNormal(μ_ln, σ_ln)
 end
@@ -363,16 +365,17 @@ function lognormal_mean_sd(μ::Real, σ::Real)
     T = promote_type(typeof(float(μ)), typeof(float(σ)))
     μf = convert(T, μ)
     σf = convert(T, σ)
-    cv = σf / μf
+    cv = _safe_div_ad(σf, μf)
     cvp = _primal_val(cv)
     if isfinite(cvp) && cvp > 0
         return lognormal_mean_cv(μf, cv)
     end
-    log_cv = log(σf) - log(μf)
-    if _primal_val(log_cv) > 0
-        s2 = 2 * log_cv + log1p(exp(-2 * log_cv))
+    log_cv = _safe_log_ad(σf) - _safe_log_ad(μf)
+    lcv_p = _primal_f64(log_cv)
+    if lcv_p > 0.0
+        s2 = 2 * log_cv + (2.0 * lcv_p > 40.0 ? zero(T) : log1p(exp(-2 * log_cv)))
         σ_ln = sqrt(s2)
-        μ_ln = log(μf) - convert(T, 0.5) * s2
+        μ_ln = _safe_log_ad(μf) - convert(T, 0.5) * s2
         return LogNormal(μ_ln, σ_ln)
     end
     throw(DomainError(cv, "lognormal_mean_sd ratio σ/μ underflowed below representable precision."))
@@ -1178,17 +1181,19 @@ end
     isinf(q) && return convert(T, q)
     num = q == 0.0 ? a : (a - convert(T, q) * b)
     _, e = frexp(bp)
+    nested = _is_nested_dual(a) || _is_nested_dual(b)
+    if nested
+        s_n = ldexp(1.0, clamp(-e, -500, 500))
+        b_sn = b * s_n
+        if !_dual_has_inf(b_sn) && abs(bp * s_n) >= 1e-150 && abs(bp * s_n) <= 1e150
+            return convert(T, q) + (num * s_n) / b_sn
+        end
+        s_lin = ldexp(1.0, clamp(-e, -1020, 1020))
+        return convert(T, q) + (num * s_lin) / (bp * s_lin)
+    end
     s = ldexp(1.0, clamp(-e, -1020, 1020))
     b_s = b * s
     if _dual_has_inf(b_s)
-        if !_is_nested_dual(b_s)
-            return convert(T, q) + (num * s) / (bp * s)
-        end
-        s2 = ldexp(1.0, clamp(-e ÷ 2, -510, 510))
-        b_s2 = b * s2
-        if !_dual_has_inf(b_s2)
-            return convert(T, q) + (num * s2) / b_s2
-        end
         return convert(T, q) + (num * s) / (bp * s)
     end
     return convert(T, q) + (num * s) / b_s

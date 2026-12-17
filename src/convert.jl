@@ -1558,6 +1558,8 @@ function _lower_to_markov_system_impl(prob::SellkeProblem;
             (isfinite(m_td) && m_td > 0.0) ||
                 throw(ArgumentError("Cannot lower driven threshold `$td` on reaction `$(rx.id)`: requires finite positive mean (got $m_td)."))
             inv_m = inv(m_td)
+            (isfinite(inv_m) && inv_m > 0.0) ||
+                throw(ArgumentError("Cannot lower driven threshold `$td` on reaction `$(rx.id)`: inverse mean `1 / $m_td` overflows Float64."))
             base_rate_expr = inv_m * base_rate_expr
             base_prop_expr = inv_m * base_prop_expr
         end
@@ -2880,13 +2882,15 @@ function explain(prob::SellkeProblem; io::IO = stdout)
     if meta !== nothing && meta.flow_spec !== nothing
         println(io, "  Continuous @flow     : ", join(string.(meta.flow_spec.var_names), ", "))
     end
-    obs_eqs = try
-        ModelingToolkitBase.observed(ad.system)
-    catch
-        Any[]
+    obs_names = Base.@lock _SYMBOLICS_LOCK begin
+        obs_eqs = try
+            ModelingToolkitBase.observed(ad.system)
+        catch
+            Any[]
+        end
+        isempty(obs_eqs) ? Symbol[] : [_species_symbol(eq.lhs) for eq in obs_eqs]
     end
-    if !isempty(obs_eqs)
-        obs_names = [_species_symbol(eq.lhs) for eq in obs_eqs]
+    if !isempty(obs_names)
         println(io, "  Observables          : ", join(string.(obs_names), ", "))
     end
     if meta !== nothing && !isempty(meta.param_bounds)

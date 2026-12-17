@@ -337,11 +337,31 @@ function _accumulate_autonomous_case!(ΔΛ::Vector{Float64},
                     ρ = sh.shed_rates[u_loc, w_loc]
                     ρ > 0.0 || continue
                     λ_shed = _fs_safe_prod3(ρ, ι, τ)
-                    k_quanta = round(Int, draw_from_dist(noise, LANE_DWELL, Poisson(λ_shed),
-                                                         entity_id, 5000 + w_loc, hop))
-                    if k_quanta > 0
-                        L_tot = draw_from_dist(noise, LANE_DWELL, Gamma(Float64(k_quanta), 1.0 / sh.clearance_rates[w_loc]),
-                                               entity_id, 6000 + w_loc, hop)
+                    c_w = sh.clearance_rates[w_loc]
+                    inv_c = 1.0 / c_w
+                    L_tot = if λ_shed > 0.0
+                        if isfinite(λ_shed) && λ_shed < 1e15
+                            k_quanta = round(Int, draw_from_dist(noise, LANE_DWELL, Poisson(λ_shed),
+                                                                 entity_id, 5000 + w_loc, hop))
+                            if k_quanta > 0
+                                isfinite(inv_c) ?
+                                    draw_from_dist(noise, LANE_DWELL, Gamma(Float64(k_quanta), inv_c),
+                                                   entity_id, 6000 + w_loc, hop) :
+                                    exp(log(draw_from_dist(noise, LANE_DWELL, Gamma(Float64(k_quanta), 1.0),
+                                                           entity_id, 6000 + w_loc, hop)) - log(c_w))
+                            else
+                                0.0
+                            end
+                        elseif isfinite(λ_shed) && isfinite(inv_c)
+                            draw_from_dist(noise, LANE_DWELL, Gamma(λ_shed, inv_c),
+                                           entity_id, 6000 + w_loc, hop)
+                        else
+                            exp(log(ρ) + log(ι) + log(τ) - log(c_w))
+                        end
+                    else
+                        0.0
+                    end
+                    if L_tot > 0.0
                         @inbounds raw_sev[w_sp] += L_tot
                         @inbounds eff_sev[w_sp] += L_tot
                         w_col = @inbounds inf_pos[w_sp]

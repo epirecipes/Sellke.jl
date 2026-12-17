@@ -516,15 +516,32 @@ function survival_laplace(m::MultiHitThreshold, H::Real)
     Hp < 0.0 && return one(T)
     if Hf isa AbstractFloat && _dist_partype(m.dist) <: AbstractFloat
         return convert(T, _safe_ccdf(m.dist, Float64(Hf)))
+    elseif m.dist isa Exponential
+        θ = convert(T, Distributions.scale(m.dist))
+        HT = convert(T, Hf)
+        θp = _primal_f64(θ)
+        if Hp == 0.0
+            Hf isa AbstractFloat && return one(T)
+            return isfinite(inv(θp)) ? convert(T, exp(-_safe_div_ad(HT, θ))) : _scale_partials_safe(1.0, HT, -Inf)
+        end
+        isinf(Hp) && return zero(T)
+        z = _safe_div_ad(HT, θ)
+        zp = _primal_f64(z)
+        (isinf(zp) || exp(-zp) == 0.0) && return zero(T)
+        if _dual_has_inf(z) && !_is_nested_dual(HT) && !_is_nested_dual(θ)
+            return _combine_ratio_partials_2(exp(-zp), HT, -zp, Hp, θ, zp, θp, -zp)
+        end
+        return convert(T, exp(-z))
     elseif m.dist isa Gamma || m.dist isa Erlang
         α = convert(T, Distributions.shape(m.dist))
         θ = convert(T, Distributions.scale(m.dist))
         HT = convert(T, Hf)
+        αp = _primal_f64(α)
+        θp = _primal_f64(θ)
         if Hp == 0.0
             Hf isa AbstractFloat && return one(T)
-            αp = _primal_f64(α)
             if αp == 1.0
-                return isfinite(inv(_primal_f64(θ))) ? convert(T, exp(-_safe_div_ad(HT, θ))) :
+                return isfinite(inv(θp)) ? convert(T, exp(-_safe_div_ad(HT, θ))) :
                        _scale_partials_safe(1.0, HT, -Inf)
             elseif αp < 1.0
                 return _scale_partials_safe(1.0, HT, -Inf)
@@ -535,8 +552,26 @@ function survival_laplace(m::MultiHitThreshold, H::Real)
         z = _safe_div_ad(HT, θ)
         zp = _primal_f64(z)
         isinf(zp) && return zero(T)
-        if zp == 0.0
-            log_P = α * (_safe_log_ad(HT) - _safe_log_ad(θ)) - SpecialFunctions.loggamma(α + one(T))
+        log_H = _safe_log_ad(HT)
+        log_θ = _safe_log_ad(θ)
+        if (_dual_has_inf(z) || _dual_has_inf(log_H) || _dual_has_inf(log_θ)) &&
+           !_is_nested_dual(α) && !_is_nested_dual(θ) && !_is_nested_dual(HT)
+            q0 = if zp == 0.0
+                lp_p = αp * (log(Hp) - log(θp)) - SpecialFunctions.loggamma(αp + 1.0)
+                lp_p < -745.1332191019412 ? 1.0 : -expm1(lp_p)
+            else
+                _safe_ccdf(Gamma(αp, 1.0), zp)
+            end
+            log_pdf_z = (zp > 0.0 && αp > 100.0) ? (_stirling_log_poisson_pdf_f64(αp, zp) + log(zp)) :
+                        (αp * (log(Hp) - log(θp)) - zp - SpecialFunctions.loggamma(αp))
+            res = _combine_ratio_partials_2(q0, HT, -1.0, Hp, θ, 1.0, θp, log_pdf_z)
+            if !(α isa AbstractFloat) && zp > 0.0 && q0 > 0.0
+                lq_α = _gamma_logq_ad(α, convert(T, zp))
+                res += convert(T, q0) * (lq_α - convert(T, _primal_f64(lq_α)))
+            end
+            return res
+        elseif zp == 0.0
+            log_P = α * (log_H - log_θ) - SpecialFunctions.loggamma(α + one(T))
             lp_p = _primal_f64(log_P)
             lp_p < -1490.0 && return one(T)
             if lp_p < -650.0
@@ -546,16 +581,19 @@ function survival_laplace(m::MultiHitThreshold, H::Real)
             end
             return convert(T, -expm1(log_P))
         end
-        return convert(T, exp(_gamma_logq_ad(α, z)))
+        lq = _gamma_logq_ad(α, z)
+        exp(_primal_f64(lq)) == 0.0 && return zero(T)
+        return convert(T, exp(lq))
     elseif m.dist isa Weibull
         α = convert(T, Distributions.shape(m.dist))
         θ = convert(T, Distributions.scale(m.dist))
         HT = convert(T, Hf)
+        αp = _primal_f64(α)
+        θp = _primal_f64(θ)
         if Hp == 0.0
             Hf isa AbstractFloat && return one(T)
-            αp = _primal_f64(α)
             if αp == 1.0
-                return isfinite(inv(_primal_f64(θ))) ? convert(T, exp(-_safe_div_ad(HT, θ))) :
+                return isfinite(inv(θp)) ? convert(T, exp(-_safe_div_ad(HT, θ))) :
                        _scale_partials_safe(1.0, HT, -Inf)
             elseif αp < 1.0
                 return _scale_partials_safe(1.0, HT, -Inf)
@@ -563,8 +601,20 @@ function survival_laplace(m::MultiHitThreshold, H::Real)
             return one(T)
         end
         isinf(Hp) && return zero(T)
-        u = α * _log_ratio_near(HT, θ)
-        exp(-exp(_primal_f64(u))) == 0.0 && return zero(T)
+        lr = _log_ratio_near(HT, θ)
+        u = α * lr
+        up = _primal_f64(u)
+        exp(-exp(up)) == 0.0 && return zero(T)
+        if exp(up) == 0.0
+            return _combine_ratio_partials_2(1.0, HT, -1.0, Hp, θ, 1.0, θp, log(αp) + up)
+        elseif (_dual_has_inf(lr) || _dual_has_inf(u)) && !_is_nested_dual(α) && !_is_nested_dual(θ) && !_is_nested_dual(HT)
+            ez = exp(up)
+            q0 = exp(-ez)
+            lrp = log(Hp) - log(θp)
+            dα = -q0 * ez * lrp
+            return _combine_ratio_partials_2(q0, HT, -1.0, Hp, θ, 1.0, θp, log(αp) + up - ez) +
+                   _scale_partials_safe(0.0, α, dα)
+        end
         return convert(T, exp(-exp(u)))
     elseif m.dist isa LogNormal
         μ_ln = convert(T, m.dist.μ)
@@ -704,12 +754,13 @@ function survival_laplace_deriv(m::MultiHitThreshold, H::Real)
         zp = _primal_f64(z)
         isinf(zp) && return zero(T)
         log_θ = _safe_log_ad(θT)
-        lp = if _dual_has_inf(log_θ) || _dual_has_inf(z)
+        if (_dual_has_inf(log_θ) || _dual_has_inf(z)) && !_is_nested_dual(HT) && !_is_nested_dual(θT)
             lpp = -zp - log(θp)
-            _scale_partials_safe(lpp, HT, -1.0 / θp) + _scale_partials_safe(0.0, θT, (zp - 1.0) / θp)
-        else
-            -z - log_θ
+            exp(lpp) == 0.0 && return zero(T)
+            v0 = lpp > 709.782712893384 ? -Inf : -exp(lpp)
+            return _combine_ratio_partials_2(v0, HT, zp, Hp, θT, 1.0 - zp, θp, lpp)
         end
+        lp = -z - log_θ
         lpp = _primal_f64(lp)
         exp(lpp) == 0.0 && return zero(T)
         lpp > 709.782712893384 && return _scale_partials_safe(-Inf, lp, -Inf)
@@ -743,18 +794,29 @@ function survival_laplace_deriv(m::MultiHitThreshold, H::Real)
         isinf(zp) && return zero(T)
         log_θ = _safe_log_ad(θT)
         log_H = _safe_log_ad(HT)
-        lp = if (_dual_has_inf(log_θ) || _dual_has_inf(log_H) || _dual_has_inf(z)) && zp > 0.0
-            lpp = (αp > 100.0 ? _stirling_log_poisson_pdf_f64(αp, zp) :
-                   ((αp - 1.0) * log(zp) - zp - SpecialFunctions.loggamma(αp))) - log(θp)
-            dα = log(zp) - SpecialFunctions.digamma(αp)
-            dH = αp == 1.0 ? (-1.0 / θp) : ((αp - 1.0 - zp) / Hp)
-            dθ = (zp - αp) / θp
-            _scale_partials_safe(lpp, αT, dα) + _scale_partials_safe(0.0, HT, dH) + _scale_partials_safe(0.0, θT, dθ)
-        else
-            log_z = zp > 0.0 ? _safe_log_ad(z) : (log_H - log_θ)
-            (αp > 100.0 && zp > 0.0) ? (_stirling_log_poisson_pdf_ad(αT, z) - log_θ) :
-            ((αT - one(T)) * log_z - z - log_θ - SpecialFunctions.loggamma(αT))
+        if (_dual_has_inf(log_θ) || _dual_has_inf(log_H) || _dual_has_inf(z)) &&
+           !_is_nested_dual(αT) && !_is_nested_dual(θT) && !_is_nested_dual(HT)
+            lrp = log(Hp) - log(θp)
+            lpp = (zp > 0.0 && αp > 100.0) ? (_stirling_log_poisson_pdf_f64(αp, zp) - log(θp)) :
+                  ((αp - 1.0) * lrp - zp - log(θp) - SpecialFunctions.loggamma(αp))
+            exp(lpp) == 0.0 && return zero(T)
+            v0 = lpp > 709.782712893384 ? -Inf : -exp(lpp)
+            dα_l = lrp - SpecialFunctions.digamma(αp)
+            dα_lin = dα_l == 0.0 ? 0.0 : (-sign(dα_l) * (lpp + log(abs(dα_l)) > 709.782712893384 ? Inf : exp(lpp + log(abs(dα_l)))))
+            if zp == 0.0 && αp == 1.0
+                res = _combine_ratio_partials_2(v0, HT, 0.0, Hp, θT, 1.0, θp, lpp)
+                if !(HT isa AbstractFloat)
+                    l_h1 = lpp - log(θp)
+                    res += _scale_partials_safe(0.0, HT, l_h1 > 709.782712893384 ? Inf : exp(l_h1))
+                end
+                return res + _scale_partials_safe(0.0, αT, dα_lin)
+            end
+            return _combine_ratio_partials_2(v0, HT, -(αp - 1.0 - zp), Hp, θT, -(zp - αp), θp, lpp) +
+                   _scale_partials_safe(0.0, αT, dα_lin)
         end
+        log_z = zp > 0.0 ? _safe_log_ad(z) : (log_H - log_θ)
+        lp = (αp > 100.0 && zp > 0.0) ? (_stirling_log_poisson_pdf_ad(αT, z) - log_θ) :
+             ((αT - one(T)) * log_z - z - log_θ - SpecialFunctions.loggamma(αT))
         lpp = _primal_f64(lp)
         exp(lpp) == 0.0 && return zero(T)
         lpp > 709.782712893384 && return _scale_partials_safe(-Inf, lp, -Inf)
@@ -788,18 +850,21 @@ function survival_laplace_deriv(m::MultiHitThreshold, H::Real)
         up = _primal_f64(u)
         up > 8.0 && return zero(T)
         log_θ = _safe_log_ad(θT)
-        lp = if _dual_has_inf(log_θ) || _dual_has_inf(lr)
+        if (_dual_has_inf(log_θ) || _dual_has_inf(lr)) && !_is_nested_dual(αT) && !_is_nested_dual(θT) && !_is_nested_dual(HT)
             lrp = log(Hp) - log(θp)
             ez = exp(up)
             lpp = log(αp) - log(θp) + (αp - 1.0) * lrp - ez
-            dα = 1.0 / αp - lrp * expm1(up)
-            dH = αp == 1.0 ? (-1.0 / θp) : ((αp - 1.0 - αp * ez) / Hp)
-            dθ = αp * expm1(up) / θp
-            _scale_partials_safe(lpp, αT, dα) + _scale_partials_safe(0.0, HT, dH) + _scale_partials_safe(0.0, θT, dθ)
-        else
-            ez_t = exp(up) == 0.0 ? zero(T) : exp(u)
-            _safe_log_ad(αT) - log_θ + (αT - one(T)) * lr - ez_t
+            exp(lpp) == 0.0 && return zero(T)
+            v0 = lpp > 709.782712893384 ? -Inf : -exp(lpp)
+            dα_l = 1.0 / αp - lrp * expm1(up)
+            dα_lin = dα_l == 0.0 ? 0.0 : (-sign(dα_l) * (lpp + log(abs(dα_l)) > 709.782712893384 ? Inf : exp(lpp + log(abs(dα_l)))))
+            aH_w = αp == 1.0 ? ez : -(αp - 1.0 - αp * ez)
+            aθ_w = -αp * expm1(up)
+            return _combine_ratio_partials_2(v0, HT, aH_w, Hp, θT, aθ_w, θp, lpp) +
+                   _scale_partials_safe(0.0, αT, dα_lin)
         end
+        ez_t = exp(up) == 0.0 ? zero(T) : exp(u)
+        lp = _safe_log_ad(αT) - log_θ + (αT - one(T)) * lr - ez_t
         lpp = _primal_f64(lp)
         exp(lpp) == 0.0 && return zero(T)
         lpp > 709.782712893384 && return _scale_partials_safe(-Inf, lp, -Inf)
@@ -815,6 +880,15 @@ function survival_laplace_deriv(m::MultiHitThreshold, H::Real)
         zp_ln = _primal_f64(z_ln)
         lp_ln_p = -0.5 * zp_ln * zp_ln - log(Hp) - log(σ_ln_p) - 0.5 * log(2π)
         exp(lp_ln_p) == 0.0 && return zero(T)
+        if (_dual_has_inf(lh) || _dual_has_inf(z_ln)) && !_is_nested_dual(HT) && !_is_nested_dual(μ_ln) && !_is_nested_dual(σ_ln)
+            v0 = lp_ln_p > 709.782712893384 ? -Inf : -exp(lp_ln_p)
+            aH_ln = 1.0 + zp_ln / σ_ln_p
+            aσ_ln = 1.0 - zp_ln * zp_ln
+            dμ_l = -zp_ln / σ_ln_p
+            dμ_lin = dμ_l == 0.0 ? 0.0 : (sign(dμ_l) * (lp_ln_p + log(abs(dμ_l)) > 709.782712893384 ? Inf : exp(lp_ln_p + log(abs(dμ_l)))))
+            return _combine_ratio_partials_2(v0, HT, aH_ln, Hp, σ_ln, aσ_ln, σ_ln_p, lp_ln_p) +
+                   _scale_partials_safe(0.0, μ_ln, dμ_lin)
+        end
         z2_ln = (zp_ln == 0.0 && _dual_has_inf(z_ln)) ? zero(T) : (z_ln * z_ln)
         lp = -convert(T, 0.5) * z2_ln - lh - _safe_log_ad(σ_ln) - convert(T, 0.5 * log(2π))
         _primal_f64(lp) > 709.782712893384 && return _scale_partials_safe(-Inf, lp, -Inf)
@@ -1123,17 +1197,18 @@ function effective_hazard(m::MultiHitThreshold, H::Real)
         end
         log_θ = _safe_log_ad(θT)
         log_H = _safe_log_ad(HT)
-        lh = if _dual_has_inf(log_θ) || _dual_has_inf(log_H)
+        if (_dual_has_inf(log_θ) || _dual_has_inf(log_H)) && !_is_nested_dual(αT) && !_is_nested_dual(θT) && !_is_nested_dual(HT)
             θp = _primal_f64(θT)
             lrp = log(Hp) - log(θp)
             lhp = log(αp) - log(θp) + (αp - 1.0) * lrp
-            dα = 1.0 / αp + lrp
-            dθ = -αp / θp
-            dH = (αp - 1.0) / Hp
-            _scale_partials_safe(lhp, αT, dα) + _scale_partials_safe(0.0, θT, dθ) + _scale_partials_safe(0.0, HT, dH)
-        else
-            _safe_log_ad(αT) - log_θ + (αT - one(T)) * _log_ratio_near(HT, θT)
+            exp(lhp) == 0.0 && return zero(T)
+            v0 = lhp > 709.782712893384 ? Inf : exp(lhp)
+            dα_l = 1.0 / αp + lrp
+            dα_lin = dα_l == 0.0 ? 0.0 : (sign(dα_l) * (lhp + log(abs(dα_l)) > 709.782712893384 ? Inf : exp(lhp + log(abs(dα_l)))))
+            return _combine_ratio_partials_2(v0, HT, αp - 1.0, Hp, θT, -αp, θp, lhp) +
+                   _scale_partials_safe(0.0, αT, dα_lin)
         end
+        lh = _safe_log_ad(αT) - log_θ + (αT - one(T)) * _log_ratio_near(HT, θT)
         lhp = _primal_f64(lh)
         exp(lhp) == 0.0 && return zero(T)
         lhp > 709.782712893384 && return _scale_partials_safe(Inf, lh, Inf)
@@ -1163,16 +1238,16 @@ function effective_hazard(m::MultiHitThreshold, H::Real)
             θp = _primal_f64(θ)
             log_H = _safe_log_ad(HT)
             log_θ = _safe_log_ad(θT)
-            lh = if _dual_has_inf(log_H) || _dual_has_inf(log_θ)
+            if (_dual_has_inf(log_H) || _dual_has_inf(log_θ)) && !_is_nested_dual(HT) && !_is_nested_dual(θT)
                 lhp = Hp <= θp ? (log(Hp) - 2.0 * log(θp) - log1p(Hp / θp)) : (-log(θp) - log1p(θp / Hp))
-                dH = Hp <= θp ? inv(Hp * (1.0 + Hp / θp)) : (θp / (Hp * Hp * (1.0 + θp / Hp)))
-                dθ = -(inv(θp) + (Hp <= θp ? inv(θp * (1.0 + Hp / θp)) : inv(Hp * (1.0 + θp / Hp))))
-                _scale_partials_safe(lhp, HT, dH) + _scale_partials_safe(0.0, θT, dθ)
-            elseif Hp <= θp
-                log_H - convert(T, 2.0) * log_θ - log1p(_safe_div_ad(HT, θT))
-            else
-                -log_θ - log1p(_safe_div_ad(θT, HT))
+                exp(lhp) == 0.0 && return zero(T)
+                v0 = lhp > 709.782712893384 ? Inf : exp(lhp)
+                aH = Hp <= θp ? inv(1.0 + Hp / θp) : ((θp / Hp) / (1.0 + θp / Hp))
+                aθ = -(1.0 + aH)
+                return _combine_ratio_partials_2(v0, HT, aH, Hp, θT, aθ, θp, lhp)
             end
+            lh = Hp <= θp ? (log_H - convert(T, 2.0) * log_θ - log1p(_safe_div_ad(HT, θT))) :
+                            (-log_θ - log1p(_safe_div_ad(θT, HT)))
             lhp = _primal_f64(lh)
             exp(lhp) == 0.0 && return zero(T)
             lhp > 709.782712893384 && return _scale_partials_safe(Inf, lh, Inf)
@@ -1183,8 +1258,24 @@ function effective_hazard(m::MultiHitThreshold, H::Real)
         if isinf(zp) && zp > 0.0
             return convert(T, _safe_inv_ad(θT))
         elseif zp == 0.0
-            log_z = _safe_log_ad(HT) - _safe_log_ad(θT)
-            return convert(T, exp((αT - one(T)) * log_z - _safe_log_ad(θT) - SpecialFunctions.loggamma(αT)))
+            log_H = _safe_log_ad(HT)
+            log_θ = _safe_log_ad(θT)
+            if (_dual_has_inf(log_H) || _dual_has_inf(log_θ)) && !_is_nested_dual(αT) && !_is_nested_dual(θT) && !_is_nested_dual(HT)
+                θp = _primal_f64(θT)
+                lrp = log(Hp) - log(θp)
+                lhp = (αp - 1.0) * lrp - log(θp) - SpecialFunctions.loggamma(αp)
+                exp(lhp) == 0.0 && return zero(T)
+                v0 = lhp > 709.782712893384 ? Inf : exp(lhp)
+                dα_l = lrp - SpecialFunctions.digamma(αp)
+                dα_lin = dα_l == 0.0 ? 0.0 : (sign(dα_l) * (lhp + log(abs(dα_l)) > 709.782712893384 ? Inf : exp(lhp + log(abs(dα_l)))))
+                return _combine_ratio_partials_2(v0, HT, αp - 1.0, Hp, θT, -αp, θp, lhp) +
+                       _scale_partials_safe(0.0, αT, dα_lin)
+            end
+            lh = (αT - one(T)) * (log_H - log_θ) - log_θ - SpecialFunctions.loggamma(αT)
+            lhp = _primal_f64(lh)
+            exp(lhp) == 0.0 && return zero(T)
+            lhp > 709.782712893384 && return _scale_partials_safe(Inf, lh, Inf)
+            return convert(T, exp(lh))
         elseif isinteger(αp) && 2.0 <= αp <= 25.0 && α isa Union{AbstractFloat, Integer} && zp > 1.0
             k_int = Int(αp)
             inv_z = _safe_div_ad(θT, HT)
@@ -1194,7 +1285,11 @@ function effective_hazard(m::MultiHitThreshold, H::Real)
                 term *= convert(T, k_int - m_i) * inv_z
                 R_val += term
             end
-            return convert(T, exp(-_safe_log_ad(θT) - log(R_val)))
+            lh = -_safe_log_ad(θT) - log(R_val)
+            lhp = _primal_f64(lh)
+            exp(lhp) == 0.0 && return zero(T)
+            lhp > 709.782712893384 && return _scale_partials_safe(Inf, lh, Inf)
+            return convert(T, exp(lh))
         elseif zp > max(50.0, 15.0 * abs(αp))
             inv_z = _safe_div_ad(θT, HT)
             R_val = one(T)
@@ -1208,23 +1303,34 @@ function effective_hazard(m::MultiHitThreshold, H::Real)
                 R_val += term
                 _dual_abs_le(term, 1e-16 * abs(_primal_f64(R_val))) && break
             end
-            return convert(T, exp(-_safe_log_ad(θT) - log(R_val)))
+            lh = -_safe_log_ad(θT) - log(R_val)
+            lhp = _primal_f64(lh)
+            exp(lhp) == 0.0 && return zero(T)
+            lhp > 709.782712893384 && return _scale_partials_safe(Inf, lh, Inf)
+            return convert(T, exp(lh))
         end
         log_θ = _safe_log_ad(θT)
-        if (_dual_has_inf(log_θ) || _dual_has_inf(z)) && zp > 0.0
+        log_H = _safe_log_ad(HT)
+        if (_dual_has_inf(log_θ) || _dual_has_inf(log_H) || _dual_has_inf(z)) && zp > 0.0 &&
+           !_is_nested_dual(αT) && !_is_nested_dual(θT) && !_is_nested_dual(HT)
             θp = _primal_f64(θT)
             lp1 = αp > 100.0 ? _stirling_log_poisson_pdf_ad(αT, convert(T, zp)) :
                   ((αT - one(T)) * convert(T, log(zp)) - convert(T, zp) - SpecialFunctions.loggamma(αT))
             lc1 = _gamma_logq_ad(αT, convert(T, zp))
             lh1 = lp1 - lc1
-            h1p = exp(_primal_f64(lh1))
-            dlogh1_dz = αp == 1.0 ? 0.0 : ((αp - 1.0) / zp - 1.0 + h1p)
-            lh = lh1 - convert(T, log(θp)) + _scale_partials_safe(0.0, HT, dlogh1_dz / θp) +
-                 _scale_partials_safe(0.0, θT, -(1.0 + zp * dlogh1_dz) / θp)
-            lhp = _primal_f64(lh)
+            lh1p = _primal_f64(lh1)
+            lhp = lh1p - log(θp)
             exp(lhp) == 0.0 && return zero(T)
-            lhp > 709.782712893384 && return _scale_partials_safe(Inf, lh, Inf)
-            return convert(T, exp(lh))
+            v0 = lhp > 709.782712893384 ? Inf : exp(lhp)
+            h1p = exp(lh1p)
+            aH = αp == 1.0 ? 0.0 : ((αp - 1.0) - zp + zp * h1p)
+            aθ = -(1.0 + aH)
+            res = _combine_ratio_partials_2(v0, HT, aH, Hp, θT, aθ, θp, lhp)
+            if !(αT isa AbstractFloat)
+                res += lhp > 709.782712893384 ? _scale_partials_safe(0.0, lh1, Inf) :
+                       (convert(T, exp(lhp)) * (lh1 - convert(T, lh1p)))
+            end
+            return res
         end
         lp = αp > 100.0 ? (_stirling_log_poisson_pdf_ad(αT, z) - log_θ) :
              ((αT - one(T)) * _safe_log_ad(z) - z - log_θ - SpecialFunctions.loggamma(αT))
@@ -1250,7 +1356,17 @@ function effective_hazard(m::MultiHitThreshold, H::Real)
         zp_ln < -39.0 && return zero(T)
         if zp_ln > 1e9 || (isinf(zp_ln) && zp_ln > 0.0)
             # Asymptotic Mills ratio h(H) ~ (log(H) - μ) / (H * σ^2), avoiding (-Inf) - (-Inf) = NaN
-            lh = _safe_log_ad(lh_x - μ_ln) - lh_x - convert(T, 2.0) * _safe_log_ad(σ_ln)
+            y_ln = lh_x - μ_ln
+            yp_ln = _primal_f64(y_ln)
+            if _dual_has_inf(lh_x) && !_is_nested_dual(HT) && !_is_nested_dual(μ_ln) && !_is_nested_dual(σ_ln)
+                lhp = log(yp_ln) - log(Hp) - 2.0 * log(σp)
+                exp(lhp) == 0.0 && return zero(T)
+                v0 = lhp > 709.782712893384 ? Inf : exp(lhp)
+                dμ_lin = lhp - log(yp_ln) > 709.782712893384 ? -Inf : -exp(lhp - log(yp_ln))
+                return _combine_ratio_partials_2(v0, HT, inv(yp_ln) - 1.0, Hp, σ_ln, -2.0, σp, lhp) +
+                       _scale_partials_safe(0.0, μ_ln, dμ_lin)
+            end
+            lh = _safe_log_ad(y_ln) - lh_x - convert(T, 2.0) * _safe_log_ad(σ_ln)
             lhp = _primal_f64(lh)
             exp(lhp) == 0.0 && return zero(T)
             lhp > 709.782712893384 && return _scale_partials_safe(Inf, lh, Inf)
@@ -1769,7 +1885,28 @@ function remaining_susceptibility_var(m::MultiHitThreshold, H::Real)
         isinf(zp) && return zero(T)
         if isinteger(αp) && 2.0 <= αp <= 25.0 && α isa Union{AbstractFloat, Integer}
             k_int = Int(αp)
+            log_H = _safe_log_ad(HT)
+            log_θ = _safe_log_ad(θT)
             if zp <= 1.0
+                if (_dual_has_inf(z) || _dual_has_inf(log_θ) || _dual_has_inf(log_H)) &&
+                   !_is_nested_dual(HT) && !_is_nested_dual(θT)
+                    cj = 1.0
+                    for m_i in 2:(k_int - 1); cj *= Float64(m_i); end
+                    P0 = cj; dP0 = 0.0; Q0 = Float64(k_int - 1) * cj; dQ0 = 0.0
+                    for j in 1:(k_int - 1)
+                        dP0 += cj
+                        j <= k_int - 2 && (dQ0 += Float64(k_int - 1 - j) * cj)
+                        cj = cj * zp / Float64(j)
+                        P0 += cj
+                        j <= k_int - 2 && (Q0 += Float64(k_int - 1 - j) * cj)
+                    end
+                    log_mag0 = (k_int == 2 ? 0.0 : Float64(k_int - 2) * (log(Hp) - log(θp))) +
+                               log(Q0) - 2.0 * (log(θp) + log(P0))
+                    exp(log_mag0) == 0.0 && return zero(T)
+                    v0 = log_mag0 > 709.782712893384 ? -Inf : -exp(log_mag0)
+                    dlogm_z = Float64(k_int - 2) + zp * (dQ0 / Q0 - 2.0 * dP0 / P0)
+                    return _combine_ratio_partials_2(v0, HT, -dlogm_z, Hp, θT, 2.0 + dlogm_z, θp, log_mag0)
+                end
                 # R26-M12: Multiply through by z^(k-1): P(z) = ∑_{j=0}^{k-1} ((k-1)!/j!) z^j,
                 # Q(z) = ∑_{j=0}^{k-2} (k-1-j)((k-1)!/j!) z^j => -h'(H) = -(z^(k-2) * Q(z)) / (θ^2 * P(z)^2)
                 c_j = one(T)
@@ -1785,12 +1922,33 @@ function remaining_susceptibility_var(m::MultiHitThreshold, H::Real)
                         Q_val += convert(T, k_int - 1 - j) * c_j
                     end
                 end
-                log_z_eff = zp > 0.0 ? _safe_log_ad(z) : (_safe_log_ad(HT) - _safe_log_ad(θT))
+                log_z_eff = zp > 0.0 ? _safe_log_ad(z) : (log_H - log_θ)
                 log_mag = (k_int == 2 ? zero(T) : (convert(T, k_int - 2) * log_z_eff)) +
-                          log(Q_val) - convert(T, 2.0) * (_safe_log_ad(θT) + log(P_val))
+                          log(Q_val) - convert(T, 2.0) * (log_θ + log(P_val))
+                lmp = _primal_f64(log_mag)
+                exp(lmp) == 0.0 && return zero(T)
+                lmp > 709.782712893384 && return _scale_partials_safe(-Inf, log_mag, -Inf)
                 return convert(T, -exp(log_mag))
             end
             inv_z = _safe_div_ad(θT, HT)
+            if (_dual_has_inf(inv_z) || _dual_has_inf(log_θ) || _dual_has_inf(log_H)) &&
+               !_is_nested_dual(HT) && !_is_nested_dual(θT)
+                w0 = θp / Hp
+                R0 = 1.0; dR0 = 0.0; Ql0 = 0.0; dQl0 = 0.0; t0 = 1.0
+                for m_i in 1:(k_int - 1)
+                    t_s = t0 * Float64(k_int - m_i)
+                    dR0 += Float64(m_i) * t_s
+                    m_i >= 2 && (dQl0 += Float64(m_i * (m_i - 1)) * t_s / w0)
+                    t0 = t_s * w0
+                    R0 += t0
+                    Ql0 += Float64(m_i) * t_s
+                end
+                log_mag0 = log(Ql0) - 2.0 * (log(Hp) + log(R0))
+                exp(log_mag0) == 0.0 && return zero(T)
+                v0 = log_mag0 > 709.782712893384 ? -Inf : -exp(log_mag0)
+                dlogm_w = w0 * (dQl0 / Ql0 - 2.0 * dR0 / R0)
+                return _combine_ratio_partials_2(v0, HT, 2.0 + dlogm_w, Hp, θT, -dlogm_w, θp, log_mag0)
+            end
             # R27-M9: Factor z^2 * θ^2 = H^2 so tiny θ^2 never underflows to 0/0 = NaN:
             # R(z) = ∑_{m=0}^{k-1} c_m z^{-m}, Q_large(z) = -z^2 R'(z) = ∑_{m=1}^{k-1} m c_m z^{-(m-1)}
             R_val = one(T)
@@ -1802,22 +1960,46 @@ function remaining_susceptibility_var(m::MultiHitThreshold, H::Real)
                 R_val += term
                 Q_large += convert(T, m_i) * term_s
             end
-            return convert(T, -exp(log(Q_large) - convert(T, 2.0) * (_safe_log_ad(HT) + log(R_val))))
+            log_mag = log(Q_large) - convert(T, 2.0) * (log_H + log(R_val))
+            lmp = _primal_f64(log_mag)
+            exp(lmp) == 0.0 && return zero(T)
+            lmp > 709.782712893384 && return _scale_partials_safe(-Inf, log_mag, -Inf)
+            return convert(T, -exp(log_mag))
         elseif zp == 0.0 || (zp < 1e-100 && αp * (log(Hp) - log(θp)) < -40.0)
             if αp == 1.0 && !_is_nested_dual(αT) && !_is_nested_dual(θT) && !_is_nested_dual(HT)
                 l0_1 = -log(θp) - log(Hp)
                 return _scale_partials_safe(0.0, αT, l0_1 > 709.782712893384 ? -Inf : -exp(l0_1))
             end
-            # Tiny/underflowed z = H / θ with Q(α, z) == 1 to machine precision: factor exp(log_h - log(H))
-            # so dominant (1 - α) term never cancels (+Inf) + (-Inf) = NaN against -h(H)^2.
-            log_z = _safe_log_ad(HT) - _safe_log_ad(θT)
-            log_h = (αT - one(T)) * log_z - _safe_log_ad(θT) - SpecialFunctions.loggamma(αT)
-            log_h_over_H = log_h - _safe_log_ad(HT)
+            # Tiny/underflowed z = H / θ with Q(α, z) == 1 to machine precision: combine log_H directly
+            # so (α - 2) * log_H never cancels (+Inf) + (-Inf) = NaN!
+            log_H = _safe_log_ad(HT)
+            log_θ = _safe_log_ad(θT)
+            if (_dual_has_inf(log_H) || _dual_has_inf(log_θ)) &&
+               !_is_nested_dual(αT) && !_is_nested_dual(θT) && !_is_nested_dual(HT)
+                l0 = (αp - 2.0) * log(Hp) - αp * log(θp) - SpecialFunctions.loggamma(αp)
+                log_hH0 = αp * (log(Hp) - log(θp)) - SpecialFunctions.loggamma(αp)
+                hH0 = log_hH0 < -740.0 ? 0.0 : exp(log_hH0)
+                fac0 = (1.0 - αp) - hH0 + zp
+                if fac0 == 0.0
+                    return zero(T)
+                end
+                l_tot = l0 + log(abs(fac0))
+                exp(l_tot) == 0.0 && return zero(T)
+                s_f = sign(fac0)
+                v0 = l_tot > 709.782712893384 ? (s_f * Inf) : (s_f * exp(l_tot))
+                aH = s_f * (αp - 2.0)
+                aθ = s_f * (-αp)
+                dα_l = (log(Hp) - log(θp) - SpecialFunctions.digamma(αp)) * fac0 - 1.0
+                dα_lin = dα_l == 0.0 ? 0.0 : (sign(dα_l) * (l0 + log(abs(dα_l)) > 709.782712893384 ? Inf : exp(l0 + log(abs(dα_l)))))
+                return _combine_ratio_partials_2(v0, HT, aH, Hp, θT, aθ, θp, l_tot) +
+                       _scale_partials_safe(0.0, αT, dα_lin)
+            end
+            log_h_over_H = (αT - convert(T, 2.0)) * log_H - αT * log_θ - SpecialFunctions.loggamma(αT)
             if _primal_f64(log_h_over_H) > 709.782712893384
                 αp == 1.0 && return _scale_partials_safe(0.0, αT, -Inf)
                 return convert(T, αp < 1.0 ? Inf : -Inf)
             end
-            log_hH = log_h + _safe_log_ad(HT)
+            log_hH = αT * (log_H - log_θ) - SpecialFunctions.loggamma(αT)
             hH_term = _primal_f64(log_hH) < -740.0 ? zero(T) : exp(log_hH)
             return convert(T, exp(log_h_over_H) * ((one(T) - αT) - hH_term + z))
         elseif zp > max(50.0, 15.0 * abs(αp))
@@ -1884,35 +2066,97 @@ function remaining_susceptibility_var(m::MultiHitThreshold, H::Real)
         zp_ln = _primal_f64(z_ln)
         zp_ln < -39.0 && return zero(T)
         if zp_ln > 1e9 || (isinf(zp_ln) && zp_ln > 0.0)
-            # Asymptotic -h'(H) ~ (log(H) - μ - 1) / (H^2 * σ^2), avoiding (-Inf) - (-Inf) = NaN
-            num_d = (lh_x - μ_ln) - one(T)
+            # Exact 2-term Mills-ratio asymptotic expansion:
+            # -h'(H) = (y - 1) / (H^2 * σ^2) + (y + 1) / (H^2 * y^2) + O(σ^2 / (H^2 * y^4)), y = log(H) - μ
+            y_ln = lh_x - μ_ln
+            yp_ln = _primal_f64(y_ln)
+            num_d = y_ln - one(T)
             np = _primal_f64(num_d)
-            lsc = -convert(T, 2.0) * (lh_x + _safe_log_ad(σ_ln))
-            lscp = _primal_f64(lsc)
-            if np == 0.0
-                return lscp > 709.782712893384 ? _scale_partials_safe(0.0, num_d, Inf) :
-                       (exp(lscp) == 0.0 ? zero(T) : convert(T, num_d * exp(lsc)))
+            lsc1p = -2.0 * (log(Hp) + log(σp))
+            lsc2p = log(yp_ln + 1.0) - 2.0 * (log(Hp) + log(yp_ln))
+            # Term 1: (y - 1) / (H^2 * σ^2)
+            t1 = if np == 0.0
+                if _dual_has_inf(lh_x) && !_is_nested_dual(HT) && !_is_nested_dual(μ_ln)
+                    l_dh = lsc1p - log(Hp)
+                    _scale_partials_safe(0.0, HT, l_dh > 709.782712893384 ? Inf : exp(l_dh)) +
+                    _scale_partials_safe(0.0, μ_ln, lsc1p > 709.782712893384 ? -Inf : -exp(lsc1p))
+                else
+                    lsc1p > 709.782712893384 ? _scale_partials_safe(0.0, num_d, Inf) :
+                    (exp(lsc1p) == 0.0 ? zero(T) : convert(T, num_d * exp(-convert(T, 2.0) * (lh_x + _safe_log_ad(σ_ln)))))
+                end
+            else
+                s_n = np > 0.0 ? 1.0 : -1.0
+                lap1 = log(abs(np)) + lsc1p
+                if _dual_has_inf(lh_x) && !_is_nested_dual(HT) && !_is_nested_dual(μ_ln) && !_is_nested_dual(σ_ln)
+                    if exp(lap1) == 0.0
+                        zero(T)
+                    else
+                        v0 = lap1 > 709.782712893384 ? (s_n * Inf) : (s_n * exp(lap1))
+                        aH = s_n * (inv(np) - 2.0)
+                        aσ = s_n * (-2.0)
+                        dμ_lin = lsc1p > 709.782712893384 ? -Inf : -exp(lsc1p)
+                        _combine_ratio_partials_2(v0, HT, aH, Hp, σ_ln, aσ, σp, lap1) +
+                        _scale_partials_safe(0.0, μ_ln, dμ_lin)
+                    end
+                else
+                    lsc1 = -convert(T, 2.0) * (lh_x + _safe_log_ad(σ_ln))
+                    log_abs = _safe_log_ad(np > 0.0 ? num_d : -num_d) + lsc1
+                    lap = _primal_f64(log_abs)
+                    exp(lap) == 0.0 ? zero(T) :
+                    (lap > 709.782712893384 ? _scale_partials_safe(s_n * Inf, log_abs, s_n * Inf) :
+                     convert(T, convert(T, s_n) * exp(log_abs)))
+                end
             end
-            s_n = np > 0.0 ? 1.0 : -1.0
-            log_abs = _safe_log_ad(np > 0.0 ? num_d : -num_d) + lsc
-            lap = _primal_f64(log_abs)
-            exp(lap) == 0.0 && return zero(T)
-            lap > 709.782712893384 && return _scale_partials_safe(s_n * Inf, log_abs, s_n * Inf)
-            return convert(T, convert(T, s_n) * exp(log_abs))
+            # Term 2: (y + 1) / (H^2 * y^2) (required near y = 1 where Term 1 vanishes!)
+            t2 = if exp(lsc2p) == 0.0 || (np != 0.0 && log(abs(np)) + lsc1p > lsc2p + 45.0)
+                zero(T)
+            elseif _dual_has_inf(lh_x) && !_is_nested_dual(HT) && !_is_nested_dual(μ_ln)
+                v2 = lsc2p > 709.782712893384 ? Inf : exp(lsc2p)
+                aH2 = inv(yp_ln + 1.0) - 2.0 / yp_ln - 2.0
+                dμ2_l = 2.0 / yp_ln - inv(yp_ln + 1.0)
+                dμ2_lin = dμ2_l == 0.0 ? 0.0 : (sign(dμ2_l) * (lsc2p + log(abs(dμ2_l)) > 709.782712893384 ? Inf : exp(lsc2p + log(abs(dμ2_l)))))
+                _combine_ratio_partials_2(v2, HT, aH2, Hp, σ_ln, 0.0, σp, lsc2p) +
+                _scale_partials_safe(0.0, μ_ln, dμ2_lin)
+            else
+                l2 = _safe_log_ad(y_ln + one(T)) - convert(T, 2.0) * (lh_x + _safe_log_ad(y_ln))
+                l2p = _primal_f64(l2)
+                l2p > 709.782712893384 ? _scale_partials_safe(Inf, l2, Inf) : convert(T, exp(l2))
+            end
+            isinf(_primal_f64(t1)) && return t1
+            return convert(T, t1 + t2)
         end
         lp = _logpdf_ad(d, HT)
         lc = _logccdf_ad(d, HT)
         lh = lp - lc
         lhp = _primal_f64(lh)
-        exp(lhp) == 0.0 && return zero(T)
-        if lhp > 350.0
-            # Dominant -h(H)^2 overflows Float64 (e.g. subnormal σ at log(H) == μ)
-            return _scale_partials_safe(-Inf, lh, -Inf)
+        # Scale-invariant factorization: -h'(H) = (h(H) / H) * (1 + z/σ - H*h(H))
+        # Avoids wrong-sign -Inf when H is tiny and prevents premature term_slope overflow!
+        lh_over_H = lh - lh_x
+        lh_op = _primal_f64(lh_over_H)
+        lh_H = lh + lh_x
+        lh_Hp = _primal_f64(lh_H)
+        Hh = if exp(lh_Hp) == 0.0
+            zero(T)
+        elseif lh_Hp > 709.782712893384
+            _scale_partials_safe(Inf, lh_H, Inf)
+        else
+            exp(lh_H)
         end
-        h_val = exp(lh)
-        # Exact -h'(H) = h(H) * ((1 + z/σ)/H - h(H))
-        term_slope = _safe_div_ad(one(T) + _safe_div_ad(z_ln, σ_ln), HT)
-        return convert(T, h_val * (term_slope - h_val))
+        f_val = (one(T) + _safe_div_ad(z_ln, σ_ln)) - Hh
+        fp = _primal_f64(f_val)
+        if fp == 0.0
+            exp(lh_op) == 0.0 && return zero(T)
+            return lh_op > 709.782712893384 ? _scale_partials_safe(0.0, f_val, Inf) : convert(T, exp(lh_over_H) * f_val)
+        elseif isinf(fp)
+            s_f = sign(fp)
+            return _scale_partials_safe(s_f * Inf, lh_H, s_f * Inf)
+        end
+        s_f = fp > 0.0 ? 1.0 : -1.0
+        log_mag = lh_over_H + _safe_log_ad(fp > 0.0 ? f_val : -f_val)
+        lmp = _primal_f64(log_mag)
+        exp(lmp) == 0.0 && return zero(T)
+        lmp > 709.782712893384 && return _scale_partials_safe(s_f * Inf, log_mag, s_f * Inf)
+        return convert(T, convert(T, s_f) * exp(log_mag))
     end
     # R24-M31: Scale finite-difference step δ to Hp and distribution scale (no unit 1.0 floor)
     s_scale = let s = _dist_mean_safe(d); (isfinite(s) && s > 0.0) ? s : 1.0 end

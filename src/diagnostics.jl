@@ -665,10 +665,29 @@ function _gamma_logq_ad(a::Real, z::Real)
         end
         converged || error("_gamma_logq_ad series did not converge for a=$a_primal, z=$z_primal within $max_iters iterations.")
         log_pref = -zz + aa * _safe_log_ad(zz) - SpecialFunctions.loggamma(aa)
+        lp_pref = _primal_f64(log_pref)
+        if exp(lp_pref) == 0.0
+            # Avoid 0.0 * Inf = NaN in exp(log_pref) for tiny z with Inf log-partial;
+            # exact ∂(log Q)/∂z = -z^(a-1) exp(-z) / Γ(a)
+            l_dz = (a_primal - 1.0) * log(z_primal) - z_primal - SpecialFunctions.loggamma(a_primal)
+            df_dz = l_dz > 709.782712893384 ? -Inf : (l_dz < -745.1332191019412 ? 0.0 : -exp(l_dz))
+            return _scale_partials_safe(0.0, zz, df_dz)
+        end
         p_val = exp(log_pref) * sum_s
         if _primal_f64(p_val) <= 0.75
             return log1p(-p_val)
         end
+    end
+    # Large-z asymptotic regime: Q(a, z) = z^(a-1) e^(-z) / Γ(a) * (1 + (a-1)/z + (a-1)(a-2)/z^2 + ...)
+    # Exact to < 1e-16 when z > 1e8 * max(1, a) and avoids Lentz CF inv(b) underflow at huge z (e.g. 1e200).
+    if z_primal > 1e8 * max(1.0, a_primal)
+        r1 = _safe_div_ad(aa - one(T), zz)
+        r2 = _safe_div_ad(aa - convert(T, 2.0), zz)
+        asym_s = one(T) + r1 * (one(T) + r2)
+        log_pref = a_primal > 100.0 ?
+                   (_stirling_log_poisson_pdf_ad(aa, zz) - _safe_log_ad(zz)) :
+                   (-zz + (aa - one(T)) * _safe_log_ad(zz) - SpecialFunctions.loggamma(aa))
+        return log_pref + log(asym_s)
     end
     # Modified Lentz continued fraction for Q(a, z) directly in log space (tail-safe!)
     tiny = 1e-300
@@ -866,11 +885,84 @@ end
     return false
 end
 
+@inline function _scale_log_partial(p::Float64, l_tot::Float64)::Float64
+    p == 0.0 && return 0.0
+    isnan(p) && return NaN
+    isinf(p) && return l_tot == -Inf ? 0.0 : p
+    lp = log(abs(p)) + l_tot
+    lp > 709.782712893384 && return copysign(Inf, p)
+    lp < -745.1332191019412 && return copysign(0.0, p)
+    return copysign(exp(lp), p)
+end
+
+@inline function _scale_partials_log_safe(v0::Float64, x::T, l_tot::Float64) where {T <: Real}
+    x isa AbstractFloat && return convert(T, v0)
+    if -700.0 <= l_tot <= 700.0
+        return convert(T, v0) + (x - convert(T, _primal_f64(x))) * convert(T, exp(l_tot))
+    end
+    if hasproperty(x, :value) && hasproperty(x, :partials) && x.value isa Float64
+        ps = map(p -> _scale_log_partial(Float64(p), l_tot), x.partials.values)
+        return T(v0, typeof(x.partials)(ps))
+    elseif hasproperty(x, :val) && hasproperty(x, :der) && x.val isa Float64
+        return T(v0, _scale_log_partial(Float64(x.der), l_tot))
+    elseif hasproperty(x, :v) && hasproperty(x, :der) && x.v isa Float64
+        return T(v0, _scale_log_partial(Float64(x.der), l_tot))
+    end
+    slope = l_tot > 709.782712893384 ? Inf : (l_tot < -745.1332191019412 ? 0.0 : exp(l_tot))
+    return _scale_partials_safe(v0, x, slope)
+end
+
+@inline function _combine_ratio_partials_2(v0::Float64,
+                                           xT::T, ax::Float64, xp::Float64,
+                                           θT::T, aθ::Float64, θp::Float64,
+                                           log_mult::Float64 = 0.0) where {T <: Real}
+    x_zero = (ax == 0.0) || (xT isa AbstractFloat)
+    θ_zero = (aθ == 0.0) || (θT isa AbstractFloat)
+    if x_zero && θ_zero
+        return convert(T, v0)
+    elseif x_zero
+        lθ = log_mult + log(abs(aθ)) - log(θp)
+        return _scale_partials_log_safe(v0, aθ > 0.0 ? θT : -θT, lθ)
+    elseif θ_zero
+        lx = log_mult + log(abs(ax)) - log(xp)
+        return _scale_partials_log_safe(v0, ax > 0.0 ? xT : -xT, lx)
+    end
+    _, ex = frexp(xp)
+    _, eθ = frexp(θp)
+    if abs(ex - eθ) <= 500
+        e_max = max(ex, eθ)
+        sx_p = ldexp(θp, -e_max)
+        sθ_p = ldexp(xp, -e_max)
+        cx = ax * sx_p
+        cθ = aθ * sθ_p
+        m = max(abs(cx), abs(cθ))
+        if m > 0.0 && isfinite(m)
+            nx = cx / m
+            nθ = cθ / m
+            comb = convert(T, nx) * xT + convert(T, nθ) * θT
+            l_tot = log_mult + log(m) - log(xp) - log(sx_p)
+            return _scale_partials_log_safe(v0, comb, l_tot)
+        end
+    end
+    lx = log_mult + log(abs(ax)) - log(xp)
+    lθ = log_mult + log(abs(aθ)) - log(θp)
+    l_max = max(lx, lθ)
+    if isinf(l_max)
+        nx = isinf(lx) ? sign(ax) : 0.0
+        nθ = isinf(lθ) ? sign(aθ) : 0.0
+    else
+        nx = sign(ax) * exp(lx - l_max)
+        nθ = sign(aθ) * exp(lθ - l_max)
+    end
+    comb = convert(T, nx) * xT + convert(T, nθ) * θT
+    return _scale_partials_log_safe(v0, comb, l_max)
+end
+
 @inline function _log1mexp_ad(lq::T) where {T <: Real}
     lqp = _primal_f64(lq)
     lqp >= 0.0 && return convert(T, -Inf)
-    !isfinite(lqp) && return zero(T)
-    return lqp > -0.6931471805599453 ? log(-expm1(lq)) : log1p(-exp(lq))
+    (!isfinite(lqp) || exp(lqp) == 0.0) && return zero(T)
+    return lqp > -0.6931471805599453 ? _safe_log_ad(-expm1(lq)) : log1p(-exp(lq))
 end
 
 @inline function _stirling_log_poisson_pdf_ad(a::T, z::T) where {T <: Real}
@@ -969,11 +1061,24 @@ end
         # F(x) = 0.5 * erfc(-z), where z = (log(x) - μ) / (σ * sqrt(2))
         nz = _safe_div_ad(convert(T, μ) - _safe_log_ad(convert(T, x)), convert(T, σ) * convert(T, sqrt(2.0)))
         nzp = _primal_f64(nz)
+        nzp < -27.0 && return zero(T)
         if nzp > 1e153
             return _scale_partials_safe(-Inf, nz, -Inf)
         elseif nzp > 1e9
             return -nz * nz - _safe_log_ad(convert(T, 2.0 * sqrt(π)) * nz)
         elseif nzp > 20.0
+            if _dual_has_inf(nz)
+                inv2z2_p = inv(2.0 * nzp * nzp)
+                s_p = 1.0; ds_p = 0.0; term_p = 1.0
+                for m in 1:8
+                    term_p *= -(2 * m - 1) * inv2z2_p
+                    s_p += term_p
+                    ds_p += (-2.0 * m / nzp) * term_p
+                end
+                v0 = -nzp * nzp - log(2.0 * sqrt(π) * nzp) + log(s_p)
+                slope_nz = -2.0 * nzp - 1.0 / nzp + ds_p / s_p
+                return _scale_partials_safe(v0, nz, slope_nz)
+            end
             inv2z2 = inv(convert(T, 2.0) * nz * nz)
             s = one(T)
             term = one(T)
@@ -1151,6 +1256,20 @@ end
         x_eff = tol > 0.0 ? _snap_discrete_x(d, Float64(x), tol) : Float64(x)
         return _safe_logcdf_strict(d, x_eff)
     end
+    if d isa Distributions.DiscreteNonParametric
+        xs = Distributions.support(d)
+        ps = Distributions.probs(d)
+        T = promote_type(_dist_partype(d), typeof(float(x)))
+        xp = Float64(_primal_f64(x))
+        x_snap = tol > 0.0 ? _snap_discrete_x(d, xp, tol) : xp
+        p_acc = zero(T)
+        @inbounds for i in eachindex(xs)
+            if Float64(_primal_f64(xs[i])) < x_snap
+                p_acc += convert(T, ps[i])
+            end
+        end
+        return _primal_f64(p_acc) > 0.0 ? log(p_acc) : convert(T, -Inf)
+    end
     if !_is_atom_at_ad(d, x, tol)
         return _logcdf_inclusive_ad(d, x, tol)
     end
@@ -1249,7 +1368,12 @@ end
         if _dual_has_inf(log_θ) || _dual_has_inf(z)
             θp = _primal_f64(θT)
             lpp = -log(θp) - zp
-            return _scale_partials_safe(lpp, xT, -1.0 / θp) + _scale_partials_safe(0.0, θT, (zp - 1.0) / θp)
+            if xp == 0.0
+                return _scale_partials_safe(lpp, xT + θT, -1.0 / θp)
+            elseif isinf(zp)
+                return _combine_ratio_partials_2(lpp, xT, -1.0, xp, θT, 1.0, θp, log(xp) - log(θp))
+            end
+            return _combine_ratio_partials_2(lpp, xT, -zp, xp, θT, zp - 1.0, θp)
         end
         return -log_θ - z
     elseif d isa Weibull
@@ -1279,9 +1403,9 @@ end
             ez = exp(up)
             lpp = log(kp) - log(λp) + (kp - 1.0) * lrp - ez
             dα = 1.0 / kp - lrp * expm1(up)
-            dx = kp == 1.0 ? (-1.0 / λp) : ((kp - 1.0 - kp * ez) / xp)
-            dλ = kp * expm1(up) / λp
-            return _scale_partials_safe(lpp, kT, dα) + _scale_partials_safe(0.0, xT, dx) + _scale_partials_safe(0.0, λT, dλ)
+            ax_w = kp == 1.0 ? -ez : (kp - 1.0 - kp * ez)
+            aλ_w = kp * expm1(up)
+            return _combine_ratio_partials_2(lpp, xT, ax_w, xp, λT, aλ_w, λp) + _scale_partials_safe(0.0, kT, dα)
         end
         zk = exp(up) == 0.0 ? zero(T) : exp(u)
         return _safe_log_ad(kT) - log_λ + (kT - one(T)) * log_z - zk
@@ -1310,11 +1434,20 @@ end
             lpp = (kp > 100.0 ? _stirling_log_poisson_pdf_f64(kp, zp) :
                    ((kp - 1.0) * log(zp) - zp - SpecialFunctions.loggamma(kp))) - log(θp)
             dk = log(zp) - SpecialFunctions.digamma(kp)
-            dx = kp == 1.0 ? (-1.0 / θp) : ((kp - 1.0 - zp) / xp)
-            dθ = (zp - kp) / θp
-            return _scale_partials_safe(lpp, kT, dk) + _scale_partials_safe(0.0, xT, dx) + _scale_partials_safe(0.0, θT, dθ)
+            return _combine_ratio_partials_2(lpp, xT, kp - 1.0 - zp, xp, θT, zp - kp, θp) + _scale_partials_safe(0.0, kT, dk)
         elseif kp > 100.0 && zp > 0.0 && isfinite(zp)
             return _stirling_log_poisson_pdf_ad(kT, z) - log_θ
+        elseif zp == 0.0 && (_dual_has_inf(log_θ) || _dual_has_inf(log_x))
+            θp = _primal_f64(θT)
+            lrp = log(xp) - log(θp)
+            lpp = (kp - 1.0) * lrp - log(θp) - SpecialFunctions.loggamma(kp)
+            dk = lrp - SpecialFunctions.digamma(kp)
+            ax_g = kp == 1.0 ? 0.0 : (kp - 1.0)
+            res = _combine_ratio_partials_2(lpp, xT, ax_g, xp, θT, -kp, θp)
+            if kp == 1.0 && !(xT isa AbstractFloat)
+                res += _scale_partials_safe(0.0, xT, -1.0 / θp)
+            end
+            return res + _scale_partials_safe(0.0, kT, dk)
         end
         return (kT - one(T)) * (log_x - log_θ) - z - log_θ - SpecialFunctions.loggamma(kT)
     elseif d isa LogNormal
@@ -1331,10 +1464,23 @@ end
             return abs(vp - xp) <= t_use ? zero(T) : T(-Inf)
         end
         xp <= 0.0 && return convert(T, -Inf)
-        lx = _safe_log_ad(convert(T, x))
+        xT = convert(T, x)
+        μT = convert(T, μ)
         σT = convert(T, σ)
-        z = _safe_div_ad(lx - convert(T, μ), σT)
-        z2 = (_primal_f64(z) == 0.0 && _dual_has_inf(z)) ? zero(T) : (z * z)
+        lx = _safe_log_ad(xT)
+        z = _safe_div_ad(lx - μT, σT)
+        zp_ln = _primal_f64(z)
+        if abs(zp_ln) > 1e153
+            return _scale_partials_safe(-Inf, z, -copysign(Inf, zp_ln))
+        elseif _dual_has_inf(lx) || _dual_has_inf(z)
+            σp = _primal_f64(σT)
+            lpp = -log(xp) - log(σp) - 0.5 * log(2π) - 0.5 * zp_ln * zp_ln
+            dx_num = -(1.0 + zp_ln / σp)
+            dσ_num = zp_ln * zp_ln - 1.0
+            dμ_val = zp_ln / σp
+            return _combine_ratio_partials_2(lpp, xT, dx_num, xp, σT, dσ_num, σp) + _scale_partials_safe(0.0, μT, dμ_val)
+        end
+        z2 = z * z
         return -lx - _safe_log_ad(σT) - convert(T, 0.5 * log(2π)) - convert(T, 0.5) * z2
     elseif d isa Dirac
         v = d.value
@@ -1507,9 +1653,7 @@ end
             λp = _primal_f64(λT)
             lrp = log(xp) - log(λp)
             dk = -ez * lrp
-            dx = -kp * exp(up - log(xp))
-            dλ = kp * exp(up - log(λp))
-            return _scale_partials_safe(-ez, kT, dk) + _scale_partials_safe(0.0, xT, dx) + _scale_partials_safe(0.0, λT, dλ)
+            return _combine_ratio_partials_2(-ez, xT, -1.0, xp, λT, 1.0, λp, log(kp) + up) + _scale_partials_safe(0.0, kT, dk)
         end
         return -exp(u)
     elseif d isa Gamma || d isa Erlang
@@ -1528,8 +1672,33 @@ end
         zp = _primal_f64(z)
         if isinf(zp) && zp > 0.0
             return convert(T, -Inf)
+        end
+        kp = _primal_f64(kT)
+        θp = _primal_f64(θT)
+        log_x = _safe_log_ad(xT)
+        log_θ = _safe_log_ad(θT)
+        if (_dual_has_inf(z) || _dual_has_inf(log_x) || _dual_has_inf(log_θ)) &&
+           !_is_nested_dual(kT) && !_is_nested_dual(θT) && !_is_nested_dual(xT)
+            logq0 = zp == 0.0 ? begin
+                lp_p = kp * (log(xp) - log(θp)) - SpecialFunctions.loggamma(kp + 1.0)
+                lp_p < -745.1332191019412 ? 0.0 : (lp_p > -0.6931471805599453 ? log(-expm1(lp_p)) : log1p(-exp(lp_p)))
+            end : _safe_logccdf(Gamma(kp, 1.0), zp)
+            log_pdf_z = (zp > 0.0 && kp > 100.0) ? (_stirling_log_poisson_pdf_f64(kp, zp) + log(zp)) :
+                        (kp * (log(xp) - log(θp)) - zp - SpecialFunctions.loggamma(kp))
+            res = _combine_ratio_partials_2(logq0, xT, -1.0, xp, θT, 1.0, θp, log_pdf_z - logq0)
+            if !(kT isa AbstractFloat) && zp > 0.0
+                res += _gamma_logq_ad(kT, convert(T, zp)) - convert(T, logq0)
+            elseif !(kT isa AbstractFloat) && zp == 0.0
+                lp_p = kp * (log(xp) - log(θp)) - SpecialFunctions.loggamma(kp + 1.0)
+                if exp(lp_p) > 0.0
+                    p0 = exp(lp_p)
+                    dk = -p0 * ((log(xp) - log(θp)) - SpecialFunctions.digamma(kp + 1.0)) / max(1e-300, 1.0 - p0)
+                    res += _scale_partials_safe(0.0, kT, dk)
+                end
+            end
+            return res
         elseif zp == 0.0
-            log_P = kT * (_safe_log_ad(xT) - _safe_log_ad(θT)) - SpecialFunctions.loggamma(kT + one(T))
+            log_P = kT * (log_x - log_θ) - SpecialFunctions.loggamma(kT + one(T))
             lp_p = _primal_f64(log_P)
             lp_p < -1490.0 && return zero(T)
             if lp_p < -650.0
@@ -1559,11 +1728,24 @@ end
         end
         z = _safe_div_ad(_safe_log_ad(convert(T, x)) - convert(T, μ), convert(T, σ) * convert(T, sqrt(2.0)))
         zp_ln = _primal_f64(z)
+        zp_ln < -27.0 && return zero(T)
         if zp_ln > 1e153
             return _scale_partials_safe(-Inf, z, -Inf)
         elseif zp_ln > 1e9
             return -z * z - _safe_log_ad(convert(T, 2.0 * sqrt(π)) * z)
         elseif zp_ln > 20.0
+            if _dual_has_inf(z)
+                inv2z2_p = inv(2.0 * zp_ln * zp_ln)
+                s_p = 1.0; ds_p = 0.0; term_p = 1.0
+                for m in 1:8
+                    term_p *= -(2 * m - 1) * inv2z2_p
+                    s_p += term_p
+                    ds_p += (-2.0 * m / zp_ln) * term_p
+                end
+                v0 = -zp_ln * zp_ln - log(2.0 * sqrt(π) * zp_ln) + log(s_p)
+                slope_z = -2.0 * zp_ln - 1.0 / zp_ln + ds_p / s_p
+                return _scale_partials_safe(v0, z, slope_z)
+            end
             # Asymptotic expansion of log(0.5 * erfc(z)) for z > 20: accurate to < 1e-17
             # in both value and ForwardDiff derivatives, with zero Float64 underflow!
             inv2z2 = inv(convert(T, 2.0) * z * z)

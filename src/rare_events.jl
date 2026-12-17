@@ -324,7 +324,9 @@ end
         isinf(x) && return (μ1 > μ0 ? -Inf : Inf)
         x <= 0.0 && return (μ1 > μ0 ? Inf : -Inf)
         mid = 0.5 * μ0 + 0.5 * μ1
-        return -((log(x) - mid) / σ) * ((μ1 - μ0) / σ)
+        d_mid = log(x) - mid
+        d_mid == 0.0 && return 0.0
+        return -(d_mid / σ) * ((μ1 - μ0) / σ)
     else
         return Float64(Distributions.logpdf(d_orig, x)) - Float64(Distributions.logpdf(d_tilt, x))
     end

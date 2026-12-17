@@ -1954,11 +1954,11 @@ function _get_multilayer_net_scaled(ml::MultiLayer; prob_mode::Bool = false)::Tu
             length(grp) < 2 && continue
             denom = layer.freq_dep ? Float64(length(grp)) : 1.0
             w_raw = β_l / denom
-            if w_raw < floatmin(Float64)
-                needs_scale = true
-            end
             _, ed = frexp(denom)
             et = eβ - ed
+            if w_raw < floatmin(Float64) || (!prob_mode && et > 900)
+                needs_scale = true
+            end
             et < e_min && (e_min = et)
             et > e_max && (e_max = et)
         end
@@ -1966,7 +1966,7 @@ function _get_multilayer_net_scaled(ml::MultiLayer; prob_mode::Bool = false)::Tu
     if !needs_scale
         return (_get_cached_multilayer_net(ml; prob_mode = prob_mode), 0)
     end
-    local_w_exp = min(0, max(e_min, e_max - 900))
+    local_w_exp = (!prob_mode && e_max > 900) ? (e_max - 900) : min(0, max(e_min, e_max - 900))
     N = ml.N
     w_maps = [Dict{Int, Float64}() for _ in 1:N]
     for layer in ml.layers

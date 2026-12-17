@@ -547,6 +547,14 @@ end
     return dev - T(0.5) * (log(T(2π)) + log(yf)) - _stirling_B(yf)
 end
 
+@inline function _safe_loggamma_ad(x::T) where {T <: Real}
+    xp = _primal_f64(x)
+    if !(x isa AbstractFloat) && 0.0 < xp < 1e-150
+        return SpecialFunctions.loggamma(x + one(T)) - _safe_log_ad(x)
+    end
+    return SpecialFunctions.loggamma(x)
+end
+
 @inline function _log1p_ratio(μf::T, ϕf::T) where {T <: Real}
     μp = _primal_val(μf)
     ϕp = _primal_val(ϕf)
@@ -555,6 +563,9 @@ end
         return log1p(_safe_div_ad(μf, ϕf))
     end
     d_log = _safe_log_ad(μf) - _safe_log_ad(ϕf)
+    if _primal_f64(d_log) > 40.0
+        return d_log
+    end
     return d_log + log1p(exp(-d_log))
 end
 
@@ -699,27 +710,49 @@ end
         end
         return _logpmf_poisson(yf, μ_lim)
     end
-    lϕ = log(ϕf)
+    lϕ = _safe_log_ad(ϕf)
     diff_l = lμ - lϕ
     diff_lp = _primal_val(diff_l)
     has_inf_lμ = _dual_has_inf(lμ)
-    if has_inf_lμ
-        # Exact non-cancelling chain rule when lμ carries an infinite AD partial:
-        # ∂/∂(lμ) [y*lμ - (ϕ + y)*log(1 + exp(lμ - lϕ))] = (y - ϕ*exp(diff_lp)) / (1 + exp(diff_lp))
-        base = convert(T, _logpmf_negbin_logmean(y, lμp, ϕ))
-        slope_lμ = if diff_lp <= 0.0
-            e_d = exp(diff_lp)
-            (yp - ϕp * e_d) / (1.0 + e_d)
-        else
-            e_m = exp(-diff_lp)
-            (yp * e_m - ϕp) / (1.0 + e_m)
+    has_inf_lϕ = _dual_has_inf(lϕ)
+    if has_inf_lμ || has_inf_lϕ
+        # Exact non-cancelling chain rule when lμ or lϕ carries an infinite AD partial
+        base = convert(T, _logpmf_negbin_logmean(y, lμp, ϕp))
+        res = base
+        if has_inf_lμ || !(lμ isa AbstractFloat)
+            slope_lμ = if diff_lp <= 0.0
+                e_d = exp(diff_lp)
+                (yp - ϕp * e_d) / (1.0 + e_d)
+            else
+                e_m = exp(-diff_lp)
+                (yp * e_m - ϕp) / (1.0 + e_m)
+            end
+            if slope_lμ != 0.0
+                res += _scale_partials_safe(0.0, lμ, slope_lμ)
+            end
         end
-        slope_lμ == 0.0 && return base
-        return base + convert(T, slope_lμ) * (lμ - convert(T, lμp))
+        if has_inf_lϕ || !(ϕf isa AbstractFloat)
+            # ∂/∂ϕ [loggamma(y+ϕ) - loggamma(ϕ) + y*lμ + ϕ*lϕ - (ϕ+y)*log(ϕ+μ)]
+            # = ∑_{j=1}^{y-1} 1/(ϕ+j) + (1/ϕ)*(exp(diff_lp) - (y-1))/(exp(diff_lp)+1) - log(1+exp(diff_lp)) + 1/(1+exp(-diff_lp))
+            log1p_ed = diff_lp > 40.0 ? diff_lp : (diff_lp > 0.0 ? (diff_lp + log1p(exp(-diff_lp))) : log1p(exp(diff_lp)))
+            sig_ed = diff_lp <= 0.0 ? (exp(diff_lp) / (1.0 + exp(diff_lp))) : (1.0 / (1.0 + exp(-diff_lp)))
+            slope_ϕ = if yp == 0
+                sig_ed - log1p_ed
+            else
+                num_rat = diff_lp <= 0.0 ? ((exp(diff_lp) - (yp - 1.0)) / (1.0 + exp(diff_lp))) :
+                                           ((1.0 - (yp - 1.0) * exp(-diff_lp)) / (1.0 + exp(-diff_lp)))
+                s_rest = (SpecialFunctions.digamma(yp + ϕp) - SpecialFunctions.digamma(1.0 + ϕp)) + sig_ed - log1p_ed
+                num_rat == 0.0 ? s_rest : (num_rat / ϕp + s_rest)
+            end
+            if slope_ϕ != 0.0
+                res += _scale_partials_safe(0.0, ϕf, slope_ϕ)
+            end
+        end
+        return res
     end
     # lϕ - log_sum = -log1p(exp(diff_l)) = -(diff_l + log1p(exp(-diff_l))) when diff_l >= 0
     neg_l1p = if diff_lp >= 0
-        diff_lp > 740.0 ? -diff_l : -(diff_l + log1p(exp(-diff_l)))
+        diff_lp > 40.0 ? -diff_l : -(diff_l + log1p(exp(-diff_l)))
     elseif diff_lp < -740.0
         zero(T)
     else
@@ -741,13 +774,13 @@ end
         return phi_neg_l1p
     end
     lμ_minus_sum = if diff_lp >= 0
-        diff_lp > 740.0 ? zero(T) : -log1p(exp(-diff_l))
+        diff_lp > 40.0 ? zero(T) : -log1p(exp(-diff_l))
     elseif diff_lp < -740.0
         diff_l
     else
         diff_l - log1p(exp(diff_l))
     end
-    if yp <= 1024 && (ϕp > 1e5 * max(one(yp), yp) || diff_lp < -5.0)
+    if yp <= 1024 && ϕp > 1e-100 && (ϕp > 1e5 * max(one(yp), yp) || diff_lp < -5.0)
         yi = Int(yp)
         # Rising-factorial form: ∑_{j=0}^{y-1} log(ϕ + j) - loggamma(y+1) = y*log(ϕ) + ∑ log1p(j/ϕ) - loggamma(y+1)
         # Combined with ϕ*(lϕ - log_sum) + y*(lμ - log_sum) = y*lμ + ϕ*neg_l1p + y*neg_l1p + ∑ log1p(j/ϕ) - loggamma(y+1)
@@ -769,9 +802,9 @@ end
         log_gamma_ratio = (ϕf - one(T)) * log(yf) + yf * (_l1mx(r_ϕy) - _l1mx(r_1y)) +
                           (ϕf - convert(T, 0.5)) * log1p(r_ϕy) - convert(T, 0.5) * log1p(r_1y) +
                           _stirling_B(yf + ϕf) - _stirling_B(yf + one(T))
-        return log_gamma_ratio - SpecialFunctions.loggamma(ϕf) + phi_neg_l1p + yf * lμ_minus_sum
+        return log_gamma_ratio - _safe_loggamma_ad(ϕf) + phi_neg_l1p + yf * lμ_minus_sum
     end
-    return SpecialFunctions.loggamma(ϕf + yf) - SpecialFunctions.loggamma(ϕf) -
+    return SpecialFunctions.loggamma(ϕf + yf) - _safe_loggamma_ad(ϕf) -
            SpecialFunctions.loggamma(yf + one(T)) + phi_neg_l1p + yf * lμ_minus_sum
 end
 
@@ -794,7 +827,7 @@ end
     end
     (μp <= 0 || isinf(μp)) && return convert(T, -Inf)
     # NB(r = ϕ, p = ϕ / (ϕ + μ))
-    if isinteger(yp) && yp <= 1024 && (ϕp > 1e5 * max(one(yp), yp) || μp < 0.01 * ϕp || !isfinite(ϕp + μp))
+    if isinteger(yp) && yp <= 1024 && ϕp > 1e-100 && (ϕp > 1e5 * max(one(yp), yp) || μp < 0.01 * ϕp || !isfinite(ϕp + μp))
         yi = Int(yp)
         # Exact rising-factorial form avoiding loggamma(ϕ+y) - loggamma(ϕ) cancellation & ϕ + μ overflow:
         # ∑_{j=0}^{y-1} log((ϕ + j) / (ϕ + μ)) + y*log(μ) - loggamma(y+1) - ϕ*log(1 + μ/ϕ)
@@ -843,14 +876,14 @@ end
             yϕ = yf + ϕf
             lg_diff = (ϕf - one(T)) * log(yf) + (yϕ - T(0.5)) * log1p(ϕf / yf) - ϕf +
                       _stirling_B(yϕ) - _stirling_B(yf)
-            return lg_diff - SpecialFunctions.loggamma(ϕf) - ϕf * _log1p_ratio(μf, ϕf) - yf * _log1p_ratio(ϕf, μf)
+            return lg_diff - _safe_loggamma_ad(ϕf) - _phi_log1p_ratio(μf, ϕf) - yf * _log1p_ratio(ϕf, μf)
         end
     end
     return SpecialFunctions.loggamma(yf + ϕf) -
-           SpecialFunctions.loggamma(ϕf) -
+           _safe_loggamma_ad(ϕf) -
            SpecialFunctions.loggamma(yf + one(T)) -
-           ϕf * _log1p_ratio(μf, ϕf) +
-           yf * (log(μf) - log(ϕf + μf))
+           _phi_log1p_ratio(μf, ϕf) -
+           yf * _log1p_ratio(ϕf, μf)
 end
 
 # ---------------------------------------------------------------------------
@@ -880,7 +913,7 @@ function _draw_from_base(obs::PoissonReporting, sig::Vector{Float64}, rng::Abstr
     for k in eachindex(sig)
         λ = max(0.0, ρ * sig[k] + bg)
         expected[k] = λ
-        counts[k] = λ == 0.0 ? 0 : rand(rng, Poisson(λ))
+        counts[k] = λ == 0.0 ? 0 : (λ >= 9.0e18 || !isfinite(λ) ? typemax(Int) : rand(rng, Poisson(λ)))
     end
     return counts, expected
 end
@@ -899,19 +932,19 @@ function _draw_from_base(obs::NegativeBinomialReporting, sig::Vector{Float64}, r
             counts[k] = 0
         elseif θ_g == 0.0 || ϕ >= 1e12 * max(1.0, μ)
             # Exact Poisson limit when ϕ / (ϕ + μ) rounds near 1.0 (or μ/ϕ underflows to 0)
-            counts[k] = rand(rng, Poisson(μ))
+            counts[k] = (μ >= 9.0e18 || !isfinite(μ)) ? typemax(Int) : rand(rng, Poisson(μ))
         elseif !isfinite(θ_g)
             g_unit = rand(rng, Gamma(ϕ, 1.0))
             if g_unit == 0.0
                 counts[k] = 0
             else
                 λ_g = exp(log(g_unit) + log(μ) - log(ϕ))
-                counts[k] = λ_g == 0.0 ? 0 : (isfinite(λ_g) ? rand(rng, Poisson(λ_g)) : typemax(Int))
+                counts[k] = λ_g == 0.0 ? 0 : ((isfinite(λ_g) && λ_g < 9.0e18) ? rand(rng, Poisson(λ_g)) : typemax(Int))
             end
         else
             # Gamma-Poisson mixture is exact and numerically stable across all finite ϕ > 0
             λ_g = rand(rng, Gamma(ϕ, θ_g))
-            counts[k] = λ_g == 0.0 ? 0 : rand(rng, Poisson(λ_g))
+            counts[k] = λ_g == 0.0 ? 0 : ((isfinite(λ_g) && λ_g < 9.0e18) ? rand(rng, Poisson(λ_g)) : typemax(Int))
         end
     end
     return counts, expected

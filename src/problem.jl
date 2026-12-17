@@ -563,7 +563,7 @@ function Base.getindex(sol::SellkeSolution, sym)
     catch e
         e isa KeyError || rethrow()
     end
-    sname = _species_symbol(sym)
+    sname = Base.@lock _SYMBOLICS_LOCK _species_symbol(sym)
     obs_vals = _eval_observed_series(sol, sname)
     obs_vals !== nothing && return obs_vals
     throw(KeyError(sym))

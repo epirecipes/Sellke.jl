@@ -193,8 +193,9 @@ function hybrid_saltation_sensitivity(a::Real, b::Real, β::Real, η::Real,
         u_cross = 0.0
         log_hdot = log_rate0
         dt_star_dβ = -exp(log_t_star - log(βf))
-        y_avg = y0f + 0.5 * af * t_star
-        dt_star_dη = if isfinite(y_avg) && t_star > 0.0
+        half_at = 0.5 * (af * t_star)
+        y_avg = y0f + half_at
+        dt_star_dη = if y0f != 0.0 && af != 0.0 && abs(half_at) >= floatmin(Float64) && isfinite(y_avg) && t_star > 0.0
             y_avg == 0.0 ? 0.0 : (-sign(y_avg) * exp(log(abs(y_avg)) + log_t_star))
         else
             s1 = y0f == 0.0 ? 0.0 : sign(y0f)
@@ -211,8 +212,9 @@ function hybrid_saltation_sensitivity(a::Real, b::Real, β::Real, η::Real,
         u_cross = sgn_k * exp(log_abs_k + log_t_star)
         log_hdot = log_rate0 + u_cross
         dt_star_dβ = -exp(log_t_star - log(βf))
-        y_avg = y0f + 0.5 * af * t_star
-        dt_star_dη = if isfinite(y_avg) && t_star > 0.0
+        half_at = 0.5 * (af * t_star)
+        y_avg = y0f + half_at
+        dt_star_dη = if y0f != 0.0 && af != 0.0 && abs(half_at) >= floatmin(Float64) && isfinite(y_avg) && t_star > 0.0
             y_avg == 0.0 ? 0.0 : (-sign(y_avg) * exp(log(abs(y_avg)) + log_t_star))
         else
             s1 = y0f == 0.0 ? 0.0 : sign(y0f)
@@ -288,8 +290,9 @@ function hybrid_saltation_sensitivity(a::Real, b::Real, β::Real, η::Real,
         lj = log(abs(jump_vel))
         sj = sign(jump_vel)
         if k_zero || (log_abs_k + log(Qf) - log_rate0) < -27.631021115928547
-            y_avg = y0f + 0.5 * af * t_star
-            if isfinite(y_avg) && t_star > 0.0
+            half_at = 0.5 * (af * t_star)
+            y_avg = y0f + half_at
+            if y0f != 0.0 && af != 0.0 && abs(half_at) >= floatmin(Float64) && isfinite(y_avg) && t_star > 0.0
                 y_avg == 0.0 ? 0.0 : (-sj * sign(y_avg) * exp(lj + log(abs(y_avg)) + log_t_star))
             else
                 s1 = y0f == 0.0 ? 0.0 : (sj * sign(y0f))

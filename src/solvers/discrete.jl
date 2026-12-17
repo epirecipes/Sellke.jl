@@ -262,9 +262,11 @@ end
                 end
                 e = draw_exp(noise, LANE_DWELL, entity_id, 0, hop_step)
                 λ = -log1p(-p)
-                steps = max(1.0, ceil(e / λ - 1e-12))
-                τ_d = steps * dt
-                @inbounds return (τ_d, (e / λ) * dt, _dest_to_int(spec.dest_idxs[1]), spec.rx_idxs[1])
+                q_raw = e / λ
+                τ_raw = isfinite(q_raw) ? (q_raw * dt) : (isfinite(e) ? exp(log(e) - log(λ) + log(dt)) : Inf)
+                τ_d = (isfinite(q_raw) && q_raw < ldexp(1.0, 53)) ? (max(1.0, ceil(q_raw - 1e-12)) * dt) : τ_raw
+                isfinite(τ_d) || (τ_d = τ_raw)
+                @inbounds return (τ_d, τ_raw, _dest_to_int(spec.dest_idxs[1]), spec.rx_idxs[1])
             else
                 # Multiple competing Markov exits with per-step probabilities p_j ∈ [0, 1]
                 # Exact log-survival decomposition: total escape = ∏ (1 - p_j)
@@ -306,7 +308,10 @@ end
                 end
                 λ_tot <= 0.0 && return (Inf, Inf, 0, 0)
                 e = draw_exp(noise, LANE_DWELL, entity_id, 0, hop_step)
-                steps = max(1.0, ceil(e / λ_tot - 1e-12))
+                q_raw = e / λ_tot
+                τ_raw = isfinite(q_raw) ? (q_raw * dt) : (isfinite(e) ? exp(log(e) - log(λ_tot) + log(dt)) : Inf)
+                τ_d = (isfinite(q_raw) && q_raw < ldexp(1.0, 53)) ? (max(1.0, ceil(q_raw - 1e-12)) * dt) : τ_raw
+                isfinite(τ_d) || (τ_d = τ_raw)
                 # Pick destination proportionally to -log(1 - p_j)
                 u_pick = draw_uniform(noise, LANE_BRANCH, entity_id, 0, hop_step) * λ_tot
                 acc = 0.0
@@ -320,17 +325,17 @@ end
                         break
                     end
                 end
-                @inbounds return (steps * dt, (e / λ_tot) * dt, _dest_to_int(spec.dest_idxs[chosen]), spec.rx_idxs[chosen])
+                @inbounds return (τ_d, τ_raw, _dest_to_int(spec.dest_idxs[chosen]), spec.rx_idxs[chosen])
             end
         else
             # Exact discrete-time geometric sojourn with p_step = 1 - exp(-total_rate * dt)
             # Coupled monotonically to continuous-time dwell e / total_rate!
             e = draw_exp(noise, LANE_DWELL, entity_id, 0, hop_step)
             τ_cont = _div_total_rate(e, spec)
-            steps = max(1.0, ceil(τ_cont / dt - 1e-12))
+            τ_d = τ_cont <= 0.0 ? dt : _quantize_dwell_to_grid(τ_cont, dt, :ceil)
             k = length(spec.rx_idxs) == 1 ? 1 :
                 draw_categorical(noise, spec.rates, entity_id, 0, hop_step)
-            @inbounds return (steps * dt, τ_cont, _dest_to_int(spec.dest_idxs[k]), spec.rx_idxs[k])
+            @inbounds return (τ_d, τ_cont, _dest_to_int(spec.dest_idxs[k]), spec.rx_idxs[k])
         end
     else
         τ_raw, d_int, rx = _sample_autonomous_hop_at(noise, spec, entity_id, hop_step, t_enter)
@@ -2052,7 +2057,12 @@ function _discrete_wellmixed_inner_loop!(
                 rk > 0.0 || continue
                 r_idx = entry_rxs[k]
                 λ_e = rk * step_dt
-                m_arr = round(Int, draw_from_dist(noise, LANE_CHANNEL, Poisson(λ_e), r_idx, 0, step_idx))
+                m_arr = if !isfinite(λ_e) || λ_e >= 1e15
+                    rem_ev = maxevents - st.n_events
+                    rem_ev <= 0 ? 1 : (rem_ev < typemax(Int) ? rem_ev + 1 : typemax(Int))
+                else
+                    round(Int, draw_from_dist(noise, LANE_CHANNEL, Poisson(λ_e), r_idx, 0, step_idx))
+                end
                 m_arr > 0 || continue
                 rx = reactions[r_idx]
                 dest = sc.reaction_dests[r_idx]
@@ -3508,7 +3518,7 @@ function _simulate_discrete_network_graph(report::CompilationReport,
         empty!(pending_tree_nids)
 
         # 1. Advance pressure on all exposed susceptibles; collect those crossing Q[i]
-        scale_dt = hazard_mode === :probability ? 1.0 : (step_dt * κ_scale)
+        scale_dt_v, scale_dt_e = hazard_mode === :probability ? (1.0, 0) : _lr_me_mul(step_dt, 0, κ_scale, 0)
         λ_glob_cur = λ_glob_tot_ref[]
         λ_glob_v_cur = λ_glob_v_ref[]
         λ_glob_e_cur = λ_glob_e_ref[]
@@ -3539,7 +3549,7 @@ function _simulate_discrete_network_graph(report::CompilationReport,
                 sort!(newly_infected)
             else
                 if λ_glob_v_cur > 0.0
-                    dgv, dge = _lr_me_mul(λ_glob_v_cur, λ_glob_e_cur, scale_dt, 0)
+                    dgv, dge = _lr_me_mul(λ_glob_v_cur, λ_glob_e_cur, scale_dt_v, scale_dt_e)
                     agv, age = _lr_me_add(A_glob_v_ref[], A_glob_e_ref[], dgv, dge)
                     A_glob_v_ref[] = agv; A_glob_e_ref[] = age
                     A_glob = _lr_me_to_f64(agv, age)
@@ -3567,7 +3577,7 @@ function _simulate_discrete_network_graph(report::CompilationReport,
                             continue
                         end
                     else
-                        dlv, dle = _lr_me_mul(λ_in_v[i], λ_in_e[i], scale_dt, 0)
+                        dlv, dle = _lr_me_mul(λ_in_v[i], λ_in_e[i], scale_dt_v, scale_dt_e)
                         A_val[i], A_exp[i] = _lr_me_add(A_val[i], A_exp[i], dlv, dle)
                         A[i] = A_glob_base_v[i] > 0.0 ?
                                (_lr_me_to_f64(A_val[i], A_exp[i]) - _lr_me_to_f64(A_glob_base_v[i], A_glob_base_e[i])) :
@@ -3645,7 +3655,7 @@ function _simulate_discrete_network_graph(report::CompilationReport,
                 end
                 force_inf_i = inf_edge_cnt[i] > 0
                 if !force_inf_i
-                    dlv, dle = _lr_me_mul(λ_in_v[i], λ_in_e[i], scale_dt, 0)
+                    dlv, dle = _lr_me_mul(λ_in_v[i], λ_in_e[i], scale_dt_v, scale_dt_e)
                     A_val[i], A_exp[i] = _lr_me_add(A_val[i], A_exp[i], dlv, dle)
                     A[i] = _lr_me_to_f64(A_val[i], A_exp[i])
                 end
