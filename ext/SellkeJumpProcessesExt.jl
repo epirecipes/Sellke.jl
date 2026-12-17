@@ -52,7 +52,7 @@ function _build_jump_problem(prob::Sellke.SellkeProblem,
                                          kwargs...)
     end
 
-    if low.expanded && eff_cf.jump_affect! !== nothing
+    if (!isempty(low.stage_map) || any(<=(0), low.orig_rx_idxs)) && eff_cf.jump_affect! !== nothing
         throw(ArgumentError("Cannot combine `ContinuousFlow` with `jump_affect!` and `expand_erlang = true` because Erlang stage expansion renumbers reactions; use `SellkeHybrid(...)` directly."))
     end
 
@@ -158,10 +158,11 @@ function _build_jump_problem(prob::Sellke.SellkeProblem,
                 if !isfinite(mv_p) || (!(hm isa Sellke._FlowHazardMult) && mv_p < -1e-12)
                     throw(DomainError(mv, "ContinuousFlow hazard_multiplier returned invalid value $mv at t=$t for group $gid_r."))
                 end
-                rv = mv_p > 0.0 ? rv * mv : zero(rv * mv)
+                rv = mv_p >= 0.0 ? rv * mv : zero(rv * mv)
             end
             return rv
         end
+        orig_r_idx = low.orig_rx_idxs[r_idx]
         affect_fn! = integrator -> begin
             @inbounds for (si, dn) in net_r
                 integrator.u[si] += dn
@@ -169,7 +170,7 @@ function _build_jump_problem(prob::Sellke.SellkeProblem,
             if ja! !== nothing
                 xd = @view integrator.u[1:n_sp]
                 xc = @view integrator.u[(n_sp + 1):(n_sp + n_xc)]
-                ja!(xc, xd, r_idx, integrator.t)
+                ja!(xc, xd, orig_r_idx, integrator.t)
             end
             return nothing
         end

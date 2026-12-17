@@ -830,7 +830,8 @@ function _apply_hybrid_state_pulses!(pulses::Vector{StatePulse}, t::Float64,
                                      driven_inf_weights::Vector{Dict{UInt64, Float64}},
                                      u_eff_exp::Union{Nothing, Vector{Int}} = nothing,
                                      Λ_val::Union{Nothing, Vector{Float64}} = nothing,
-                                     Λ_exp::Union{Nothing, Vector{Int}} = nothing)
+                                     Λ_exp::Union{Nothing, Vector{Int}} = nothing,
+                                     total_Λ::Union{Nothing, Vector{Float64}} = nothing)
     isempty(pulses) && return (false, event_heap)
     changed = false
     is_auto = plan.is_auto
@@ -950,7 +951,7 @@ function _apply_hybrid_state_pulses!(pulses::Vector{StatePulse}, t::Float64,
                 if use_pools && dst_c != 0
                     for _ in 1:n_move
                         eid_d = _insert_reentrant!(pools[dst_c], Λ, groups_by_class[dst_c], noise;
-                                                   Λ_val = Λ_val, Λ_exp = Λ_exp)
+                                                   total_Λ = total_Λ, Λ_val = Λ_val, Λ_exp = Λ_exp)
                         if d_inf_dst !== nothing || has_k_dst
                             ι_d = d_inf_dst === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_INF, d_inf_dst, eid_d, dst, 1)
                             driven_inf_weights[dst][eid_d] = ι_d
@@ -1011,7 +1012,7 @@ function _apply_hybrid_state_pulses!(pulses::Vector{StatePulse}, t::Float64,
                 if use_pools && dst_c != 0
                     for _ in 1:n_add
                         eid_d = _insert_reentrant!(pools[dst_c], Λ, groups_by_class[dst_c], noise;
-                                                   Λ_val = Λ_val, Λ_exp = Λ_exp)
+                                                   total_Λ = total_Λ, Λ_val = Λ_val, Λ_exp = Λ_exp)
                         if d_inf_dst !== nothing || has_k_dst
                             ι_d = d_inf_dst === nothing ? 1.0 : draw_from_dist(noise, LANE_HET_INF, d_inf_dst, eid_d, dst, 1)
                             driven_inf_weights[dst][eid_d] = ι_d
@@ -2171,7 +2172,9 @@ function _step_calendar_time!(
     Λ_exp::Union{Nothing, Vector{Int}} = nothing,
     has_time_dep::Bool = true,
     h_exp::Union{Nothing, Vector{Int}} = nothing,
-    gh_exp::Union{Nothing, Vector{Int}} = nothing
+    gh_exp::Union{Nothing, Vector{Int}} = nothing,
+    total_Λ::Union{Nothing, Vector{Float64}} = nothing,
+    st::Any = nothing
 ) where {A, FH, FB, FE, CF, K, AM}
     n_xc = length(xc)
     nG = length(groups)
@@ -2283,13 +2286,17 @@ function _step_calendar_time!(
                 q_w = _peek_group_threshold(pools[grp_w.class_idx], grp_w.group_local)
                 if isfinite(q_w) && Λ[g_win] < q_w
                     Λ[g_win] = q_w
+                    if Λ_val !== nothing && Λ_exp !== nothing
+                        Λ_val[g_win], Λ_exp[g_win] = _lr_me_norm(q_w, 0)
+                    end
                 end
             end
             g_win_is_ov = (ev_kind === :driven && g_win > 0) ? group_is_ov[g_win] : false
             @inbounds for g in 1:nG
                 if !isfinite(Λ[g])
                     grp_ov = groups[g]
-                    _rebase_pool_group!(pools[grp_ov.class_idx], grp_ov.group_local, g, Λ, nothing, Λ_val, Λ_exp)
+                    _rebase_pool_group!(pools[grp_ov.class_idx], grp_ov.group_local, g, Λ, total_Λ, Λ_val, Λ_exp)
+                    st !== nothing && (st.rebase_count += 1)
                 end
             end
             return (t_cross = t_cross_pc, event_kind = ev_kind, g_star = g_win, e_star = e_win, g_star_is_ov = g_win_is_ov)
@@ -2432,6 +2439,9 @@ function _step_calendar_time!(
             q_s = _peek_group_threshold(pools[grp_s.class_idx], grp_s.group_local)
             if isfinite(q_s) && Λ[g_star] < q_s
                 Λ[g_star] = q_s
+                if Λ_val !== nothing && Λ_exp !== nothing
+                    Λ_val[g_star], Λ_exp[g_star] = _lr_me_norm(q_s, 0)
+                end
             end
         end
     end
@@ -2439,7 +2449,8 @@ function _step_calendar_time!(
     @inbounds for g in 1:nG
         if !isfinite(Λ[g])
             grp_ov = groups[g]
-            _rebase_pool_group!(pools[grp_ov.class_idx], grp_ov.group_local, g, Λ, nothing, Λ_val, Λ_exp)
+            _rebase_pool_group!(pools[grp_ov.class_idx], grp_ov.group_local, g, Λ, total_Λ, Λ_val, Λ_exp)
+            st !== nothing && (st.rebase_count += 1)
         end
     end
     return (t_cross = t_cross, event_kind = event_kind, g_star = g_star, e_star = e_star, g_star_is_ov = g_star_is_ov)
@@ -2656,6 +2667,9 @@ function _step_chv!(
                 q_h = _peek_group_threshold(pools[grp_h.class_idx], grp_h.group_local)
                 if isfinite(q_h) && Λ[hit_g] < q_h
                     Λ[hit_g] = q_h
+                    if Λ_val !== nothing && Λ_exp !== nothing
+                        Λ_val[hit_g], Λ_exp[hit_g] = _lr_me_norm(q_h, 0)
+                    end
                 end
             end
             return (t_cross = clamp(t_end_cal, t, t_limit), event_kind = :driven, g_star = hit_g, e_star = 0,
@@ -2733,6 +2747,7 @@ mutable struct _HybridLoopCounters
     thin_draw_seq::Int
     chv_pr_active::Bool
     chv_pr_eff::Float64
+    rebase_count::Int
 end
 
 struct _QuadGroupIntegrand{FH, FB, CF, K, AM}
@@ -3177,7 +3192,8 @@ function _hybrid_inner_loop!(
     time_bps::Vector{Float64} = Float64[],
     u_eff_exp::Union{Nothing, Vector{Int}} = nothing,
     Λ_val::Union{Nothing, Vector{Float64}} = nothing,
-    Λ_exp::Union{Nothing, Vector{Int}} = nothing
+    Λ_exp::Union{Nothing, Vector{Int}} = nothing,
+    total_Λ::Union{Nothing, Vector{Float64}} = nothing
 )::Bool where {IA <: AbstractHazardInversion, CF, FH, FB, FE, K, AM}
     groups = plan.groups
     groups_by_class = plan.groups_by_class
@@ -3241,7 +3257,7 @@ function _hybrid_inner_loop!(
                     driven_h_eval, driven_het_base_eval, het_rx_mode, entry_eval,
                     cflow, groups, grp_rx_pos, has_driven_rxs, has_entries,
                     inf_dists, has_het_inf, kernel_vec, active_inf_pool, u_eff_exp,
-                    Λ_val, Λ_exp, has_time_dep, h_exp_buf, gh_exp_buf
+                    Λ_val, Λ_exp, has_time_dep, h_exp_buf, gh_exp_buf, total_Λ, st
                 )
                 t_cross = step_r.t_cross
                 event_kind = step_r.event_kind
@@ -3316,7 +3332,8 @@ function _hybrid_inner_loop!(
                             Λ_val[g], Λ_exp[g] = _lr_me_add(Λ_val[g], Λ_exp[g], inc_g, 0)
                         end
                         if !isfinite(Λ[g])
-                            _rebase_pool_group!(pools[groups[g].class_idx], groups[g].group_local, g, Λ, nothing, Λ_val, Λ_exp)
+                            _rebase_pool_group!(pools[groups[g].class_idx], groups[g].group_local, g, Λ, total_Λ, Λ_val, Λ_exp)
+                            st.rebase_count += 1
                         end
                     end
                 end
@@ -3469,7 +3486,8 @@ function _hybrid_inner_loop!(
                             end
                         end
                         if !isfinite(Λ[g])
-                            _rebase_pool_group!(pools[groups[g].class_idx], groups[g].group_local, g, Λ, nothing, Λ_val, Λ_exp)
+                            _rebase_pool_group!(pools[groups[g].class_idx], groups[g].group_local, g, Λ, total_Λ, Λ_val, Λ_exp)
+                            st.rebase_count += 1
                         end
                     end
                 end
@@ -3734,7 +3752,7 @@ function _hybrid_inner_loop!(
                                           h_exp = h_exp_buf, gh_exp = gh_exp_buf)
                 end
                 rpos = grp_rx_pos[g_star]
-                _pick_fired_rx(noise, grp, rxs_oi, rpos, h_buf, eid, out_idx)
+                _pick_fired_rx(noise, grp, rxs_oi, rpos, h_buf, eid, out_idx, h_exp_buf)
             else
                 grp.rx_idxs[rxs_oi[1]]
             end
@@ -3791,7 +3809,7 @@ function _hybrid_inner_loop!(
                         p_dc = pools[dest_c]
                         if !is_aggregate_inverter || p_dc.track_active_list || any(!isnothing, p_dc.group_thresh_dists)
                             eid_d = _insert_reentrant!(p_dc, Λ, groups_by_class[dest_c], noise;
-                                                       Λ_val = Λ_val, Λ_exp = Λ_exp)
+                                                       total_Λ = total_Λ, Λ_val = Λ_val, Λ_exp = Λ_exp)
                             has_k_d = _has_kernel(kernel_vec, dest)
                             d_inf_d = has_het_inf ? inf_dists[dest] : nothing
                             if d_inf_d !== nothing || has_k_d
@@ -3829,7 +3847,7 @@ function _hybrid_inner_loop!(
                     p_dc = pools[dest_c]
                     if !is_aggregate_inverter || p_dc.track_active_list || any(!isnothing, p_dc.group_thresh_dists)
                         eid_d = _insert_reentrant!(p_dc, Λ, groups_by_class[dest_c], noise;
-                                                   Λ_val = Λ_val, Λ_exp = Λ_exp)
+                                                   total_Λ = total_Λ, Λ_val = Λ_val, Λ_exp = Λ_exp)
                         has_k_d = _has_kernel(kernel_vec, dest)
                         d_inf_d = has_het_inf ? inf_dists[dest] : nothing
                         if d_inf_d !== nothing || has_k_d
@@ -3959,7 +3977,7 @@ function _hybrid_inner_loop!(
                             p_dc = pools[dest_c]
                             if !is_aggregate_inverter || p_dc.track_active_list || any(!isnothing, p_dc.group_thresh_dists)
                                 eid_d = _insert_reentrant!(p_dc, Λ, groups_by_class[dest_c], noise;
-                                                           Λ_val = Λ_val, Λ_exp = Λ_exp)
+                                                           total_Λ = total_Λ, Λ_val = Λ_val, Λ_exp = Λ_exp)
                                 has_k_d = _has_kernel(kernel_vec, dest)
                                 d_inf_d = has_het_inf ? inf_dists[dest] : nothing
                                 if d_inf_d !== nothing || has_k_d
@@ -5240,7 +5258,7 @@ function _simulate_hybrid(report::CompilationReport,
     chv_budget = inv_alg isa CHVInversion ? draw_exp(noise, LANE_CHANNEL, 900_001, 0, 1) : 0.0
     st = _HybridLoopCounters(t0, ev_seq, 1, 1, 0, 0, 0, 0,
                              chv_budget, 1, SciMLBase.ReturnCode.Success, 1,
-                             false, 0.0, Inf, 0.0, 0, false, 0.0)
+                             false, 0.0, Inf, 0.0, 0, false, 0.0, 0)
     epoch_specs = Vector{Vector{Union{Nothing, CompiledAutonomousExit}}}([auto_exits_vec])
     epoch_times = Float64[t0]
     time_bps = _extract_time_breakpoints(adapted, active_report.param_values, t0, t_end)
@@ -5290,6 +5308,7 @@ function _simulate_hybrid(report::CompilationReport,
     entry_key = isempty(entry_rxs) ? nothing : Int[-r for r in entry_rxs]
     Λ_val = zeros(Float64, nG)
     Λ_exp = zeros(Int, nG)
+    total_Λ = zeros(Float64, nG)
 
     while true
         paused_iv = _hybrid_inner_loop!(
@@ -5302,7 +5321,7 @@ function _simulate_hybrid(report::CompilationReport,
             ts, us, save_grid, save_events, ev_times, ev_rxs,
             ev_eids, ev_enters, ev_init_ages,
             ivs, t_end, maxevents, st, het_rx_mode, driven_inf_weights, time_bps, u_eff_exp,
-            Λ_val, Λ_exp
+            Λ_val, Λ_exp, total_Λ
         )
         paused_iv || break
 
@@ -5398,7 +5417,7 @@ function _simulate_hybrid(report::CompilationReport,
                     iv.state_pulses, st.t, adapted, plan, auto_exits_vec,
                     inf_dists, has_het_inf, kernel_vec, active_inf_pool,
                     pools, use_pools_outer, Λ, event_heap, absorbing_occ, track_absorbing,
-                    u, u_counts, u_eff, noise, st, driven_inf_weights, u_eff_exp, Λ_val, Λ_exp
+                    u, u_counts, u_eff, noise, st, driven_inf_weights, u_eff_exp, Λ_val, Λ_exp, total_Λ
                 )
                 if pulse_changed && save_grid === nothing
                     if length(ts) == 1 && ts[1] == st.t && st.n_events == 0
@@ -5443,7 +5462,7 @@ function _simulate_hybrid(report::CompilationReport,
     for (g_id, grp) in enumerate(groups)
         key = grp.group_local == 1 ? sps_names[grp.src_sp] :
               Symbol(sps_names[grp.src_sp], :_g, grp.group_local)
-        final_Λ[key] = Λ[g_id]
+        final_Λ[key] = total_Λ[g_id] + Λ[g_id]
     end
     sev_dict = Dict{Symbol, Float64}(sps_names[u_idx] => raw_sev[u_idx] for u_idx in plan.active_auto)
     ledger = if save_events
@@ -5461,7 +5480,7 @@ function _simulate_hybrid(report::CompilationReport,
     end
 
     return (t = ts, u = us, retcode = st.retcode, events = ledger, n_events = st.n_events,
-            rebase_count = 0, min_margin = Inf,
+            rebase_count = st.rebase_count, min_margin = Inf,
             severity = sev_dict, final_pressure = final_Λ,
             hybrid_metadata = hmeta)
 end

@@ -39,9 +39,9 @@ end
     af = Float64(a)
     (af <= 0.0 || w.ω == 0.0 || w.max_sus == 0.0) && return 0.0
     isinf(af) && return w.max_sus
-    # R24-M23: Exponent-aware product prevents ω*a or max_sus*(ω*a) underflow/overflow
+    # R24-M23 / R27-L8: Exponent-aware product prevents ω*a subnormal precision loss or overflow/underflow
     wa = w.ω * af
-    if wa == 0.0 || isinf(wa)
+    if wa < floatmin(Float64) || isinf(wa)
         mω, eω = frexp(w.ω); ma, ea = frexp(af)
         e_wa = eω + ea
         m_wa = mω * ma
@@ -217,15 +217,56 @@ end
     a1 <= a0 && return 0.0
     return _exp_waning_span(w.max_sus, w.ω, max(0.0, a0 - w.delay), max(0.0, a1 - w.delay))
 end
-@inline function _waning_interval_integral(w::AbstractWaningCurve, a0::Float64, a1::Float64)::Float64
-    a1 <= a0 && return 0.0
-    mid = _safe_midpoint(a0, a1)
-    half = 0.5 * (a1 - a0)
+@inline function _waning_gl4_panel(fn, a::Float64, b::Float64)::Float64
+    mid = _safe_midpoint(a, b)
+    half = 0.5 * (b - a)
     acc = 0.0
     @inbounds for q in 1:4
-        acc += _GL4_W[q] * w(mid + half * _GL4_X[q])
+        acc += _GL4_W[q] * fn(mid + half * _GL4_X[q])
     end
     return half * acc
+end
+
+# R27-H7: Adaptive composite 4-point Gauss-Legendre with support-boundary kink bisection so narrow
+# late-onset ramps or localized features on CallableWaning / HillWaning are resolved to high precision.
+function _waning_adapt_gl4(fn, a0::Float64, a1::Float64)::Float64
+    a1 <= a0 && return 0.0
+    function _rec(a::Float64, b::Float64, i1::Float64, fa::Float64, fb::Float64, depth::Int)::Float64
+        mid = _safe_midpoint(a, b)
+        (mid <= a || mid >= b) && return i1
+        fm = fn(mid)
+        il = _waning_gl4_panel(fn, a, mid)
+        ir = _waning_gl4_panel(fn, mid, b)
+        i2 = il + ir
+        tol = max(1e-14 * (b - a), 1e-11 * abs(i2))
+        # Bisect across zero-to-nonzero support boundaries (e.g., delayed ramps) to isolate kinks exactly
+        has_onset_kink = ((fa == 0.0) != (fb == 0.0)) ||
+                         (i2 == 0.0 && (fa > 0.0 || fb > 0.0 || fm > 0.0)) ||
+                         (i1 == 0.0 && i2 > 0.0)
+        max_d = has_onset_kink ? 40 : 14
+        if depth >= max_d || (!has_onset_kink && abs(i2 - i1) <= tol) ||
+           (b - a) <= 16.0 * eps(max(abs(a), abs(b), 1.0))
+            return i2
+        end
+        return _rec(a, mid, il, fa, fm, depth + 1) + _rec(mid, b, ir, fm, fb, depth + 1)
+    end
+    n_init = 8
+    span = a1 - a0
+    acc = 0.0
+    fa_p = fn(a0)
+    for p_idx in 1:n_init
+        pa = p_idx == 1 ? a0 : (a0 + (p_idx - 1) * (span / n_init))
+        pb = p_idx == n_init ? a1 : (a0 + p_idx * (span / n_init))
+        fb_p = fn(pb)
+        acc += _rec(pa, pb, _waning_gl4_panel(fn, pa, pb), fa_p, fb_p, 0)
+        fa_p = fb_p
+    end
+    return acc
+end
+
+@inline function _waning_interval_integral(w::AbstractWaningCurve, a0::Float64, a1::Float64)::Float64
+    a1 <= a0 && return 0.0
+    return _waning_adapt_gl4(w, a0, a1)
 end
 
 @inline function _waning_asymptotic_sus(w::AbstractWaningCurve; scale_ref::Float64 = 1.0)::Float64
@@ -497,13 +538,7 @@ function simulate_waning(S0::Integer, I0::Integer, β::Real,
                     # Safe normalized average (integral / da) * dt_ab avoids λ_const * boost / sp overflow
                     (_waning_interval_integral(waning_curve, a0, a1) / da) * dt_ab
                 else
-                    mid_u = _safe_midpoint(u0, u1)
-                    half_u = 0.5 * (u1 - u0)
-                    acc_u = 0.0
-                    @inbounds for q in 1:4
-                        acc_u += _GL4_W[q] * waning_curve((mid_u + half_u * _GL4_X[q]) * sp)
-                    end
-                    half_u * acc_u
+                    _waning_adapt_gl4(u_val -> waning_curve(u_val * sp), u0, u1)
                 end
             end
             time_int <= 0.0 && return 0.0

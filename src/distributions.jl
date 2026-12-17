@@ -673,6 +673,9 @@ function _affine_inv_snap(t::Float64, μ_ls::Float64, σ_ls::Float64, ρ::Univar
     elseif ρ isa Dirac
         matched, u_out = _match_or_order(Float64(ρ.value))
         return matched ? u_out : u
+    elseif ρ isa LogNormal && Float64(ρ.σ) == 0.0
+        matched, u_out = _match_or_order(exp(Float64(ρ.μ)))
+        return matched ? u_out : u
     elseif ρ isa Distributions.DiscreteNonParametric
         for xv in Distributions.support(ρ)
             xvf = Float64(xv)
@@ -718,6 +721,9 @@ function _snap_atom_t(d::UnivariateDistribution, t::Float64, tol::Float64)::Floa
     isfinite(t) || return t
     if d isa Dirac
         v = Float64(d.value)
+        return (isfinite(v) && abs(v - t) <= tol) ? v : t
+    elseif d isa LogNormal && Float64(d.σ) == 0.0
+        v = exp(Float64(d.μ))
         return (isfinite(v) && abs(v - t) <= tol) ? v : t
     elseif d isa Distributions.DiscreteNonParametric
         for xv in Distributions.support(d)
@@ -1087,9 +1093,26 @@ end
     return lc
 end
 
+# R27-M10 / R27-M11: Shared near-unity log-ratio helper preserving adjacent-ULP discrimination
+@inline function _log_ratio_near(x::T, ref::T) where {T <: Real}
+    xp = _primal_f64(x)
+    rp = _primal_f64(ref)
+    if isfinite(xp) && isfinite(rp) && rp > 0.0 && 0.5 * rp <= xp <= 2.0 * rp
+        return log1p((x - ref) / ref)
+    end
+    return log(x) - log(ref)
+end
+
 @inline function _safe_ccdf(d::UnivariateDistribution, t::Float64)::Float64
     if d isa Dirac
         return t < Float64(d.value) ? 1.0 : 0.0
+    elseif d isa LogNormal && Float64(d.σ) == 0.0
+        v = exp(Float64(d.μ))
+        return isinf(v) ? ((isinf(t) && t > 0.0) ? 0.0 : 1.0) : (t < v ? 1.0 : 0.0)
+    elseif d isa Weibull
+        t <= 0.0 && return 1.0
+        isinf(t) && return 0.0
+        return clamp(exp(_safe_logccdf(d, t)), 0.0, 1.0)
     elseif d isa Distributions.MixtureModel
         ps = Distributions.probs(d)
         cs = Distributions.components(d)
@@ -1109,12 +1132,12 @@ end
         t < lo && return 1.0
         t >= hi && return 0.0
         tp = _trunc_total_mass(d)
-        if tp <= 1e-12
+        s_hi = isfinite(hi) ? _safe_ccdf(d.untruncated, hi) : 0.0
+        if tp <= 1e-12 || s_hi >= 0.5
             lc = _safe_logccdf(d, t)
             return isfinite(lc) ? clamp(exp(lc), 0.0, 1.0) : 0.0
         end
         s_t = _safe_ccdf(d.untruncated, t)
-        s_hi = isfinite(hi) ? _safe_ccdf(d.untruncated, hi) : 0.0
         return clamp((s_t - s_hi) / tp, 0.0, 1.0)
     elseif d isa Distributions.LocationScale
         μ_ls = Float64(d.μ)
@@ -1142,7 +1165,10 @@ end
 end
 
 @inline function _safe_cdf(d::UnivariateDistribution, t::Float64)::Float64
-    if d isa Distributions.MixtureModel
+    if d isa LogNormal && Float64(d.σ) == 0.0
+        v = exp(Float64(d.μ))
+        return isinf(v) ? ((isinf(t) && t > 0.0) ? 1.0 : 0.0) : (t >= v ? 1.0 : 0.0)
+    elseif d isa Distributions.MixtureModel
         ps = Distributions.probs(d)
         cs = Distributions.components(d)
         acc = 0.0
@@ -1401,8 +1427,7 @@ end
         isinf(t) && return -Inf
         α = Float64(Distributions.shape(d))
         θ = Float64(Distributions.scale(d))
-        log_z = (isfinite(θ) && θ > 0.0 && abs(t - θ) <= 0.25 * θ) ?
-                log1p((t - θ) / θ) : (log(t) - log(θ))
+        log_z = _log_ratio_near(t, θ)
         return -exp(α * log_z)
     elseif d isa DiscreteUnivariateDistribution && !(d isa Distributions.DiscreteNonParametric) && t >= Float64(typemax(Int) - 1024)
         if d isa Geometric
@@ -1595,7 +1620,7 @@ function _adapt_gl_quad(f::Function, a::Float64, b::Float64;
     b <= a && return 0.0
     q_full = _gl32_interval(f, a, b)
     function _rec(lo::Float64, hi::Float64, q_lo_hi::Float64, depth::Int)::Float64
-        mid = 0.5 * (lo + hi)
+        mid = _safe_midpoint(lo, hi)
         if depth <= 0 || mid == lo || mid == hi
             return q_lo_hi
         end
@@ -1884,13 +1909,13 @@ function surrogate_rates_competing(dists::AbstractVector{<:UnivariateDistributio
             a = pts[idx_p]
             b = pts[idx_p + 1]
             b <= a && continue
-            la = log(a); lb = log(b)
+            la = log(a)
             α_max = 0.0
             log_sa = 0.0
             for k in p_idxs
                 if θs[k] <= a
                     αs[k] > α_max && (α_max = αs[k])
-                    log_sa += αs[k] * (log_θs[k] - la)
+                    log_sa += αs[k] * _log_ratio_near(θs[k], a)
                 end
             end
             α_max > 0.0 || continue
@@ -1902,7 +1927,7 @@ function surrogate_rates_competing(dists::AbstractVector{<:UnivariateDistributio
             end
             α_act = α_max * α_act_s
             sa = exp(log_sa)
-            dl = lb - la
+            dl = _log_ratio_near(b, a)
             ΔS = -sa * expm1(-α_act * dl)
             for k in p_idxs
                 if θs[k] <= a
@@ -1928,7 +1953,7 @@ function surrogate_rates_competing(dists::AbstractVector{<:UnivariateDistributio
         log_slast = 0.0
         for k in p_idxs
             αs[k] > α_tot_max && (α_tot_max = αs[k])
-            log_slast += αs[k] * (log_θs[k] - lt_last)
+            log_slast += αs[k] * _log_ratio_near(θs[k], t_last)
         end
         α_tot_s = 0.0
         for k in p_idxs
@@ -2120,7 +2145,7 @@ function surrogate_rates_competing(dists::AbstractVector{<:UnivariateDistributio
         a = uniq_knots[idx]
         b = uniq_knots[idx + 1]
         b <= a && continue
-        mid = 0.5 * (a + b)
+        mid = _safe_midpoint(a, b)
         # Purely discrete/Dirac survival is constant on open interval (a, b)
         disc_surv = 1.0
         for j in pure_disc_idxs
@@ -2663,6 +2688,13 @@ function carry_conditional_residual(d_old::UnivariateDistribution, d_new::Univar
         throw(DomainError(τ_old, "old_total_dwell ($τ_old) must be non-NaN and >= elapsed_age ($a)."))
     if τ_old == a
         return a
+    end
+    # R27-M3: Treat degenerate LogNormal(μ, 0) identically to Dirac(exp(μ))
+    if d_old isa LogNormal && Float64(d_old.σ) == 0.0
+        d_old = Dirac(exp(Float64(d_old.μ)))
+    end
+    if d_new isa LogNormal && Float64(d_new.σ) == 0.0
+        d_new = Dirac(exp(Float64(d_new.μ)))
     end
     if d_new == d_old
         return τ_old

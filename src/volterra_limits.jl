@@ -27,7 +27,8 @@ struct VolterraFLLNSolution
     u::Vector{Vector{Float64}}
     species_names::Vector{Symbol}
     driven_flux::Matrix{Float64}    # (n_steps × n_driven_rx) per-step deterministic reaction counts
-    auto_influx::Matrix{Float64}    # (n_steps × n_species) per-step influx into each compartment
+    auto_influx::Matrix{Float64}    # (n_steps × n_species) per-step interior/midpoint influx into each compartment
+    auto_influx_end::Matrix{Float64} # (n_steps × n_species) right-endpoint atomic influx arriving at exact t_n
     prob::SellkeProblem
     dt::Float64
 end
@@ -422,21 +423,42 @@ function _build_auto_volterra_kernel(sp_idx::Int, spec::CompiledAutonomousExit,
         any_atom_c = any(_dist_has_atoms, dists)
         for d in 1:n_steps
             S_mid[d] = prod(@view sm_mat[d, :])
-            tot_i = max(0.0, S_init[d] - S_init[d + 1])
-            s_prev_m = d == 1 ? 1.0 : S_mid[d - 1]
-            tot_m = max(0.0, s_prev_m - S_mid[d])
+            # R27-M7: Exact telescoping interval mass ∏ s0_r - ∏ s1_r = ∑_r (∏_{j<r} s1_j) dm_r (∏_{j>r} s0_j)
+            # preserves tiny competing exit masses without 1-ULP cancellation or double-counting.
+            tot_i = 0.0
+            tot_m = 0.0
+            @inbounds for r in 1:n_routes
+                dm_ir = _dist_interval_mass(dists[r], a_grid[d], a_grid[d + 1], si_mat[d, r], si_mat[d + 1, r])
+                if dm_ir > 0.0
+                    p_other_i = 1.0
+                    for j in 1:(r - 1)
+                        p_other_i *= si_mat[d + 1, j]
+                    end
+                    for j in (r + 1):n_routes
+                        p_other_i *= si_mat[d, j]
+                    end
+                    tot_i += dm_ir * p_other_i
+                end
+                dm_mr = d == 1 ? clamp(exp(_safe_logcdf(dists[r], a_mid[1])), 0.0, 1.0) :
+                                 _dist_interval_mass(dists[r], a_mid[d - 1], a_mid[d], sm_mat[d - 1, r], sm_mat[d, r])
+                if dm_mr > 0.0
+                    p_other_m = 1.0
+                    for j in 1:(r - 1)
+                        p_other_m *= sm_mat[d, j]
+                    end
+                    if d > 1
+                        for j in (r + 1):n_routes
+                            p_other_m *= sm_mat[d - 1, j]
+                        end
+                    end
+                    tot_m += dm_mr * p_other_m
+                end
+            end
 
             _competing_interval_weights!(w_i, dists, a_grid[d], a_grid[d + 1]; include_zero = false)
             a0_m = d == 1 ? 0.0 : a_mid[d - 1]
             _competing_interval_weights!(w_m, dists, a0_m, a_mid[d]; include_zero = true)
             sw_i = sum(w_i); sw_m = sum(w_m)
-            if tot_i == 0.0 && sw_i > 0.0 && S_init[d] >= 1.0 - 1e-12
-                # R26-L5: When 1 - S_init[d+1] rounds to 0, preserve exact tiny competing exit mass
-                tot_i = min(S_init[d], sw_i)
-            end
-            if tot_m == 0.0 && sw_m > 0.0 && s_prev_m >= 1.0 - 1e-12
-                tot_m = min(s_prev_m, sw_m)
-            end
             if tot_i > 1e-12 && sw_i <= 0.0
                 throw(ErrorException("Volterra competing-clock weights vanished despite positive initial-cohort exit mass ($tot_i) on [$(a_grid[d]), $(a_grid[d + 1])]."))
             end
@@ -550,8 +572,10 @@ end
 """
     can_convert_volterra(prob::SellkeProblem) -> Bool
 
-Return `true` if `prob` can be lowered directly to an exact non-Markovian Volterra
-FLLN / FCLT scaling limit via [`to_volterra_flln`](@ref) and [`to_volterra_fclt`](@ref).
+Return `true` if `prob` satisfies the structural Volterra scaling-limit eligibility
+criteria for [`to_volterra_flln`](@ref) (well-mixed, no heterogeneity/interventions/flows).
+Note that [`to_volterra_fclt`](@ref) additionally requires an acyclic autonomous
+compartment graph (DAG).
 """
 function can_convert_volterra(prob::SellkeProblem)::Bool
     return _volterra_ineligible_reason(prob) === nothing
@@ -703,26 +727,40 @@ function _solve_volterra_flln(prob::SellkeProblem, st)
                                   kernels[a].dests), auto_list)
     n_auto = length(auto_list)
     lu_cyc = nothing
+    lu_cyc_end = nothing
     rhs_cyc = has_auto_cycle ? Vector{Float64}(undef, n_auto) : Float64[]
+    rhs_cyc_end = has_auto_cycle ? Vector{Float64}(undef, n_auto) : Float64[]
     if has_auto_cycle
         A_cyc = Matrix{Float64}(I, n_auto, n_auto)
+        A_cyc_end = Matrix{Float64}(I, n_auto, n_auto)
+        has_zero_cycle_edge = false
         for (src_i, a) in enumerate(auto_list)
             k = kernels[a]
             for (di, dest) in enumerate(k.dests)
                 if dest > 0 && haskey(auto_pos, dest)
                     A_cyc[auto_pos[dest], src_i] -= k.p_mid[1, di]
+                    if k.p_init0[di] > 0.0
+                        A_cyc_end[auto_pos[dest], src_i] -= k.p_init0[di]
+                        has_zero_cycle_edge = true
+                    end
                 end
             end
         end
         abs(det(A_cyc)) > 1e-12 ||
             throw(ArgumentError("to_volterra_flln: autonomous cycle dwell is far shorter than dt=$h (singular within-step matrix det=$(det(A_cyc))); reduce `dt` to resolve the cycle timescale."))
         lu_cyc = lu(A_cyc)
+        if has_zero_cycle_edge
+            abs(det(A_cyc_end)) > 1e-12 ||
+                throw(ArgumentError("to_volterra_flln: instantaneous zero-dwell autonomous cycle is singular (det=$(det(A_cyc_end)))."))
+            lu_cyc_end = lu(A_cyc_end)
+        end
     end
     driven_auto_in = zeros(Float64, n_sp)
     nonauto_base = zeros(Float64, n_sp)
 
     driven_flux = zeros(Float64, n_steps, n_drx)
     auto_influx = zeros(Float64, n_steps, n_sp)
+    auto_influx_end = zeros(Float64, n_steps, n_sp)
 
     for n in 1:n_steps
         t_mid = ts[n] + 0.5 * h
@@ -819,46 +857,78 @@ function _solve_volterra_flln(prob::SellkeProblem, st)
                 end
             end
 
-            # Solve step-n autonomous influx: 1 topological pass for DAGs, exact linear solve (I - M_1)x = rhs for cycles
+            # Solve step-n autonomous influx, keeping right-endpoint atomic arrivals at exact t_n
+            # (`auto_influx_end`) separate from interior/midpoint arrivals (`auto_influx`) so newly
+            # entered endpoint cohorts start at age 0 rather than being prematurely aged by S_mid[1] (R27-H8).
             if !has_auto_cycle
                 for sp in 1:n_sp
                     auto_influx[n, sp] = driven_auto_in[sp]
+                    auto_influx_end[n, sp] = 0.0
                 end
                 for a in auto_list
                     k = kernels[a]
                     u0a = u0_f[a]
                     for (di, dest) in enumerate(k.dests)
                         dest > 0 && is_active_auto[dest] || continue
-                        out_ad = u0a * k.p_init[n, di]
+                        p_i = k.p_init[n, di]
+                        p_e = k.p_init_end[n, di]
+                        out_int = u0a * max(0.0, p_i - p_e)
+                        out_end = u0a * p_e
                         @inbounds for j in 1:(n - 1)
-                            out_ad += auto_influx[j, a] * k.p_mid[n - j + 1, di]
+                            out_int += auto_influx[j, a] * k.p_mid[n - j + 1, di]
+                            ej = auto_influx_end[j, a]
+                            if ej != 0.0
+                                lag = n - j
+                                p_il = k.p_init[lag, di]
+                                p_el = k.p_init_end[lag, di]
+                                out_int += ej * max(0.0, p_il - p_el)
+                                out_end += ej * p_el
+                            end
                         end
-                        out_ad += auto_influx[n, a] * k.p_mid[1, di]
-                        auto_influx[n, dest] += out_ad
+                        out_int += auto_influx[n, a] * k.p_mid[1, di]
+                        out_end += auto_influx_end[n, a] * k.p_init0[di]
+                        auto_influx[n, dest] += out_int
+                        auto_influx_end[n, dest] += out_end
                     end
                 end
             else
                 for (i_a, a) in enumerate(auto_list)
                     rhs_cyc[i_a] = driven_auto_in[a]
+                    rhs_cyc_end[i_a] = 0.0
                 end
                 for a in auto_list
                     k = kernels[a]
                     u0a = u0_f[a]
                     for (di, dest) in enumerate(k.dests)
                         dest > 0 && is_active_auto[dest] || continue
-                        out_hist = u0a * k.p_init[n, di]
+                        p_i = k.p_init[n, di]
+                        p_e = k.p_init_end[n, di]
+                        out_hist = u0a * max(0.0, p_i - p_e)
+                        out_hist_end = u0a * p_e
                         @inbounds for j in 1:(n - 1)
                             out_hist += auto_influx[j, a] * k.p_mid[n - j + 1, di]
+                            ej = auto_influx_end[j, a]
+                            if ej != 0.0
+                                lag = n - j
+                                p_il = k.p_init[lag, di]
+                                p_el = k.p_init_end[lag, di]
+                                out_hist += ej * max(0.0, p_il - p_el)
+                                out_hist_end += ej * p_el
+                            end
                         end
                         rhs_cyc[auto_pos[dest]] += out_hist
+                        rhs_cyc_end[auto_pos[dest]] += out_hist_end
                     end
                 end
                 x_cyc = lu_cyc \ rhs_cyc
+                x_cyc_end = lu_cyc_end === nothing ? rhs_cyc_end : (lu_cyc_end \ rhs_cyc_end)
                 for sp in 1:n_sp
                     auto_influx[n, sp] = 0.0
+                    auto_influx_end[n, sp] = 0.0
                 end
                 for (i_a, a) in enumerate(auto_list)
                     auto_influx[n, a] = max(0.0, x_cyc[i_a])
+                    auto_influx_end[n, a] = max(0.0, x_cyc_end[i_a])
                 end
             end
 
@@ -877,6 +947,19 @@ function _solve_volterra_flln(prob::SellkeProblem, st)
                     out_ad_mid  = 0.0
                     @inbounds for j in 1:n
                         out_ad_mid += auto_influx[j, a] * k.p_mid[n - j + 1, di]
+                        if j < n
+                            ej = auto_influx_end[j, a]
+                            if ej != 0.0
+                                lag = n - j
+                                out_ad_init += ej * k.p_init[lag, di]
+                                out_ad_end  += ej * k.p_init_end[lag, di]
+                            end
+                        end
+                    end
+                    en_a = auto_influx_end[n, a]
+                    if en_a != 0.0 && k.p_init0[di] > 0.0
+                        out_ad_init += en_a * k.p_init0[di]
+                        out_ad_end  += en_a * k.p_init0[di]
                     end
                     out_ad = out_ad_init + out_ad_mid
                     if add_dest
@@ -903,6 +986,11 @@ function _solve_volterra_flln(prob::SellkeProblem, st)
                         ua += inf_j * k.S_mid[n - j + 1]
                         ue += inf_j * k.K_mid[n - j + 1]
                     end
+                    end_j = auto_influx_end[j, a]
+                    if end_j != 0.0
+                        ua += end_j * k.S_init[n - j + 1]
+                        ue += end_j * k.K_init[n - j + 1]
+                    end
                 end
                 u_next[a] = max(0.0, ua)
                 u_eff_next[a] = max(0.0, ue)
@@ -913,28 +1001,48 @@ function _solve_volterra_flln(prob::SellkeProblem, st)
             end
 
             if pc == 1
-                # R24-H5: Use left-limit state at t_n- (excluding right-endpoint atomic jumps at exact t_n)
+                # R24-H5 / R27-H8: Use left-limit state at t_n- (excluding right-endpoint atomic jumps at exact t_n)
                 # when averaging donor counts over the preceding open interval (t_{n-1}, t_n).
                 u_left = copy(u_next)
                 u_eff_left = copy(u_eff_next)
                 for a in auto_list
                     k = kernels[a]
                     u0a = u0_f[a]
-                    u0a > 0.0 || continue
-                    p_end_tot = sum(@view k.p_init_end[n, :])
-                    p_end_tot > 0.0 || continue
-                    u_left[a] += u0a * p_end_tot
-                    u_eff_left[a] += u0a * k.K_init_end[n]
+                    p_end_tot0 = u0a > 0.0 ? sum(@view k.p_init_end[n, :]) : 0.0
+                    add_u = u0a * p_end_tot0
+                    add_e = u0a > 0.0 ? (u0a * k.K_init_end[n]) : 0.0
+                    @inbounds for j in 1:(n - 1)
+                        ej = auto_influx_end[j, a]
+                        if ej != 0.0
+                            lag = n - j
+                            add_u += ej * sum(@view k.p_init_end[lag, :])
+                            add_e += ej * k.K_init_end[lag]
+                        end
+                    end
+                    if add_u > 0.0
+                        u_left[a] += add_u
+                        u_eff_left[a] += add_e
+                    end
+                    en_a = auto_influx_end[n, a]
+                    if en_a > 0.0
+                        u_left[a] = max(0.0, u_left[a] - en_a * k.S_init[1])
+                        u_eff_left[a] = max(0.0, u_eff_left[a] - en_a * k.K_init[1])
+                    end
                     for (di, dest) in enumerate(k.dests)
                         out_ad_end = u0a * k.p_init_end[n, di]
+                        @inbounds for j in 1:(n - 1)
+                            ej = auto_influx_end[j, a]
+                            if ej != 0.0
+                                out_ad_end += ej * k.p_init_end[n - j, di]
+                            end
+                        end
+                        if en_a > 0.0 && k.p_init0[di] > 0.0
+                            out_ad_end += en_a * k.p_init0[di]
+                        end
                         out_ad_end > 0.0 || continue
                         if dest > 0 && !is_active_auto[dest]
                             u_left[dest] = max(0.0, u_left[dest] - out_ad_end)
                             u_eff_left[dest] = max(0.0, u_eff_left[dest] - out_ad_end)
-                        elseif dest > 0 && is_active_auto[dest]
-                            k_d = kernels[dest]
-                            u_left[dest] = max(0.0, u_left[dest] - out_ad_end * k_d.S_mid[1])
-                            u_eff_left[dest] = max(0.0, u_eff_left[dest] - out_ad_end * k_d.K_mid[1])
                         end
                         for (c_sp, dn) in k.dest_counters[di]
                             u_left[c_sp] = max(0.0, u_left[c_sp] - Float64(dn) * out_ad_end)
@@ -953,7 +1061,7 @@ function _solve_volterra_flln(prob::SellkeProblem, st)
     end
 
     flln = VolterraFLLNSolution(ts, u_out, copy(ad.species_names),
-                                driven_flux, auto_influx, prob, h)
+                                driven_flux, auto_influx, auto_influx_end, prob, h)
     return (flln = flln, u0_f = u0_f)
 end
 
@@ -1026,6 +1134,10 @@ function to_volterra_fclt(prob::SellkeProblem;
                 inf_j = flln.auto_influx[j, a]
                 if inf_j != 0.0
                     ue += inf_j * k.K_mid[n - j + 1]
+                end
+                end_j = flln.auto_influx_end[j, a]
+                if end_j != 0.0
+                    ue += end_j * k.K_init[n - j + 1]
                 end
             end
             u_eff_bar[n + 1][a] = max(0.0, ue)
@@ -1204,9 +1316,10 @@ function to_volterra_fclt(prob::SellkeProblem;
     for m_idx in 1:M
         δu = zeros(Float64, n_sp)
         δu_eff = zeros(Float64, n_sp)
-        # Per-cohort residual survival perturbation δS_cohort[j] for initial (j=0) and steps 1..n_steps
+        # Per-cohort residual survival perturbation δS_cohort[j] for initial (j=0), midpoint (coh), and endpoint (end)
         δS_init = Dict{Int, Float64}(a => 0.0 for a in auto_list)
         δS_coh  = Dict{Int, Vector{Float64}}(a => zeros(Float64, n_steps) for a in auto_list)
+        δS_end  = Dict{Int, Vector{Float64}}(a => zeros(Float64, n_steps) for a in auto_list)
 
         # Propagate exact t = 0+ zero-atom survival and multinomial routing perturbations across the DAG
         δ_u0 = zeros(Float64, n_sp)
@@ -1356,19 +1469,28 @@ function to_volterra_fclt(prob::SellkeProblem;
                 δ_ex_i = qi * δS_init[a] + (var_i > 0.0 ? sqrt(var_i) * randn(rng) : 0.0)
                 δS_init[a] -= δ_ex_i
 
-                tot_δ_out_dest = zeros(Float64, nd)
+                tot_δ_out_int = zeros(Float64, nd)
+                tot_δ_out_end = zeros(Float64, nd)
+                tmp_δ = zeros(Float64, nd)
                 if nd == 1
-                    tot_δ_out_dest[1] += δ_ex_i
+                    tmp_δ[1] = δ_ex_i
                 elseif nd > 1
                     dsi_row = @view dest_share_init[a][n, :]
                     for di in 1:nd
-                        tot_δ_out_dest[di] += dsi_row[di] * δ_ex_i
+                        tmp_δ[di] = dsi_row[di] * δ_ex_i
                     end
                     bar_ex_i = u0_f[a] * sum(@view k.p_init[n, :])
-                    _add_cohort_multinomial_noise!(tot_δ_out_dest, nd, bar_ex_i, dsi_row, rng)
+                    _add_cohort_multinomial_noise!(tmp_δ, nd, bar_ex_i, dsi_row, rng)
+                end
+                for di in 1:nd
+                    pi_d = k.p_init[n, di]
+                    pe_d = k.p_init_end[n, di]
+                    ef = pi_d > 0.0 ? clamp(pe_d / pi_d, 0.0, 1.0) : 0.0
+                    tot_δ_out_end[di] += ef * tmp_δ[di]
+                    tot_δ_out_int[di] += (1.0 - ef) * tmp_δ[di]
                 end
 
-                # Entering cohorts j = 1..n at lag d = n - j + 1
+                # Entering midpoint cohorts j = 1..n at lag d = n - j + 1
                 coh_a = δS_coh[a]
                 qm_vec = q_mid_tot[a]
                 sm_vec = s_mid_prev[a]
@@ -1382,27 +1504,84 @@ function to_volterra_fclt(prob::SellkeProblem;
                     δ_ex_m = qm * coh_a[j] + (var_m > 0.0 ? sqrt(var_m) * randn(rng) : 0.0)
                     coh_a[j] -= δ_ex_m
                     if nd == 1
-                        tot_δ_out_dest[1] += δ_ex_m
+                        tot_δ_out_int[1] += δ_ex_m
                     elseif nd > 1
                         dsm_row = @view dsm_mat[d, :]
                         for di in 1:nd
-                            tot_δ_out_dest[di] += dsm_row[di] * δ_ex_m
+                            tot_δ_out_int[di] += dsm_row[di] * δ_ex_m
                         end
                         bar_ex_m = bar_in * sum(@view k.p_mid[d, :])
-                        _add_cohort_multinomial_noise!(tot_δ_out_dest, nd, bar_ex_m, dsm_row, rng)
+                        _add_cohort_multinomial_noise!(tot_δ_out_int, nd, bar_ex_m, dsm_row, rng)
+                    end
+                end
+
+                # Entering right-endpoint atomic cohorts j = 1..n-1 at grid-aligned lag = n - j
+                end_a = δS_end[a]
+                qi_vec = q_init_tot[a]
+                si_vec = s_init_prev[a]
+                dsi_mat = dest_share_init[a]
+                @inbounds for j in 1:(n - 1)
+                    lag = n - j
+                    ql = qi_vec[lag]
+                    sl = si_vec[lag]
+                    bar_en = max(0.0, flln.auto_influx_end[j, a])
+                    (bar_en == 0.0 && end_a[j] == 0.0) && continue
+                    var_e = bar_en * sl * ql * (1.0 - ql)
+                    δ_ex_e = ql * end_a[j] + (var_e > 0.0 ? sqrt(var_e) * randn(rng) : 0.0)
+                    end_a[j] -= δ_ex_e
+                    fill!(tmp_δ, 0.0)
+                    if nd == 1
+                        tmp_δ[1] = δ_ex_e
+                    elseif nd > 1
+                        dsi_row = @view dsi_mat[lag, :]
+                        for di in 1:nd
+                            tmp_δ[di] = dsi_row[di] * δ_ex_e
+                        end
+                        bar_ex_e = bar_en * sum(@view k.p_init[lag, :])
+                        _add_cohort_multinomial_noise!(tmp_δ, nd, bar_ex_e, dsi_row, rng)
+                    end
+                    for di in 1:nd
+                        pi_d = k.p_init[lag, di]
+                        pe_d = k.p_init_end[lag, di]
+                        ef = pi_d > 0.0 ? clamp(pe_d / pi_d, 0.0, 1.0) : 0.0
+                        tot_δ_out_end[di] += ef * tmp_δ[di]
+                        tot_δ_out_int[di] += (1.0 - ef) * tmp_δ[di]
+                    end
+                end
+                # Instant zero-atom exit for right-endpoint arrivals at exact t_n
+                s0_a = k.S_init[1]
+                q0_a = clamp(1.0 - s0_a, 0.0, 1.0)
+                bar_en_n = max(0.0, flln.auto_influx_end[n, a])
+                if q0_a > 0.0 && (bar_en_n > 0.0 || end_a[n] != 0.0)
+                    var0_e = bar_en_n * s0_a * q0_a
+                    δ_ex0_e = q0_a * end_a[n] + (var0_e > 0.0 ? sqrt(var0_e) * randn(rng) : 0.0)
+                    end_a[n] -= δ_ex0_e
+                    p0_sum = sum(k.p_init0)
+                    if nd == 1
+                        tot_δ_out_end[1] += δ_ex0_e
+                    elseif p0_sum > 0.0
+                        share0 = k.p_init0 ./ p0_sum
+                        for di in 1:nd
+                            tot_δ_out_end[di] += share0[di] * δ_ex0_e
+                        end
+                        _add_cohort_multinomial_noise!(tot_δ_out_end, nd, bar_en_n * p0_sum, share0, rng)
                     end
                 end
 
                 for (di, dest) in enumerate(k.dests)
+                    d_int = tot_δ_out_int[di]
+                    d_end = tot_δ_out_end[di]
+                    d_tot = d_int + d_end
                     if dest > 0
                         if is_active_auto[dest]
-                            δS_coh[dest][n] += tot_δ_out_dest[di]
+                            δS_coh[dest][n] += d_int
+                            δS_end[dest][n] += d_end
                         else
-                            δu_next[dest] += tot_δ_out_dest[di]
+                            δu_next[dest] += d_tot
                         end
                     end
                     for (c_sp, dn) in k.dest_counters[di]
-                        δu_next[c_sp] += Float64(dn) * tot_δ_out_dest[di]
+                        δu_next[c_sp] += Float64(dn) * d_tot
                     end
                 end
             end
@@ -1412,21 +1591,23 @@ function to_volterra_fclt(prob::SellkeProblem;
             for a in auto_list
                 k = kernels[a]
                 coh_a = δS_coh[a]
+                end_a = δS_end[a]
                 acc = δS_init[a]
                 if k.has_inf_kernel
                     w0 = k.S_init[n + 1] > 0.0 ? (k.K_init[n + 1] / k.S_init[n + 1]) : 0.0
                     acc_eff = w0 * δS_init[a]
                     @inbounds for j in 1:n
                         d = n - j + 1
-                        acc += coh_a[j]
+                        acc += coh_a[j] + end_a[j]
                         wd = k.S_mid[d] > 0.0 ? (k.K_mid[d] / k.S_mid[d]) : 0.0
-                        acc_eff += wd * coh_a[j]
+                        we = k.S_init[d] > 0.0 ? (k.K_init[d] / k.S_init[d]) : 0.0
+                        acc_eff += wd * coh_a[j] + we * end_a[j]
                     end
                     δu_next[a] = acc
                     δu_eff_next[a] = acc_eff
                 else
                     @inbounds for j in 1:n
-                        acc += coh_a[j]
+                        acc += coh_a[j] + end_a[j]
                     end
                     δu_next[a] = acc
                     δu_eff_next[a] = acc

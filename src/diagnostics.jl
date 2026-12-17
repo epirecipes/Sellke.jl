@@ -868,6 +868,15 @@ end
 end
 
 @inline function _logcdf_inclusive_ad(d::UnivariateDistribution, x::Real, tol::Float64 = 0.0)
+    if d isa LogNormal && _primal_f64(d.σ) == 0.0
+        T = promote_type(typeof(d.μ), typeof(d.σ), typeof(float(x)))
+        xp = Float64(_primal_f64(x))
+        vp = exp(Float64(_primal_f64(d.μ)))
+        if isinf(vp)
+            return (vp > 0.0 && isinf(xp) && xp > 0.0) ? zero(T) : T(-Inf)
+        end
+        return xp >= vp - tol ? zero(T) : T(-Inf)
+    end
     if Distributions.partype(d) <: AbstractFloat && x isa AbstractFloat
         x_eff = tol > 0.0 ? _snap_discrete_x(d, Float64(x), tol) : Float64(x)
         p = _safe_cdf(d, x_eff)
@@ -886,13 +895,6 @@ end
         σ = d.σ
         T = promote_type(typeof(μ), typeof(σ), typeof(float(x)))
         xp = Float64(_primal_f64(x))
-        if _primal_f64(σ) == 0.0
-            vp = exp(Float64(_primal_f64(μ)))
-            if isinf(vp)
-                return (vp > 0.0 && isinf(xp) && xp > 0.0) ? zero(T) : T(-Inf)
-            end
-            return xp >= vp - tol ? zero(T) : T(-Inf)
-        end
         xp <= 0.0 && return T(-Inf)
         isinf(xp) && return zero(T)
         # F(x) = 0.5 * erfc(-z), where z = (log(x) - μ) / (σ * sqrt(2))

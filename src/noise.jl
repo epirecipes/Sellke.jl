@@ -764,7 +764,7 @@ end
         shift = _det_cp_shift(UInt64(cls), sub_key, UInt64(stage_idx), noise.seed_offset)
     elseif lane == LANE_BRANCH
         seq_idx = lo >= 1 ? lo : max(1, s)
-        dim = 33 + ((sub_slot + 3 * stage_idx) % 8)
+        dim = 33 + ((sub_slot + 4 * stage_idx) % 8)
         shift = _det_cp_shift(UInt64(cls), sub_key, UInt64(stage_idx), noise.seed_offset ⊻ UInt64(1))
     elseif lane == LANE_HET_INF
         seq_idx = lo >= 1 ? lo : max(1, s)

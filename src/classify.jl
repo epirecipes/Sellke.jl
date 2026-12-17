@@ -786,13 +786,13 @@ function _classify_params_impl(sc::StructuralClassification, pmap;
                     catch
                         NaN
                     end
-                    is_pos = !isfinite(wv) || wv > 0.0
+                    is_nonzero = !isfinite(wv) || wv != 0.0
                     btag = v.rx_tags[bi]
                     bdest = v.dests[bi]
                     if has_tag_match
                         for r in 1:n_rx
                             if rx_tags_vec[r] === btag
-                                push!(is_pos ? protected_dwell_rxs : zero_branch_rxs, r)
+                                push!(is_nonzero ? protected_dwell_rxs : zero_branch_rxs, r)
                             end
                         end
                     else
@@ -804,7 +804,7 @@ function _classify_params_impl(sc::StructuralClassification, pmap;
                             r_dst = sc.reaction_dests[r]
                             d_sym = r_dst === nothing ? nothing : sp_names[r_dst]
                             if d_sym === bdest
-                                push!(is_pos ? protected_dwell_rxs : zero_branch_rxs, r)
+                                push!(is_nonzero ? protected_dwell_rxs : zero_branch_rxs, r)
                             end
                         end
                     end

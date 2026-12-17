@@ -441,7 +441,8 @@ function _eval_discrete_step_hazards!(
     het_rx_mode::Vector{Int} = plan.het_rx_mode,
     u_eff_exp::Union{Nothing, Vector{Int}} = nothing,
     ΔΛ_val::Union{Nothing, Vector{Float64}} = nothing,
-    ΔΛ_exp::Union{Nothing, Vector{Int}} = nothing
+    ΔΛ_exp::Union{Nothing, Vector{Int}} = nothing,
+    h_exp::Union{Nothing, Vector{Int}} = nothing
 ) where {FH, FB, FE, K, AM, L1 <: Union{Nothing, Level1Data}}
     _update_kernel_u_eff!(u_counts, u_eff, u, inf_dists, has_het_inf, kernels, active_inf_map, t)
     if u_eff_exp !== nothing
@@ -499,10 +500,11 @@ function _eval_discrete_step_hazards!(
         if has_driven_rxs
             if !has_het_inf && K === Nothing
                 driven_h_eval.eval!(h_buf, u_counts, t)
+                h_exp !== nothing && fill!(h_exp, 0)
             else
                 _eval_driven_hazards_het!(h_buf, h_alt_buf, driven_h_eval,
                                           driven_het_base_eval, het_rx_mode,
-                                          u_counts, u_eff, t, u_eff_exp)
+                                          u_counts, u_eff, t, u_eff_exp, h_exp)
             end
         end
         @inbounds for g_id in 1:nG
@@ -513,14 +515,30 @@ function _eval_discrete_step_hazards!(
                 acc = 0.0
                 rpos = grp_rx_pos[g_id]
                 for k in eachindex(rpos)
-                    hr = h_buf[rpos[k]]
-                    if !isfinite(hr) || hr < -1e-12
+                    idx_r = rpos[k]
+                    hr = h_buf[idx_r]
+                    he = h_exp === nothing ? 0 : h_exp[idx_r]
+                    if isnan(hr) || hr < -1e-12 || (isinf(hr) && he == 0)
                         error("Invalid per-capita hazard $hr for reaction #$(grp.rx_idxs[k]) at t=$t, u=$u.")
                     end
                     if hr > 0.0
-                        acc += hr * step_dt
-                        if ΔΛ_val !== nothing && ΔΛ_exp !== nothing
-                            _fs_add_prod4!(ΔΛ_val, ΔΛ_exp, g_id, hr, step_dt, 1.0, 1.0)
+                        if he == 0
+                            acc += hr * step_dt
+                            if ΔΛ_val !== nothing && ΔΛ_exp !== nothing
+                                _fs_add_prod4!(ΔΛ_val, ΔΛ_exp, g_id, hr, step_dt, 1.0, 1.0)
+                            end
+                        else
+                            acc += _fs_safe_prod3_exp(hr, step_dt, 1.0, he)
+                            if ΔΛ_val !== nothing && ΔΛ_exp !== nothing && step_dt > 0.0
+                                if isinf(hr) || isinf(step_dt)
+                                    _fs_add_scaled!(ΔΛ_val, ΔΛ_exp, g_id, Inf, 0)
+                                else
+                                    mh, eh = frexp(hr)
+                                    mdt, edt = frexp(step_dt)
+                                    mp, ep = frexp(mh * mdt)
+                                    _fs_add_scaled!(ΔΛ_val, ΔΛ_exp, g_id, mp, eh + he + edt + ep)
+                                end
+                            end
                         end
                     end
                 end
@@ -529,6 +547,7 @@ function _eval_discrete_step_hazards!(
         end
     else
         # hazard_mode === :probability (strictly guarantees p ∈ [0, 1] and u >= 0!)
+        h_exp !== nothing && fill!(h_exp, 0)
         pinfo = prob_info::Vector{_DiscreteProbRxInfo}
         need_eval = false
         @inbounds for k in eachindex(pinfo)
@@ -543,7 +562,7 @@ function _eval_discrete_step_hazards!(
             else
                 _eval_driven_hazards_het!(h_buf, h_alt_buf, driven_h_eval,
                                           driven_het_base_eval, het_rx_mode,
-                                          u_counts, u_eff, t, u_eff_exp)
+                                          u_counts, u_eff, t, u_eff_exp, h_exp)
             end
         end
         # Store per-reaction log-escape hazard in h_buf for multi-outcome weighting
@@ -558,8 +577,10 @@ function _eval_discrete_step_hazards!(
                 for rk_i in eachindex(rpos)
                     k = rpos[rk_i]
                     pi = pinfo[k]
+                    hk_e = 0
                     hk = if pi.is_linear_pairwise
                         acc_lin = 0.0
+                        acc_v, acc_e = 0.0, 0
                         if !pi.time_dep
                             for j in eachindex(pi.donor_sps)
                                 sp_j = pi.donor_sps[j]
@@ -568,20 +589,30 @@ function _eval_discrete_step_hazards!(
                                     ue_e = u_eff_exp === nothing ? 0 : u_eff_exp[sp_j]
                                     if pi.coeffs[j] == 1.0
                                         acc_lin = Inf
+                                        acc_v = Inf; acc_e = 0
                                         if ΔΛ_val !== nothing && ΔΛ_exp !== nothing
                                             _fs_add_scaled!(ΔΛ_val, ΔΛ_exp, g_id, Inf, 0)
                                         end
                                     else
                                         le_j = pi.log_escapes[j]
                                         acc_lin += _fs_safe_prod3_exp(le_j, 1.0, ue, ue_e)
-                                        if ΔΛ_val !== nothing && ΔΛ_exp !== nothing && le_j > 0.0
+                                        if le_j > 0.0
                                             if isinf(le_j) || isinf(ue)
-                                                _fs_add_scaled!(ΔΛ_val, ΔΛ_exp, g_id, Inf, 0)
+                                                acc_v = Inf; acc_e = 0
+                                                if ΔΛ_val !== nothing && ΔΛ_exp !== nothing
+                                                    _fs_add_scaled!(ΔΛ_val, ΔΛ_exp, g_id, Inf, 0)
+                                                end
                                             else
                                                 ml, el = frexp(le_j)
                                                 mu, eu = frexp(ue)
                                                 mp, ep = frexp(ml * mu)
-                                                _fs_add_scaled!(ΔΛ_val, ΔΛ_exp, g_id, mp, el + eu + ue_e + ep)
+                                                pv, pe = mp, el + eu + ue_e + ep
+                                                if !isinf(acc_v)
+                                                    acc_v, acc_e = _lr_me_add(acc_v, acc_e, pv, pe)
+                                                end
+                                                if ΔΛ_val !== nothing && ΔΛ_exp !== nothing
+                                                    _fs_add_scaled!(ΔΛ_val, ΔΛ_exp, g_id, pv, pe)
+                                                end
                                             end
                                         end
                                     end
@@ -600,28 +631,45 @@ function _eval_discrete_step_hazards!(
                                 pj_c = clamp(pj, 0.0, 1.0)
                                 if pj_c == 1.0
                                     acc_lin = Inf
+                                    acc_v = Inf; acc_e = 0
                                     if ΔΛ_val !== nothing && ΔΛ_exp !== nothing
                                         _fs_add_scaled!(ΔΛ_val, ΔΛ_exp, g_id, Inf, 0)
                                     end
                                 elseif pj_c > 0.0
                                     le_j = -log1p(-pj_c)
                                     acc_lin += _fs_safe_prod3_exp(le_j, 1.0, ue, ue_e)
-                                    if ΔΛ_val !== nothing && ΔΛ_exp !== nothing
-                                        if isinf(le_j) || isinf(ue)
+                                    if isinf(le_j) || isinf(ue)
+                                        acc_v = Inf; acc_e = 0
+                                        if ΔΛ_val !== nothing && ΔΛ_exp !== nothing
                                             _fs_add_scaled!(ΔΛ_val, ΔΛ_exp, g_id, Inf, 0)
-                                        else
-                                            ml, el = frexp(le_j)
-                                            mu, eu = frexp(ue)
-                                            mp, ep = frexp(ml * mu)
-                                            _fs_add_scaled!(ΔΛ_val, ΔΛ_exp, g_id, mp, el + eu + ue_e + ep)
+                                        end
+                                    else
+                                        ml, el = frexp(le_j)
+                                        mu, eu = frexp(ue)
+                                        mp, ep = frexp(ml * mu)
+                                        pv, pe = mp, el + eu + ue_e + ep
+                                        if !isinf(acc_v)
+                                            acc_v, acc_e = _lr_me_add(acc_v, acc_e, pv, pe)
+                                        end
+                                        if ΔΛ_val !== nothing && ΔΛ_exp !== nothing
+                                            _fs_add_scaled!(ΔΛ_val, ΔΛ_exp, g_id, pv, pe)
                                         end
                                     end
                                 end
                             end
                         end
-                        acc_lin
+                        if h_exp !== nothing && !isinf(acc_v) && acc_v > 0.0 && (isinf(acc_lin) || acc_lin == 0.0)
+                            hk_e = acc_e
+                            acc_v
+                        else
+                            acc_lin
+                        end
                     else
                         pk = h_buf[k]
+                        pke = h_exp === nothing ? 0 : h_exp[k]
+                        if pke != 0
+                            pk = _lr_me_to_f64(pk, pke)
+                        end
                         if !isfinite(pk) || pk < -1e-12 || pk > 1.0 + 1e-12
                             throw(DomainError(pk, "SellkeDiscrete(hazard_mode=:probability): step probability must lie in [0, 1]; got $pk at t=$t, u=$u."))
                         end
@@ -633,7 +681,8 @@ function _eval_discrete_step_hazards!(
                         hk_val
                     end
                     h_buf[k] = hk
-                    acc += hk
+                    h_exp !== nothing && (h_exp[k] = hk_e)
+                    acc += hk_e == 0 ? hk : _lr_me_to_f64(hk, hk_e)
                 end
                 ΔΛ[g_id] = acc
             end
@@ -656,18 +705,22 @@ function _eval_discrete_step_hazards!(
 end
 
 @inline function _select_outcome_weights!(outcome_w::Vector{Float64}, grp::_DrivenExitGroup,
-                                          rpos::Vector{Int}, h_buf::Vector{Float64})
+                                          rpos::Vector{Int}, h_buf::Vector{Float64},
+                                          h_exp::Union{Nothing, Vector{Int}} = nothing)
     n_out = length(grp.outcome_nets)
     has_inf = false
-    h_max = 0.0
+    max_he = typemin(Int)
     @inbounds for oi in 1:n_out
         for local_ri in grp.outcome_rx_groups[oi]
-            hv = h_buf[rpos[local_ri]]
-            if isinf(hv)
+            idx_k = rpos[local_ri]
+            hv = h_buf[idx_k]
+            if isinf(hv) && hv > 0.0
                 has_inf = true
                 break
-            elseif hv > h_max
-                h_max = hv
+            elseif hv > 0.0
+                _, eh = frexp(hv)
+                et = eh + (h_exp === nothing ? 0 : h_exp[idx_k])
+                et > max_he && (max_he = et)
             end
         end
         has_inf && break
@@ -676,15 +729,21 @@ end
         w = 0.0
         if has_inf
             for local_ri in grp.outcome_rx_groups[oi]
-                if isinf(h_buf[rpos[local_ri]])
+                hv = h_buf[rpos[local_ri]]
+                if isinf(hv) && hv > 0.0
                     w = 1.0
                     break
                 end
             end
-        elseif h_max > 0.0
+        elseif max_he > typemin(Int)
             for local_ri in grp.outcome_rx_groups[oi]
-                hv = h_buf[rpos[local_ri]]
-                hv > 0.0 && (w += hv / h_max)
+                idx_k = rpos[local_ri]
+                hv = h_buf[idx_k]
+                if hv > 0.0
+                    mh, eh = frexp(hv)
+                    sh = (eh + (h_exp === nothing ? 0 : h_exp[idx_k])) - max_he
+                    sh >= -1074 && (w += ldexp(mh, sh))
+                end
             end
         end
         outcome_w[oi] = w
@@ -694,48 +753,61 @@ end
 
 @inline function _pick_donor_rx_from_cands(noise::AbstractSellkeNoise, grp::_DrivenExitGroup,
                                            rx_cands::Vector{Int}, rpos::Vector{Int},
-                                           h_buf::Vector{Float64}, ev_num::Int)::Int
+                                           h_buf::Vector{Float64}, ev_num::Int,
+                                           h_exp::Union{Nothing, Vector{Int}} = nothing)::Int
     length(rx_cands) == 1 && return grp.rx_idxs[rx_cands[1]]
     n_inf = 0
-    w_max = 0.0
-    tot_w = 0.0
+    max_he = typemin(Int)
     @inbounds for local_ri in rx_cands
-        hv = h_buf[rpos[local_ri]]
-        if isinf(hv)
+        idx_k = rpos[local_ri]
+        hv = h_buf[idx_k]
+        if isinf(hv) && hv > 0.0
             n_inf += 1
         elseif hv > 0.0
-            hv > w_max && (w_max = hv)
-            tot_w += hv
+            _, eh = frexp(hv)
+            et = eh + (h_exp === nothing ? 0 : h_exp[idx_k])
+            et > max_he && (max_he = et)
         end
     end
     if n_inf > 0
         pick_k = min(n_inf, floor(Int, draw_uniform(noise, LANE_DONOR, ev_num, 0, 1) * n_inf) + 1)
         seen = 0
         @inbounds for local_ri in rx_cands
-            if isinf(h_buf[rpos[local_ri]])
+            hv = h_buf[rpos[local_ri]]
+            if isinf(hv) && hv > 0.0
                 seen += 1
                 seen == pick_k && return grp.rx_idxs[local_ri]
             end
         end
     end
-    inv_scale = (!isfinite(tot_w) && w_max > 0.0) ? (1.0 / w_max) : 1.0
-    if inv_scale != 1.0
-        tot_w = 0.0
-        @inbounds for local_ri in rx_cands
-            hv = h_buf[rpos[local_ri]]
-            hv > 0.0 && (tot_w += hv * inv_scale)
+    max_he > typemin(Int) || return grp.rx_idxs[rx_cands[end]]
+    tot_w = 0.0
+    @inbounds for local_ri in rx_cands
+        idx_k = rpos[local_ri]
+        hv = h_buf[idx_k]
+        if hv > 0.0
+            mh, eh = frexp(hv)
+            sh = (eh + (h_exp === nothing ? 0 : h_exp[idx_k])) - max_he
+            sh >= -1074 && (tot_w += ldexp(mh, sh))
         end
     end
     u_r = draw_uniform(noise, LANE_DONOR, ev_num, 0, 1) * tot_w
     acc_w = 0.0
     picked = grp.rx_idxs[rx_cands[end]]
-    @inbounds for local_ri in rx_cands
-        hv = h_buf[rpos[local_ri]]
-        hv > 0.0 || continue
-        acc_w += hv * inv_scale
-        if u_r <= acc_w
-            picked = grp.rx_idxs[local_ri]
-            break
+    if tot_w > 0.0
+        @inbounds for local_ri in rx_cands
+            idx_k = rpos[local_ri]
+            hv = h_buf[idx_k]
+            hv > 0.0 || continue
+            mh, eh = frexp(hv)
+            sh = (eh + (h_exp === nothing ? 0 : h_exp[idx_k])) - max_he
+            w_i = sh >= -1074 ? ldexp(mh, sh) : 0.0
+            w_i > 0.0 || continue
+            acc_w += w_i
+            if u_r <= acc_w
+                picked = grp.rx_idxs[local_ri]
+                break
+            end
         end
     end
     return picked
@@ -1315,7 +1387,8 @@ function _discrete_wellmixed_inner_loop!(
     Λ_val::Vector{Float64},
     Λ_exp::Vector{Int},
     ΔΛ_val::Vector{Float64},
-    ΔΛ_exp::Vector{Int}
+    ΔΛ_exp::Vector{Int},
+    h_exp_buf::Vector{Int}
 )::Bool where {FH, FB, FE, K, AM, L1 <: Union{Nothing, Level1Data}}
     groups = plan.groups
     groups_by_class = plan.groups_by_class
@@ -1343,7 +1416,8 @@ function _discrete_wellmixed_inner_loop!(
             pools, Λ, absorbing_occ, track_absorbing, tree, noise,
             u, u_counts, u_eff, driven_inf_weights,
             dt, hazard_mode, dwell_rounding,
-            save_events, ev_times, ev_rxs, maxevents, st
+            save_events, ev_times, ev_rxs, maxevents, st,
+            u_eff_exp, total_Λ, Λ_val, Λ_exp
         )
         if st.retcode == SciMLBase.ReturnCode.MaxIters
             return false
@@ -1381,15 +1455,16 @@ function _discrete_wellmixed_inner_loop!(
             ΔΛ, h_buf, h_alt_buf, entry_rates, u_counts, u_eff, u, t, step_dt,
             hazard_mode, prob_info, driven_h_eval, driven_het_base_eval, entry_eval,
             plan, inf_dists, has_het_inf, kernel_vec, active_inf_pool, l1_arg, het_rx_mode,
-            u_eff_exp, ΔΛ_val, ΔΛ_exp
+            u_eff_exp, ΔΛ_val, ΔΛ_exp, h_exp_buf
         )
         if use_l1_B && (tree !== nothing || save_events) && !isempty(driven_rx_list)
             if !has_het_inf && K === Nothing
                 driven_h_eval.eval!(h_buf, u_counts, t)
+                fill!(h_exp_buf, 0)
             else
                 _eval_driven_hazards_het!(h_buf, h_alt_buf, driven_h_eval,
                                           driven_het_base_eval, het_rx_mode,
-                                          u_counts, u_eff, t, u_eff_exp)
+                                          u_counts, u_eff, t, u_eff_exp, h_exp_buf)
             end
         end
 
@@ -1497,7 +1572,7 @@ function _discrete_wellmixed_inner_loop!(
                             out_idx = found_o === nothing ? 1 : found_o
                         else
                             rpos = grp_rx_pos[g_id]
-                            _select_outcome_weights!(outcome_w, grp, rpos, h_buf)
+                            _select_outcome_weights!(outcome_w, grp, rpos, h_buf, h_exp_buf)
                             out_idx = draw_categorical(noise, @view(outcome_w[1:n_out]), eid, 1, 1)
                         end
                     end
@@ -1514,7 +1589,7 @@ function _discrete_wellmixed_inner_loop!(
                         rx_cands = rxs_oi
                         if grp.is_infection_group || any(li -> haskey(tree.rx_donor_sp, grp.rx_idxs[li]), rx_cands)
                             rpos = grp_rx_pos[g_id]
-                            chosen_r = _pick_donor_rx_from_cands(noise, grp, rx_cands, rpos, h_buf, st.n_events + 1)
+                            chosen_r = _pick_donor_rx_from_cands(noise, grp, rx_cands, rpos, h_buf, st.n_events + 1, h_exp_buf)
                             fired_rx = chosen_r
                             rx_picked_by_tree = true
                             if grp.is_infection_group || haskey(tree.rx_donor_sp, chosen_r)
@@ -1528,7 +1603,7 @@ function _discrete_wellmixed_inner_loop!(
                         end
                     end
                     if save_events && !rx_picked_by_tree && length(rxs_oi) > 1
-                        fired_rx = _pick_fired_rx(noise, grp, rxs_oi, grp_rx_pos[g_id], h_buf, eid, out_idx)
+                        fired_rx = _pick_fired_rx(noise, grp, rxs_oi, grp_rx_pos[g_id], h_buf, eid, out_idx, h_exp_buf)
                     end
 
                     _checked_apply_net!(u, net)
@@ -1668,7 +1743,7 @@ function _discrete_wellmixed_inner_loop!(
                                 out_idx = found_o === nothing ? 1 : found_o
                             else
                                 rpos = grp_rx_pos[g_id]
-                                _select_outcome_weights!(outcome_w, grp, rpos, h_buf)
+                                _select_outcome_weights!(outcome_w, grp, rpos, h_buf, h_exp_buf)
                                 out_idx = draw_categorical(noise, @view(outcome_w[1:n_out]), eid, 1, 1)
                             end
                         end
@@ -1685,7 +1760,7 @@ function _discrete_wellmixed_inner_loop!(
                             rx_cands = rxs_oi
                             if grp.is_infection_group || any(li -> haskey(tree.rx_donor_sp, grp.rx_idxs[li]), rx_cands)
                                 rpos = grp_rx_pos[g_id]
-                                chosen_r = _pick_donor_rx_from_cands(noise, grp, rx_cands, rpos, h_buf, st.n_events + 1)
+                                chosen_r = _pick_donor_rx_from_cands(noise, grp, rx_cands, rpos, h_buf, st.n_events + 1, h_exp_buf)
                                 fired_rx = chosen_r
                                 rx_picked_by_tree2 = true
                                 if grp.is_infection_group || haskey(tree.rx_donor_sp, chosen_r)
@@ -1699,7 +1774,7 @@ function _discrete_wellmixed_inner_loop!(
                             end
                         end
                         if save_events && !rx_picked_by_tree2 && length(rxs_oi) > 1
-                            fired_rx = _pick_fired_rx(noise, grp, rxs_oi, grp_rx_pos[g_id], h_buf, eid, out_idx)
+                            fired_rx = _pick_fired_rx(noise, grp, rxs_oi, grp_rx_pos[g_id], h_buf, eid, out_idx, h_exp_buf)
                         end
 
                         _checked_apply_net!(u, net)
@@ -2103,6 +2178,7 @@ function _simulate_discrete_wellmixed(report::CompilationReport,
     entry_eval = plan.entry_eval
 
     h_buf = Vector{Float64}(undef, length(driven_rx_list))
+    h_exp_buf = zeros(Int, length(driven_rx_list))
     h_alt_buf = (has_het_inf || kernel_vec !== nothing) ? Vector{Float64}(undef, length(driven_rx_list)) : Float64[]
     entry_rates = Vector{Float64}(undef, length(entry_rxs))
 
@@ -2484,7 +2560,7 @@ function _simulate_discrete_wellmixed(report::CompilationReport,
             crossed_map, crossed_list, pending_tree_inserts, pending_auto_events, pending_reentries,
             ts, us, save_grid, save_events, ev_times, ev_rxs,
             ivs, t0, t_end, dt, hazard_mode, within_step, dwell_rounding, rebase_every, maxevents, st,
-            het_rx_mode, driven_inf_weights, u_eff_exp, Λ_val, Λ_exp, ΔΛ_val, ΔΛ_exp
+            het_rx_mode, driven_inf_weights, u_eff_exp, Λ_val, Λ_exp, ΔΛ_val, ΔΛ_exp, h_exp_buf
         )
         paused_iv || break
 
@@ -2581,7 +2657,8 @@ function _simulate_discrete_network_graph(report::CompilationReport,
                                           initial_condition = :fresh,
                                           β_global::Float64 = 0.0,
                                           normalize_κ::Bool = false,
-                                          preconverted_local_hazards::Bool = false)
+                                          preconverted_local_hazards::Bool = false,
+                                          local_w_exp::Int = 0)
     sc = report.structural
     adapted = sc.adapted
     validate_initial_history(initial_condition, adapted, u0)
@@ -2778,40 +2855,6 @@ function _simulate_discrete_network_graph(report::CompilationReport,
         node_eid[i] = pack_entity_id(0, i)
     end
 
-    @inline function edge_step_hazard(c_sp::Int, w::Float64, ι::Float64)::Float64
-        κ_c = c_sp > 0 ? κ_vec[c_sp] : 0.0
-        (κ_c <= 0.0 || w <= 0.0 || ι <= 0.0) && return 0.0
-        if hazard_mode === :probability
-            if preconverted_local_hazards
-                # `w` is already pre-accumulated log-escape hazard ∑_l (-log1p(-p_l)); scale by rel_κ * ι (matches Households!)
-                return isinf(w) ? Inf : (κ_c * ι * w)
-            else
-                cands = cands_by_comp[c_sp]
-                if length(cands) == 1
-                    p_base = cands[1][2] * w
-                    (0.0 <= p_base <= 1.0) ||
-                        throw(DomainError(p_base, "SellkeDiscrete(hazard_mode=:probability): edge transmission probability must lie in [0, 1]; got $p_base."))
-                    return p_base == 1.0 ? Inf : (ι * (-log1p(-p_base)))
-                end
-                h_tot = 0.0
-                has_one = false
-                @inbounds for (_, coeff_r, _) in cands
-                    p_r = coeff_r * w
-                    (0.0 <= p_r <= 1.0) ||
-                        throw(DomainError(p_r, "SellkeDiscrete(hazard_mode=:probability): edge transmission probability must lie in [0, 1]; got $p_r."))
-                    if p_r == 1.0
-                        has_one = true
-                    elseif p_r > 0.0 && !has_one
-                        h_tot += -log1p(-p_r)
-                    end
-                end
-                return has_one ? Inf : (ι * h_tot)
-            end
-        else
-            return κ_c * w * ι
-        end
-    end
-
     @inline function edge_step_hazard_me(c_sp::Int, w::Float64, ι::Float64)::Tuple{Float64, Int}
         κ_c = c_sp > 0 ? κ_vec[c_sp] : 0.0
         (κ_c <= 0.0 || w <= 0.0 || ι <= 0.0) && return (0.0, 0)
@@ -2819,11 +2862,11 @@ function _simulate_discrete_network_graph(report::CompilationReport,
             if preconverted_local_hazards
                 isinf(w) && return (Inf, 0)
                 ev, ee = _lr_me_mul(κ_c, 0, ι, 0)
-                return _lr_me_mul(ev, ee, w, 0)
+                return _lr_me_mul(ev, ee, w, local_w_exp)
             else
                 cands = cands_by_comp[c_sp]
                 if length(cands) == 1
-                    p_base = cands[1][2] * w
+                    p_base = local_w_exp == 0 ? (cands[1][2] * w) : _lr_me_to_f64(_lr_me_mul(cands[1][2], 0, w, local_w_exp)...)
                     (0.0 <= p_base <= 1.0) ||
                         throw(DomainError(p_base, "SellkeDiscrete(hazard_mode=:probability): edge transmission probability must lie in [0, 1]; got $p_base."))
                     p_base == 1.0 && return (Inf, 0)
@@ -2832,7 +2875,7 @@ function _simulate_discrete_network_graph(report::CompilationReport,
                 h_tot = 0.0
                 has_one = false
                 @inbounds for (_, coeff_r, _) in cands
-                    p_r = coeff_r * w
+                    p_r = local_w_exp == 0 ? (coeff_r * w) : _lr_me_to_f64(_lr_me_mul(coeff_r, 0, w, local_w_exp)...)
                     (0.0 <= p_r <= 1.0) ||
                         throw(DomainError(p_r, "SellkeDiscrete(hazard_mode=:probability): edge transmission probability must lie in [0, 1]; got $p_r."))
                     if p_r == 1.0
@@ -2844,7 +2887,7 @@ function _simulate_discrete_network_graph(report::CompilationReport,
                 return has_one ? (Inf, 0) : _lr_me_mul(ι, 0, h_tot, 0)
             end
         else
-            ev, ee = _lr_me_mul(κ_c, 0, w, 0)
+            ev, ee = _lr_me_mul(κ_c, 0, w, local_w_exp)
             return _lr_me_mul(ev, ee, ι, 0)
         end
     end
@@ -3516,16 +3559,17 @@ function _simulate_discrete_network_graph(report::CompilationReport,
                 if isfinite(tot_w_all) && tot_w_all > 0.0 && (loc_v == 0.0 || tot_w > 0.0) &&
                    (gv == 0.0 || tot_w_glob > 0.0) && glob_ov_count_ref[] == 0
                     u_pick = draw_uniform(noise, LANE_DONOR, n_events + 1, 0, 1) * tot_w_all
-                    if u_pick <= tot_w
+                    if u_pick <= tot_w && loc_v > 0.0
+                        u_loc = (u_pick / tot_w) * loc_v
                         acc = 0.0
                         @inbounds for (j, w) in net.in_neighbors[i_star]
                             c_j = node_comp[j]
                             κ_j = c_j > 0 ? κ_vec[c_j] : 0.0
                             κ_j > 0.0 || continue
-                            h_ji = edge_step_hazard(c_j, w, node_ι[j])
-                            h_ji > 0.0 || continue
-                            acc += h_ji
-                            if u_pick <= acc
+                            hv_ji, he_ji = edge_step_hazard_me(c_j, w, node_ι[j])
+                            (isfinite(hv_ji) && hv_ji > 0.0) || continue
+                            acc += ldexp(hv_ji, he_ji - loc_e)
+                            if u_loc <= acc
                                 donor_j = j
                                 donor_c = c_j
                                 donor_w = w
@@ -4935,7 +4979,7 @@ function _simulate_discrete(report::CompilationReport,
                                                 initial_condition = initial_condition)
     elseif c isa MultiLayer
         is_prob = alg.hazard_mode === :probability
-        net = _get_cached_multilayer_net(c; prob_mode = is_prob)
+        net, local_w_exp = _get_multilayer_net_scaled(c; prob_mode = is_prob)
         return _simulate_discrete_network_graph(report, u0, tspan, net, alg;
                                                 noise = noise, saveat = saveat,
                                                 save_events = save_events,
@@ -4944,7 +4988,8 @@ function _simulate_discrete(report::CompilationReport,
                                                 initial_condition = initial_condition,
                                                 β_global = c.β_global,
                                                 normalize_κ = true,
-                                                preconverted_local_hazards = is_prob)
+                                                preconverted_local_hazards = is_prob,
+                                                local_w_exp = local_w_exp)
     elseif c isa Households
         save_transmission_tree &&
             throw(ArgumentError("`save_transmission_tree = true` is not supported on two-level `Households` in `SellkeDiscrete`; use `NetworkContact` or `MultiLayer`."))

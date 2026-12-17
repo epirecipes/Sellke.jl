@@ -425,15 +425,31 @@ function build_network_sir_ctmc_oracle(W::AbstractMatrix{<:Real},
     return ExactCTMCOracle(states, state_index, Q, Dict(:β_scale => dQ_β, :γ_scale => dQ_γ), 1, sp_names)
 end
 
-# R25-M45 / R26-H9 / R26-L8: High-precision scaling-and-squaring BigFloat matrix exponential fallback for stiff CTMC generators
+# R25-M45 / R26-H9 / R26-L8 / R27-H5: High-precision scaling-and-squaring BigFloat matrix exponential fallback
+# for stiff CTMC generators and block-triangular CTMC sensitivity matrices [Q Qk; 0 Q].
 function _expm_row_bigfloat(A::Matrix{Float64}, t::Float64, init_idx::Int;
-                            bits::Int = 256, rebuild_diag::Bool = false)::Vector{Float64}
+                            bits::Int = 256, rebuild_diag::Bool = false,
+                            block_n::Int = 0)::Vector{Float64}
     n = size(A, 1)
     cur_bits = bits
     while true
         row = setprecision(BigFloat, cur_bits) do
             B = BigFloat(t) .* BigFloat.(A)
-            if rebuild_diag
+            if block_n > 0 && n == 2 * block_n
+                m = block_n
+                for i in 1:m
+                    rs_q = zero(BigFloat)
+                    rs_qk = zero(BigFloat)
+                    for j in 1:m
+                        j == i && continue
+                        rs_q += B[i, j]
+                        rs_qk += B[i, m + j]
+                    end
+                    B[i, i] = -rs_q
+                    B[i, m + i] = -rs_qk
+                    B[m + i, m + i] = -rs_q
+                end
+            elseif rebuild_diag
                 for i in 1:n
                     rs = zero(BigFloat)
                     for j in 1:n
@@ -467,8 +483,17 @@ function _expm_row_bigfloat(A::Matrix{Float64}, t::Float64, init_idx::Int;
             end
             return Float64[Float64(E[init_idx, j]) for j in 1:n]
         end
-        if !rebuild_diag || cur_bits >= 2048 ||
-           (all(isfinite, row) && minimum(row) >= -1e-6 && abs(sum(row) - 1.0) <= 1e-6)
+        ok = if block_n > 0 && n == 2 * block_n
+            m = block_n
+            all(isfinite, row) && minimum(view(row, 1:m)) >= -1e-6 &&
+            abs(sum(view(row, 1:m)) - 1.0) <= 1e-6 &&
+            abs(sum(view(row, (m + 1):2m))) <= 1e-5
+        elseif rebuild_diag
+            all(isfinite, row) && minimum(row) >= -1e-6 && abs(sum(row) - 1.0) <= 1e-6
+        else
+            true
+        end
+        if ok || cur_bits >= 2048
             return row
         end
         cur_bits *= 2
@@ -513,6 +538,9 @@ function ctmc_transient(oracle::ExactCTMCOracle, t::Real;
         q == 0.0 && return p0
         P = Matrix{Float64}(LinearAlgebra.I, n, n) .+ oracle.Q ./ q
         qt = q * tf
+        if !isfinite(qt) || qt > 1e7
+            throw(ArgumentError("ctmc_transient(..., method = :uniformization): stiffness parameter q * t = $qt is too large for uniformization; use method = :expm instead."))
+        end
         # Right-tail safe Poisson summation using log-weights around mode
         # Compute terms sequentially from k=0 using log-space weight to prevent underflow
         acc = zeros(Float64, n)
@@ -698,7 +726,7 @@ function ctmc_sensitivity(oracle::ExactCTMCOracle, t::Real, param::Symbol; f = n
                     minimum(view(res, 1:n)) < -1e-6 ||
                     abs(sum(view(res, 1:n)) - 1.0) > 1e-6 ||
                     abs(sum(view(res, (n + 1):2n))) > 1e-5)
-        res = _expm_row_bigfloat(M, tf, oracle.initial_index; bits = 256)
+        res = _expm_row_bigfloat(M, tf, oracle.initial_index; bits = 256, block_n = n)
     end
     pmf = clamp.(res[1:n], 0.0, 1.0)
     dpmf = res[(n + 1):2n]
@@ -741,6 +769,9 @@ function _ball_laplace_bigfloat(dwell::UnivariateDistribution)
         return (θ -> (θ == zero(BigFloat) ? one(BigFloat) : (isinf(scb) ? zero(BigFloat) : (one(BigFloat) + θ * scb)^(-αb))), true)
     elseif dwell isa Dirac
         vb = BigFloat(dwell.value)
+        return (θ -> (θ == zero(BigFloat) ? one(BigFloat) : (isinf(vb) ? zero(BigFloat) : exp(-θ * vb))), true)
+    elseif dwell isa LogNormal && Float64(dwell.σ) == 0.0
+        vb = exp(BigFloat(dwell.μ))
         return (θ -> (θ == zero(BigFloat) ? one(BigFloat) : (isinf(vb) ? zero(BigFloat) : exp(-θ * vb))), true)
     elseif dwell isa InverseGaussian
         μb = BigFloat(Distributions.mean(dwell))

@@ -341,7 +341,8 @@ function _simulate_network_graph(report::CompilationReport,
                                  maxevents::Int = 10_000_000,
                                  initial_condition = :fresh,
                                  β_global::Float64 = 0.0,
-                                 normalize_κ::Bool = false)
+                                 normalize_κ::Bool = false,
+                                 local_w_exp::Int = 0)
     sc = report.structural
     adapted = sc.adapted
     validate_initial_history(initial_condition, adapted, u0)
@@ -608,7 +609,7 @@ function _simulate_network_graph(report::CompilationReport,
             _set_glob_inf!(j, gwv, gwe)
             for (i, w) in net.out_neighbors[j]
                 if node_comp[i] == s_sp && w > 0.0
-                    ewv, ewe = _lr_me_mul(gwv, gwe, w, 0)
+                    ewv, ewe = _lr_me_mul(gwv, gwe, w, local_w_exp)
                     lv, le = _lr_me_add(λ_in_v[i], λ_in_e[i], ewv, ewe)
                     λ_in_v[i] = lv; λ_in_e[i] = le
                     λ_in[i] = _lr_me_to_f64(lv, le)
@@ -672,7 +673,7 @@ function _simulate_network_graph(report::CompilationReport,
                 ι_nb = node_ι[nb]
                 if κ_nb > 0.0 && ι_nb > 0.0 && w > 0.0
                     ev, ee = _lr_me_mul(κ_nb, 0, ι_nb, 0)
-                    ev, ee = _lr_me_mul(ev, ee, w, 0)
+                    ev, ee = _lr_me_mul(ev, ee, w, local_w_exp)
                     sv, se = _lr_me_add(sv, se, ev, ee)
                 end
             end
@@ -709,11 +710,11 @@ function _simulate_network_graph(report::CompilationReport,
             else
                 lv, le = λ_in_v[i], λ_in_e[i]
                 if has_old && w > 0.0
-                    wov, woe = _lr_me_mul(ov_base, oe_base, w, 0)
+                    wov, woe = _lr_me_mul(ov_base, oe_base, w, local_w_exp)
                     lv, le = _lr_me_sub_nonneg(lv, le, wov, woe)
                 end
                 if has_new && w > 0.0
-                    wnv, wne = _lr_me_mul(nv_base, ne_base, w, 0)
+                    wnv, wne = _lr_me_mul(nv_base, ne_base, w, local_w_exp)
                     lv, le = _lr_me_add(lv, le, wnv, wne)
                 end
                 if _lr_me_gt(lv, le, λ_in_peak_v[i], λ_in_peak_e[i])
@@ -907,7 +908,7 @@ function _simulate_network_graph(report::CompilationReport,
                 ι_j = node_ι[j]
                 if κ_j > 0.0 && ι_j > 0.0 && w > 0.0
                     ev, ee = _lr_me_mul(κ_j, 0, ι_j, 0)
-                    ev, ee = _lr_me_mul(ev, ee, w, 0)
+                    ev, ee = _lr_me_mul(ev, ee, w, local_w_exp)
                     loc_v, loc_e = _lr_me_add(loc_v, loc_e, ev, ee)
                 end
             end
@@ -926,7 +927,7 @@ function _simulate_network_graph(report::CompilationReport,
                         ι_j = node_ι[j]
                         (κ_j > 0.0 && ι_j > 0.0 && w > 0.0) || continue
                         ev, ee = _lr_me_mul(κ_j, 0, ι_j, 0)
-                        ev, ee = _lr_me_mul(ev, ee, w, 0)
+                        ev, ee = _lr_me_mul(ev, ee, w, local_w_exp)
                         acc += ldexp(ev, ee - loc_e)
                         if u_loc <= acc
                             donor_j = j
@@ -1075,7 +1076,7 @@ function _simulate_network_graph(report::CompilationReport,
                     ι_nb = node_ι[nb]
                     if κ_nb > 0.0 && w > 0.0 && ι_nb > 0.0
                         ev, ee = _lr_me_mul(κ_nb, 0, ι_nb, 0)
-                        ev, ee = _lr_me_mul(ev, ee, w, 0)
+                        ev, ee = _lr_me_mul(ev, ee, w, local_w_exp)
                         λ_jv, λ_je = _lr_me_add(λ_jv, λ_je, ev, ee)
                         cnt_j += 1
                     end
@@ -1918,6 +1919,68 @@ function _get_cached_multilayer_net(ml::MultiLayer; prob_mode::Bool = false)::Ne
     end
 end
 
+# R27-L16: Scale subnormal/underflowing MultiLayer pair weights by a shared power-of-two exponent
+# so tiny `β_l / length(grp)` never rounds to 0 and drops active edges.
+function _get_multilayer_net_scaled(ml::MultiLayer; prob_mode::Bool = false)::Tuple{NetworkContact, Int}
+    needs_scale = false
+    e_min = typemax(Int)
+    e_max = typemin(Int)
+    for layer in ml.layers
+        β_l = layer.β
+        β_l > 0.0 || continue
+        mβ, eβ = frexp(β_l)
+        for grp in layer.groups
+            length(grp) < 2 && continue
+            denom = layer.freq_dep ? Float64(length(grp)) : 1.0
+            w_raw = β_l / denom
+            if w_raw < floatmin(Float64)
+                needs_scale = true
+            end
+            _, ed = frexp(denom)
+            et = eβ - ed
+            et < e_min && (e_min = et)
+            et > e_max && (e_max = et)
+        end
+    end
+    if !needs_scale
+        return (_get_cached_multilayer_net(ml; prob_mode = prob_mode), 0)
+    end
+    local_w_exp = min(0, max(e_min, e_max - 900))
+    N = ml.N
+    w_maps = [Dict{Int, Float64}() for _ in 1:N]
+    for layer in ml.layers
+        β_l = layer.β
+        β_l > 0.0 || continue
+        mβ, eβ = frexp(β_l)
+        for grp in layer.groups
+            length(grp) < 2 && continue
+            denom = layer.freq_dep ? Float64(length(grp)) : 1.0
+            md, ed = frexp(denom)
+            w_pair = if prob_mode
+                p_raw = β_l / denom
+                (0.0 <= p_raw <= 1.0) ||
+                    throw(DomainError(p_raw, "SellkeDiscrete(hazard_mode=:probability): MultiLayer per-layer edge probability must lie in [0, 1]; got $p_raw."))
+                if p_raw < floatmin(Float64)
+                    ldexp(mβ / md, (eβ - ed) - local_w_exp)
+                elseif p_raw == 1.0
+                    Inf
+                else
+                    ldexp(-log1p(-p_raw), -local_w_exp)
+                end
+            else
+                ldexp(mβ / md, (eβ - ed) - local_w_exp)
+            end
+            for j in grp, i in grp
+                i == j && continue
+                w_maps[j][i] = get(w_maps[j], i, 0.0) + w_pair
+            end
+        end
+    end
+    out_nb = [sort!(Tuple{Int, Float64}[(i, w) for (i, w) in w_maps[j]]; by = first) for j in 1:N]
+    net = prob_mode ? _NetworkContact_allow_inf(N, out_nb) : NetworkContact(N, out_nb)
+    return (net, local_w_exp)
+end
+
 function _simulate_network(report::CompilationReport,
                            u0::Vector{Int},
                            tspan::Tuple{Float64, Float64},
@@ -1945,12 +2008,13 @@ function _simulate_network(report::CompilationReport,
                                     save_transmission_tree = save_transmission_tree,
                                     maxevents = maxevents, initial_condition = initial_condition)
     elseif c isa MultiLayer
-        net = _get_cached_multilayer_net(c; prob_mode = false)
+        net, local_w_exp = _get_multilayer_net_scaled(c; prob_mode = false)
         return _simulate_network_graph(report, u0, tspan, net, alg.initial_infected;
                                        noise = noise, saveat = saveat, save_events = save_events,
                                        save_transmission_tree = save_transmission_tree,
                                        maxevents = maxevents, initial_condition = initial_condition,
-                                       β_global = c.β_global, normalize_κ = true)
+                                       β_global = c.β_global, normalize_κ = true,
+                                       local_w_exp = local_w_exp)
     else
         throw(ArgumentError("Unsupported contact structure `$(typeof(c))` for SellkeNetwork."))
     end

@@ -23,7 +23,7 @@ across the supported Sellke lanes:
 - Threshold draws (`LANE_Q_ORD`, `LANE_Q_IND`) read coordinates `1:n_thresh`.
 - Autonomous dwell draws (`LANE_DWELL`) read coordinates `(n_thresh + 1):(n_thresh + n_dwell)`.
 - Branching / driven-outcome draws (`LANE_BRANCH`) read coordinates
-  `(n_thresh + n_dwell + 1):(n_thresh + n_dwell + n_branch)` (with `sub_id ∈ {0, 1, 2}` kept disjoint).
+  `(n_thresh + n_dwell + 1):(n_thresh + n_dwell + n_branch)` (with `sub_id ∈ {0, 1, 2, 3}` kept disjoint).
 - Unmapped lanes (e.g. `LANE_HET_SUS`, `LANE_HET_INF`, `LANE_REENTRY`, `LANE_CHANNEL`,
   `LANE_INIT`, `LANE_THRESH`, `LANE_DONOR`) are rejected by the lane census in
   [`ncp_elliptical_slice`](@ref), [`ncp_smc`](@ref), [`centered_da_mcmc`](@ref),
@@ -164,9 +164,10 @@ function gaussian_noise_dim(prob::SellkeProblem; extra::Integer = 0)
                           ((auto_specs[a].policy === :markov && length(auto_specs[a].rx_idxs) > 1) ||
                            auto_specs[a].policy in (:branching, :composite)), sc.autonomous) ||
                  any(g -> length(g.outcome_nets) > 1, plan.groups) || has_struct_multi_out
-    # Reserve 3 disjoint sub_id slots per (agent, stage):
-    # sub_id = 0 (autonomous), sub_id = 1 (driven outcome), sub_id = 2 (grouped reaction label)
-    nb = has_branch ? (3 * n_agents * n_stages) : 0
+    # Reserve 4 disjoint sub_id slots per (agent, stage):
+    # sub_id = 0 (autonomous), sub_id = 1 (driven outcome), sub_id = 2 (grouped reaction label),
+    # sub_id = 3 (Level-1 counter-distinct outcome refinement)
+    nb = has_branch ? (4 * n_agents * n_stages) : 0
     ex = max(0, Int(extra))
     return (n_thresh = nt, n_dwell = nd, n_branch = nb,
             n_founders = n_founders, n_classes = n_classes,
@@ -283,7 +284,7 @@ end
         return 0
     elseif lane == LANE_BRANCH && noise.n_branch > 0
         s >= 1 || return 0
-        sub_b = (sub == 0) ? 0 : (sub == 1 ? 1 : (sub == 2 ? 2 : -1))
+        sub_b = (0 <= sub <= 3) ? sub : -1
         sub_b >= 0 || return 0
         agent_slot = _gaussian_agent_slot(noise, cls, lo)
         (1 <= agent_slot <= noise.n_agents && s <= noise.n_stages) || return 0
@@ -828,6 +829,28 @@ end
 # 1. Non-Centered Sellke Elliptical Slice Sampling (ncp_elliptical_slice)
 # ---------------------------------------------------------------------------
 
+# R27-M8: Overflow-safe Metropolis-Hastings log acceptance ratio permitting +Inf from valid finite improvements
+@inline function _safe_mh_log_alpha(ll_prop::Float64, ll_cur::Float64,
+                                    lp_prop::Float64, lp_cur::Float64,
+                                    lj_prop::Float64, lj_cur::Float64;
+                                    γ::Float64 = 1.0,
+                                    extra_prop::Float64 = 0.0,
+                                    extra_cur::Float64 = 0.0)::Float64
+    (isnan(ll_prop) || isnan(lp_prop) || isnan(lj_prop) || isnan(extra_prop)) && return NaN
+    (ll_prop == -Inf || lp_prop == -Inf || lj_prop == -Inf || extra_prop == -Inf) && return -Inf
+    log_α = γ * (ll_prop - ll_cur) + (extra_prop - extra_cur) + (lp_prop - lp_cur) + (lj_prop - lj_cur)
+    isfinite(log_α) && return log_α
+    if isfinite(ll_prop) && isfinite(ll_cur) && isfinite(lp_prop) &&
+       isfinite(lp_cur) && isfinite(lj_prop) && isfinite(lj_cur) &&
+       isfinite(extra_prop) && isfinite(extra_cur) && isfinite(γ)
+        return Float64(BigFloat(γ) * (BigFloat(ll_prop) - BigFloat(ll_cur)) +
+                       (BigFloat(extra_prop) - BigFloat(extra_cur)) +
+                       (BigFloat(lp_prop) - BigFloat(lp_cur)) +
+                       (BigFloat(lj_prop) - BigFloat(lj_cur)))
+    end
+    return log_α
+end
+
 """
     ncp_elliptical_slice(prob::SellkeProblem, priors, loglik_fn;
                          alg = SellkeAuto(), n_samples = 400, burnin = 150,
@@ -966,8 +989,8 @@ function ncp_elliptical_slice(prob::SellkeProblem,
         accepted = false
         if isfinite(lp_prop)
             ll_prop = eval_ll(θ_prop, z_cur)
-            log_α = (ll_prop - ll_cur) + (lp_prop - lp_cur) + (lj_prop - lj_cur)
-            if isfinite(log_α) && log(rand(rng)) < log_α
+            log_α = _safe_mh_log_alpha(ll_prop, ll_cur, lp_prop, lp_cur, lj_prop, lj_cur)
+            if isfinite(ll_prop) && !isnan(log_α) && log(rand(rng)) < log_α
                 η_cur = η_prop
                 θ_cur = θ_prop
                 lp_cur = lp_prop
@@ -1353,8 +1376,8 @@ function ncp_smc(prob::SellkeProblem,
                 n_prop += 1
                 if isfinite(lp_prop)
                     ll_prop = eval_ll(θ_prop, zs[p])
-                    log_α = γ_cur * (ll_prop - lls[p]) + (lp_prop - lps[p]) + (lj_prop - ljs[p])
-                    if isfinite(log_α) && log(rand(rng)) < log_α
+                    log_α = _safe_mh_log_alpha(ll_prop, lls[p], lp_prop, lps[p], lj_prop, ljs[p]; γ = γ_cur)
+                    if isfinite(ll_prop) && !isnan(log_α) && log(rand(rng)) < log_α
                         ηs[p] = η_prop
                         θs[p] = θ_prop
                         lps[p] = lp_prop
@@ -1711,9 +1734,10 @@ function _centered_or_asis_mcmc(prob::SellkeProblem,
                                            sol_cur.transmission_tree, sol_cur.hybrid_metadata, sol_cur.observation_mode)
             obs_ll_prop = Float64(loglik_fn(sol_prop_view))
             log_α = isfinite(obs_ll_prop) ?
-                    ((obs_ll_prop - ll_cur) + (path_ll_prop - path_ll_cur) + (lp_prop - lp_cur) + (lj_prop - lj_cur)) :
+                    _safe_mh_log_alpha(obs_ll_prop, ll_cur, lp_prop, lp_cur, lj_prop, lj_cur;
+                                       extra_prop = path_ll_prop, extra_cur = path_ll_cur) :
                     -Inf
-            if isfinite(log_α) && log(rand(rng)) < log_α
+            if isfinite(obs_ll_prop) && isfinite(path_ll_prop) && !isnan(log_α) && log(rand(rng)) < log_α
                 η_cur = η_prop
                 θ_cur = θ_prop
                 lp_cur = lp_prop
@@ -1755,8 +1779,8 @@ function _centered_or_asis_mcmc(prob::SellkeProblem,
             acc_nc = false
             if isfinite(lp_prop2)
                 sol_prop2, ll_prop2 = sim_and_ll(θ_prop2, z_cur)
-                log_α2 = (ll_prop2 - ll_cur) + (lp_prop2 - lp_cur) + (lj_prop2 - lj_cur)
-                if isfinite(log_α2) && log(rand(rng)) < log_α2
+                log_α2 = _safe_mh_log_alpha(ll_prop2, ll_cur, lp_prop2, lp_cur, lj_prop2, lj_cur)
+                if isfinite(ll_prop2) && !isnan(log_α2) && log(rand(rng)) < log_α2
                     η_cur = η_prop2
                     θ_cur = θ_prop2
                     lp_cur = lp_prop2

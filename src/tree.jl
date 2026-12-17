@@ -152,6 +152,7 @@ function _fenwick_remove!(fp::_FenwickPool, node_id::Int)
         fp.total = 0.0
         fp.peak_total = 0.0
         fp.scale_exp = 0
+        fill!(fp.tree, 0.0)
     else
         fp.total = max(0.0, fp.total - old_w)
         # R26-M21: Rebuild / rescale from exact raw weights whenever cumulative drop from peak_total

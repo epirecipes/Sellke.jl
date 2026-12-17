@@ -1497,7 +1497,7 @@ function _lower_to_markov_system_impl(prob::SellkeProblem;
                 ep_s = Int[ep[2] for ep in extra_prods]
                 push!(new_rxs, Catalyst.Reaction(rate_val, [src_sp], ep_syms, [1], ep_s; metadata = meta_r))
             end
-            push!(orig_rx_idxs, 0)
+            push!(orig_rx_idxs, orig_r_idx)
         else
             for (p_b, dst_sp) in entry_branches[dest_idx]
                 r_b = rate_val * p_b
@@ -1518,7 +1518,7 @@ function _lower_to_markov_system_impl(prob::SellkeProblem;
                     end
                     push!(new_rxs, Catalyst.Reaction(r_b, [src_sp], p_syms, [1], p_stoich; metadata = meta_r))
                 end
-                push!(orig_rx_idxs, 0)
+                push!(orig_rx_idxs, orig_r_idx)
             end
         end
         return nothing
@@ -2006,7 +2006,7 @@ function SciMLBase.ODEProblem(prob::SellkeProblem;
                 if !isfinite(mv_p) || (!(hm isa _FlowHazardMult) && mv_p < -1e-12)
                     throw(DomainError(mv, "ContinuousFlow hazard_multiplier returned invalid value $mv at t=$t for group $gid."))
                 end
-                rate_r = mv_p > 0.0 ? rate_r * mv : zero(rate_r * mv)
+                rate_r = mv_p >= 0.0 ? rate_r * mv : zero(rate_r * mv)
             end
             for (si, dn) in nets[r]
                 dxd[si] += dn * rate_r

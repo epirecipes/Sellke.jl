@@ -219,11 +219,23 @@ function hybrid_saltation_sensitivity(a::Real, b::Real, β::Real, η::Real,
                         (sj * sign(af) * sign(ψ_loc) * exp(lj + log(abs(af)) + 2.0 * log(t_star) + log(abs(ψ_loc)) - u_loc))
                 -(term1 + term2)
             else
-                c_qoh = y0f - af / k
-                term1 = c_qoh == 0.0 ? 0.0 : (sj * sign(c_qoh) * exp(lj + log(abs(c_qoh)) + log(Qf) - log_hdot))
-                term2 = (af == 0.0 || t_star == 0.0) ? 0.0 :
-                        (sj * sign(af / k) * exp(lj + log(abs(af)) - log(abs(k)) + log(t_star)))
-                -(term1 + term2)
+                # R27-L1: Avoid Float64 overflow in `af / k` when `|1/η| > floatmax`
+                # Identity: -(y0 * (Q/h_dot) + (af/k) * (t_star - Q/h_dot))
+                log_qoh = log(Qf) - log_hdot
+                term_y0 = y0f == 0.0 ? 0.0 : (sj * sign(y0f) * exp(lj + log(abs(y0f)) + log_qoh))
+                term_a = if af == 0.0
+                    0.0
+                else
+                    qoh_f = exp(log_qoh)
+                    if isfinite(qoh_f)
+                        diff_tq = t_star - qoh_f
+                        diff_tq == 0.0 ? 0.0 :
+                            (sj * sign(af) * sign(k) * sign(diff_tq) * exp(lj + log(abs(af)) - log(abs(k)) + log(abs(diff_tq))))
+                    else
+                        -sj * sign(af) * sign(k) * exp(lj + log(abs(af)) - log(abs(k)) + log_qoh)
+                    end
+                end
+                -(term_y0 + term_a)
             end
         end
     end
@@ -707,6 +719,20 @@ function _run_split_coupled_ctmc(rgf!, has_params::Bool,
     return ua, ub
 end
 
+@inline function _safe_central_fd(v_hi::Float64, v_lo::Float64, h::Float64)::Float64
+    d = v_hi - v_lo
+    if isfinite(d)
+        d == 0.0 && return 0.0
+        md, ed = frexp(d)
+        mh, eh = frexp(h)
+        return ldexp(md / mh, ed - eh - 1)
+    end
+    dh = 0.5 * v_hi - 0.5 * v_lo
+    md, ed = frexp(dh)
+    mh, eh = frexp(h)
+    return ldexp(md / mh, ed - eh)
+end
+
 """
     coupled_fd_gradient(prob::SellkeProblem, param::Symbol, f;
                         h::Float64 = 1e-2, coupling::Symbol = :sellke,
@@ -764,7 +790,7 @@ function coupled_fd_gradient(prob::SellkeProblem, param::Symbol, f;
             v_hi = Float64(f(u_hi))
             v_lo = Float64(f(u_lo))
             vals[r] = _safe_midpoint(v_lo, v_hi)
-            grads[r] = (0.5 * v_hi - 0.5 * v_lo) / h
+            grads[r] = _safe_central_fd(v_hi, v_lo, h)
         end
         return _make_gradient_estimate(param, :coupled_fd_split, vals, grads, t0)
     elseif coupling === :sellke || coupling === :independent
@@ -779,7 +805,7 @@ function coupled_fd_gradient(prob::SellkeProblem, param::Symbol, f;
             v_hi = Float64(f(sol_hi))
             v_lo = Float64(f(sol_lo))
             vals[r] = _safe_midpoint(v_lo, v_hi)
-            grads[r] = (0.5 * v_hi - 0.5 * v_lo) / h
+            grads[r] = _safe_central_fd(v_hi, v_lo, h)
         end
         meth = coupling === :sellke ? :coupled_fd_sellke : :coupled_fd_independent
         return _make_gradient_estimate(param, meth, vals, grads, t0)
@@ -1436,7 +1462,7 @@ function network_sir_message_passing(W::AbstractMatrix{<:Real},
                     neg_ds_cav += dy[ea] * prod_other
                 end
             end
-            dy[E + e] = -(wij + γf[j]) * yv[E + e] + neg_ds_cav
+            dy[E + e] = -(wij * yv[E + e] + γf[j] * yv[E + e]) + neg_ds_cav
         end
         return dy
     end
@@ -1471,22 +1497,21 @@ function network_sir_message_passing(W::AbstractMatrix{<:Real},
     end
 
     record_row!(1, y)
-    # Subdivide RK4 steps whenever stiffness rate * h exceeds safe stability region (h_sub * max_rate <= 0.2)
-    max_rate = 0.0
+    # R27-L3: Subdivide RK4 steps using h * rate products directly so huge rates with tiny dt never overflow
+    max_rh = 0.0
     for e in 1:E
         j, i, wij = edges[e]
-        in_sum = 0.0
+        rh_e = _lr_safe_prod2(h, wij) + _lr_safe_prod2(h, γf[j])
         for ea in in_edges[j]
             edges[ea][1] == i && continue
-            in_sum += edges[ea][3]
+            rh_e += _lr_safe_prod2(h, edges[ea][3])
         end
-        r_e = wij + γf[j] + in_sum
-        r_e > max_rate && (max_rate = r_e)
+        rh_e > max_rh && (max_rh = rh_e)
     end
-    sub_f = max_rate > 0.0 ? (_lr_safe_prod2(h, max_rate) / 0.2) : 1.0
+    sub_f = max_rh > 0.0 ? (max_rh / 0.2) : 1.0
     (isfinite(sub_f) && sub_f <= 1_000_000.0) ||
-        throw(ArgumentError("network_sir_message_passing: step size dt=$dt requires too many RK4 substeps per output step (sub_f=$sub_f, max_rate=$max_rate); pass a smaller dt."))
-    n_sub = max_rate > 0.0 ? max(1, ceil(Int, sub_f)) : 1
+        throw(ArgumentError("network_sir_message_passing: step size dt=$dt requires too many RK4 substeps per output step (sub_f=$sub_f, max_rh=$max_rh); pass a smaller dt."))
+    n_sub = max_rh > 0.0 ? max(1, ceil(Int, sub_f)) : 1
     h_sub = h / n_sub
     k1 = similar(y); k2 = similar(y); k3 = similar(y); k4 = similar(y); yt = similar(y)
     for step in 1:n_steps

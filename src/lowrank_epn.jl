@@ -848,17 +848,25 @@ function draw_correlated_traits(traits::AbstractCorrelatedTraits, N::Integer;
             B[i] = traits.inf_vals[idx]
         end
     end
-    max_a_abs = maximum(abs, A)
-    max_b_abs = maximum(abs, B)
-    ma = max_a_abs > 0.0 ? (sum(a / max_a_abs for a in A) / Nf) * max_a_abs : 0.0
-    mb = max_b_abs > 0.0 ? (sum(b / max_b_abs for b in B) / Nf) * max_b_abs : 0.0
-    max_da = Nf > 1 ? maximum(abs(a - ma) for a in A) : 0.0
-    max_db = Nf > 1 ? maximum(abs(b - mb) for b in B) : 0.0
-    corr = if Nf > 1 && max_da > 0.0 && max_db > 0.0
-        va_s = sum(((a - ma) / max_da)^2 for a in A)
-        vb_s = sum(((b - mb) / max_db)^2 for b in B)
-        cov_s = sum(((A[i] - ma) / max_da) * ((B[i] - mb) / max_db) for i in 1:Nf)
-        (va_s > 0.0 && vb_s > 0.0) ? clamp(cov_s / sqrt(va_s * vb_s), -1.0, 1.0) : 0.0
+    # R27-L7: Shift by A[1], B[1] before centering/scaling so 1-ULP offsets never cancel in mean(A), mean(B)
+    corr = if Nf > 1
+        a0 = A[1]; b0 = B[1]
+        da_raw = Float64[A[i] - a0 for i in 1:Nf]
+        db_raw = Float64[B[i] - b0 for i in 1:Nf]
+        max_da0 = maximum(abs, da_raw)
+        max_db0 = maximum(abs, db_raw)
+        if max_da0 > 0.0 && max_db0 > 0.0
+            da_s = Float64[x / max_da0 for x in da_raw]
+            db_s = Float64[x / max_db0 for x in db_raw]
+            ma_s = sum(da_s) / Nf
+            mb_s = sum(db_s) / Nf
+            va_s = sum((x - ma_s)^2 for x in da_s)
+            vb_s = sum((x - mb_s)^2 for x in db_s)
+            cov_s = sum((da_s[i] - ma_s) * (db_s[i] - mb_s) for i in 1:Nf)
+            (va_s > 0.0 && vb_s > 0.0) ? clamp(cov_s / sqrt(va_s * vb_s), -1.0, 1.0) : 0.0
+        else
+            0.0
+        end
     else
         0.0
     end

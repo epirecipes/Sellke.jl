@@ -333,7 +333,7 @@ function _order_stat_inner_loop!(
 
             rxs_oi = grp.outcome_rx_groups[out_idx]
             fired_rx = (save_events && length(rxs_oi) > 1) ?
-                       _pick_fired_rx(noise, grp, rxs_oi, grp_rx_pos[g_star], h_buf, eid, out_idx) :
+                       _pick_fired_rx(noise, grp, rxs_oi, grp_rx_pos[g_star], h_buf, eid, out_idx, h_exp_buf) :
                        grp.rx_idxs[rxs_oi[1]]
             net = grp.outcome_nets[out_idx]
             dest = grp.outcome_dests[out_idx]

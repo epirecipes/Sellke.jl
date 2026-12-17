@@ -83,16 +83,20 @@ end
 
 @inline function _pick_fired_rx(noise::AbstractSellkeNoise, grp::_DrivenExitGroup,
                                 rxs_oi::Vector{Int}, rpos::Vector{Int},
-                                h_buf::Vector{Float64}, eid::UInt64, out_idx::Int)::Int
+                                h_buf::Vector{Float64}, eid::UInt64, out_idx::Int,
+                                h_exp::Union{Nothing, Vector{Int}} = nothing)::Int
     length(rxs_oi) == 1 && return grp.rx_idxs[rxs_oi[1]]
     n_inf = 0
-    tot = 0.0
+    max_he = typemin(Int)
     @inbounds for li in rxs_oi
-        w = h_buf[rpos[li]]
+        idx_k = rpos[li]
+        w = h_buf[idx_k]
         if isinf(w) && w > 0.0
             n_inf += 1
         elseif w > 0.0
-            tot += w
+            _, ew = frexp(w)
+            et = ew + (h_exp === nothing ? 0 : h_exp[idx_k])
+            et > max_he && (max_he = et)
         end
     end
     if n_inf > 0
@@ -105,8 +109,23 @@ end
         inf_ws = Float64[(isinf(h_buf[rpos[li]]) && h_buf[rpos[li]] > 0.0) ? 1.0 : 0.0 for li in rxs_oi]
         return grp.rx_idxs[rxs_oi[draw_categorical(noise, inf_ws, eid, 2, 1)]]
     end
+    max_he > typemin(Int) || return grp.rx_idxs[rxs_oi[1]]
+    rx_ws = Vector{Float64}(undef, length(rxs_oi))
+    tot = 0.0
+    @inbounds for j in eachindex(rxs_oi)
+        idx_k = rpos[rxs_oi[j]]
+        w = h_buf[idx_k]
+        if w > 0.0
+            mw, ew = frexp(w)
+            sh = (ew + (h_exp === nothing ? 0 : h_exp[idx_k])) - max_he
+            wj = sh >= -1074 ? ldexp(mw, sh) : 0.0
+            rx_ws[j] = wj
+            tot += wj
+        else
+            rx_ws[j] = 0.0
+        end
+    end
     tot > 0.0 || return grp.rx_idxs[rxs_oi[1]]
-    rx_ws = Float64[max(0.0, h_buf[rpos[li]]) for li in rxs_oi]
     return grp.rx_idxs[rxs_oi[draw_categorical(noise, rx_ws, eid, 2, 1)]]
 end
 
@@ -1940,6 +1959,7 @@ function _individual_inner_loop!(
 
             n_out = length(grp.outcome_nets)
             out_idx = 1
+            h_eval_l1_done = false
             if n_out > 1
                 if use_l1_B
                     u_entry = _choose_entry_compartment(noise, @view(l1.P[grp.class_idx, :]), l1.autonomous, eid)
@@ -1954,9 +1974,9 @@ function _individual_inner_loop!(
                     if n_match == 1
                         out_idx = first_match
                     elseif n_match > 1
-                        # R26-H5: Multiple counter-distinct reactions share canonical destination `u_entry`;
-                        # select among them using their relative hazards on an independent noise sub-coordinate (2)
-                        # so Level-1 destination selection remains 100% pathwise identical to `SellkeFinalSize`.
+                        # R26-H5 / R27-H2: Multiple counter-distinct reactions share canonical destination `u_entry`;
+                        # select among them using their relative hazards on dedicated noise sub-coordinate 3
+                        # (disjoint from sub_id=1 entry selection and sub_id=2 reaction-label selection).
                         if has_driven_rxs
                             if !has_het_inf
                                 driven_h_eval.eval!(h_buf, u_counts, t)
@@ -1966,6 +1986,7 @@ function _individual_inner_loop!(
                                                           driven_het_base_eval, het_rx_mode,
                                                           u_counts, u_eff, t, u_eff_exp, h_exp_buf)
                             end
+                            h_eval_l1_done = true
                         end
                         rpos = grp_rx_pos[g_star]
                         max_e_o = typemin(Int)
@@ -2001,25 +2022,35 @@ function _individual_inner_loop!(
                             outcome_w[oi] = w
                         end
                         out_idx = sum(@view(outcome_w[1:n_out])) > 0.0 ?
-                                  draw_categorical(noise, @view(outcome_w[1:n_out]), eid, 2, 1) : first_match
+                                  draw_categorical(noise, @view(outcome_w[1:n_out]), eid, 3, 1) : first_match
                     else
                         out_idx = 1
                     end
                 else
                     rpos = grp_rx_pos[g_star]
-                    h_max_o = 0.0
+                    max_e_o = typemin(Int)
                     for oi in 1:n_out
                         for local_ri in grp.outcome_rx_groups[oi]
-                            hv = h_buf[rpos[local_ri]]
-                            hv > h_max_o && (h_max_o = hv)
+                            idx_k = rpos[local_ri]
+                            hv = h_buf[idx_k]
+                            if hv > 0.0
+                                _, eh = frexp(hv)
+                                et = eh + h_exp_buf[idx_k]
+                                et > max_e_o && (max_e_o = et)
+                            end
                         end
                     end
                     for oi in 1:n_out
                         w = 0.0
-                        if h_max_o > 0.0
+                        if max_e_o > typemin(Int)
                             for local_ri in grp.outcome_rx_groups[oi]
-                                hv = h_buf[rpos[local_ri]]
-                                hv > 0.0 && (w += hv / h_max_o)
+                                idx_k = rpos[local_ri]
+                                hv = h_buf[idx_k]
+                                if hv > 0.0
+                                    mh, eh = frexp(hv)
+                                    sh = (eh + h_exp_buf[idx_k]) - max_e_o
+                                    sh >= -1074 && (w += ldexp(mh, sh))
+                                end
                             end
                         end
                         outcome_w[oi] = w
@@ -2037,18 +2068,18 @@ function _individual_inner_loop!(
             donor_nid = 0
             donor_sp = 0
             is_inf_out = false
-            h_eval_l1_done = false
             rx_picked_by_tree = false
             if track_tree && dest !== nothing && is_auto[dest] && tree.in_inf_subsystem[dest]
                 rx_cands = rxs_oi
                 if grp.is_infection_group || any(li -> haskey(tree.rx_donor_sp, grp.rx_idxs[li]), rx_cands)
-                    if use_l1_B && has_driven_rxs
+                    if use_l1_B && has_driven_rxs && !h_eval_l1_done
                         if !has_het_inf
                             driven_h_eval.eval!(h_buf, u_counts, t)
+                            fill!(h_exp_buf, 0)
                         else
                             _eval_driven_hazards_het!(h_buf, h_alt_buf, driven_h_eval,
                                                       driven_het_base_eval, het_rx_mode,
-                                                      u_counts, u_eff, t, u_eff_exp)
+                                                      u_counts, u_eff, t, u_eff_exp, h_exp_buf)
                         end
                         h_eval_l1_done = true
                     end
@@ -2056,26 +2087,41 @@ function _individual_inner_loop!(
                     chosen_r = if length(rx_cands) == 1
                         grp.rx_idxs[rx_cands[1]]
                     else
-                        h_max_d = 0.0
+                        max_e_d = typemin(Int)
                         for local_ri in rx_cands
-                            hv = h_buf[rpos[local_ri]]
-                            hv > h_max_d && (h_max_d = hv)
+                            idx_k = rpos[local_ri]
+                            hv = h_buf[idx_k]
+                            if hv > 0.0
+                                _, eh = frexp(hv)
+                                et = eh + h_exp_buf[idx_k]
+                                et > max_e_d && (max_e_d = et)
+                            end
                         end
                         tot_w = 0.0
-                        if h_max_d > 0.0
+                        if max_e_d > typemin(Int)
                             for local_ri in rx_cands
-                                hv = h_buf[rpos[local_ri]]
-                                hv > 0.0 && (tot_w += hv / h_max_d)
+                                idx_k = rpos[local_ri]
+                                hv = h_buf[idx_k]
+                                if hv > 0.0
+                                    mh, eh = frexp(hv)
+                                    sh = (eh + h_exp_buf[idx_k]) - max_e_d
+                                    sh >= -1074 && (tot_w += ldexp(mh, sh))
+                                end
                             end
                         end
                         u_r = draw_uniform(noise, LANE_DONOR, n_events + 1, 0, 1) * tot_w
                         acc_w = 0.0
                         picked = grp.rx_idxs[rx_cands[end]]
-                        if h_max_d > 0.0
+                        if max_e_d > typemin(Int) && tot_w > 0.0
                             for local_ri in rx_cands
-                                hv = h_buf[rpos[local_ri]]
+                                idx_k = rpos[local_ri]
+                                hv = h_buf[idx_k]
                                 hv > 0.0 || continue
-                                acc_w += hv / h_max_d
+                                mh, eh = frexp(hv)
+                                sh = (eh + h_exp_buf[idx_k]) - max_e_d
+                                w_i = sh >= -1074 ? ldexp(mh, sh) : 0.0
+                                w_i > 0.0 || continue
+                                acc_w += w_i
                                 if u_r <= acc_w
                                     picked = grp.rx_idxs[local_ri]
                                     break
@@ -2100,13 +2146,14 @@ function _individual_inner_loop!(
                 if use_l1_B && has_driven_rxs && !h_eval_l1_done
                     if !has_het_inf
                         driven_h_eval.eval!(h_buf, u_counts, t)
+                        fill!(h_exp_buf, 0)
                     else
                         _eval_driven_hazards_het!(h_buf, h_alt_buf, driven_h_eval,
                                                   driven_het_base_eval, het_rx_mode,
-                                                  u_counts, u_eff, t, u_eff_exp)
+                                                  u_counts, u_eff, t, u_eff_exp, h_exp_buf)
                     end
                 end
-                fired_rx = _pick_fired_rx(noise, grp, rxs_oi, grp_rx_pos[g_star], h_buf, eid, out_idx)
+                fired_rx = _pick_fired_rx(noise, grp, rxs_oi, grp_rx_pos[g_star], h_buf, eid, out_idx, h_exp_buf)
             end
 
             # Apply atomic net stoichiometry (checked against Int overflow)

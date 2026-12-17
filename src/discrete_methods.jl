@@ -183,14 +183,12 @@ function build_discrete_sir_oracle(S0::Int, I0::Int, β::Real, γ::Real;
         dpI_dβ = (N > 0 && i > 0) ? _dm_safe_exp_prod(Float64(i) / Float64(N), dtf, hI) : 0.0
         for c in 0:s
             pc, dpc_dpI = _binom_pmf_and_dp_hazard(s, c, hI)
-            dpc_dβ = dpc_dpI * dpI_dβ
             for d in 0:i
                 pd, dpd_dpR = _binom_pmf_and_dp_hazard(i, d, hR)
-                dpd_dγ = dpd_dpR * dpR_dγ
                 jdx = state_index[(s - c, i + c - d, r + d)]
                 P[idx, jdx] += pc * pd
-                dP_β[idx, jdx] += dpc_dβ * pd
-                dP_γ[idx, jdx] += pc * dpd_dγ
+                dP_β[idx, jdx] += _dm_safe_prod3(dpc_dpI, dpI_dβ, pd)
+                dP_γ[idx, jdx] += _dm_safe_prod3(pc, dpd_dpR, dpR_dγ)
             end
         end
     end
@@ -401,8 +399,16 @@ function discrete_score_gradient(S0::Int, I0::Int, β::Real, γ::Real, K::Int;
         nm1 = Float64(n_replicates - 1)
         @inbounds for r in 1:n_replicates
             b_loo_s = (sum_dvs - dvs[r]) / nm1
-            diff_v = ldexp(dvs[r] - b_loo_s, e_max)
-            grads[r] = diff_v == 0.0 ? 0.0 : (diff_v * scores[r])
+            diff_s = dvs[r] - b_loo_s
+            sc_r = scores[r]
+            if diff_s == 0.0 || sc_r == 0.0
+                grads[r] = 0.0
+            else
+                # R27-L4: Incorporate score before restoring exponent so huge diffs × tiny scores never overflow
+                md, ed = frexp(diff_s)
+                ms, es = frexp(sc_r)
+                grads[r] = ldexp(md * ms, ed + es + e_max)
+            end
         end
     else
         @inbounds for r in 1:n_replicates
@@ -602,14 +608,16 @@ Returns `(exited::Bool, dest::Int, residual::Float64, h_tot::Float64)`.
 function discrete_competing_exit(probs::AbstractVector{<:Real},
                                  q_thresh::Real,
                                  u_mark::Real)
-    ptot = 0.0
+    p_vals = Vector{Float64}(undef, length(probs))
     p_max = 0.0
-    for p in probs
+    @inbounds for (j, p) in enumerate(probs)
         pf = Float64(p)
         (0.0 <= pf <= 1.0) || throw(DomainError(pf, "Each probability must lie in [0, 1]."))
-        ptot += pf
+        p_vals[j] = pf
         pf > p_max && (p_max = pf)
     end
+    # R27-L5: Correctly rounded sum preserves tiny probabilities summing to exactly 1.0
+    ptot = _exact_sum_f64(p_vals)
     ptot <= 1.0 + 1e-12 || throw(DomainError(ptot, "Mutually exclusive probabilities sum to $ptot > 1."))
     ptot = min(ptot, 1.0)
     qf = Float64(q_thresh)
@@ -798,9 +806,9 @@ function discrete_episode_mcmc(prob::SellkeProblem,
         acc = false
         if isfinite(lp_prop)
             ll_prop = eval_ll(θ_prop, z_cur)
-            # R26-H10: Difference each log-density term separately so huge log-likelihoods never swallow prior/Jacobian deltas
-            log_α = (ll_prop - ll_cur) + (lp_prop - lp_cur) + (lj_prop - lj_cur)
-            if isfinite(log_α) && log(rand(rng)) < log_α
+            # R26-H10 / R27-M8: Difference each log-density term separately and accept valid +Inf finite improvements
+            log_α = _safe_mh_log_alpha(ll_prop, ll_cur, lp_prop, lp_cur, lj_prop, lj_cur)
+            if isfinite(ll_prop) && !isnan(log_α) && log(rand(rng)) < log_α
                 η_cur = η_prop
                 θ_cur = θ_prop
                 lp_cur = lp_prop

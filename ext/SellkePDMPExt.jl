@@ -44,7 +44,7 @@ function _to_pdmp_problem_impl(prob::Sellke.SellkeProblem;
     low = Sellke._lower_to_markov_system(prob; expand_erlang = expand_erlang,
                                          approximate = approximate,
                                          max_stages = max_stages, for_fluid = false)
-    if low.expanded && eff_cf !== nothing && eff_cf.jump_affect! !== nothing
+    if (!isempty(low.stage_map) || any(<=(0), low.orig_rx_idxs)) && eff_cf !== nothing && eff_cf.jump_affect! !== nothing
         throw(ArgumentError("Cannot combine `ContinuousFlow` with `jump_affect!` and `expand_erlang = true` because Erlang stage expansion renumbers reactions; use `SellkeHybrid(...)` directly."))
     end
     prob_low = low.expanded ?
@@ -182,12 +182,13 @@ function _to_pdmp_problem_impl(prob::Sellke.SellkeProblem;
     if ja! === nothing
         return PiecewiseDeterministicMarkovProcesses.PDMPProblem(F!, R, nu, xc0, xd0, nothing, prob.tspan)
     else
+        orig_rx_idxs = low.orig_rx_idxs
         function Delta!(xc, xd, parms, t, ind_reaction::Int)
             if ind_reaction <= n_rx
                 @inbounds for si in 1:n_sp
                     xd[si] += nu[ind_reaction, si]
                 end
-                ja!(_user_xc(xc), xd, ind_reaction, t)
+                ja!(_user_xc(xc), xd, orig_rx_idxs[ind_reaction], t)
             end
             return nothing
         end

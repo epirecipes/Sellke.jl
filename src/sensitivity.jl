@@ -551,6 +551,11 @@ function compare_interventions(prob_base::SellkeProblem, prob_alt::SellkeProblem
                 alg_base = SellkeHybrid(alg_alt.inversion; force_per_agent = has_pulse || alg_alt.force_per_agent)
             elseif alg_base isa SellkeHybrid && (alg_alt isa SellkeOrderStat || alg_alt isa SellkeIndividual)
                 alg_alt = SellkeHybrid(alg_base.inversion; force_per_agent = has_pulse || alg_base.force_per_agent)
+            elseif (alg_base isa SellkeOrderStat && alg_alt isa SellkeIndividual) ||
+                   (alg_base isa SellkeIndividual && alg_alt isa SellkeOrderStat)
+                # R27-L15: Align threshold lane (LANE_Q_IND) so both arms share coupled individual thresholds
+                alg_base = SellkeIndividual(; force_per_agent = true)
+                alg_alt = SellkeIndividual(; force_per_agent = true)
             end
         end
     end
