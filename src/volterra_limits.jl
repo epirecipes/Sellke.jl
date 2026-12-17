@@ -1157,6 +1157,7 @@ function to_volterra_fclt(prob::SellkeProblem;
     has_wd = any(!=(0), plan.het_rx_mode)
     J_raw = zeros(Float64, n_steps, n_drx, n_sp)
     J_eff = has_wd ? zeros(Float64, n_steps, n_drx, n_sp) : zeros(Float64, 0, 0, 0)
+    h_tot_step = zeros(Float64, n_steps, n_sp)
     h_base = zeros(Float64, n_drx)
     h_pert = zeros(Float64, n_drx)
     h_alt_fclt = has_wd ? zeros(Float64, n_drx) : Float64[]
@@ -1178,6 +1179,9 @@ function to_volterra_fclt(prob::SellkeProblem;
                                       u_raw_bar, u_eff_b, t_mid)
         else
             plan.driven_h_eval(h_base, u_raw_bar, t_mid)
+        end
+        for pos in 1:n_drx
+            h_tot_step[n, rx_src[pos]] += max(0.0, h_base[pos]) * h
         end
         for k in 1:n_sp
             δ_r = max(1e-5, 1e-4 * max(1.0, u_raw_bar[k]))
@@ -1425,8 +1429,7 @@ function to_volterra_fclt(prob::SellkeProblem;
             for sp_s in 1:n_sp
                 plist = drx_by_src[sp_s]
                 isempty(plist) && continue
-                x_diag = x_diag_mat[n, sp_s]
-                exp_neg_x = exp(-x_diag)
+                exp_neg_x = exp(-h_tot_step[n, sp_s])
                 if length(plist) == 1
                     pos = plist[1]
                     bar_flux = max(0.0, flln.driven_flux[n, pos])

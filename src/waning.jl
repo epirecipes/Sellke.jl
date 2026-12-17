@@ -968,16 +968,25 @@ function waning_endemic_equilibrium(β::Real, dwell_dist::UnivariateDistribution
         base_wait = a_start
         # Choose active integration window [a_start, a_start + win] dynamically in the problem's own time units
         # so λ * Σ(a_start + win) ≈ 40 regardless of whether rates are 1e-6 or 1e6.
+        w_scale = if waning_curve isa ExponentialWaning
+            waning_curve.ω > 0.0 ? inv(waning_curve.ω) : 0.0
+        elseif waning_curve isa DelayedExponentialWaning
+            (waning_curve.ω > 0.0 ? inv(waning_curve.ω) : 0.0) + max(0.0, waning_curve.delay)
+        elseif waning_curve isa HillWaning
+            waning_curve.a50
+        else
+            0.0
+        end
         s_ref = 1.0 / max(λ * max(σ_inf, 1e-12), 1e-300)
-        win = min(Float64(a_max), max(40.0 * s_ref, 1e-300))
+        win_cap = min(1e150, max(1e12, 1e12 * μ_τ, 1e12 * s_ref, 1e12 * w_scale, Float64(a_max)))
+        win = min(win_cap, max(40.0 * s_ref, w_scale, 1e-300))
         if !(isfinite(win) && win > 0.0)
             win = max(1.0, μ_τ)
         end
-        win_cap = max(1e12, 1e12 * μ_τ, Float64(a_max))
-        win_floor = 1e-15 * max(s_ref, μ_τ)
+        win_floor = max(1e-15 * s_ref, floatmin(Float64))
         win_lo = 0.0
         win_hi = Inf
-        for _ in 1:80
+        for _ in 1:200
             val_int = λ * _waning_interval_integral(waning_curve, a_start, a_start + win)
             if val_int < 35.0 && win < win_cap
                 win_lo = win
@@ -988,7 +997,7 @@ function waning_endemic_equilibrium(β::Real, dwell_dist::UnivariateDistribution
             else
                 break
             end
-            if win_lo > 0.0 && isfinite(win_hi) && (win_hi - win_lo) <= 1e-12 * max(win_hi, 1.0)
+            if win_lo > 0.0 && isfinite(win_hi) && (win_hi - win_lo) <= 1e-12 * max(win_hi, floatmin(Float64))
                 break
             end
         end

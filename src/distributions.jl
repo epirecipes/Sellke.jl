@@ -588,7 +588,7 @@ end
 
 @inline function _is_integer_lattice_dist(d::UnivariateDistribution)::Bool
     if d isa Dirac
-        v = Float64(d.value)
+        v = Float64(_primal_f64(d.value))
         return isfinite(v) && isinteger(v) && abs(v) < 4.503599627370496e15
     elseif d isa Distributions.DiscreteNonParametric || d isa Distributions.LocationScale
         return false
@@ -853,6 +853,15 @@ end
         lc_s = _safe_logcdf_strict(d, t)
         lp_a = _dist_has_atoms(d.untruncated) ? _log_atom_prob_comp(d, t) : -Inf
         return isfinite(lp_a) ? min(0.0, _log_add_exp_f64(lc_s, lp_a)) : lc_s
+    elseif d isa Poisson
+        t < 0.0 && return -Inf
+        isinf(t) && return 0.0
+        k_int = floor(t)
+        λ_p = Float64(Distributions.rate(d))
+        if k_int > 50.0 && isfinite(k_int) && λ_p > 0.0
+            return _safe_logccdf(Gamma(k_int + 1.0, 1.0), λ_p)
+        end
+        return Float64(Distributions.logcdf(d, k_int))
     end
     lc = try Float64(Distributions.logcdf(d, t)) catch; -Inf end
     if !isfinite(lc)
@@ -951,6 +960,16 @@ end
             end
         end
         return acc > 0.0 ? log(clamp(acc, 0.0, 1.0)) : -Inf
+    elseif d isa Poisson
+        t <= 0.0 && return -Inf
+        isinf(t) && return 0.0
+        k_prev = isinteger(t) ? (t - 1.0) : floor(t)
+        k_prev < 0.0 && return -Inf
+        λ_p = Float64(Distributions.rate(d))
+        if k_prev > 50.0 && isfinite(k_prev) && λ_p > 0.0
+            return _safe_logccdf(Gamma(k_prev + 1.0, 1.0), λ_p)
+        end
+        return Float64(Distributions.logcdf(d, k_prev))
     elseif d isa DiscreteUnivariateDistribution && !(d isa Distributions.Truncated)
         k_prev = isinteger(t) ? (t - 1.0) : floor(t)
         return Float64(Distributions.logcdf(d, k_prev))
@@ -1115,14 +1134,52 @@ end
     return lc
 end
 
+@inline function _safe_log_ad(x::T) where {T <: Real}
+    xp = _primal_f64(x)
+    if x isa AbstractFloat || !(0.0 < xp < floatmin(Float64) * 16.0)
+        return log(x)
+    end
+    _, e = frexp(xp)
+    sh = -e
+    xs = if sh <= 1020
+        x * ldexp(1.0, sh)
+    else
+        e1 = sh ÷ 2
+        (x * ldexp(1.0, e1)) * ldexp(1.0, sh - e1)
+    end
+    return log(xs) - convert(T, Float64(sh) * log(2.0))
+end
+
+@inline function _safe_div_ad(a::T, b::T) where {T <: Real}
+    bp = _primal_f64(b)
+    if (a isa AbstractFloat && b isa AbstractFloat) || (1e-150 < abs(bp) < 1e150) || bp == 0.0 || !isfinite(bp)
+        return a / b
+    end
+    ap = _primal_f64(a)
+    if isinf(ap / bp)
+        return convert(T, ap / bp)
+    end
+    _, e = frexp(bp)
+    sh = -e
+    if -1020 <= sh <= 1020
+        s = ldexp(1.0, sh)
+        return (a * s) / (b * s)
+    end
+    e1 = clamp(sh ÷ 2, -1020, 1020)
+    e2 = sh - e1
+    s1 = ldexp(1.0, e1)
+    s2 = ldexp(1.0, e2)
+    return ((a * s1) * s2) / ((b * s1) * s2)
+end
+
 # R27-M10 / R27-M11: Shared near-unity log-ratio helper preserving adjacent-ULP discrimination
 @inline function _log_ratio_near(x::T, ref::T) where {T <: Real}
     xp = _primal_f64(x)
     rp = _primal_f64(ref)
     if isfinite(xp) && isfinite(rp) && rp > 0.0 && 0.5 * rp <= xp <= 2.0 * rp
-        return log1p((x - ref) / ref)
+        return log1p(_safe_div_ad(x - ref, ref))
     end
-    return log(x) - log(ref)
+    return _safe_log_ad(x) - _safe_log_ad(ref)
 end
 
 @inline function _safe_ccdf(d::UnivariateDistribution, t::Float64)::Float64
@@ -1460,6 +1517,21 @@ end
         θ = Float64(Distributions.scale(d))
         log_z = _log_ratio_near(t, θ)
         return -exp(α * log_z)
+    elseif d isa Gamma || d isa Erlang
+        t <= 0.0 && return 0.0
+        isinf(t) && return -Inf
+        k = Float64(Distributions.shape(d))
+        θ = Float64(Distributions.scale(d))
+        if k > 50.0
+            z = t / θ
+            isinf(z) && return -Inf
+            p, q = SpecialFunctions.gamma_inc(k, z, 0)
+            if !(q > floatmin(Float64) && isfinite(q))
+                return Float64(_gamma_logq_ad(k, z))
+            end
+            return q > 0.5 ? log1p(-p) : log(q)
+        end
+        return Float64(Distributions.logccdf(d, t))
     elseif d isa DiscreteUnivariateDistribution && !(d isa Distributions.DiscreteNonParametric) && t >= Float64(typemax(Int) - 1024)
         if d isa Geometric
             p = Float64(Distributions.succprob(d))
@@ -1593,12 +1665,12 @@ end
         end
         return 0.0
     elseif d isa Distributions.DiscreteNonParametric
-        return Float64(Distributions.pdf(d, t))
+        return Float64(_primal_f64(Distributions.pdf(d, t)))
     elseif d isa DiscreteUnivariateDistribution
         if t >= Float64(typemax(Int) - 1024) || !isinteger(t)
             return 0.0
         end
-        return Float64(Distributions.pdf(d, t))
+        return Float64(_primal_f64(Distributions.pdf(d, t)))
     end
     return 0.0
 end
@@ -1607,9 +1679,9 @@ end
     if d isa Dirac || d isa DiscreteUnivariateDistribution || d isa Distributions.Censored
         return true
     elseif d isa LogNormal
-        return Float64(d.σ) == 0.0
+        return _primal_f64(d.σ) == 0.0
     elseif d isa Distributions.LocationScale
-        return Float64(d.σ) == 0.0 || _dist_has_atoms(d.ρ)
+        return _primal_f64(d.σ) == 0.0 || _dist_has_atoms(d.ρ)
     elseif d isa Distributions.Truncated
         return _dist_has_atoms(d.untruncated)
     elseif d isa Distributions.MixtureModel
@@ -1622,7 +1694,7 @@ end
     if d isa Dirac || d isa DiscreteUnivariateDistribution
         return false
     elseif d isa LogNormal
-        return Float64(d.σ) != 0.0
+        return _primal_f64(d.σ) != 0.0
     elseif d isa Distributions.Censored
         return _dist_has_continuous_part(d.uncensored)
     elseif d isa Distributions.Truncated
@@ -4321,10 +4393,10 @@ function _sample_initial_autonomous_hop_with_age(noise::AbstractSellkeNoise, spe
             else
                 1.0
             end
-            # Use 32 uniform panels across finite user AgeDensity support (and include world counter in cache key)
+            # Build table per solve for user callables so mutable closure state (e.g. Ref) is never stale
             u_panels = isfinite(ic.max_age) ? 32 : 0
             _sample_age_from_density(noise, x -> Float64(ic.source(x)), ic.max_age, s_hint, entity_id, 0;
-                                     cache_key = (:age_fn, ic.source, ic.max_age, s_hint, Base.get_world_counter()),
+                                     cache_key = nothing,
                                      uniform_panels = u_panels)
         end
         τ, dest, rx = _sample_given_age(noise, spec, a, entity_id, t0)

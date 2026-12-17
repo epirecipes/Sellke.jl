@@ -2116,18 +2116,26 @@ function _prior_interval_mass_and_sample(prior::UnivariateDistribution, lo::Floa
         sample = if p_atom_lo > 0.0 && u * w < p_atom_lo
             lo
         elseif cdf_lo_left > 0.5
+            u_cont = p_atom_lo > 0.0 ? clamp((u * w - p_atom_lo) / max(w - p_atom_lo, floatmin(Float64)), 0.0, 1.0) : u
             lc_lo = _safe_logccdf(prior, lo)
-            lc_hi = isinf(hi) ? -Inf : _safe_logccdf(prior, hi)
+            lc_hi = if isinf(hi)
+                -Inf
+            elseif p_atom_hi > 0.0
+                s_hi_inc = _surv_inclusive_comp(prior, hi)
+                s_hi_inc > 0.0 ? log(s_hi_inc) : -Inf
+            else
+                _safe_logccdf(prior, hi)
+            end
             if isfinite(lc_lo) && (!isfinite(lc_hi) || lc_hi < lc_lo)
                 ratio = isfinite(lc_hi) ? exp(lc_hi - lc_lo) : 0.0
-                mix = clamp((1.0 - u) + u * ratio, nextfloat(0.0), 1.0)
+                mix = clamp((1.0 - u_cont) + u_cont * ratio, nextfloat(0.0), 1.0)
                 target_lc = lc_lo + log(mix)
                 val = _inv_logccdf_safe(prior, target_lc)
                 isfinite(val) ? clamp(val, lo, hi) : clamp(lo, lo, hi)
             else
-                s_lo = has_atoms_p ? _surv_inclusive_comp(prior, lo) : _safe_ccdf(prior, lo)
+                s_lo = _safe_ccdf(prior, lo)
                 s_hi = isinf(hi) ? 0.0 : (has_atoms_p ? _surv_inclusive_comp(prior, hi) : _safe_ccdf(prior, hi))
-                s_target = clamp(s_lo - u * (s_lo - s_hi), max(s_hi, nextfloat(0.0)), s_lo)
+                s_target = clamp(s_lo - u_cont * (s_lo - s_hi), max(s_hi, nextfloat(0.0)), s_lo)
                 val = _inv_logccdf_safe(prior, log(s_target))
                 isfinite(val) ? clamp(val, lo, hi) : lo
             end

@@ -68,7 +68,7 @@ function _validate_u0_vec(u0_raw, adapted::AdaptedSystem)::Vector{Int}
             throw(ArgumentError("Initial species counts must be non-negative integers representable as `Int`; got $u0_raw."))
         Int.(u0_raw)
     else
-        resolve_u0(adapted, u0_raw)
+        Base.@lock _SYMBOLICS_LOCK resolve_u0(adapted, u0_raw)
     end
     length(u0) == length(adapted.species) ||
         throw(ArgumentError("u0 length ($(length(u0))) does not match $(length(adapted.species)) species."))
@@ -111,7 +111,7 @@ function _merge_remake_params(prob::SellkeProblem, p_update)
     end
     # Attempt direct full resolution first; if missing keys, merge onto existing param_values
     if p_update isa AbstractVector{<:Pair} || p_update isa AbstractDict || p_update isa Tuple{Vararg{Pair}}
-        vmap = _symmap_to_varmap(adapted.system, p_update)
+        vmap = Base.@lock _SYMBOLICS_LOCK _symmap_to_varmap(adapted.system, p_update)
         merged = copy(prob.report.param_values)
         for (k, v) in vmap
             (v isa Real && isfinite(Float64(v))) ||

@@ -19,6 +19,9 @@ function _validate_ngm_support(prob::Sellke.SellkeProblem, fname::String)
     if Sellke._has_infectivity_kernels(ad)
         throw(ArgumentError("`$fname(prob::SellkeProblem)` cannot evaluate the Markovian next-generation matrix on a model with age-of-infection `@infectivity` kernels."))
     end
+    if Sellke._has_susceptibility_kernels(ad)
+        throw(ArgumentError("`$fname(prob::SellkeProblem)` cannot evaluate the Markovian next-generation matrix on a model with `@susceptibility` waning immunity kernels."))
+    end
     if !isempty(Sellke._compile_driven_thresholds(rep))
         throw(ArgumentError("`$fname(prob::SellkeProblem)` cannot evaluate the Markovian next-generation matrix on a model with non-Exp(1) `[threshold = ...]` driven clocks."))
     end

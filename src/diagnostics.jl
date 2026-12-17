@@ -617,7 +617,7 @@ function _gamma_logq_ad(a::Real, z::Real)
             else
                 SpecialFunctions.loggamma(aa + one(T))
             end
-            log_c = aa * log(zz) - lg1pa
+            log_c = aa * _safe_log_ad(zz) - lg1pa
             c_val = exp(log_c)
             term = -zz
             s1 = term / (aa + one(T))
@@ -649,7 +649,7 @@ function _gamma_logq_ad(a::Real, z::Real)
             end
         end
         converged || error("_gamma_logq_ad series did not converge for a=$a_primal, z=$z_primal within $max_iters iterations.")
-        log_pref = -zz + aa * log(zz) - SpecialFunctions.loggamma(aa)
+        log_pref = -zz + aa * _safe_log_ad(zz) - SpecialFunctions.loggamma(aa)
         p_val = exp(log_pref) * sum_s
         if _primal_f64(p_val) <= 0.75
             return log1p(-p_val)
@@ -808,10 +808,10 @@ end
         end
         (xp < lo - tol_lo || xp > hi + tol_hi) && return false
         if isfinite(lo) && abs(xp - lo) <= tol_lo
-            return _safe_cdf(d.uncensored, lo) > 0.0
+            return isfinite(_primal_f64(_logcdf_inclusive_ad(d.uncensored, lo, 0.0)))
         end
         if isfinite(hi) && abs(xp - hi) <= tol_hi
-            return _safe_ccdf(d.uncensored, hi) > 0.0 || _surv_inclusive_comp(d.uncensored, hi) > 0.0
+            return isfinite(_primal_f64(_logsurv_ge_ad(d.uncensored, hi, 0.0)))
         end
         return _is_atom_at_ad(d.uncensored, x, tol)
     elseif d isa Distributions.Truncated
@@ -861,14 +861,14 @@ end
 @inline function _stirling_log_poisson_pdf_ad(a::T, z::T) where {T <: Real}
     ap = _primal_f64(a)
     zp = _primal_f64(z)
-    δ = (z - a) / a
+    δ = _safe_div_ad(z - a, a)
     δp = (zp - ap) / ap
     main = if isfinite(δp) && abs(δp) < 0.5
         a * _l1mx(δ) - log1p(δ)
     else
-        (a - z) + (a - one(T)) * (log(z) - log(a))
+        (a - z) + (a - one(T)) * (_safe_log_ad(z) - _safe_log_ad(a))
     end
-    return main - T(0.5) * (log(a) + log(T(2.0 * Float64(π)))) - _stirling_B(a)
+    return main - convert(T, 0.5) * (_safe_log_ad(a) + log(convert(T, 2.0 * Float64(π)))) - _stirling_B(a)
 end
 
 @inline function _stirling_log_poisson_pdf_f64(a::Float64, z::Float64)::Float64
@@ -938,7 +938,7 @@ end
             return log(p)
         end
         return try
-            Float64(Distributions.logcdf(d, x_eff))
+            _safe_logcdf(d, x_eff)
         catch e
             e isa MethodError || rethrow()
             -Inf
@@ -1230,20 +1230,21 @@ end
         T = promote_type(typeof(k), typeof(θ), typeof(float(x)))
         kp = _primal_f64(k)
         if xp < 0.0
-            return T(-Inf)
+            return convert(T, -Inf)
         elseif xp == 0.0
-            return kp == 1.0 ? -log(T(θ)) : (kp < 1.0 ? T(Inf) : T(-Inf))
+            return kp == 1.0 ? -_safe_log_ad(convert(T, θ)) : (kp < 1.0 ? convert(T, Inf) : convert(T, -Inf))
         end
-        if kp > 100.0
-            z = T(x) / T(θ)
-            zp = _primal_f64(z)
-            if isinf(zp) && zp > 0.0
-                return T(-Inf)
-            elseif zp > 0.0 && isfinite(zp)
-                return _stirling_log_poisson_pdf_ad(T(k), z) - log(T(θ))
-            end
+        kT = convert(T, k)
+        θT = convert(T, θ)
+        xT = convert(T, x)
+        z = _safe_div_ad(xT, θT)
+        zp = _primal_f64(z)
+        if isinf(zp) && zp > 0.0
+            return convert(T, -Inf)
+        elseif kp > 100.0 && zp > 0.0 && isfinite(zp)
+            return _stirling_log_poisson_pdf_ad(kT, z) - _safe_log_ad(θT)
         end
-        return (T(k) - one(T)) * (log(T(x)) - log(T(θ))) - T(x) / T(θ) - log(T(θ)) - SpecialFunctions.loggamma(T(k))
+        return (kT - one(T)) * (_safe_log_ad(xT) - _safe_log_ad(θT)) - z - _safe_log_ad(θT) - SpecialFunctions.loggamma(kT)
     elseif d isa LogNormal
         μ = d.μ
         σ = d.σ
@@ -1406,11 +1407,28 @@ end
         θ = Distributions.scale(d)
         T = promote_type(typeof(k), typeof(θ), typeof(float(x)))
         xp <= 0.0 && return zero(T)
-        isinf(xp) && return T(-Inf)
+        isinf(xp) && return convert(T, -Inf)
         if (k isa Float64 || k isa Int) && θ isa Float64 && x isa AbstractFloat
-            return Distributions.logccdf(d, xp)
+            return _safe_logccdf(d, xp)
         end
-        return _gamma_logq_ad(k, T(x) / T(θ))
+        kT = convert(T, k)
+        θT = convert(T, θ)
+        xT = convert(T, x)
+        z = _safe_div_ad(xT, θT)
+        zp = _primal_f64(z)
+        if isinf(zp) && zp > 0.0
+            return convert(T, -Inf)
+        elseif zp == 0.0
+            log_P = kT * (_safe_log_ad(xT) - _safe_log_ad(θT)) - SpecialFunctions.loggamma(kT + one(T))
+            lp_p = _primal_f64(log_P)
+            lp_p < -1490.0 && return zero(T)
+            if lp_p < -650.0
+                s3 = exp(lp_p / 3.0)
+                return convert(T, -(((exp(log_P - convert(T, lp_p)) * s3) * s3) * s3))
+            end
+            return -exp(log_P)
+        end
+        return _gamma_logq_ad(kT, z)
     elseif d isa LogNormal
         μ = d.μ
         σ = d.σ

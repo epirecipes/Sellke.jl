@@ -1329,6 +1329,19 @@ function _classify_params_impl(sc::StructuralClassification, pmap;
                 sub_v = σ_ls > 0.0 ? _dist_support_lo(d.ρ) : _dist_support_hi(d.ρ)
                 v = μ_ls + σ_ls * sub_v
                 return isnan(v) ? 0.0 : v
+            elseif d isa Distributions.MixtureModel
+                cs = Distributions.components(d)
+                ps = Distributions.probs(d)
+                lo = Inf
+                @inbounds for i in eachindex(cs)
+                    if Float64(ps[i]) > 0.0
+                        ci = _dist_support_lo(cs[i])
+                        ci < lo && (lo = ci)
+                    end
+                end
+                return lo
+            elseif d isa Distributions.Truncated
+                return max(_dist_support_lo(d.untruncated), _bound_lo(d.lower))
             elseif d isa DiscreteNonParametric
                 xs = Distributions.support(d)
                 ps = Distributions.probs(d)
@@ -1357,6 +1370,19 @@ function _classify_params_impl(sc::StructuralClassification, pmap;
                 sub_v = σ_ls > 0.0 ? _dist_support_hi(d.ρ) : _dist_support_lo(d.ρ)
                 v = μ_ls + σ_ls * sub_v
                 return isnan(v) ? Inf : v
+            elseif d isa Distributions.MixtureModel
+                cs = Distributions.components(d)
+                ps = Distributions.probs(d)
+                hi = -Inf
+                @inbounds for i in eachindex(cs)
+                    if Float64(ps[i]) > 0.0
+                        ci = _dist_support_hi(cs[i])
+                        ci > hi && (hi = ci)
+                    end
+                end
+                return hi
+            elseif d isa Distributions.Truncated
+                return min(_dist_support_hi(d.untruncated), _bound_hi(d.upper))
             elseif d isa DiscreteNonParametric
                 xs = Distributions.support(d)
                 ps = Distributions.probs(d)

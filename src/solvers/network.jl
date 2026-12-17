@@ -41,11 +41,29 @@ struct _NetAutoEvent
     enter_time::Float64
 end
 
-_NetAutoEvent(time::Float64, seq::Int, node::Int, src_u::Int, dest_v::Int, rx_idx::Int, hop_step::Int, infectivity::Float64, enter_time::Float64 = -Inf) =
-    _NetAutoEvent(time, seq, node, src_u, dest_v, rx_idx, hop_step, infectivity, time, enter_time)
+_NetAutoEvent(time::Float64, seq::Int, node::Int, src_u::Int, dest_v::Int, rx_idx::Int, hop_step::Int, infectivity::Float64) =
+    _NetAutoEvent(time, seq, node, src_u, dest_v, rx_idx, hop_step, infectivity, time, -Inf)
 
-Base.isless(a::_NetAutoEvent, b::_NetAutoEvent) =
-    a.time != b.time ? (a.time < b.time) : (a.seq < b.seq)
+_NetAutoEvent(time::Float64, seq::Int, node::Int, src_u::Int, dest_v::Int, rx_idx::Int, hop_step::Int, infectivity::Float64, raw_time::Float64) =
+    _NetAutoEvent(time, seq, node, src_u, dest_v, rx_idx, hop_step, infectivity, raw_time, -Inf)
+
+function Base.isless(a::_NetAutoEvent, b::_NetAutoEvent)
+    a.time != b.time && return a.time < b.time
+    za = a.time <= a.enter_time
+    zb = b.time <= b.enter_time
+    za != zb && return za
+    return a.seq < b.seq
+end
+
+@inline function _safe_q_threshold(e::Float64, α::Float64, base::Float64 = 0.0)::Float64
+    α > 0.0 || return Inf
+    q_raw = e / α
+    (isfinite(q_raw) && !(q_raw == 0.0 && e > 0.0 && isfinite(α))) || return Inf
+    base == 0.0 && return q_raw
+    isfinite(base) || return Inf
+    q_tot = base + q_raw
+    return (isfinite(q_tot) && (e == 0.0 || q_tot > base)) ? q_tot : Inf
+end
 
 @inline function _pack_node_visit_eid(visit::Int, node_id::Int)::UInt64
     if 0 <= visit <= 0xffff && 0 <= node_id <= 0x0000_ffff_ffff_ffff
@@ -533,7 +551,7 @@ function _simulate_network_graph(report::CompilationReport,
         e = draw_exp(noise, LANE_Q_IND, 1, 0, i)
         node_α[i] = α
         node_e[i] = e
-        Q[i] = α > 0.0 ? e / α : Inf
+        Q[i] = _safe_q_threshold(e, α)
         handles[i] = push!(heap, Inf)
         if has_global
             ov_glob_handles[i] = push!(ov_glob_heap::DataStructures.MutableBinaryMinHeap{Float64}, Inf)
@@ -638,7 +656,7 @@ function _simulate_network_graph(report::CompilationReport,
             τ, dest, rx_idx = sample_initial_autonomous_hop(noise, spec, initial_condition, sps[c], occ, eid, t0)
             if isfinite(τ)
                 ev_seq += 1
-                push!(event_heap, _NetAutoEvent(t0 + τ, ev_seq, j, c, _dest_to_int(dest), rx_idx, 1, ι, t0))
+                push!(event_heap, _NetAutoEvent(t0 + τ, ev_seq, j, c, _dest_to_int(dest), rx_idx, 1, ι, t0 + τ, t0))
             end
         end
     end
@@ -1016,7 +1034,7 @@ function _simulate_network_graph(report::CompilationReport,
                     τ, u_next, rx_next = _sample_autonomous_hop_at(noise, spec, eid, 1, t)
                     if isfinite(τ)
                         ev_seq += 1
-                        push!(event_heap, _NetAutoEvent(t + τ, ev_seq, i_star, dest, u_next, rx_next, 1, ι_new, t))
+                        push!(event_heap, _NetAutoEvent(t + τ, ev_seq, i_star, dest, u_next, rx_next, 1, ι_new, t + τ, t))
                     end
                 end
             else
@@ -1059,8 +1077,7 @@ function _simulate_network_graph(report::CompilationReport,
                 e = draw_exp(noise, LANE_REENTRY, 1, reentry_count[j], j)
                 node_α[j] = α
                 node_e[j] = e
-                q_fresh = α > 0.0 ? e / α : Inf
-                Q[j] = has_global ? (A_glob + q_fresh) : q_fresh
+                Q[j] = _safe_q_threshold(e, α, has_global ? A_glob : 0.0)
                 A[j] = 0.0
                 A_val[j] = 0.0
                 A_exp[j] = 0
@@ -1133,7 +1150,7 @@ function _simulate_network_graph(report::CompilationReport,
                     τ, u_next, rx_next = _sample_autonomous_hop_at(noise, spec, eid, next_hop, t)
                     if isfinite(τ)
                         ev_seq += 1
-                        push!(event_heap, _NetAutoEvent(t + τ, ev_seq, j, dest, u_next, rx_next, next_hop, ι_new, t))
+                        push!(event_heap, _NetAutoEvent(t + τ, ev_seq, j, dest, u_next, rx_next, next_hop, ι_new, t + τ, t))
                     end
                 end
             end
@@ -1227,7 +1244,7 @@ function _simulate_households(report::CompilationReport,
         e = draw_exp(noise, LANE_Q_IND, 1, 0, i)
         node_α[i] = α
         node_e[i] = e
-        Q[i] = α > 0.0 ? e / α : Inf
+        Q[i] = _safe_q_threshold(e, α)
         node_sort_key[i] = α > 0.0 ? (e > 0.0 ? (log(e) - log(α)) : -Inf) : Inf
         node_eid[i] = pack_entity_id(0, i)
     end
@@ -1417,7 +1434,7 @@ function _simulate_households(report::CompilationReport,
             τ, dest, rx_idx = sample_initial_autonomous_hop(noise, spec, initial_condition, sps[c], occ, eid, t0)
             if isfinite(τ)
                 ev_seq += 1
-                push!(event_heap, _NetAutoEvent(t0 + τ, ev_seq, j, c, _dest_to_int(dest), rx_idx, 1, ι, t0))
+                push!(event_heap, _NetAutoEvent(t0 + τ, ev_seq, j, c, _dest_to_int(dest), rx_idx, 1, ι, t0 + τ, t0))
             end
         end
     end
@@ -1681,7 +1698,7 @@ function _simulate_households(report::CompilationReport,
                     τ, u_next, rx_next = _sample_autonomous_hop_at(noise, spec, eid, 1, t)
                     if isfinite(τ)
                         ev_seq += 1
-                        push!(event_heap, _NetAutoEvent(t + τ, ev_seq, i_star, dest, u_next, rx_next, 1, ι_new, t))
+                        push!(event_heap, _NetAutoEvent(t + τ, ev_seq, i_star, dest, u_next, rx_next, 1, ι_new, t + τ, t))
                     end
                 end
             else
@@ -1788,7 +1805,7 @@ function _simulate_households(report::CompilationReport,
                     τ, u_next, rx_next = _sample_autonomous_hop_at(noise, spec, eid, next_hop, t)
                     if isfinite(τ)
                         ev_seq += 1
-                        push!(event_heap, _NetAutoEvent(t + τ, ev_seq, j, dest, u_next, rx_next, next_hop, ι_new, t))
+                        push!(event_heap, _NetAutoEvent(t + τ, ev_seq, j, dest, u_next, rx_next, next_hop, ι_new, t + τ, t))
                     end
                 end
             elseif dest == s_sp
@@ -1801,7 +1818,7 @@ function _simulate_households(report::CompilationReport,
                 node_e[j] = e
                 node_base_glob_v[j] = A_glob_v; node_base_glob_e[j] = A_glob_e
                 node_base_hh_v[j] = A_hh_v[h]; node_base_hh_e[j] = A_hh_e[h]
-                Q[j] = α > 0.0 ? (A_glob + A_hh[h] + e / α) : Inf
+                Q[j] = _safe_q_threshold(e, α, A_glob + A_hh[h])
                 if α > 0.0 && isfinite(e)
                     inc_v, inc_e = if e > 0.0
                         me, ee = frexp(e); mα, eα = frexp(α)

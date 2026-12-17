@@ -2967,7 +2967,7 @@ function _simulate_discrete_network_graph(report::CompilationReport,
         e = draw_exp(noise, LANE_Q_IND, 1, 0, i)
         node_α[i] = α
         node_e[i] = e
-        Q[i] = α > 0.0 ? e / α : Inf
+        Q[i] = _safe_q_threshold(e, α)
         node_eid[i] = pack_entity_id(0, i)
     end
 
@@ -3208,7 +3208,7 @@ function _simulate_discrete_network_graph(report::CompilationReport,
         e = draw_exp(noise, LANE_REENTRY, 1, reentry_count[j], j)
         node_α[j] = α
         node_e[j] = e
-        Q[j] = α > 0.0 ? e / α : Inf
+        Q[j] = _safe_q_threshold(e, α)
         A[j] = has_glob ? -A_glob : 0.0
         A_val[j] = 0.0; A_exp[j] = 0
         A_glob_base_v[j] = A_glob_v_ref[]; A_glob_base_e[j] = A_glob_e_ref[]
@@ -3610,6 +3610,7 @@ function _simulate_discrete_network_graph(report::CompilationReport,
                             update!(gh, i_top, nextfloat(A_glob))
                         end
                     end
+                    skipped_ov = Tuple{Int, Float64}[]
                     while !isempty(ogh)
                         ov_top, i_top = top_with_handle(ogh)
                         (ov_top < Inf && ov_top <= A_glob_log + 1e-12) || break
@@ -3618,11 +3619,16 @@ function _simulate_discrete_network_graph(report::CompilationReport,
                             continue
                         end
                         if !_net_disc_reached(i_top, false)
-                            break
+                            update!(ogh, i_top, Inf)
+                            push!(skipped_ov, (i_top, ov_top))
+                            continue
                         end
                         update!(ogh, i_top, Inf)
                         update!(gh, i_top, Inf)
                         push!(newly_infected, i_top)
+                    end
+                    @inbounds for (i_sk, k_sk) in skipped_ov
+                        update!(ogh, i_sk, k_sk)
                     end
                 end
                 sort!(newly_infected)
@@ -4185,7 +4191,7 @@ function _simulate_discrete_households(report::CompilationReport,
         e = draw_exp(noise, LANE_Q_IND, 1, 0, i)
         node_α[i] = α
         node_e[i] = e
-        Q[i] = α > 0.0 ? e / α : Inf
+        Q[i] = _safe_q_threshold(e, α)
         node_sort_key[i] = α > 0.0 ? (e > 0.0 ? (log(e) - log(α)) : -Inf) : Inf
         node_eid[i] = pack_entity_id(0, i)
     end
@@ -4272,7 +4278,8 @@ function _simulate_discrete_households(report::CompilationReport,
         if active_hh_pos[h] == 0 && hh_cursor[h] <= length(hh_susc_lists[h])
             i_next = hh_susc_lists[h][hh_cursor[h]]
             q_i = Q[i_next]
-            if isfinite(q_i) && isfinite(A_hh[h]) && isfinite(q_i - A_hh[h])
+            q_unf_i = (q_i == 0.0 && node_e[i_next] > 0.0 && isfinite(node_α[i_next]))
+            if !q_unf_i && isfinite(q_i) && isfinite(A_hh[h]) && isfinite(q_i - A_hh[h])
                 update!(global_heap, hh_handles[h], q_i - A_hh[h])
                 update!(ov_global_heap, hh_ov_handles[h], Inf)
             elseif node_α[i_next] > 0.0 && isfinite(node_e[i_next])
@@ -4343,7 +4350,7 @@ function _simulate_discrete_households(report::CompilationReport,
         agv, age = A_glob_v_ref[], A_glob_e_ref[]
         node_base_glob_v[j] = agv; node_base_glob_e[j] = age
         node_base_hh_v[j] = A_hh_v[h]; node_base_hh_e[j] = A_hh_e[h]
-        Q[j] = α > 0.0 ? (A_glob + A_hh[h] + e / α) : Inf
+        Q[j] = _safe_q_threshold(e, α, A_glob + A_hh[h])
         if α > 0.0 && isfinite(e)
             inc_v, inc_e = if e > 0.0
                 me, ee = frexp(e); mα, eα = frexp(α)
@@ -4784,20 +4791,41 @@ function _simulate_discrete_households(report::CompilationReport,
                 val_top, h_inact = DataStructures.top_with_handle(global_heap)
                 (isfinite(val_top) && val_top <= A_glob) || break
                 s_list = hh_susc_lists[h_inact]
+                prev_cursor = hh_cursor[h_inact]
                 while hh_cursor[h_inact] <= length(s_list)
                     i_s = s_list[hh_cursor[h_inact]]
                     _hh_disc_reached(h_inact, i_s, false) || break
                     push!(pending_inf, (h_inact, i_s))
                     hh_cursor[h_inact] += 1
                 end
-                sync_inactive_key!(h_inact)
+                if hh_cursor[h_inact] == prev_cursor && hh_cursor[h_inact] <= length(s_list)
+                    i_s = s_list[hh_cursor[h_inact]]
+                    nf = nextfloat(A_glob)
+                    if isfinite(nf) && isfinite(Q[i_s]) && !(Q[i_s] == 0.0 && node_e[i_s] > 0.0 && isfinite(node_α[i_s])) && isfinite(A_hh[h_inact])
+                        update!(global_heap, hh_handles[h_inact], nf)
+                    else
+                        update!(global_heap, hh_handles[h_inact], Inf)
+                        if node_α[i_s] > 0.0 && isfinite(node_e[i_s])
+                            update!(ov_global_heap, hh_ov_handles[h_inact], _hh_ov_glob_key(h_inact, i_s))
+                        end
+                    end
+                else
+                    sync_inactive_key!(h_inact)
+                end
             end
+            skipped_ov_hh = Tuple{Int, Float64}[]
             while !isempty(ov_global_heap)
                 ov_top, h_ov = DataStructures.top_with_handle(ov_global_heap)
                 (isfinite(ov_top) && ov_top <= A_glob_log + 1e-12) || break
                 s_list = hh_susc_lists[h_ov]
-                if hh_cursor[h_ov] > length(s_list) || !_hh_disc_reached(h_ov, s_list[hh_cursor[h_ov]], false)
-                    break
+                if hh_cursor[h_ov] > length(s_list)
+                    update!(ov_global_heap, hh_ov_handles[h_ov], Inf)
+                    continue
+                end
+                if !_hh_disc_reached(h_ov, s_list[hh_cursor[h_ov]], false)
+                    update!(ov_global_heap, hh_ov_handles[h_ov], Inf)
+                    push!(skipped_ov_hh, (h_ov, ov_top))
+                    continue
                 end
                 while hh_cursor[h_ov] <= length(s_list)
                     i_s = s_list[hh_cursor[h_ov]]
@@ -4806,6 +4834,9 @@ function _simulate_discrete_households(report::CompilationReport,
                     hh_cursor[h_ov] += 1
                 end
                 sync_inactive_key!(h_ov)
+            end
+            @inbounds for (h_sk, k_sk) in skipped_ov_hh
+                update!(ov_global_heap, hh_ov_handles[h_sk], k_sk)
             end
         end
 

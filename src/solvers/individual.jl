@@ -61,8 +61,13 @@ _AutoEvent(time::Float64, seq::Int, entity_id::UInt64, src_u::Int, dest_v::Int,
            raw_time::Float64) =
     _AutoEvent(time, seq, entity_id, src_u, dest_v, rx_idx, hop_step, infectivity, enter_time, init_age, raw_time, 1)
 
-Base.isless(a::_AutoEvent, b::_AutoEvent) =
-    a.time != b.time ? (a.time < b.time) : (a.seq < b.seq)
+function Base.isless(a::_AutoEvent, b::_AutoEvent)
+    a.time != b.time && return a.time < b.time
+    za = a.time <= a.enter_time
+    zb = b.time <= b.enter_time
+    za != zb && return za
+    return a.seq < b.seq
+end
 
 # Role-based driven exit group for one driven species `src_sp`
 struct _DrivenExitGroup

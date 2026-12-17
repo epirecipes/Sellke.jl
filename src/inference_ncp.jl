@@ -595,17 +595,33 @@ end
     @inbounds for x in xs
         μ += Float64(x) * inv_n
     end
+    isfinite(μ) || return (μ, NaN)
     n == 1 && return (μ, 0.0)
     max_d = 0.0
     @inbounds for x in xs
         d = abs(Float64(x) - μ)
+        isnan(d) && return (μ, NaN)
         d > max_d && (max_d = d)
     end
-    (max_d == 0.0 || !isfinite(max_d)) && return (μ, max_d)
-    inv_m = inv(max_d)
+    max_d == 0.0 && return (μ, 0.0)
+    if !isfinite(max_d)
+        # All inputs finite (since μ is finite), but |x - μ| overflowed Float64; rescale deviations by 0.5
+        μ_half = 0.5 * μ
+        max_d_half = 0.0
+        @inbounds for x in xs
+            d_h = abs(0.5 * Float64(x) - μ_half)
+            d_h > max_d_half && (max_d_half = d_h)
+        end
+        acc_h = 0.0
+        @inbounds for x in xs
+            r = (0.5 * Float64(x) - μ_half) / max_d_half
+            acc_h += r * r
+        end
+        return (μ, 2.0 * (max_d_half * sqrt(acc_h / (n - 1))))
+    end
     acc = 0.0
     @inbounds for x in xs
-        r = (Float64(x) - μ) * inv_m
+        r = (Float64(x) - μ) / max_d
         acc += r * r
     end
     return (μ, max_d * sqrt(acc / (n - 1)))

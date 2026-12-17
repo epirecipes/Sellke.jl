@@ -510,15 +510,24 @@ function discrete_weak_derivative_gradient(S0::Int, I0::Int, β::Real, γ::Real,
         # Importance-sample a single fork step k* proportional to |w_k| using exponent-normalized weights
         pick = rand(rng) * Wt_m
         acc = 0.0
-        k_star = K
+        k_star = 0
+        last_k = 0
         for k in 1:K
             wkm = wm_hist[k]
             wkm == 0.0 && continue
+            last_k = k
             acc += ldexp(abs(wkm), we_hist[k] - Wt_e)
             if pick <= acc
                 k_star = k
                 break
             end
+        end
+        if k_star == 0
+            if last_k == 0
+                grads[r] = 0.0
+                continue
+            end
+            k_star = last_k
         end
 
         sk, ik, rk = st_hist[k_star]

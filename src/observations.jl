@@ -652,16 +652,30 @@ end
     diff_l = lμ - lϕ
     diff_lp = _primal_val(diff_l)
     has_inf_lμ = _dual_has_inf(lμ)
+    if has_inf_lμ
+        # Exact non-cancelling chain rule when lμ carries an infinite AD partial:
+        # ∂/∂(lμ) [y*lμ - (ϕ + y)*log(1 + exp(lμ - lϕ))] = (y - ϕ*exp(diff_lp)) / (1 + exp(diff_lp))
+        base = convert(T, _logpmf_negbin_logmean(y, lμp, ϕ))
+        slope_lμ = if diff_lp <= 0.0
+            e_d = exp(diff_lp)
+            (yp - ϕp * e_d) / (1.0 + e_d)
+        else
+            e_m = exp(-diff_lp)
+            (yp * e_m - ϕp) / (1.0 + e_m)
+        end
+        slope_lμ == 0.0 && return base
+        return base + convert(T, slope_lμ) * (lμ - convert(T, lμp))
+    end
     # lϕ - log_sum = -log1p(exp(diff_l)) = -(diff_l + log1p(exp(-diff_l))) when diff_l >= 0
     neg_l1p = if diff_lp >= 0
         diff_lp > 740.0 ? -diff_l : -(diff_l + log1p(exp(-diff_l)))
-    elseif diff_lp < -740.0 || (has_inf_lμ && diff_lp < -36.0)
+    elseif diff_lp < -740.0
         zero(T)
     else
         -log1p(exp(diff_l))
     end
     phi_neg_l1p = if diff_lp < -7.0
-        if lμp < -740.0 || has_inf_lμ
+        if lμp < -740.0
             zero(T)
         elseif diff_lp < -740.0
             -exp(lμ)
@@ -677,7 +691,7 @@ end
     end
     lμ_minus_sum = if diff_lp >= 0
         diff_lp > 740.0 ? zero(T) : -log1p(exp(-diff_l))
-    elseif diff_lp < -740.0 || (has_inf_lμ && diff_lp < -36.0)
+    elseif diff_lp < -740.0
         diff_l
     else
         diff_l - log1p(exp(diff_l))

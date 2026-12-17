@@ -178,30 +178,34 @@ function hybrid_saltation_sensitivity(a::Real, b::Real, β::Real, η::Real,
     (βf > 0.0 && Qf > 0.0 && Tf > 0.0) || throw(ArgumentError("Requires β > 0, Q > 0, T > 0."))
 
     # Exact cumulative hazard H(t) = ∫_0^t β exp(η (y0 + a s)) ds
-    # Work in log-domain so extreme underflow/overflow of β * exp(η * y0) never misses crossings or yields NaN/Inf sensitivities.
-    k = ηf * af
+    # Work in log-domain so extreme underflow/overflow of β * exp(η * y0) and k = η * a never misses crossings or yields NaN/Inf sensitivities.
+    k_zero = (ηf == 0.0 || af == 0.0)
+    sgn_k = k_zero ? 0.0 : (sign(ηf) * sign(af))
+    log_abs_k = k_zero ? -Inf : (log(abs(ηf)) + log(abs(af)))
     log_rate0 = log(βf) + ηf * y0f
     rate0 = exp(log_rate0)
-    local t_star::Float64, crossed::Bool, y_minus::Float64, dt_star_dβ::Float64, dt_star_dη::Float64, log_hdot::Float64
-    if k == 0.0
+    local t_star::Float64, crossed::Bool, y_minus::Float64, dt_star_dβ::Float64, dt_star_dη::Float64, log_hdot::Float64, u_cross::Float64
+    if k_zero
         t_star = exp(log(Qf) - log_rate0)
         crossed = isfinite(t_star) && t_star < Tf
         y_minus = y0f + af * t_star
+        u_cross = 0.0
         log_hdot = log_rate0
         # Exact cancellation of rate0 via Q / rate0 == t_star (valid even when rate0 underflows to 0.0)
         dt_star_dβ = -t_star / βf
         dt_star_dη = -(y0f + 0.5 * af * t_star) * t_star
-    elseif isfinite(rate0) && rate0 > 0.0 && (log(abs(k)) + log(Qf) - log_rate0) < -27.631021115928547
+    elseif isfinite(rate0) && rate0 > 0.0 && (log_abs_k + log(Qf) - log_rate0) < -27.631021115928547
         t_star = Qf / rate0
         crossed = t_star < Tf
         y_minus = y0f + af * t_star
-        log_hdot = log_rate0 + k * t_star
+        u_cross = t_star == 0.0 ? 0.0 : (sgn_k * exp(log_abs_k + log(t_star)))
+        log_hdot = log_rate0 + u_cross
         dt_star_dβ = -t_star / βf
         dt_star_dη = -(y0f + 0.5 * af * t_star) * t_star
     else
         # Solve exp(k * t_star) = 1 + k * Q / exp(log_rate0) via overflow-free softplus / log1mexp
-        L = log(abs(k)) + log(Qf) - log_rate0
-        if k > 0.0
+        L = log_abs_k + log(Qf) - log_rate0
+        if sgn_k > 0.0
             u = L > 0.0 ? (L + log1p(exp(-L))) : log1p(exp(L))
         else
             if L >= 0.0
@@ -212,9 +216,10 @@ function hybrid_saltation_sensitivity(a::Real, b::Real, β::Real, η::Real,
             end
             u = L < -log(2.0) ? log1p(-exp(L)) : log(-expm1(L))
         end
-        t_star = u / k
+        u_cross = u
+        t_star = u == 0.0 ? 0.0 : exp(log(abs(u)) - log_abs_k)
         crossed = isfinite(t_star) && t_star < Tf
-        y_minus = y0f + af * t_star
+        y_minus = y0f + u / ηf
         log_hdot = log_rate0 + u
         log_qoh = log(Qf) - log_hdot
         # Compute Q / h_dot directly in log-domain so extreme rate0 overflow/underflow cancels cleanly
@@ -262,14 +267,14 @@ function hybrid_saltation_sensitivity(a::Real, b::Real, β::Real, η::Real,
         # R26-L6: Factor jump_vel into dt_star_dη terms so tiny jump_vel * huge dt_star_dη stays finite
         lj = log(abs(jump_vel))
         sj = sign(jump_vel)
-        if k == 0.0 || (isfinite(rate0) && rate0 > 0.0 && (log(abs(k)) + log(Qf) - log_rate0) < -27.631021115928547)
+        if k_zero || (isfinite(rate0) && rate0 > 0.0 && (log_abs_k + log(Qf) - log_rate0) < -27.631021115928547)
             term1 = (y0f == 0.0 || t_star == 0.0) ? 0.0 :
                     (sj * sign(y0f) * exp(lj + log(abs(y0f)) + log(t_star)))
             term2 = (af == 0.0 || t_star == 0.0) ? 0.0 :
                     (0.5 * sj * sign(af) * exp(lj + log(abs(af)) + 2.0 * log(t_star)))
             -(term1 + term2)
         else
-            u_loc = k * t_star
+            u_loc = u_cross
             if abs(u_loc) < 1e-3
                 ψ_loc = 0.5 + u_loc * (1.0 / 3.0 + u_loc * (0.125 + u_loc * (1.0 / 30.0 + u_loc / 144.0)))
                 s1 = y0f == 0.0 ? 0.0 : (sj * sign(y0f))

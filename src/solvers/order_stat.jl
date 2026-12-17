@@ -191,7 +191,9 @@ function _order_stat_inner_loop!(
         end
 
         dt_min = min(dt_auto, dt_drv, dt_ent)
-        is_auto_win = !(g_star != 0 && dt_drv <= dt_auto && dt_drv <= dt_ent) && (dt_auto <= dt_ent && !isempty(event_heap))
+        auto_zero_dwell = !isempty(event_heap) && dt_auto == 0.0 && first(event_heap).time <= first(event_heap).enter_time
+        drv_wins = !auto_zero_dwell && g_star != 0 && dt_drv <= dt_auto && dt_drv <= dt_ent
+        is_auto_win = !drv_wins && (dt_auto <= dt_ent && !isempty(event_heap))
         t_cand = is_auto_win ? max(t, t_auto) : (t + dt_min)
 
         if !isfinite(dt_min) || t_cand > t_end
@@ -293,7 +295,7 @@ function _order_stat_inner_loop!(
         t = t_next
         fired_rx = 0
 
-        if g_star != 0 && dt_drv <= dt_auto && dt_drv <= dt_ent
+        if drv_wins
             grp = groups[g_star]
             group_fire_idx[g_star] += 1
             cls_rank = class_fire_idx[grp.class_idx]
