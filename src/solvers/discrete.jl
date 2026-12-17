@@ -2574,7 +2574,7 @@ function _simulate_discrete_wellmixed(report::CompilationReport,
                     prob_info = if iv_plan_cached.driven_rx_list == driven_rx_list
                         _get_cached_discrete_prob_info(iv_rep, iv_plan_cached, exit_grouping)
                     else
-                        _build_discrete_prob_info(adapted, sc, driven_rx_list, cur_pvals)
+                        Base.@lock _SYMBOLICS_LOCK _build_discrete_prob_info(adapted, sc, driven_rx_list, cur_pvals)
                     end
                 end
                 if tree !== nothing

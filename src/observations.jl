@@ -552,9 +552,9 @@ end
     ϕp = _primal_val(ϕf)
     r_p = μp / ϕp
     if isfinite(r_p) && r_p < 1e250
-        return log1p(μf / ϕf)
+        return log1p(_safe_div_ad(μf, ϕf))
     end
-    d_log = log(μf) - log(ϕf)
+    d_log = _safe_log_ad(μf) - _safe_log_ad(ϕf)
     return d_log + log1p(exp(-d_log))
 end
 
@@ -562,9 +562,33 @@ end
     μp = _primal_val(μf)
     ϕp = _primal_val(ϕf)
     r_p = μp / ϕp
+    if !(μf isa AbstractFloat && ϕf isa AbstractFloat) &&
+       (ϕp < 1e-150 || ϕp > 1e150 || μp < 1e-150 || μp > 1e150) &&
+       !_is_nested_dual(μf) && !_is_nested_dual(ϕf) && ϕp > 0.0 && μp >= 0.0
+        log1p_r = if isfinite(r_p) && r_p < 1e250
+            log1p(r_p)
+        else
+            dl = log(μp) - log(ϕp)
+            dl + log1p(exp(-dl))
+        end
+        v0 = if r_p < 1e-3
+            μp * (1.0 - r_p * (0.5 - r_p * (1.0 / 3.0 - r_p * (0.25 - r_p * (0.2 - r_p / 6.0)))))
+        else
+            ϕp * log1p_r
+        end
+        dμ = isfinite(r_p) ? (1.0 / (1.0 + r_p)) : 0.0
+        dϕ = if r_p < 1e-3
+            r_p * r_p * (0.5 - r_p * (2.0 / 3.0 - r_p * (0.75 - r_p * (0.8 - (5.0 / 6.0) * r_p))))
+        elseif isfinite(r_p)
+            log1p_r - r_p / (1.0 + r_p)
+        else
+            log1p_r - 1.0
+        end
+        return convert(T, v0) + convert(T, dμ) * (μf - convert(T, μp)) + convert(T, dϕ) * (ϕf - convert(T, ϕp))
+    end
     if r_p < 1e-3
         # Exact Poisson-limit Horner expansion avoids μ/ϕ underflow & AD ∂/∂ϕ cancellation
-        r = μf / ϕf
+        r = _safe_div_ad(μf, ϕf)
         return μf * (one(T) - r * (convert(T, 0.5) - r * (convert(T, 1.0 / 3.0) - r * (convert(T, 0.25) - r * (convert(T, 0.2) - r / convert(T, 6.0))))))
     end
     return ϕf * _log1p_ratio(μf, ϕf)
@@ -643,9 +667,15 @@ end
         sh_rem = -e_scale - sh_ρ - sh_s
         _ldexp_ad(_ldexp_ad(ρ_T, sh_ρ) * _ldexp_ad(sig_T, sh_s), sh_rem)
     elseif ρp == 0 && sp > 0
-        _ldexp_ad(ρ_T, es - e_scale) * _ldexp_ad(sig_T, -es)
+        sh_s = es < -1020 ? 0 : clamp(-es, -1020, 1020)
+        sh_ρ = clamp(-e_scale - sh_s, -1020, 1020)
+        sh_rem = -e_scale - sh_s - sh_ρ
+        _ldexp_ad(_ldexp_ad(ρ_T, sh_ρ) * _ldexp_ad(sig_T, sh_s), sh_rem)
     elseif sp == 0 && ρp > 0
-        _ldexp_ad(ρ_T, -eρ) * _ldexp_ad(sig_T, eρ - e_scale)
+        sh_ρ = eρ < -1020 ? 0 : clamp(-eρ, -1020, 1020)
+        sh_s = clamp(-e_scale - sh_ρ, -1020, 1020)
+        sh_rem = -e_scale - sh_ρ - sh_s
+        _ldexp_ad(_ldexp_ad(ρ_T, sh_ρ) * _ldexp_ad(sig_T, sh_s), sh_rem)
     else
         h1 = e_scale ÷ 2
         _ldexp_ad(ρ_T, -h1) * _ldexp_ad(sig_T, -(e_scale - h1))
@@ -864,14 +894,23 @@ function _draw_from_base(obs::NegativeBinomialReporting, sig::Vector{Float64}, r
     for k in eachindex(sig)
         μ = max(0.0, ρ * sig[k] + bg)
         expected[k] = μ
+        θ_g = μ / ϕ
         if μ == 0.0
             counts[k] = 0
-        elseif ϕ >= 1e12 * max(1.0, μ)
-            # Exact Poisson limit when ϕ / (ϕ + μ) rounds near 1.0
+        elseif θ_g == 0.0 || ϕ >= 1e12 * max(1.0, μ)
+            # Exact Poisson limit when ϕ / (ϕ + μ) rounds near 1.0 (or μ/ϕ underflows to 0)
             counts[k] = rand(rng, Poisson(μ))
+        elseif !isfinite(θ_g)
+            g_unit = rand(rng, Gamma(ϕ, 1.0))
+            if g_unit == 0.0
+                counts[k] = 0
+            else
+                λ_g = exp(log(g_unit) + log(μ) - log(ϕ))
+                counts[k] = λ_g == 0.0 ? 0 : (isfinite(λ_g) ? rand(rng, Poisson(λ_g)) : typemax(Int))
+            end
         else
             # Gamma-Poisson mixture is exact and numerically stable across all finite ϕ > 0
-            λ_g = rand(rng, Gamma(ϕ, μ / ϕ))
+            λ_g = rand(rng, Gamma(ϕ, θ_g))
             counts[k] = λ_g == 0.0 ? 0 : rand(rng, Poisson(λ_g))
         end
     end

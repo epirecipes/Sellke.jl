@@ -1333,6 +1333,18 @@ function _classify_params_impl(sc::StructuralClassification, pmap;
                 elseif σ_ls > 0.0
                     sub_lo = isinf(lo_b) ? -Inf : ((lo_b - μ_ls) / σ_ls)
                     sub_hi = isinf(hi_b) ? Inf : ((hi_b - μ_ls) / σ_ls)
+                    if isfinite(sub_lo) && isfinite(lo_b)
+                        for _ in 1:4
+                            p = prevfloat(sub_lo)
+                            (μ_ls + σ_ls * p >= lo_b) ? (sub_lo = p) : break
+                        end
+                    end
+                    if isfinite(sub_hi) && isfinite(hi_b)
+                        for _ in 1:4
+                            n = nextfloat(sub_hi)
+                            (μ_ls + σ_ls * n <= hi_b) ? (sub_hi = n) : break
+                        end
+                    end
                     sub_v = _dist_support_lo_in(d.ρ, sub_lo, sub_hi)
                     isinf(sub_v) && sub_v > 0.0 && return Inf
                     v = μ_ls + σ_ls * sub_v
@@ -1340,6 +1352,18 @@ function _classify_params_impl(sc::StructuralClassification, pmap;
                 else
                     sub_lo = isinf(hi_b) ? -Inf : ((hi_b - μ_ls) / σ_ls)
                     sub_hi = isinf(lo_b) ? Inf : ((lo_b - μ_ls) / σ_ls)
+                    if isfinite(sub_lo) && isfinite(hi_b)
+                        for _ in 1:4
+                            p = prevfloat(sub_lo)
+                            (μ_ls + σ_ls * p <= hi_b) ? (sub_lo = p) : break
+                        end
+                    end
+                    if isfinite(sub_hi) && isfinite(lo_b)
+                        for _ in 1:4
+                            n = nextfloat(sub_hi)
+                            (μ_ls + σ_ls * n >= lo_b) ? (sub_hi = n) : break
+                        end
+                    end
                     sub_v = _dist_support_hi_in(d.ρ, sub_lo, sub_hi)
                     isinf(sub_v) && sub_v < 0.0 && return Inf
                     v = μ_ls + σ_ls * sub_v
@@ -1417,6 +1441,18 @@ function _classify_params_impl(sc::StructuralClassification, pmap;
                 elseif σ_ls > 0.0
                     sub_lo = isinf(lo_b) ? -Inf : ((lo_b - μ_ls) / σ_ls)
                     sub_hi = isinf(hi_b) ? Inf : ((hi_b - μ_ls) / σ_ls)
+                    if isfinite(sub_lo) && isfinite(lo_b)
+                        for _ in 1:4
+                            p = prevfloat(sub_lo)
+                            (μ_ls + σ_ls * p >= lo_b) ? (sub_lo = p) : break
+                        end
+                    end
+                    if isfinite(sub_hi) && isfinite(hi_b)
+                        for _ in 1:4
+                            n = nextfloat(sub_hi)
+                            (μ_ls + σ_ls * n <= hi_b) ? (sub_hi = n) : break
+                        end
+                    end
                     sub_v = _dist_support_hi_in(d.ρ, sub_lo, sub_hi)
                     isinf(sub_v) && sub_v < 0.0 && return -Inf
                     v = μ_ls + σ_ls * sub_v
@@ -1424,6 +1460,18 @@ function _classify_params_impl(sc::StructuralClassification, pmap;
                 else
                     sub_lo = isinf(hi_b) ? -Inf : ((hi_b - μ_ls) / σ_ls)
                     sub_hi = isinf(lo_b) ? Inf : ((lo_b - μ_ls) / σ_ls)
+                    if isfinite(sub_lo) && isfinite(hi_b)
+                        for _ in 1:4
+                            p = prevfloat(sub_lo)
+                            (μ_ls + σ_ls * p <= hi_b) ? (sub_lo = p) : break
+                        end
+                    end
+                    if isfinite(sub_hi) && isfinite(lo_b)
+                        for _ in 1:4
+                            n = nextfloat(sub_hi)
+                            (μ_ls + σ_ls * n >= lo_b) ? (sub_hi = n) : break
+                        end
+                    end
                     sub_v = _dist_support_lo_in(d.ρ, sub_lo, sub_hi)
                     isinf(sub_v) && sub_v > 0.0 && return -Inf
                     v = μ_ls + σ_ls * sub_v

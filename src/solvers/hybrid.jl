@@ -466,6 +466,10 @@ function _dopri5_integrate!(ws::_DOPRI5Workspace, rhs!::FR, y0::Vector{Float64},
                         _dopri5_trial_step!(yinterp, k2, k3, k4, k5, k6, k7, ytmp, rhs!, y, k1, t, θ_cur * h)
                         gm = stop_cond(yinterp, t + θ_cur * h)
                         if abs(gm) <= tol_g || (hi - lo) * h <= tol_t
+                            if gm < -tol_g
+                                θ_cur = hi
+                                _dopri5_trial_step!(yinterp, k2, k3, k4, k5, k6, k7, ytmp, rhs!, y, k1, t, θ_cur * h)
+                            end
                             copyto!(y, 1, yinterp, 1, n)
                             return (t = t + θ_cur * h, y = y, hit = true, status = :hit)
                         end
@@ -483,6 +487,10 @@ function _dopri5_integrate!(ws::_DOPRI5Workspace, rhs!::FR, y0::Vector{Float64},
                         θ_cur = θ_next
                     end
                     _dopri5_trial_step!(yinterp, k2, k3, k4, k5, k6, k7, ytmp, rhs!, y, k1, t, θ_cur * h)
+                    if stop_cond(yinterp, t + θ_cur * h) < -tol_g
+                        θ_cur = hi
+                        _dopri5_trial_step!(yinterp, k2, k3, k4, k5, k6, k7, ytmp, rhs!, y, k1, t, θ_cur * h)
+                    end
                     copyto!(y, 1, yinterp, 1, n)
                     return (t = t + θ_cur * h, y = y, hit = true, status = :hit)
                 end
@@ -2098,7 +2106,13 @@ struct _CHVStop
 end
 
 @inline function (s::_CHVStop)(y::AbstractVector, ::Real)
-    m = s.t_limit > 0.0 ? (y[1] / s.t_limit - one(y[1])) : (y[1] > zero(y[1]) ? y[1] : convert(eltype(y), -1.0))
+    m = if !isfinite(s.t_limit)
+        convert(eltype(y), -1.0)
+    elseif s.t_limit != 0.0
+        (y[1] - s.t_limit) / abs(s.t_limit)
+    else
+        y[1]
+    end
     if !isempty(s.thresh_gids)
         off = 1 + s.n_xc
         @inbounds for k in eachindex(s.thresh_gids)

@@ -184,24 +184,43 @@ function hybrid_saltation_sensitivity(a::Real, b::Real, β::Real, η::Real,
     log_abs_k = k_zero ? -Inf : (log(abs(ηf)) + log(abs(af)))
     log_rate0 = log(βf) + ηf * y0f
     rate0 = exp(log_rate0)
-    local t_star::Float64, crossed::Bool, y_minus::Float64, dt_star_dβ::Float64, dt_star_dη::Float64, log_hdot::Float64, u_cross::Float64
+    local t_star::Float64, log_t_star::Float64, crossed::Bool, y_minus::Float64, dt_star_dβ::Float64, dt_star_dη::Float64, log_hdot::Float64, u_cross::Float64
     if k_zero
-        t_star = exp(log(Qf) - log_rate0)
+        log_t_star = log(Qf) - log_rate0
+        t_star = exp(log_t_star)
         crossed = isfinite(t_star) && t_star < Tf
         y_minus = y0f + af * t_star
         u_cross = 0.0
         log_hdot = log_rate0
-        # Exact cancellation of rate0 via Q / rate0 == t_star (valid even when rate0 underflows to 0.0)
-        dt_star_dβ = -t_star / βf
-        dt_star_dη = -(y0f + 0.5 * af * t_star) * t_star
+        dt_star_dβ = -exp(log_t_star - log(βf))
+        y_avg = y0f + 0.5 * af * t_star
+        dt_star_dη = if isfinite(y_avg) && t_star > 0.0
+            y_avg == 0.0 ? 0.0 : (-sign(y_avg) * exp(log(abs(y_avg)) + log_t_star))
+        else
+            s1 = y0f == 0.0 ? 0.0 : sign(y0f)
+            l1 = y0f == 0.0 ? -Inf : (log(abs(y0f)) + log_t_star)
+            s2 = af == 0.0 ? 0.0 : sign(af)
+            l2 = af == 0.0 ? -Inf : (log(0.5) + log(abs(af)) + 2.0 * log_t_star)
+            -_signed_log_add(s1, l1, s2, l2)
+        end
     elseif (log_abs_k + log(Qf) - log_rate0) < -27.631021115928547
-        t_star = exp(log(Qf) - log_rate0)
+        log_t_star = log(Qf) - log_rate0
+        t_star = exp(log_t_star)
         crossed = isfinite(t_star) && t_star < Tf
         y_minus = y0f + af * t_star
-        u_cross = t_star == 0.0 ? 0.0 : (sgn_k * exp(log_abs_k + log(t_star)))
+        u_cross = sgn_k * exp(log_abs_k + log_t_star)
         log_hdot = log_rate0 + u_cross
-        dt_star_dβ = -exp(log(Qf) - log_rate0 - log(βf))
-        dt_star_dη = -(y0f + 0.5 * af * t_star) * t_star
+        dt_star_dβ = -exp(log_t_star - log(βf))
+        y_avg = y0f + 0.5 * af * t_star
+        dt_star_dη = if isfinite(y_avg) && t_star > 0.0
+            y_avg == 0.0 ? 0.0 : (-sign(y_avg) * exp(log(abs(y_avg)) + log_t_star))
+        else
+            s1 = y0f == 0.0 ? 0.0 : sign(y0f)
+            l1 = y0f == 0.0 ? -Inf : (log(abs(y0f)) + log_t_star)
+            s2 = af == 0.0 ? 0.0 : sign(af)
+            l2 = af == 0.0 ? -Inf : (log(0.5) + log(abs(af)) + 2.0 * log_t_star)
+            -_signed_log_add(s1, l1, s2, l2)
+        end
     else
         # Solve exp(k * t_star) = 1 + k * Q / exp(log_rate0) via overflow-free softplus / log1mexp
         L = log_abs_k + log(Qf) - log_rate0
@@ -217,7 +236,8 @@ function hybrid_saltation_sensitivity(a::Real, b::Real, β::Real, η::Real,
             u = L < -log(2.0) ? log1p(-exp(L)) : log(-expm1(L))
         end
         u_cross = u
-        t_star = u == 0.0 ? exp(log(Qf) - log_rate0) : exp(log(abs(u)) - log_abs_k)
+        log_t_star = u == 0.0 ? (log(Qf) - log_rate0) : (log(abs(u)) - log_abs_k)
+        t_star = exp(log_t_star)
         crossed = isfinite(t_star) && t_star < Tf
         y_minus = y0f + u / ηf
         log_hdot = log_rate0 + u
@@ -231,8 +251,8 @@ function hybrid_saltation_sensitivity(a::Real, b::Real, β::Real, η::Real,
             ψ = 0.5 + u * (1.0 / 3.0 + u * (0.125 + u * (1.0 / 30.0 + u / 144.0)))
             s1 = y0f == 0.0 ? 0.0 : sign(y0f)
             l1 = y0f == 0.0 ? -Inf : (log(abs(y0f)) + log_qoh)
-            s2 = (af == 0.0 || t_star == 0.0) ? 0.0 : (sign(af) * sign(ψ))
-            l2 = (af == 0.0 || t_star == 0.0) ? -Inf : (log(abs(af)) + 2.0 * log(t_star) + log(abs(ψ)) - u)
+            s2 = (af == 0.0 || !isfinite(log_t_star)) ? 0.0 : (sign(af) * sign(ψ))
+            l2 = (af == 0.0 || !isfinite(log_t_star)) ? -Inf : (log(abs(af)) + 2.0 * log_t_star + log(abs(ψ)) - u)
             dt_star_dη = -_signed_log_add(s1, l1, s2, l2)
         else
             dt_star_dη = _saltation_dη_scaled(y0f, ηf, t_star, log_qoh, Q_over_hdot, 1.0, 0.0)
@@ -268,19 +288,24 @@ function hybrid_saltation_sensitivity(a::Real, b::Real, β::Real, η::Real,
         lj = log(abs(jump_vel))
         sj = sign(jump_vel)
         if k_zero || (log_abs_k + log(Qf) - log_rate0) < -27.631021115928547
-            term1 = (y0f == 0.0 || t_star == 0.0) ? 0.0 :
-                    (sj * sign(y0f) * exp(lj + log(abs(y0f)) + log(t_star)))
-            term2 = (af == 0.0 || t_star == 0.0) ? 0.0 :
-                    (0.5 * sj * sign(af) * exp(lj + log(abs(af)) + 2.0 * log(t_star)))
-            -(term1 + term2)
+            y_avg = y0f + 0.5 * af * t_star
+            if isfinite(y_avg) && t_star > 0.0
+                y_avg == 0.0 ? 0.0 : (-sj * sign(y_avg) * exp(lj + log(abs(y_avg)) + log_t_star))
+            else
+                s1 = y0f == 0.0 ? 0.0 : (sj * sign(y0f))
+                l1 = y0f == 0.0 ? -Inf : (lj + log(abs(y0f)) + log_t_star)
+                s2 = af == 0.0 ? 0.0 : (sj * sign(af))
+                l2 = af == 0.0 ? -Inf : (lj + log(0.5) + log(abs(af)) + 2.0 * log_t_star)
+                -_signed_log_add(s1, l1, s2, l2)
+            end
         else
             u_loc = u_cross
             if abs(u_loc) < 1e-3
                 ψ_loc = 0.5 + u_loc * (1.0 / 3.0 + u_loc * (0.125 + u_loc * (1.0 / 30.0 + u_loc / 144.0)))
                 s1 = y0f == 0.0 ? 0.0 : (sj * sign(y0f))
                 l1 = y0f == 0.0 ? -Inf : (lj + log(abs(y0f)) + log(Qf) - log_hdot)
-                s2 = (af == 0.0 || t_star == 0.0) ? 0.0 : (sj * sign(af) * sign(ψ_loc))
-                l2 = (af == 0.0 || t_star == 0.0) ? -Inf : (lj + log(abs(af)) + 2.0 * log(t_star) + log(abs(ψ_loc)) - u_loc)
+                s2 = (af == 0.0 || !isfinite(log_t_star)) ? 0.0 : (sj * sign(af) * sign(ψ_loc))
+                l2 = (af == 0.0 || !isfinite(log_t_star)) ? -Inf : (lj + log(abs(af)) + 2.0 * log_t_star + log(abs(ψ_loc)) - u_loc)
                 -_signed_log_add(s1, l1, s2, l2)
             else
                 log_qoh = log(Qf) - log_hdot

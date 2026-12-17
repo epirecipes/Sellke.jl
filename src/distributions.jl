@@ -283,9 +283,7 @@ function weibull_mean_cv(μ::Real, cv::Real)
         x0T = (cvT / sqrt(convert(T, ζ2))) * (one(T) - convert(T, 0.25) * (cvT * cvT))
         # R25-M15: Retain inv_kT directly so scale Dual derivative never suffers from overflowing ∂k/∂cv
         inv_kT = x0T * (one(T) + x0T * (convert(T, c1) + convert(T, c2) * x0T))
-        x0_p = _primal_f64(inv_kT)
-        _, e_x = frexp(x0_p)
-        kT = ldexp(one(T) / ldexp(inv_kT, -e_x), -e_x)
+        kT = _safe_div_ad(one(T), inv_kT)
     else
         targetT = log1p(cvT * cvT)
         oneT = one(T)
@@ -298,9 +296,7 @@ function weibull_mean_cv(μ::Real, cv::Real)
             df = (twoT * invk * invk) * (SpecialFunctions.digamma(u1) - SpecialFunctions.digamma(u2))
             kT = kT - fv / df
         end
-        k_p = _primal_f64(kT)
-        _, e_k = frexp(k_p)
-        inv_kT = abs(e_k) > 400 ? ldexp(one(T) / ldexp(kT, -e_k), -e_k) : (one(T) / kT)
+        inv_kT = _safe_div_ad(one(T), kT)
     end
     lgT = SpecialFunctions.loggamma(one(T) + inv_kT)
     λT = _primal_f64(lgT) > 650.0 ? exp(log(μT) - lgT) : (μT / exp(lgT))
@@ -1180,11 +1176,19 @@ end
     ap = _primal_f64(a)
     q = ap / bp
     isinf(q) && return convert(T, q)
-    num = a - convert(T, q) * b
+    num = q == 0.0 ? a : (a - convert(T, q) * b)
     _, e = frexp(bp)
     s = ldexp(1.0, clamp(-e, -1020, 1020))
     b_s = b * s
     if _dual_has_inf(b_s)
+        if !_is_nested_dual(b_s)
+            return convert(T, q) + (num * s) / (bp * s)
+        end
+        s2 = ldexp(1.0, clamp(-e ÷ 2, -510, 510))
+        b_s2 = b * s2
+        if !_dual_has_inf(b_s2)
+            return convert(T, q) + (num * s2) / b_s2
+        end
         return convert(T, q) + (num * s) / (bp * s)
     end
     return convert(T, q) + (num * s) / b_s
@@ -3715,7 +3719,7 @@ function _collect_dist_age_knots!(knots::Vector{Float64}, d::UnivariateDistribut
         xs = Distributions.support(d)
         if length(xs) <= 64
             for x in xs
-                xf = Float64(x)
+                xf = Float64(_primal_f64(x))
                 if isfinite(xf) && xf > 0.0 && xf < t_cap
                     push!(knots, xf)
                 end
@@ -3951,23 +3955,23 @@ end
 
 function _dist_upper_cap(d::UnivariateDistribution)::Float64
     if d isa Dirac
-        return Float64(d.value)
-    elseif d isa LogNormal && Float64(d.σ) == 0.0
-        return exp(Float64(d.μ))
+        return Float64(_primal_f64(d.value))
+    elseif d isa LogNormal && Float64(_primal_f64(d.σ)) == 0.0
+        return exp(Float64(_primal_f64(d.μ)))
     end
-    hi = Float64(Distributions.maximum(d))
+    hi = try Float64(_primal_f64(Distributions.maximum(d))) catch; Inf end
     return isfinite(hi) ? hi : Inf
 end
 
 function _dist_scale_hint(d::UnivariateDistribution)::Float64
     if d isa Dirac
-        return max(1e-12, Float64(d.value))
+        return max(1e-12, Float64(_primal_f64(d.value)))
     end
-    m = try Float64(mean(d)) catch; NaN end
+    m = try Float64(_primal_f64(mean(d))) catch; NaN end
     if isfinite(m) && m > 0.0
         return m
     end
-    q50 = try Float64(Distributions.median(d)) catch; NaN end
+    q50 = try Float64(_primal_f64(Distributions.median(d))) catch; NaN end
     if isfinite(q50) && q50 > 0.0
         return q50
     end
@@ -3984,8 +3988,10 @@ function _dist_mean_safe(d::UnivariateDistribution)::Float64
     s = _dist_scale_hint(d)
     ek = Float64[]
     _collect_dist_age_knots!(ek, d, t_cap)
+    ccdf_fn = _dist_partype(d) <: AbstractFloat ? (t -> _safe_ccdf(d, t)) :
+              (t -> exp(Float64(_primal_f64(_logccdf_ad(d, t, 0.0)))))
     tbl = try
-        _build_age_density_table(t -> _safe_ccdf(d, t), t_cap, s; extra_knots = ek)
+        _build_age_density_table(ccdf_fn, t_cap, s; extra_knots = ek)
     catch
         nothing
     end
@@ -4004,8 +4010,10 @@ function _dist_var_safe(d::UnivariateDistribution)::Float64
     s = _dist_scale_hint(d)
     ek = Float64[]
     _collect_dist_age_knots!(ek, d, t_cap)
+    ccdf_fn = _dist_partype(d) <: AbstractFloat ? (t -> _safe_ccdf(d, t)) :
+              (t -> exp(Float64(_primal_f64(_logccdf_ad(d, t, 0.0)))))
     tbl2 = try
-        _build_age_density_table(t -> 2.0 * t * _safe_ccdf(d, t), t_cap, s; extra_knots = ek)
+        _build_age_density_table(t -> 2.0 * t * ccdf_fn(t), t_cap, s; extra_knots = ek)
     catch
         nothing
     end

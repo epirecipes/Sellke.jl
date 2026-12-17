@@ -1192,6 +1192,7 @@ function compare_couplings(prob_base::SellkeProblem, prob_alt::SellkeProblem,
 
     saveat_b = isfinite(prob_base.tspan[2]) ? Float64[prob_base.tspan[2]] : nothing
     saveat_a = isfinite(prob_alt.tspan[2]) ? Float64[prob_alt.tspan[2]] : nothing
+    is_rtc = (prob_base.report.level === :rtc || prob_alt.report.level === :rtc)
     for cpl in couplings
         t0 = time()
         yb = Vector{Float64}(undef, M)
@@ -1204,6 +1205,7 @@ function compare_couplings(prob_base::SellkeProblem, prob_alt::SellkeProblem,
                 ya[r] = Float64(f_state(sr.u_alt))
             end
         elseif cpl === :order_stat
+            is_rtc && throw(ArgumentError("compare_couplings(:order_stat) requires :final_size or :trajectory models; got :rtc (use :independent or :split)."))
             alg = has_iv_or_flow ? SellkeHybrid() : (needs_individual ? SellkeIndividual() : SellkeOrderStat())
             for r in 1:M
                 n_r = SellkeNoise(seed, r)
@@ -1216,6 +1218,7 @@ function compare_couplings(prob_base::SellkeProblem, prob_alt::SellkeProblem,
                 ya[r] = Float64(f_state(sa.u[end]))
             end
         elseif cpl === :individual
+            is_rtc && throw(ArgumentError("compare_couplings(:individual) requires :final_size or :trajectory models; got :rtc (use :independent or :split)."))
             alg = has_iv_or_flow ? SellkeHybrid(; force_per_agent = true) :
                                    SellkeIndividual(; force_per_agent = true)
             for r in 1:M
@@ -1229,7 +1232,7 @@ function compare_couplings(prob_base::SellkeProblem, prob_alt::SellkeProblem,
                 ya[r] = Float64(f_state(sa.u[end]))
             end
         elseif cpl === :independent
-            alg = has_iv_or_flow ? SellkeHybrid() : (needs_individual ? SellkeIndividual() : SellkeOrderStat())
+            alg = is_rtc ? SellkeRTC() : (has_iv_or_flow ? SellkeHybrid() : (needs_individual ? SellkeIndividual() : SellkeOrderStat()))
             seed_alt = (seed % UInt64) ⊻ 0x517cc1b727220a95
             for r in 1:M
                 sb = solve(remake(prob_base; noise = SellkeNoise(seed, r)), alg; saveat = saveat_b)

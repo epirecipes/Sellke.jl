@@ -163,6 +163,10 @@ function stratify(rn::ReactionSystem, strata::Pair{Symbol, <:AbstractVector};
         throw(ArgumentError("Stratum labels must be unique; got $labels."))
 
     adapted = adapt_reaction_system(rn)
+    return Base.@lock _SYMBOLICS_LOCK _stratify_impl(rn, adapted, axis_name, labels, K, mixing, split_params, split_counts, name)
+end
+
+function _stratify_impl(rn, adapted, axis_name, labels, K, mixing, split_params, split_counts, name)
     meta = adapted.system_metadata
     if meta !== nothing && meta.flow_spec !== nothing
         throw(ArgumentError("`stratify` does not automatically lift declarative `@flow` continuous ODEs; define multi-stratum flows explicitly with `@for` + `@flow`."))
@@ -388,7 +392,7 @@ function stratify(rn::ReactionSystem, strata::Pair{Symbol, <:AbstractVector};
         is_rate_donor = false
         if length(rate_dep_other) == 1
             donor_sp_v = adapted.species[rate_dep_other[1]]
-            ok_lin, _ = Base.@lock _SYMBOLICS_LOCK _linear_factor_in(rx.rate_expr, donor_sp_v)
+            ok_lin, _ = _linear_factor_in(rx.rate_expr, donor_sp_v)
             if ok_lin
                 is_rate_donor = true
             elseif K > 1

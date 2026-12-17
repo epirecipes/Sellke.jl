@@ -82,17 +82,19 @@ function _merge_remake_u0(prob::SellkeProblem, u0_update)::Vector{Int}
         u0_update = [u0_update]
     end
     if u0_update isa AbstractVector{<:Pair} || u0_update isa AbstractDict || u0_update isa Tuple{Vararg{Pair}}
-        vmap = Base.@lock _SYMBOLICS_LOCK _symmap_to_varmap(adapted.system, u0_update)
         merged = copy(prob.u0)
-        for (k, v) in vmap
-            if !_is_valid_nonneg_int(v)
-                throw(AdapterError(["Initial count for `$k` must be a non-negative integer representable as `Int`; got `$v`."]))
+        Base.@lock _SYMBOLICS_LOCK begin
+            vmap = _symmap_to_varmap(adapted.system, u0_update)
+            for (k, v) in vmap
+                if !_is_valid_nonneg_int(v)
+                    throw(AdapterError(["Initial count for `$k` must be a non-negative integer representable as `Int`; got `$v`."]))
+                end
+                si = _find_species_index(Symbolics.unwrap(k), adapted.species)
+                if si === nothing
+                    throw(AdapterError(["Unknown species `$k` supplied in `remake`."]))
+                end
+                merged[si] = Int(v)
             end
-            si = _find_species_index(Symbolics.unwrap(k), adapted.species)
-            if si === nothing
-                throw(AdapterError(["Unknown species `$k` supplied in `remake`."]))
-            end
-            merged[si] = Int(v)
         end
         return merged
     end
@@ -111,16 +113,18 @@ function _merge_remake_params(prob::SellkeProblem, p_update)
     end
     # Attempt direct full resolution first; if missing keys, merge onto existing param_values
     if p_update isa AbstractVector{<:Pair} || p_update isa AbstractDict || p_update isa Tuple{Vararg{Pair}}
-        vmap = Base.@lock _SYMBOLICS_LOCK _symmap_to_varmap(adapted.system, p_update)
         merged = copy(prob.report.param_values)
-        for (k, v) in vmap
-            (v isa Real && isfinite(Float64(v))) ||
-                throw(AdapterError(["Parameter `$k` must be a finite real number; got `$v`."]))
-            idx = _find_species_index(Symbolics.unwrap(k), adapted.parameters)
-            if idx === nothing
-                throw(AdapterError(["Unknown parameter `$k` supplied in `remake`."]))
+        Base.@lock _SYMBOLICS_LOCK begin
+            vmap = _symmap_to_varmap(adapted.system, p_update)
+            for (k, v) in vmap
+                (v isa Real && isfinite(Float64(v))) ||
+                    throw(AdapterError(["Parameter `$k` must be a finite real number; got `$v`."]))
+                idx = _find_species_index(Symbolics.unwrap(k), adapted.parameters)
+                if idx === nothing
+                    throw(AdapterError(["Unknown parameter `$k` supplied in `remake`."]))
+                end
+                merged[adapted.parameters[idx]] = Float64(v)
             end
-            merged[adapted.parameters[idx]] = Float64(v)
         end
         return merged
     end
@@ -389,9 +393,10 @@ function _resolve_sol_species_index(sol::SellkeSolution, sym)
         throw(KeyError(sym))
     end
     adapted = sol.report.structural.adapted
-    idx = _find_species_index(Symbolics.unwrap(sym), adapted.species)
+    idx, sname = Base.@lock _SYMBOLICS_LOCK begin
+        (_find_species_index(Symbolics.unwrap(sym), adapted.species), _species_symbol(sym))
+    end
     idx !== nothing && return idx
-    sname = _species_symbol(sym)
     sidx = findfirst(==(sname), sol.species_names)
     sidx !== nothing && return sidx
     throw(KeyError(sym))
@@ -406,13 +411,16 @@ end
 function _eval_observed_series(sol::SellkeSolution, name::Symbol)
     adapted = sol.report.structural.adapted
     # 1. Check Catalyst @observables on adapted.system (supporting chained observables + cached evaluator + epochs)
-    obs_eqs = try
-        ModelingToolkitBase.observed(adapted.system)
-    catch
-        Any[]
+    obs_eqs, obs_names = Base.@lock _SYMBOLICS_LOCK begin
+        eqs = try
+            ModelingToolkitBase.observed(adapted.system)
+        catch
+            Any[]
+        end
+        (eqs, Symbol[_species_symbol(eq.lhs) for eq in eqs])
     end
     for (eq_idx, eq) in enumerate(obs_eqs)
-        if _species_symbol(eq.lhs) === name
+        if obs_names[eq_idx] === name
             ivs = _solution_interventions(sol)
             has_param_ivs = any(iv -> !isempty(iv.updates), ivs)
 
