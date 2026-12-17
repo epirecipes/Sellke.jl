@@ -588,13 +588,14 @@ end
     end
     lϕ = log(ϕf)
     diff_l = lμ - lϕ
+    diff_lp = _primal_val(diff_l)
     # lϕ - log_sum = -log1p(exp(diff_l)) = -(diff_l + log1p(exp(-diff_l))) when diff_l >= 0
-    neg_l1p = _primal_val(diff_l) >= 0 ? -(diff_l + log1p(exp(-diff_l))) : -log1p(exp(diff_l))
-    phi_neg_l1p = _primal_val(diff_l) < -36.0 ? -exp(lμ) : (ϕf * neg_l1p)
+    neg_l1p = diff_lp >= 0 ? -(diff_l + log1p(exp(-diff_l))) : (diff_lp < -750.0 ? zero(T) : -log1p(exp(diff_l)))
+    phi_neg_l1p = diff_lp < -36.0 ? (lμp < -750.0 ? zero(T) : -exp(lμ)) : (ϕf * neg_l1p)
     if yp == 0
         return phi_neg_l1p
     end
-    lμ_minus_sum = _primal_val(diff_l) >= 0 ? -log1p(exp(-diff_l)) : (diff_l - log1p(exp(diff_l)))
+    lμ_minus_sum = diff_lp >= 0 ? -log1p(exp(-diff_l)) : (diff_lp < -750.0 ? diff_l : (diff_l - log1p(exp(diff_l))))
     if yp <= 1024 && ϕp > 1e5 * max(one(yp), yp)
         yi = Int(yp)
         # Rising-factorial form: ∑_{j=0}^{y-1} log(ϕ + j) - loggamma(y+1) = y*log(ϕ) + ∑ log1p(j/ϕ) - loggamma(y+1)
@@ -863,6 +864,9 @@ function _loglik_from_base(obs::PoissonReporting, sig::AbstractVector{<:Real},
             else
                 yf = convert(T, y_obs[k])
                 log_λ = log(ρ_T) + log(sig_T)
+                if !(obs.background isa Union{AbstractFloat, Integer})
+                    log_λ += bg_T / max(_primal_val(prod_k), nextfloat(0.0))
+                end
                 ll += yf * log_λ - SpecialFunctions.loggamma(yf + one(T)) - λ_k
             end
         else
@@ -888,8 +892,13 @@ function _loglik_from_base(obs::NegativeBinomialReporting, sig::AbstractVector{<
            isfinite(_primal_val(obs.ρ)) && isfinite(_primal_val(sig[k])) &&
            _primal_val(obs.ρ) > 0 && _primal_val(sig[k]) > 0
             log_prod = log(ρ_T) + log(sig_T)
-            log_μ = _primal_val(obs.background) > 0 ?
-                    (log_prod + log1p(exp(log(bg_T) - log_prod))) : log_prod
+            log_μ = if _primal_val(obs.background) > 0
+                log_prod + log1p(exp(log(bg_T) - log_prod))
+            elseif !(obs.background isa Union{AbstractFloat, Integer})
+                log_prod + bg_T / max(_primal_val(prod_k), nextfloat(0.0))
+            else
+                log_prod
+            end
             ll += _logpmf_negbin_logmean(y_obs[k], log_μ, obs.ϕ)
         else
             ll += _logpmf_negbin_mean_disp(y_obs[k], μ_k, obs.ϕ)

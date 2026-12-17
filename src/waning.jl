@@ -238,14 +238,14 @@ function _waning_adapt_gl4(fn, a0::Float64, a1::Float64)::Float64
         il = _waning_gl4_panel(fn, a, mid)
         ir = _waning_gl4_panel(fn, mid, b)
         i2 = il + ir
-        tol = max(1e-14 * (b - a), 1e-11 * abs(i2))
+        tol = 1e-11 * abs(i2)
         # Bisect across zero-to-nonzero support boundaries (e.g., delayed ramps) to isolate kinks exactly
         has_onset_kink = ((fa == 0.0) != (fb == 0.0)) ||
                          (i2 == 0.0 && (fa > 0.0 || fb > 0.0 || fm > 0.0)) ||
                          (i1 == 0.0 && i2 > 0.0)
         max_d = has_onset_kink ? 40 : 14
         if depth >= max_d || (!has_onset_kink && abs(i2 - i1) <= tol) ||
-           (b - a) <= 16.0 * eps(max(abs(a), abs(b), 1.0))
+           (b - a) <= 16.0 * eps(max(abs(a), abs(b), floatmin(Float64)))
             return i2
         end
         return _rec(a, mid, il, fa, fm, depth + 1) + _rec(mid, b, ir, fm, fb, depth + 1)
@@ -548,38 +548,12 @@ function simulate_waning(S0::Integer, I0::Integer, β::Real,
             g_inf(tq) = sus_at(i, tq) * foi_at(tq)
             qb = _QUAD_BACKEND[]
             if qb !== nothing
-                return Float64(qb(g_inf, t_a, t_b, 1e-12, 1e-9))
-            end
-            # Adaptive composite 4-point Gauss-Legendre fallback (independent of saveat!)
-            function _gl4_panel(a::Float64, b::Float64)::Float64
-                mid_p = _safe_midpoint(a, b)
-                half_p = 0.5 * (b - a)
-                s_p = 0.0
-                @inbounds for q in 1:4
-                    s_p += _GL4_W[q] * g_inf(mid_p + half_p * _GL4_X[q])
+                val_q = Float64(qb(g_inf, t_a, t_b, 0.0, 1e-9))
+                if val_q > 0.0 || (g_inf(t_a) <= 0.0 && g_inf(t_b) <= 0.0 && g_inf(_safe_midpoint(t_a, t_b)) <= 0.0)
+                    return val_q
                 end
-                return half_p * s_p
             end
-            function _adapt_gl4(a::Float64, b::Float64, i1::Float64, depth::Int)::Float64
-                mid_p = _safe_midpoint(a, b)
-                il = _gl4_panel(a, mid_p)
-                ir = _gl4_panel(mid_p, b)
-                i2 = il + ir
-                if depth >= 14 || abs(i2 - i1) <= max(1e-12, 1e-9 * abs(i2)) || (b - a) <= 16.0 * eps(max(abs(a), abs(b), 1.0))
-                    return i2
-                end
-                return _adapt_gl4(a, mid_p, il, depth + 1) + _adapt_gl4(mid_p, b, ir, depth + 1)
-            end
-            # Seed with 8 panels so narrow smooth peaks are detected before adaptive refinement
-            n_init = 8
-            h_init = dt_ab / n_init
-            acc = 0.0
-            for p_idx in 1:n_init
-                pa = t_a + (p_idx - 1) * h_init
-                pb = p_idx == n_init ? t_b : (t_a + p_idx * h_init)
-                acc += _adapt_gl4(pa, pb, _gl4_panel(pa, pb), 0)
-            end
-            return acc
+            return _waning_adapt_gl4(g_inf, t_a, t_b)
         end
     end
 
@@ -662,7 +636,7 @@ function simulate_waning(S0::Integer, I0::Integer, β::Real,
             if dA >= q_rem[i] && (dA > 0.0 || (q_rem[i] == 0.0 && sus_at(i, t) * foi_at(t) > 0.0))
                 # Solve monotone crossing time t* ∈ [t, t_step_end]
                 t_cross = if state[i] == Int8(0) && infectivity === nothing
-                    λ_c > 0.0 ? t + q_rem[i] / λ_c : t_step_end
+                    λ_c > 0.0 ? clamp(t + q_rem[i] / λ_c, t, t_step_end) : t_step_end
                 else
                     qr = q_rem[i]
                     f_cross(tc) = hazard_inc(i, t, tc, λ_c) - qr

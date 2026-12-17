@@ -172,7 +172,11 @@ function hybrid_saltation_sensitivity(a::Real, b::Real, β::Real, η::Real,
             ψ = 0.5 + u * (1.0 / 3.0 + u * (0.125 + u * (1.0 / 30.0 + u / 144.0)))
             dt_star_dη = -(y0f * Q_over_hdot + af * (t_star * t_star) * ψ * exp(-u))
         else
-            dt_star_dη = -(y0f * Q_over_hdot + (af / k) * (t_star - Q_over_hdot))
+            diff_t = t_star - Q_over_hdot
+            term_ak = (af == 0.0 || diff_t == 0.0) ? 0.0 :
+                      (copysign(1.0, af) * copysign(1.0, k) * copysign(1.0, diff_t) *
+                       exp(log(abs(af)) - log(abs(k)) + log(abs(diff_t))))
+            dt_star_dη = -(y0f * Q_over_hdot + term_ak)
         end
     end
 
@@ -581,26 +585,33 @@ function score_function_gradient(prob::SellkeProblem, param::Symbol, f;
         end
     end
 
-    # R25-M39: Origin-shifted leave-one-out control variate baseline (overflow-free for large constant vals)
+    # R25-M39 / R28-M11: Scale-invariant, origin-shifted leave-one-out control variate baseline
+    # (overflow-free for opposite-sign large vals and extreme val*score products via frexp/ldexp)
     grads = Vector{Float64}(undef, n_replicates)
     if control_variate && n_replicates >= 2
-        v_ref = isfinite(vals[1]) ? vals[1] : 0.0
-        dvals = Float64[v - v_ref for v in vals]
-        if all(isfinite, dvals)
-            s_d = _exact_sum_f64(dvals)
-            if isfinite(s_d)
-                inv_nm1 = 1.0 / Float64(n_replicates - 1)
-                @inbounds for r in 1:n_replicates
-                    diff_r = dvals[r] - (s_d - dvals[r]) * inv_nm1
-                    grads[r] = diff_r == 0.0 ? 0.0 : (diff_r * scores[r])
-                end
+        if all(isfinite, vals)
+            v_max = maximum(abs, vals)
+            if v_max == 0.0
+                fill!(grads, 0.0)
             else
-                s_d_sh = _exact_sum_f64(Float64[ldexp(dv, -64) for dv in dvals])
+                _, e_max = frexp(v_max)
+                svals = Float64[ldexp(v, -e_max) for v in vals]
+                s_ref = svals[1]
+                ds = Float64[sv - s_ref for sv in svals]
+                s_d = _exact_sum_f64(ds)
                 inv_nm1 = 1.0 / Float64(n_replicates - 1)
                 @inbounds for r in 1:n_replicates
-                    dr_sh = ldexp(dvals[r], -64)
-                    diff_r = ldexp(dr_sh - (s_d_sh - dr_sh) * inv_nm1, 64)
-                    grads[r] = diff_r == 0.0 ? 0.0 : (diff_r * scores[r])
+                    diff_s = ds[r] - (s_d - ds[r]) * inv_nm1
+                    sr = scores[r]
+                    if diff_s == 0.0 || sr == 0.0
+                        grads[r] = 0.0
+                    elseif isfinite(sr)
+                        md, ed = frexp(diff_s)
+                        ms, es = frexp(sr)
+                        grads[r] = ldexp(md * ms, ed + es + e_max)
+                    else
+                        grads[r] = ldexp(diff_s, e_max) * sr
+                    end
                 end
             end
         else
@@ -1435,38 +1446,6 @@ function network_sir_message_passing(W::AbstractMatrix{<:Real},
         y[E + e] = (j in init_set) ? 1.0 : 0.0  # φ_{i <- j}(0)
     end
 
-    function rhs!(dy::Vector{Float64}, yv::Vector{Float64})
-        # First compute dq_e = +W_{ij} φ_e (= -dθ_e)
-        @inbounds for e in 1:E
-            _, _, wij = edges[e]
-            dy[e] = wij * yv[E + e]
-        end
-        # Then compute dφ_e = -(W_{ij} + γ_j) φ_e + ∑_{ea} dq_{ea} * ∏_{eb != ea} (1 - q_{eb})
-        @inbounds for e in 1:E
-            j, i, wij = edges[e]
-            neg_ds_cav = 0.0
-            if s0[j] > 0.0
-                inc = in_edges[j]
-                for a in eachindex(inc)
-                    ea = inc[a]
-                    ka = edges[ea][1]
-                    ka == i && continue
-                    prod_other = 1.0
-                    for b in eachindex(inc)
-                        b == a && continue
-                        eb = inc[b]
-                        kb = edges[eb][1]
-                        kb == i && continue
-                        prod_other *= (1.0 - yv[eb])
-                    end
-                    neg_ds_cav += dy[ea] * prod_other
-                end
-            end
-            dy[E + e] = -(wij * yv[E + e] + γf[j] * yv[E + e]) + neg_ds_cav
-        end
-        return dy
-    end
-
     n_steps = max(1, ceil(Int, (t1 - t0) / dt))
     h = (t1 - t0) / n_steps
     ts = collect(range(t0, t1; length = n_steps + 1))
@@ -1497,7 +1476,8 @@ function network_sir_message_passing(W::AbstractMatrix{<:Real},
     end
 
     record_row!(1, y)
-    # R27-L3: Subdivide RK4 steps using h * rate products directly so huge rates with tiny dt never overflow
+    # R27-L3 / R28-H8: Subdivide RK4 steps using h * rate products directly and pre-scale edge
+    # rates by h_sub inside rhs_step! so extreme rates (e.g. 1e308) with tiny dt never overflow.
     max_rh = 0.0
     for e in 1:E
         j, i, wij = edges[e]
@@ -1513,26 +1493,64 @@ function network_sir_message_passing(W::AbstractMatrix{<:Real},
         throw(ArgumentError("network_sir_message_passing: step size dt=$dt requires too many RK4 substeps per output step (sub_f=$sub_f, max_rh=$max_rh); pass a smaller dt."))
     n_sub = max_rh > 0.0 ? max(1, ceil(Int, sub_f)) : 1
     h_sub = h / n_sub
+    h_w = Vector{Float64}(undef, E)
+    h_g = Vector{Float64}(undef, E)
+    @inbounds for e in 1:E
+        j, _, wij = edges[e]
+        h_w[e] = _lr_safe_prod2(h_sub, wij)
+        h_g[e] = _lr_safe_prod2(h_sub, γf[j])
+    end
+
+    function rhs_step!(dy::Vector{Float64}, yv::Vector{Float64})
+        # Compute scaled increments h_sub * dq_e = (h_sub * W_{ij}) * φ_e
+        @inbounds for e in 1:E
+            dy[e] = h_w[e] * yv[E + e]
+        end
+        # Compute scaled increments h_sub * dφ_e = -(h_w + h_g) * φ_e + ∑_{ea} (h_sub * dq_{ea}) * ∏_{eb != ea} (1 - q_{eb})
+        @inbounds for e in 1:E
+            j, i, _ = edges[e]
+            neg_ds_cav = 0.0
+            if s0[j] > 0.0
+                inc = in_edges[j]
+                for a in eachindex(inc)
+                    ea = inc[a]
+                    ka = edges[ea][1]
+                    ka == i && continue
+                    prod_other = 1.0
+                    for b in eachindex(inc)
+                        b == a && continue
+                        eb = inc[b]
+                        kb = edges[eb][1]
+                        kb == i && continue
+                        prod_other *= (1.0 - yv[eb])
+                    end
+                    neg_ds_cav += dy[ea] * prod_other
+                end
+            end
+            dy[E + e] = -((h_w[e] + h_g[e]) * yv[E + e]) + neg_ds_cav
+        end
+        return dy
+    end
+
     k1 = similar(y); k2 = similar(y); k3 = similar(y); k4 = similar(y); yt = similar(y)
     for step in 1:n_steps
         for _ in 1:n_sub
-            rhs!(k1, y)
-            # R25-M42 / R26-M19: Multiply by h_sub before dividing by 6/3 so subnormal h_sub never underflows
+            rhs_step!(k1, y)
             @inbounds for idx_y in eachindex(y)
-                yt[idx_y] = y[idx_y] + 0.5 * (h_sub * k1[idx_y])
+                yt[idx_y] = y[idx_y] + 0.5 * k1[idx_y]
             end
-            rhs!(k2, yt)
+            rhs_step!(k2, yt)
             @inbounds for idx_y in eachindex(y)
-                yt[idx_y] = y[idx_y] + 0.5 * (h_sub * k2[idx_y])
+                yt[idx_y] = y[idx_y] + 0.5 * k2[idx_y]
             end
-            rhs!(k3, yt)
+            rhs_step!(k3, yt)
             @inbounds for idx_y in eachindex(y)
-                yt[idx_y] = y[idx_y] + h_sub * k3[idx_y]
+                yt[idx_y] = y[idx_y] + k3[idx_y]
             end
-            rhs!(k4, yt)
+            rhs_step!(k4, yt)
             @inbounds for idx_y in eachindex(y)
-                y[idx_y] += (h_sub * k1[idx_y]) / 6.0 + (h_sub * k2[idx_y]) / 3.0 +
-                            (h_sub * k3[idx_y]) / 3.0 + (h_sub * k4[idx_y]) / 6.0
+                y[idx_y] += k1[idx_y] / 6.0 + k2[idx_y] / 3.0 + k3[idx_y] / 3.0 + k4[idx_y] / 6.0
+                isfinite(y[idx_y]) || throw(ErrorException("network_sir_message_passing: non-finite state encountered during RK4 integration; pass a smaller dt."))
             end
         end
         record_row!(step + 1, y)

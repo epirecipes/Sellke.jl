@@ -144,7 +144,7 @@ function _build_jump_problem(prob::Sellke.SellkeProblem,
             if !isfinite(rv_p) || rv_p < -1e-12
                 throw(DomainError(rv_raw, "Reaction propensity for reaction $r_idx returned invalid value $rv_raw at t=$t."))
             end
-            rv = rv_p > 0.0 ? rv_raw : zero(rv_raw)
+            rv = rv_p >= 0.0 ? rv_raw : zero(rv_raw)
             if hm !== nothing && gid_r > 0
                 xc = @view u[(n_sp + 1):(n_sp + n_xc)]
                 mv = if is_exp

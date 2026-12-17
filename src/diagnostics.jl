@@ -736,6 +736,12 @@ end
             end
         end
         return best_x
+    elseif d isa Dirac
+        v = Float64(_primal_f64(d.value))
+        return (isfinite(v) && abs(x - v) <= t_use) ? v : x
+    elseif d isa LogNormal && _primal_f64(d.σ) == 0.0
+        v = exp(Float64(_primal_f64(d.μ)))
+        return (isfinite(v) && abs(x - v) <= t_use) ? v : x
     elseif d isa Distributions.DiscreteNonParametric
         xs = Distributions.support(d)
         best_x = x
@@ -760,18 +766,30 @@ end
 
 @inline function _is_atom_at_ad(d::UnivariateDistribution, x::Real, tol::Float64 = 0.0)::Bool
     xp = Float64(_primal_f64(x))
-    if d isa DiscreteUnivariateDistribution
-        return true
+    if d isa Dirac
+        vp = Float64(_primal_f64(d.value))
+        isfinite(vp) || return (isinf(vp) && isinf(xp) && sign(vp) == sign(xp))
+        t_use = tol > 0.0 ? tol : 8.0 * eps(max(abs(vp), abs(xp), 0.0))
+        return abs(vp - xp) <= t_use
     elseif d isa LogNormal && _primal_f64(d.σ) == 0.0
         vp = exp(Float64(_primal_f64(d.μ)))
         isfinite(vp) || return (isinf(vp) && isinf(xp) && sign(vp) == sign(xp))
         t_use = tol > 0.0 ? tol : 8.0 * eps(max(abs(vp), abs(xp), 0.0))
         return abs(vp - xp) <= t_use
-    elseif d isa Dirac
-        vp = Float64(_primal_f64(d.value))
-        isfinite(vp) || return (isinf(vp) && isinf(xp) && sign(vp) == sign(xp))
-        t_use = tol > 0.0 ? tol : 8.0 * eps(max(abs(vp), abs(xp), 0.0))
-        return abs(vp - xp) <= t_use
+    elseif d isa Distributions.DiscreteNonParametric
+        xs = Distributions.support(d)
+        ps = Distributions.probs(d)
+        @inbounds for i in eachindex(xs)
+            _primal_f64(ps[i]) > 0.0 || continue
+            vp = Float64(_primal_f64(xs[i]))
+            if !isfinite(vp)
+                (isinf(vp) && isinf(xp) && sign(vp) == sign(xp)) && return true
+            else
+                t_use = tol > 0.0 ? tol : 8.0 * eps(max(abs(vp), abs(xp), 0.0))
+                abs(vp - xp) <= t_use && return true
+            end
+        end
+        return false
     elseif d isa Distributions.Censored
         lo = _bound_lo(d.lower)
         hi = _bound_hi(d.upper)
@@ -806,6 +824,14 @@ end
             _primal_f64(ps[i]) > 0.0 && _is_atom_at_ad(cs[i], x, tol) && return true
         end
         return false
+    elseif d isa DiscreteUnivariateDistribution
+        isfinite(xp) || return false
+        rx = round(xp)
+        t_use = tol > 0.0 ? tol : 8.0 * eps(max(abs(rx), abs(xp), 0.0))
+        abs(xp - rx) <= t_use || return false
+        lo_d = try Float64(Distributions.minimum(d)) catch; -Inf end
+        hi_d = try Float64(Distributions.maximum(d)) catch; Inf end
+        return lo_d <= rx <= hi_d
     end
     return false
 end

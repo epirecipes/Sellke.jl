@@ -791,6 +791,16 @@ end
 @inline function _safe_logcdf(d::UnivariateDistribution, t::Float64)::Float64
     if d isa Dirac
         return t >= Float64(d.value) ? 0.0 : -Inf
+    elseif d isa LogNormal && Float64(d.σ) == 0.0
+        v = exp(Float64(d.μ))
+        return isinf(v) ? ((isinf(t) && t > 0.0) ? 0.0 : -Inf) : (t >= v ? 0.0 : -Inf)
+    elseif d isa Weibull
+        t <= 0.0 && return -Inf
+        isinf(t) && return 0.0
+        lc = _safe_logccdf(d, t)
+        isfinite(lc) || return 0.0
+        lc == 0.0 && return -Inf
+        return lc < -0.6931471805599453 ? log1p(-exp(lc)) : log(-expm1(lc))
     elseif d isa Distributions.Censored
         lo = _bound_lo(d.lower)
         hi = _bound_hi(d.upper)
@@ -854,6 +864,9 @@ end
 @inline function _safe_logcdf_strict(d::UnivariateDistribution, t::Float64)::Float64
     if d isa Dirac
         return t > Float64(d.value) ? 0.0 : -Inf
+    elseif d isa LogNormal && Float64(d.σ) == 0.0
+        v = exp(Float64(d.μ))
+        return isinf(v) ? -Inf : (t > v ? 0.0 : -Inf)
     elseif d isa Distributions.Censored
         lo = _bound_lo(d.lower)
         hi = _bound_hi(d.upper)
@@ -1168,6 +1181,12 @@ end
     if d isa LogNormal && Float64(d.σ) == 0.0
         v = exp(Float64(d.μ))
         return isinf(v) ? ((isinf(t) && t > 0.0) ? 1.0 : 0.0) : (t >= v ? 1.0 : 0.0)
+    elseif d isa Weibull
+        t <= 0.0 && return 0.0
+        isinf(t) && return 1.0
+        lc = _safe_logccdf(d, t)
+        isfinite(lc) || return 1.0
+        return clamp(-expm1(lc), 0.0, 1.0)
     elseif d isa Distributions.MixtureModel
         ps = Distributions.probs(d)
         cs = Distributions.components(d)
@@ -1338,6 +1357,9 @@ end
 @inline function _safe_logccdf(d::UnivariateDistribution, t::Float64)::Float64
     if d isa Dirac
         return t < Float64(d.value) ? 0.0 : -Inf
+    elseif d isa LogNormal && Float64(d.σ) == 0.0
+        v = exp(Float64(d.μ))
+        return isinf(v) ? ((isinf(t) && t > 0.0) ? -Inf : 0.0) : (t < v ? 0.0 : -Inf)
     elseif d isa Distributions.MixtureModel
         ps = Distributions.probs(d)
         cs = Distributions.components(d)
@@ -1442,6 +1464,8 @@ end
 @inline function _prob_at_inf(d::UnivariateDistribution)::Float64
     if d isa Dirac
         return isinf(Float64(d.value)) && Float64(d.value) > 0.0 ? 1.0 : 0.0
+    elseif d isa LogNormal && Float64(d.σ) == 0.0
+        return isinf(exp(Float64(d.μ))) ? 1.0 : 0.0
     elseif d isa Exponential || d isa Gamma || d isa Erlang || d isa Weibull
         return isinf(Float64(Distributions.scale(d))) ? 1.0 : 0.0
     elseif d isa Distributions.DiscreteNonParametric
@@ -2882,6 +2906,8 @@ end
 function _inv_logccdf_safe(d::UnivariateDistribution, target_lc::Float64)::Float64
     if d isa Dirac
         return Float64(d.value)
+    elseif d isa LogNormal && Float64(d.σ) == 0.0
+        return exp(Float64(d.μ))
     elseif d isa Exponential
         return -Float64(Distributions.scale(d)) * target_lc
     elseif d isa Weibull
@@ -3044,6 +3070,9 @@ end
 
 # Right-continuous quantile `Q_d^+(q) = inf{x : F_d(x) > q}` needed for `LocationScale` with σ < 0
 function _safe_quantile_right(d::UnivariateDistribution, q::Float64; logq::Float64 = NaN)::Float64
+    if d isa LogNormal && Float64(d.σ) == 0.0
+        return exp(Float64(d.μ))
+    end
     qc = clamp(Float64(q), 0.0, 1.0)
     if qc >= 1.0
         return try Float64(Distributions.maximum(d)) catch; Inf end
@@ -3131,6 +3160,9 @@ function _safe_quantile_right(d::UnivariateDistribution, q::Float64; logq::Float
 end
 
 function _safe_quantile(d::UnivariateDistribution, u::Float64; e::Float64 = NaN)::Float64
+    if d isa LogNormal && Float64(d.σ) == 0.0
+        return exp(Float64(d.μ))
+    end
     uc = clamp(Float64(u), 0.0, 1.0)
     if !isfinite(e) && uc <= 0.0
         v_min = try Float64(Distributions.minimum(d)) catch; -Inf end
@@ -3214,6 +3246,15 @@ function sample_conditional_residual(noise::AbstractSellkeNoise, d::UnivariateDi
             age > tau && throw(DomainError(age, "Impossible initial age $age > Dirac($tau): P(D >= a) = 0."))
         else
             age >= tau && throw(DomainError(age, "Impossible initial age $age >= Dirac($tau): P(D > a) = 0."))
+        end
+        return tau - age
+    end
+    if d isa LogNormal && Float64(d.σ) == 0.0
+        tau = exp(Float64(d.μ))
+        if inclusive
+            age > tau && throw(DomainError(age, "Impossible initial age $age > LogNormal($(d.μ), 0.0) atom $tau: P(D >= a) = 0."))
+        else
+            age >= tau && throw(DomainError(age, "Impossible initial age $age >= LogNormal($(d.μ), 0.0) atom $tau: P(D > a) = 0."))
         end
         return tau - age
     end
@@ -3800,6 +3841,8 @@ end
 function _dist_upper_cap(d::UnivariateDistribution)::Float64
     if d isa Dirac
         return Float64(d.value)
+    elseif d isa LogNormal && Float64(d.σ) == 0.0
+        return exp(Float64(d.μ))
     end
     hi = Float64(Distributions.maximum(d))
     return isfinite(hi) ? hi : Inf
@@ -3909,6 +3952,8 @@ function _sample_euler_lotka_single(noise::AbstractSellkeNoise, d::UnivariateDis
             -log1p(-u * (-expm1(-rt))) / r
         end
         return age >= tau ? prevfloat(tau) : age
+    elseif d isa LogNormal && Float64(d.σ) == 0.0
+        return _sample_euler_lotka_single(noise, Dirac(exp(Float64(d.μ))), r, entity_id, sub_id)
     elseif d isa Pareto && r == 0.0
         # R25-H8: Exact closed-form equilibrium-age sampler for finite-mean Pareto(α, θ) (α > 1)
         α_p = Float64(Distributions.shape(d))
@@ -4030,6 +4075,11 @@ function _integrate_exp_surv(d::UnivariateDistribution, r::Float64)::Float64
         return isinf(sc_d) ? (1.0 / r) : ((r * sc_d > 1.0) ? (1.0 / (r + 1.0 / sc_d)) : (sc_d / (1.0 + r * sc_d)))
     elseif d isa Dirac
         tau_d = Float64(d.value)
+        rt_d = r * tau_d
+        return rt_d < 1e-8 ? (tau_d * (1.0 - 0.5 * rt_d)) : (-expm1(-rt_d) / r)
+    elseif d isa LogNormal && Float64(d.σ) == 0.0
+        tau_d = exp(Float64(d.μ))
+        isinf(tau_d) && return 1.0 / r
         rt_d = r * tau_d
         return rt_d < 1e-8 ? (tau_d * (1.0 - 0.5 * rt_d)) : (-expm1(-rt_d) / r)
     elseif d isa DiscreteNonParametric

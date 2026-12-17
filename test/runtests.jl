@@ -52,6 +52,7 @@ const ALL_TEST_FILES = [
     "test_review_v25_regressions.jl",
     "test_review_v26_regressions.jl",
     "test_review_v27_regressions.jl",
+    "test_review_v28_regressions.jl",
 ]
 
 selected = isempty(ARGS) ? ALL_TEST_FILES : ARGS

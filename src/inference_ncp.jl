@@ -839,14 +839,28 @@ end
     (isnan(ll_prop) || isnan(lp_prop) || isnan(lj_prop) || isnan(extra_prop)) && return NaN
     (ll_prop == -Inf || lp_prop == -Inf || lj_prop == -Inf || extra_prop == -Inf) && return -Inf
     log_α = γ * (ll_prop - ll_cur) + (extra_prop - extra_cur) + (lp_prop - lp_cur) + (lj_prop - lj_cur)
-    isfinite(log_α) && return log_α
     if isfinite(ll_prop) && isfinite(ll_cur) && isfinite(lp_prop) &&
        isfinite(lp_cur) && isfinite(lj_prop) && isfinite(lj_cur) &&
        isfinite(extra_prop) && isfinite(extra_cur) && isfinite(γ)
-        return Float64(BigFloat(γ) * (BigFloat(ll_prop) - BigFloat(ll_cur)) +
-                       (BigFloat(extra_prop) - BigFloat(extra_cur)) +
-                       (BigFloat(lp_prop) - BigFloat(lp_cur)) +
-                       (BigFloat(lj_prop) - BigFloat(lj_cur)))
+        m_scale = max(abs(γ) * max(abs(ll_prop), abs(ll_cur)),
+                      abs(extra_prop), abs(extra_cur),
+                      abs(lp_prop), abs(lp_cur),
+                      abs(lj_prop), abs(lj_cur))
+        if !isfinite(log_α) || !isfinite(m_scale) || m_scale > 1e6 * max(1.0, abs(log_α))
+            if !isfinite(m_scale) || m_scale > 1e50 * max(1.0, abs(log_α))
+                return setprecision(BigFloat, 2200) do
+                    Float64(BigFloat(γ) * (BigFloat(ll_prop) - BigFloat(ll_cur)) +
+                            (BigFloat(extra_prop) - BigFloat(extra_cur)) +
+                            (BigFloat(lp_prop) - BigFloat(lp_cur)) +
+                            (BigFloat(lj_prop) - BigFloat(lj_cur)))
+                end
+            else
+                return Float64(BigFloat(γ) * (BigFloat(ll_prop) - BigFloat(ll_cur)) +
+                               (BigFloat(extra_prop) - BigFloat(extra_cur)) +
+                               (BigFloat(lp_prop) - BigFloat(lp_cur)) +
+                               (BigFloat(lj_prop) - BigFloat(lj_cur)))
+            end
+        end
     end
     return log_α
 end

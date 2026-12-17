@@ -1690,31 +1690,50 @@ function _lower_to_markov_system_impl(prob::SellkeProblem;
 
                 r_subs = Any[]
                 r_sub_s = Int[]
-                r_prods = Any[]
-                r_prod_s = Int[]
-                for (si, dn) in rx.net
-                    if dn < 0
-                        # Only non-expanded substrates can be consumed here
-                        length(stage_syms[si]) == 1 ||
-                            throw(ArgumentError("Cannot lower reaction `$(rx.id)` consuming Erlang-expanded compartment `$(ad.species_names[si])`; use `approximate = :markov_surrogate` instead."))
+                prod_accum_g = Dict{Any, Int}()
+                prod_order_g = Any[]
+                function _add_prod_g!(sp_obj, cnt::Int)
+                    cnt <= 0 && return
+                    if !haskey(prod_accum_g, sp_obj)
+                        push!(prod_order_g, sp_obj)
+                        prod_accum_g[sp_obj] = cnt
+                    else
+                        prod_accum_g[sp_obj] += cnt
+                    end
+                end
+                r_rate = br_prob == 1.0 ? prop_sub : br_prob * prop_sub
+                for (si, st) in rx.substrates
+                    st > 0 || continue
+                    dn = get(net_dict, si, 0)
+                    if dn < 0 && length(stage_syms[si]) > 1
+                        throw(ArgumentError("Cannot lower reaction `$(rx.id)` consuming Erlang-expanded compartment `$(ad.species_names[si])`; use `approximate = :markov_surrogate` instead."))
+                    end
+                    if length(stage_syms[si]) == 1
                         push!(r_subs, ad.species[si])
-                        push!(r_sub_s, -dn)
-                    elseif dn > 0
+                        push!(r_sub_s, st)
+                        retained = min(st, get(prod_dict, si, 0))
+                        retained > 0 && _add_prod_g!(ad.species[si], retained)
+                    elseif !for_fluid && (rx.only_use_rate || !ad.combinatoric_ratelaws)
+                        r_rate = ifelse(Symbolics.wrap(sum_expr[si]) >= st, Symbolics.wrap(r_rate), 0.0)
+                    end
+                end
+                for (si, dn) in rx.net
+                    if dn > 0
                         if dn >= 2 && length(entry_branches[si]) > 1
                             throw(ArgumentError("Cannot lower reaction `$(rx.id)` producing $dn simultaneous copies into multi-branch compartment `$(ad.species_names[si])`; use `approximate = :markov_surrogate` instead."))
                         end
                         dst_sp = haskey(prod_entry_map, si) ? prod_entry_map[si] : entry_branches[si][1][2]
-                        push!(r_prods, dst_sp)
-                        push!(r_prod_s, dn)
+                        _add_prod_g!(dst_sp, dn)
                     end
                 end
-                r_rate = br_prob == 1.0 ? prop_sub : br_prob * prop_sub
+                r_prods = isempty(prod_order_g) ? nothing : prod_order_g
+                r_prod_s = isempty(prod_order_g) ? nothing : [prod_accum_g[sp] for sp in prod_order_g]
                 push!(new_rxs, Catalyst.Reaction(
                     r_rate,
                     isempty(r_subs) ? nothing : r_subs,
-                    isempty(r_prods) ? nothing : r_prods,
+                    r_prods,
                     isempty(r_subs) ? nothing : r_sub_s,
-                    isempty(r_prods) ? nothing : r_prod_s;
+                    r_prod_s;
                     only_use_rate = true,
                     metadata = meta_orig,
                 ))

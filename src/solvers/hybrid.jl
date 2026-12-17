@@ -2497,7 +2497,10 @@ function _step_chv!(
     Λ_val::Union{Nothing, Vector{Float64}} = nothing,
     Λ_exp::Union{Nothing, Vector{Int}} = nothing,
     t_phys_limit::Float64 = t_limit,
-    st_chv = nothing
+    st_chv = nothing,
+    total_Λ::Union{Nothing, Vector{Float64}} = nothing,
+    h_exp_buf::Union{Nothing, Vector{Int}} = nothing,
+    gh_exp_buf::Union{Nothing, Vector{Int}} = nothing
 ) where {A, FH, FB, FE, CF, K, AM}
     n_xc = length(xc)
     nG = length(groups)
@@ -2508,7 +2511,8 @@ function _step_chv!(
     _eval_hybrid_hazards!(gh_tmp, er_tmp, h_buf, h_alt_buf, u_counts, u_eff, u, xc, t,
                           driven_h_eval, driven_het_base_eval, het_rx_mode, entry_eval,
                           cflow, groups, grp_rx_pos, has_driven_rxs, has_entries,
-                          inf_dists, has_het_inf, kernel_vec, active_inf_pool, u_eff_exp)
+                          inf_dists, has_het_inf, kernel_vec, active_inf_pool, u_eff_exp;
+                          h_exp = h_exp_buf, gh_exp = gh_exp_buf)
     λ0 = _total_hybrid_rate(u, groups, gh_tmp, er_tmp, pr)
 
     # Zero-rate fast path ONLY when hazard is provably time-invariant zero on [t, t_limit]
@@ -2553,16 +2557,19 @@ function _step_chv!(
             pool_k = pools[grp.class_idx]
             q_next = _peek_group_threshold(pool_k, grp.group_local)
             rq = isfinite(q_next) ? max(0.0, q_next - Λ[gk]) : Inf
-            if !isfinite(rq) && !isempty(pool_k.overflow_heaps)
+            if !isempty(pool_k.overflow_heaps)
                 ag_ov, e_ov, α_ov = _peek_overflow_agent(pool_k, grp.group_local)
                 if ag_ov != 0
                     acc_dose = (Λ_val !== nothing && Λ_exp !== nothing && Λ_val[gk] > 0.0) ?
                                _fs_safe_prod3_exp(α_ov, Λ_val[gk], 1.0, Λ_exp[gk]) :
                                _lr_safe_prod2(α_ov, Λ[gk])
-                    rq = max(0.0, e_ov - acc_dose)
-                    ov_scale[gk] = α_ov
-                    group_is_ov[gk] = true
-                    any_ov_scale = true
+                    rq_ov = max(0.0, e_ov - acc_dose)
+                    if !isfinite(rq) || (α_ov > 0.0 && rq_ov < _lr_safe_prod2(α_ov, rq))
+                        rq = rq_ov
+                        ov_scale[gk] = α_ov
+                        group_is_ov[gk] = true
+                        any_ov_scale = true
+                    end
                 end
             end
             rem_Q[gk] = rq
@@ -2593,7 +2600,8 @@ function _step_chv!(
                               n_xc > 0 ? @view(y_end[2:(1 + n_xc)]) : xc, clamp(t_end_cal, t, t_limit),
                               driven_h_eval, driven_het_base_eval, het_rx_mode, entry_eval,
                               cflow, groups, grp_rx_pos, has_driven_rxs, has_entries,
-                              inf_dists, has_het_inf, kernel_vec, active_inf_pool, u_eff_exp; trial_stage = false)
+                              inf_dists, has_het_inf, kernel_vec, active_inf_pool, u_eff_exp;
+                              trial_stage = false, h_exp = h_exp_buf, gh_exp = gh_exp_buf)
         return (t_cross = clamp(t_end_cal, t, t_limit), event_kind = :failed, g_star = 0, e_star = 0, g_star_is_ov = false,
                 chv_budget = chv_budget, chv_budget_seq = chv_budget_seq,
                 null_draw_seq = null_draw_seq)
@@ -2620,6 +2628,20 @@ function _step_chv!(
                     Λ_val[g], Λ_exp[g] = _lr_me_add(Λ_val[g], Λ_exp[g], yg, 0)
                 end
             end
+        end
+        if !isfinite(Λ[g])
+            if !isempty(pools)
+                grp_ov = groups[g]
+                _rebase_pool_group!(pools[grp_ov.class_idx], grp_ov.group_local, g, Λ, total_Λ, Λ_val, Λ_exp)
+            else
+                total_Λ !== nothing && (total_Λ[g] += Λ[g])
+                Λ[g] = 0.0
+                if Λ_val !== nothing && Λ_exp !== nothing
+                    Λ_val[g] = 0.0
+                    Λ_exp[g] = 0
+                end
+            end
+            st_chv !== nothing && (st_chv.rebase_count += 1)
         end
     end
     if res_chv.status === :hit || t_end_cal > t_limit
@@ -2688,7 +2710,8 @@ function _step_chv!(
         _eval_hybrid_hazards!(gh_tmp, er_tmp, h_buf, h_alt_buf, u_counts, u_eff, u, xc, t_cross,
                               driven_h_eval, driven_het_base_eval, het_rx_mode, entry_eval,
                               cflow, groups, grp_rx_pos, has_driven_rxs, has_entries,
-                              inf_dists, has_het_inf, kernel_vec, active_inf_pool, u_eff_exp)
+                              inf_dists, has_het_inf, kernel_vec, active_inf_pool, u_eff_exp;
+                              h_exp = h_exp_buf, gh_exp = gh_exp_buf)
         λ_tot = _total_hybrid_rate(u, groups, gh_tmp, er_tmp, pr_eff)
         event_kind = :null
         g_star = 0
@@ -3500,7 +3523,7 @@ function _hybrid_inner_loop!(
                     driven_h_eval, driven_het_base_eval, het_rx_mode, entry_eval,
                     cflow, groups, grp_rx_pos, has_driven_rxs, has_entries, has_time_dep,
                     inf_dists, has_het_inf, kernel_vec, active_inf_pool, u_eff_exp, Λ_val, Λ_exp,
-                    t_phys_limit, st
+                    t_phys_limit, st, total_Λ, h_exp_buf, gh_exp_buf
                 )
                 t_cross = step_r.t_cross
                 event_kind = step_r.event_kind
@@ -3531,14 +3554,14 @@ function _hybrid_inner_loop!(
         elseif use_pools
             # Drain simultaneous already-reached thresholds at `t == t_limit` (including exact terminal
             # horizon `t == t_end`) while preserving zero-hazard guards and `maxevents`.
-            cand_gids = (IA <: CHVInversion) ? thresh_gids : (1:nG)
+            cand_gids = is_aggregate_inverter ? thresh_gids : (1:nG)
             need_h_eval = false
             for g in cand_gids
                 u[groups[g].src_sp] > 0 || continue
                 pool_g = pools[groups[g].class_idx]
                 q_next = _peek_group_threshold(pool_g, groups[g].group_local)
                 if isfinite(q_next) && q_next <= Λ[g]
-                    if q_next > 0.0 || Λ[g] > 0.0
+                    if q_next < Λ[g]
                         t_cross = t
                         event_kind = :driven
                         g_star = g
@@ -3554,7 +3577,7 @@ function _hybrid_inner_loop!(
                                    _fs_safe_prod3_exp(α_ov, Λ_val[g], 1.0, Λ_exp[g]) :
                                    _lr_safe_prod2(α_ov, Λ[g])
                         if e_ov <= acc_dose
-                            if e_ov > 0.0 || acc_dose > 0.0
+                            if e_ov < acc_dose
                                 t_cross = t
                                 event_kind = :driven
                                 g_star = g
@@ -3567,34 +3590,71 @@ function _hybrid_inner_loop!(
                     end
                 end
             end
-            if event_kind === :limit && need_h_eval && !(IA <: AnalyticInversion)
-                _eval_hybrid_hazards!(gh_tmp, er_tmp, h_buf, h_alt_buf, u_counts, u_eff, u, xc, t,
-                                      driven_h_eval, driven_het_base_eval, het_rx_mode, entry_eval,
-                                      cflow, groups, grp_rx_pos, has_driven_rxs, has_entries,
-                                      inf_dists, has_het_inf, kernel_vec, active_inf_pool, u_eff_exp;
-                                      h_exp = h_exp_buf, gh_exp = gh_exp_buf)
-                for g in cand_gids
-                    u[groups[g].src_sp] > 0 || continue
-                    pool_g = pools[groups[g].class_idx]
-                    q_next = _peek_group_threshold(pool_g, groups[g].group_local)
-                    if isfinite(q_next) && q_next <= Λ[g] && gh_tmp[g] > 0.0
-                        t_cross = t
-                        event_kind = :driven
-                        g_star = g
-                        g_star_is_ov = false
-                        break
-                    elseif !isempty(pool_g.overflow_heaps) && gh_tmp[g] > 0.0
-                        ag_ov, e_ov, α_ov = _peek_overflow_agent(pool_g, groups[g].group_local)
-                        if ag_ov != 0
-                            acc_dose = (Λ_val !== nothing && Λ_exp !== nothing && Λ_val[g] > 0.0) ?
-                                       _fs_safe_prod3_exp(α_ov, Λ_val[g], 1.0, Λ_exp[g]) :
-                                       _lr_safe_prod2(α_ov, Λ[g])
-                            if e_ov <= acc_dose
-                                t_cross = t
-                                event_kind = :driven
-                                g_star = g
-                                g_star_is_ov = true
-                                break
+            if event_kind === :limit && need_h_eval
+                if !(IA <: AnalyticInversion)
+                    _eval_hybrid_hazards!(gh_tmp, er_tmp, h_buf, h_alt_buf, u_counts, u_eff, u, xc, t,
+                                          driven_h_eval, driven_het_base_eval, het_rx_mode, entry_eval,
+                                          cflow, groups, grp_rx_pos, has_driven_rxs, has_entries,
+                                          inf_dists, has_het_inf, kernel_vec, active_inf_pool, u_eff_exp;
+                                          h_exp = h_exp_buf, gh_exp = gh_exp_buf)
+                    for g in cand_gids
+                        u[groups[g].src_sp] > 0 || continue
+                        pool_g = pools[groups[g].class_idx]
+                        q_next = _peek_group_threshold(pool_g, groups[g].group_local)
+                        if isfinite(q_next) && q_next <= Λ[g] && gh_tmp[g] > 0.0
+                            t_cross = t
+                            event_kind = :driven
+                            g_star = g
+                            g_star_is_ov = false
+                            break
+                        elseif !isempty(pool_g.overflow_heaps) && gh_tmp[g] > 0.0
+                            ag_ov, e_ov, α_ov = _peek_overflow_agent(pool_g, groups[g].group_local)
+                            if ag_ov != 0
+                                acc_dose = (Λ_val !== nothing && Λ_exp !== nothing && Λ_val[g] > 0.0) ?
+                                           _fs_safe_prod3_exp(α_ov, Λ_val[g], 1.0, Λ_exp[g]) :
+                                           _lr_safe_prod2(α_ov, Λ[g])
+                                if e_ov <= acc_dose
+                                    t_cross = t
+                                    event_kind = :driven
+                                    g_star = g
+                                    g_star_is_ov = true
+                                    break
+                                end
+                            end
+                        end
+                    end
+                else
+                    δ_probe = max(1e-12 * max(abs(t), 1.0), 16.0 * eps(max(abs(t), 1.0)))
+                    t_probe = (t < t_end) ? min(t_end, max(nextfloat(t), t + δ_probe)) : max(nextfloat(t), t + δ_probe)
+                    for g in cand_gids
+                        u[groups[g].src_sp] > 0 || continue
+                        h_pos = try
+                            Float64(inv_alg.cum_hazard_fn(u, g, t, t_probe)) > 0.0
+                        catch
+                            try Float64(inv_alg.cum_hazard_fn(u, g, prevfloat(t), t)) > 0.0 catch; false end
+                        end
+                        h_pos || continue
+                        pool_g = pools[groups[g].class_idx]
+                        q_next = _peek_group_threshold(pool_g, groups[g].group_local)
+                        if isfinite(q_next) && q_next <= Λ[g]
+                            t_cross = t
+                            event_kind = :driven
+                            g_star = g
+                            g_star_is_ov = false
+                            break
+                        elseif !isempty(pool_g.overflow_heaps)
+                            ag_ov, e_ov, α_ov = _peek_overflow_agent(pool_g, groups[g].group_local)
+                            if ag_ov != 0
+                                acc_dose = (Λ_val !== nothing && Λ_exp !== nothing && Λ_val[g] > 0.0) ?
+                                           _fs_safe_prod3_exp(α_ov, Λ_val[g], 1.0, Λ_exp[g]) :
+                                           _lr_safe_prod2(α_ov, Λ[g])
+                                if e_ov <= acc_dose
+                                    t_cross = t
+                                    event_kind = :driven
+                                    g_star = g
+                                    g_star_is_ov = true
+                                    break
+                                end
                             end
                         end
                     end

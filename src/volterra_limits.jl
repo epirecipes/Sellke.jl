@@ -554,9 +554,16 @@ function _volterra_ineligible_reason(prob::SellkeProblem)::Union{Nothing, String
             return "Volterra FLLN/FCLT converters do not currently support `:composite` autonomous exits with external competing risks."
         end
         if spec.policy === :competing && length(spec.dists) > 1
-            dirac_vals = Float64[Float64(d.value) for d in spec.dists if d isa Dirac]
-            if length(dirac_vals) > length(unique(dirac_vals))
-                return "Volterra FLLN/FCLT converters do not support competing `Dirac` exits with coincident atoms (tie-breaking depends on reaction order)."
+            atom_vals = Float64[]
+            for d in spec.dists
+                if d isa Dirac
+                    push!(atom_vals, Float64(d.value))
+                elseif d isa LogNormal && Float64(d.σ) == 0.0
+                    push!(atom_vals, exp(Float64(d.μ)))
+                end
+            end
+            if length(atom_vals) > length(unique(atom_vals))
+                return "Volterra FLLN/FCLT converters do not support competing degenerate point-mass exits with coincident atoms (tie-breaking depends on reaction order)."
             end
         end
     end
@@ -1486,8 +1493,10 @@ function to_volterra_fclt(prob::SellkeProblem;
                     pi_d = k.p_init[n, di]
                     pe_d = k.p_init_end[n, di]
                     ef = pi_d > 0.0 ? clamp(pe_d / pi_d, 0.0, 1.0) : 0.0
-                    tot_δ_out_end[di] += ef * tmp_δ[di]
-                    tot_δ_out_int[di] += (1.0 - ef) * tmp_δ[di]
+                    bar_d = u0_f[a] * pi_d
+                    z_split = (0.0 < ef < 1.0 && bar_d > 0.0) ? sqrt(bar_d * ef * (1.0 - ef)) * randn(rng) : 0.0
+                    tot_δ_out_end[di] += ef * tmp_δ[di] + z_split
+                    tot_δ_out_int[di] += (1.0 - ef) * tmp_δ[di] - z_split
                 end
 
                 # Entering midpoint cohorts j = 1..n at lag d = n - j + 1
@@ -1544,8 +1553,10 @@ function to_volterra_fclt(prob::SellkeProblem;
                         pi_d = k.p_init[lag, di]
                         pe_d = k.p_init_end[lag, di]
                         ef = pi_d > 0.0 ? clamp(pe_d / pi_d, 0.0, 1.0) : 0.0
-                        tot_δ_out_end[di] += ef * tmp_δ[di]
-                        tot_δ_out_int[di] += (1.0 - ef) * tmp_δ[di]
+                        bar_d = bar_en * pi_d
+                        z_split = (0.0 < ef < 1.0 && bar_d > 0.0) ? sqrt(bar_d * ef * (1.0 - ef)) * randn(rng) : 0.0
+                        tot_δ_out_end[di] += ef * tmp_δ[di] + z_split
+                        tot_δ_out_int[di] += (1.0 - ef) * tmp_δ[di] - z_split
                     end
                 end
                 # Instant zero-atom exit for right-endpoint arrivals at exact t_n

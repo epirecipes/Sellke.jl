@@ -977,7 +977,9 @@ function rare_event_exceedance_posterior(S0::Integer, I0::Integer,
             end
             if τ_v > 0.0
                 ex_t = exponent(τ_v)
-                if ex_t - scale_exp > 500
+                if cum_τ_s == 0.0
+                    scale_exp = ex_t
+                elseif ex_t - scale_exp > 500
                     d_shift = ex_t - scale_exp
                     cum_τ_s = ldexp(cum_τ_s, -d_shift)
                     scale_exp = ex_t
@@ -1005,7 +1007,18 @@ function rare_event_exceedance_posterior(S0::Integer, I0::Integer,
                     strict_zero = true
                 end
             else
-                req = cum_τ_s > 0.0 ? ldexp(Nf * (Q_m / cum_τ_s), -scale_exp) : Inf
+                req = if cum_τ_s > 0.0
+                    if Q_m == 0.0
+                        0.0
+                    else
+                        mN, eN = frexp(Nf)
+                        mQ, eQ = frexp(Q_m)
+                        mτ, eτ = frexp(cum_τ_s)
+                        ldexp((mN * mQ) / mτ, eN + eQ - eτ - scale_exp)
+                    end
+                else
+                    Inf
+                end
                 if req > β_crit
                     β_crit = req
                     strict_zero = false

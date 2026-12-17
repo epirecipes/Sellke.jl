@@ -486,6 +486,14 @@ function survival_laplace(m::MultiHitThreshold, H::Real)
         end
         isinf(Hp) && return zero(T)
         return convert(T, exp(_gamma_logq_ad(α, convert(T, Hf) / θ)))
+    elseif m.dist isa Weibull
+        α = convert(T, Distributions.shape(m.dist))
+        θ = convert(T, Distributions.scale(m.dist))
+        if Hp == 0.0
+            return _primal_f64(α) == 1.0 ? convert(T, one(T) - convert(T, Hf) / θ) : one(T)
+        end
+        isinf(Hp) && return zero(T)
+        return convert(T, exp(-exp(α * _log_ratio_near(convert(T, Hf), θ))))
     end
     return convert(T, Distributions.ccdf(m.dist, Hf))
 end
@@ -864,6 +872,7 @@ function effective_hazard(m::MultiHitThreshold, H::Real)
     Hf = float(H)
     Hp = _primal_f64(Hf)
     T = promote_type(typeof(Hf), Distributions.partype(d))
+    Hp < 0.0 && return zero(T)
     if d isa Exponential
         return convert(T, inv(Distributions.scale(d)))
     elseif d isa Weibull
@@ -912,9 +921,9 @@ function effective_hazard(m::MultiHitThreshold, H::Real)
         elseif αp == 2.0 && α isa Union{AbstractFloat, Integer}
             θp = _primal_f64(θ)
             if Hp <= θp
-                return convert(T, exp(log(HT) - log(θT) - log(θT + HT)))
+                return convert(T, exp(log(HT) - convert(T, 2.0) * log(θT) - log1p(HT / θT)))
             else
-                return convert(T, inv(θT * (one(T) + θT / HT)))
+                return convert(T, exp(-log(θT) - log1p(θT / HT)))
             end
         end
         z = HT / θT
@@ -926,7 +935,7 @@ function effective_hazard(m::MultiHitThreshold, H::Real)
             return convert(T, exp((αT - one(T)) * log_z - log(θT) - SpecialFunctions.loggamma(αT)))
         elseif isinteger(αp) && 2.0 <= αp <= 25.0 && α isa Union{AbstractFloat, Integer} && zp > 1.0
             k_int = Int(αp)
-            inv_z = inv(z)
+            inv_z = θT / HT
             R_val = one(T)
             term = one(T)
             for m_i in 1:(k_int - 1)
@@ -935,7 +944,7 @@ function effective_hazard(m::MultiHitThreshold, H::Real)
             end
             return convert(T, exp(-log(θT) - log(R_val)))
         elseif zp > max(50.0, 15.0 * abs(αp))
-            inv_z = inv(z)
+            inv_z = θT / HT
             R_val = one(T)
             term = one(T)
             for m_i in 1:18
@@ -945,7 +954,7 @@ function effective_hazard(m::MultiHitThreshold, H::Real)
                 end
                 term = nxt
                 R_val += term
-                abs(_primal_f64(term)) <= 1e-16 * abs(_primal_f64(R_val)) && break
+                _dual_abs_le(term, 1e-16 * abs(_primal_f64(R_val))) && break
             end
             return convert(T, exp(-log(θT) - log(R_val)))
         end
@@ -1358,6 +1367,7 @@ function remaining_susceptibility_var(m::MultiHitThreshold, H::Real)
     Hf = float(H)
     Hp = _primal_f64(Hf)
     T = promote_type(typeof(Hf), Distributions.partype(d))
+    Hp < 0.0 && return zero(T)
     if d isa Exponential
         return zero(T)
     elseif d isa Weibull
@@ -1426,7 +1436,7 @@ function remaining_susceptibility_var(m::MultiHitThreshold, H::Real)
                           log(Q_val) - convert(T, 2.0) * (log(θT) + log(P_val))
                 return convert(T, -exp(log_mag))
             end
-            inv_z = inv(z)
+            inv_z = θT / HT
             # R27-M9: Factor z^2 * θ^2 = H^2 so tiny θ^2 never underflows to 0/0 = NaN:
             # R(z) = ∑_{m=0}^{k-1} c_m z^{-m}, Q_large(z) = -z^2 R'(z) = ∑_{m=1}^{k-1} m c_m z^{-(m-1)}
             R_val = one(T)
@@ -1439,8 +1449,16 @@ function remaining_susceptibility_var(m::MultiHitThreshold, H::Real)
                 Q_large += convert(T, m_i) * term_s
             end
             return convert(T, -exp(log(Q_large) - convert(T, 2.0) * (log(HT) + log(R_val))))
+        elseif zp == 0.0
+            # Underflowed z = H / θ (H << θ): compute -h'(H) = -h(H)*(h(H) + (α-1)/H - 1/θ) in log space
+            log_z = log(HT) - log(θT)
+            log_h = (αT - one(T)) * log_z - log(θT) - SpecialFunctions.loggamma(αT)
+            term_lin = -(αT - one(T)) * exp(log_h - log(HT))
+            term_sq = -exp(convert(T, 2.0) * log_h)
+            term_th = exp(log_h - log(θT))
+            return convert(T, term_lin + term_sq + term_th)
         elseif zp > max(50.0, 15.0 * abs(αp))
-            inv_z = inv(z)
+            inv_z = θT / HT
             R_val = one(T)
             S_large = zero(T)
             term = one(T)
@@ -1452,8 +1470,10 @@ function remaining_susceptibility_var(m::MultiHitThreshold, H::Real)
                 end
                 term = nxt
                 R_val += term
-                S_large -= convert(T, m_i) * term_s
-                abs(_primal_f64(term)) <= 1e-16 * abs(_primal_f64(R_val)) && break
+                s_term = convert(T, m_i) * term_s
+                S_large -= s_term
+                (_dual_abs_le(term, 1e-16 * abs(_primal_f64(R_val))) &&
+                 _dual_abs_le(s_term, 1e-16 * max(abs(_primal_f64(S_large)), floatmin(Float64)))) && break
             end
             return convert(T, S_large * exp(-convert(T, 2.0) * (log(HT) + log(R_val))))
         end

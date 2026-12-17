@@ -286,17 +286,31 @@ function continuum_sellke(prob::SellkeProblem;
     N_dyn = max(0.0, N - N_inert)
     R0_init = abs_sp !== nothing ? Float64(prob.u0[abs_sp]) : max(0.0, N_dyn - S0 - I0)
     u_probe = copy(u_inert_base)
+    i_probe = 1.0
     if abs_sp !== nothing
-        u_probe[s_idx] = 1.0
-        u_probe[i_idx] = 1.0
-        u_probe[abs_sp] = max(0.0, N_dyn - 2.0)
+        if 0.0 < N_dyn < 2.0
+            i_probe = 0.5 * N_dyn
+            u_probe[s_idx] = 0.5 * N_dyn
+            u_probe[i_idx] = i_probe
+            u_probe[abs_sp] = 0.0
+        else
+            u_probe[s_idx] = 1.0
+            u_probe[i_idx] = 1.0
+            u_probe[abs_sp] = max(0.0, N_dyn - 2.0)
+        end
     else
-        u_probe[s_idx] = max(1.0, N_dyn - 1.0)
-        u_probe[i_idx] = 1.0
+        if 0.0 < N_dyn < 2.0
+            i_probe = 0.5 * N_dyn
+            u_probe[s_idx] = 0.5 * N_dyn
+            u_probe[i_idx] = i_probe
+        else
+            u_probe[s_idx] = max(1.0, N_dyn - 1.0)
+            u_probe[i_idx] = 1.0
+        end
     end
     h_vals = zeros(Float64, length(plan.driven_rx_list))
     plan.driven_h_eval(h_vals, u_probe, prob.tspan[1])
-    h_tot = sum(h_vals[p] for p in plan.grp_rx_pos[1])
+    h_tot = sum(h_vals[p] for p in plan.grp_rx_pos[1]) / i_probe
     _verify_linear_sir_hazard(prob, plan, s_idx, i_idx, abs_sp, N,
                               Float64(prob.tspan[1]), h_tot, prob.u0,
                               "continuum_sellke"; u_inert_base = u_inert_base)

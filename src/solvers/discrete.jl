@@ -665,20 +665,42 @@ function _eval_discrete_step_hazards!(
                             acc_lin
                         end
                     else
-                        pk = h_buf[k]
+                        pk_raw = h_buf[k]
                         pke = h_exp === nothing ? 0 : h_exp[k]
-                        if pke != 0
-                            pk = _lr_me_to_f64(pk, pke)
+                        if pke != 0 && pk_raw > 0.0 && isfinite(pk_raw)
+                            mpk, epk = frexp(pk_raw)
+                            etot = epk + pke
+                            if etot < -100
+                                # Tiny step probability p = mpk * 2^etot << 1: -log1p(-p) == p to full Float64 precision
+                                hk_e = etot
+                                if ΔΛ_val !== nothing && ΔΛ_exp !== nothing
+                                    _fs_add_scaled!(ΔΛ_val, ΔΛ_exp, g_id, mpk, etot)
+                                end
+                                mpk
+                            else
+                                pk = _lr_me_to_f64(mpk, etot)
+                                if !isfinite(pk) || pk < -1e-12 || pk > 1.0 + 1e-12
+                                    throw(DomainError(pk, "SellkeDiscrete(hazard_mode=:probability): step probability must lie in [0, 1]; got $pk at t=$t, u=$u."))
+                                end
+                                pk_c = clamp(pk, 0.0, 1.0)
+                                hk_val = pk_c == 1.0 ? Inf : (pk_c > 0.0 ? -log1p(-pk_c) : 0.0)
+                                if ΔΛ_val !== nothing && ΔΛ_exp !== nothing && hk_val > 0.0
+                                    _fs_add_prod4!(ΔΛ_val, ΔΛ_exp, g_id, hk_val, 1.0, 1.0, 1.0)
+                                end
+                                hk_val
+                            end
+                        else
+                            pk = pke != 0 ? _lr_me_to_f64(pk_raw, pke) : pk_raw
+                            if !isfinite(pk) || pk < -1e-12 || pk > 1.0 + 1e-12
+                                throw(DomainError(pk, "SellkeDiscrete(hazard_mode=:probability): step probability must lie in [0, 1]; got $pk at t=$t, u=$u."))
+                            end
+                            pk_c = clamp(pk, 0.0, 1.0)
+                            hk_val = pk_c == 1.0 ? Inf : (pk_c > 0.0 ? -log1p(-pk_c) : 0.0)
+                            if ΔΛ_val !== nothing && ΔΛ_exp !== nothing && hk_val > 0.0
+                                _fs_add_prod4!(ΔΛ_val, ΔΛ_exp, g_id, hk_val, 1.0, 1.0, 1.0)
+                            end
+                            hk_val
                         end
-                        if !isfinite(pk) || pk < -1e-12 || pk > 1.0 + 1e-12
-                            throw(DomainError(pk, "SellkeDiscrete(hazard_mode=:probability): step probability must lie in [0, 1]; got $pk at t=$t, u=$u."))
-                        end
-                        pk_c = clamp(pk, 0.0, 1.0)
-                        hk_val = pk_c == 1.0 ? Inf : (pk_c > 0.0 ? -log1p(-pk_c) : 0.0)
-                        if ΔΛ_val !== nothing && ΔΛ_exp !== nothing && hk_val > 0.0
-                            _fs_add_prod4!(ΔΛ_val, ΔΛ_exp, g_id, hk_val, 1.0, 1.0, 1.0)
-                        end
-                        hk_val
                     end
                     h_buf[k] = hk
                     h_exp !== nothing && (h_exp[k] = hk_e)
@@ -1403,6 +1425,7 @@ function _discrete_wellmixed_inner_loop!(
     nG = length(groups)
     has_entries = !isempty(entry_rxs)
     use_l1_B = L1 !== Nothing
+    l1_has_dup_dests = use_l1_B && any(g -> !allunique(g.outcome_dests), groups)
 
     horizon_ref = isfinite(t_end) ? max(0.0, t_end - t0) : dt
     step_range_wm = _build_discrete_step_range(t0, dt, t_end)
@@ -1457,7 +1480,7 @@ function _discrete_wellmixed_inner_loop!(
             plan, inf_dists, has_het_inf, kernel_vec, active_inf_pool, l1_arg, het_rx_mode,
             u_eff_exp, ΔΛ_val, ΔΛ_exp, h_exp_buf
         )
-        if use_l1_B && (tree !== nothing || save_events) && !isempty(driven_rx_list)
+        if use_l1_B && (tree !== nothing || save_events || l1_has_dup_dests) && !isempty(driven_rx_list)
             if !has_het_inf && K === Nothing
                 driven_h_eval.eval!(h_buf, u_counts, t)
                 fill!(h_exp_buf, 0)
@@ -1568,8 +1591,55 @@ function _discrete_wellmixed_inner_loop!(
                     if n_out > 1
                         if use_l1_B
                             u_entry = _choose_entry_compartment(noise, @view(l1_arg.P[grp.class_idx, :]), l1_arg.autonomous, eid)
-                            found_o = findfirst(==(u_entry), grp.outcome_dests)
-                            out_idx = found_o === nothing ? 1 : found_o
+                            n_match = 0
+                            first_match = 0
+                            for oi in 1:n_out
+                                if grp.outcome_dests[oi] == u_entry
+                                    n_match += 1
+                                    first_match == 0 && (first_match = oi)
+                                end
+                            end
+                            if n_match == 1
+                                out_idx = first_match
+                            elseif n_match > 1
+                                rpos = grp_rx_pos[g_id]
+                                max_e_o = typemin(Int)
+                                for oi in 1:n_out
+                                    grp.outcome_dests[oi] == u_entry || continue
+                                    for local_ri in grp.outcome_rx_groups[oi]
+                                        idx_k = rpos[local_ri]
+                                        hv = h_buf[idx_k]
+                                        if hv > 0.0
+                                            _, eh = frexp(hv)
+                                            et = eh + h_exp_buf[idx_k]
+                                            et > max_e_o && (max_e_o = et)
+                                        end
+                                    end
+                                end
+                                for oi in 1:n_out
+                                    if grp.outcome_dests[oi] != u_entry
+                                        outcome_w[oi] = 0.0
+                                        continue
+                                    end
+                                    w = 0.0
+                                    if max_e_o > typemin(Int)
+                                        for local_ri in grp.outcome_rx_groups[oi]
+                                            idx_k = rpos[local_ri]
+                                            hv = h_buf[idx_k]
+                                            if hv > 0.0
+                                                mh, eh = frexp(hv)
+                                                sh = (eh + h_exp_buf[idx_k]) - max_e_o
+                                                sh >= -1074 && (w += ldexp(mh, sh))
+                                            end
+                                        end
+                                    end
+                                    outcome_w[oi] = w
+                                end
+                                out_idx = sum(@view(outcome_w[1:n_out])) > 0.0 ?
+                                          draw_categorical(noise, @view(outcome_w[1:n_out]), eid, 3, 1) : first_match
+                            else
+                                out_idx = 1
+                            end
                         else
                             rpos = grp_rx_pos[g_id]
                             _select_outcome_weights!(outcome_w, grp, rpos, h_buf, h_exp_buf)
@@ -1739,8 +1809,55 @@ function _discrete_wellmixed_inner_loop!(
                         if n_out > 1
                             if use_l1_B
                                 u_entry = _choose_entry_compartment(noise, @view(l1_arg.P[grp.class_idx, :]), l1_arg.autonomous, eid)
-                                found_o = findfirst(==(u_entry), grp.outcome_dests)
-                                out_idx = found_o === nothing ? 1 : found_o
+                                n_match = 0
+                                first_match = 0
+                                for oi in 1:n_out
+                                    if grp.outcome_dests[oi] == u_entry
+                                        n_match += 1
+                                        first_match == 0 && (first_match = oi)
+                                    end
+                                end
+                                if n_match == 1
+                                    out_idx = first_match
+                                elseif n_match > 1
+                                    rpos = grp_rx_pos[g_id]
+                                    max_e_o = typemin(Int)
+                                    for oi in 1:n_out
+                                        grp.outcome_dests[oi] == u_entry || continue
+                                        for local_ri in grp.outcome_rx_groups[oi]
+                                            idx_k = rpos[local_ri]
+                                            hv = h_buf[idx_k]
+                                            if hv > 0.0
+                                                _, eh = frexp(hv)
+                                                et = eh + h_exp_buf[idx_k]
+                                                et > max_e_o && (max_e_o = et)
+                                            end
+                                        end
+                                    end
+                                    for oi in 1:n_out
+                                        if grp.outcome_dests[oi] != u_entry
+                                            outcome_w[oi] = 0.0
+                                            continue
+                                        end
+                                        w = 0.0
+                                        if max_e_o > typemin(Int)
+                                            for local_ri in grp.outcome_rx_groups[oi]
+                                                idx_k = rpos[local_ri]
+                                                hv = h_buf[idx_k]
+                                                if hv > 0.0
+                                                    mh, eh = frexp(hv)
+                                                    sh = (eh + h_exp_buf[idx_k]) - max_e_o
+                                                    sh >= -1074 && (w += ldexp(mh, sh))
+                                                end
+                                            end
+                                        end
+                                        outcome_w[oi] = w
+                                    end
+                                    out_idx = sum(@view(outcome_w[1:n_out])) > 0.0 ?
+                                              draw_categorical(noise, @view(outcome_w[1:n_out]), eid, 3, 1) : first_match
+                                else
+                                    out_idx = 1
+                                end
                             else
                                 rpos = grp_rx_pos[g_id]
                                 _select_outcome_weights!(outcome_w, grp, rpos, h_buf, h_exp_buf)
@@ -2521,8 +2638,7 @@ function _simulate_discrete_wellmixed(report::CompilationReport,
 
     use_l1_B = (active_report.level === :final_size && active_report.level1 !== nothing &&
                 exit_grouping === :role && nG == nD && hazard_mode === :exp_survival &&
-                kernel_vec === nothing && isempty(alg.interventions) &&
-                all(g -> allunique(g.outcome_dests), groups))
+                kernel_vec === nothing && isempty(alg.interventions))
     l1_arg = use_l1_B ? active_report.level1 : nothing
 
     # Saveat grid
@@ -3452,10 +3568,17 @@ function _simulate_discrete_network_graph(report::CompilationReport,
                 while !isempty(gh)
                     q_top, i_top = top_with_handle(gh)
                     (q_top < Inf && q_top <= A_glob) || break
-                    update!(gh, i_top, Inf)
-                    update!(ogh, i_top, Inf)
-                    if node_comp[i_top] == s_sp && _net_disc_reached(i_top, false)
+                    if node_comp[i_top] != s_sp
+                        update!(gh, i_top, Inf)
+                        update!(ogh, i_top, Inf)
+                        continue
+                    end
+                    if _net_disc_reached(i_top, false)
+                        update!(gh, i_top, Inf)
+                        update!(ogh, i_top, Inf)
                         push!(newly_infected, i_top)
+                    else
+                        update!(gh, i_top, nextfloat(A_glob))
                     end
                 end
                 while !isempty(ogh)
@@ -4577,6 +4700,7 @@ function _simulate_discrete_households(report::CompilationReport,
 
         # 1. Advance global and active-household pressures (mantissa-exponent + finite Float64 shadow)
         step_inf_glob = false
+        glob_advanced = false
         g_rate_v, g_rate_e = 0.0, 0
         if I_eff_tot_v_ref[] > 0.0 && hh.β_global > 0.0
             mβg, eβg = frexp(hh.β_global)
@@ -4594,6 +4718,7 @@ function _simulate_discrete_households(report::CompilationReport,
                     agv, age = _lr_me_add(A_glob_v_ref[], A_glob_e_ref[], dgv, dge)
                     A_glob_v_ref[] = agv; A_glob_e_ref[] = age
                     A_glob = _lr_me_to_f64(agv, age)
+                    glob_advanced = dgv > 0.0
                 end
             else
                 g_rate_v, g_rate_e = _lr_me_mul(pg_v, pg_e, step_dt, 0)
@@ -4601,6 +4726,7 @@ function _simulate_discrete_households(report::CompilationReport,
                 agv, age = _lr_me_add(A_glob_v_ref[], A_glob_e_ref[], dgv, dge)
                 A_glob_v_ref[] = agv; A_glob_e_ref[] = age
                 A_glob = _lr_me_to_f64(agv, age)
+                glob_advanced = dgv > 0.0
             end
         end
         A_glob_log = A_glob_v_ref[] > 0.0 ? (log(A_glob_v_ref[]) + Float64(A_glob_e_ref[]) * log(2.0)) : -Inf
@@ -4622,7 +4748,7 @@ function _simulate_discrete_households(report::CompilationReport,
                 end
                 sync_inactive_key!(h)
             end
-        else
+        elseif glob_advanced
             while !isempty(global_heap)
                 val_top, h_inact = DataStructures.top_with_handle(global_heap)
                 (isfinite(val_top) && val_top <= A_glob) || break
@@ -4656,6 +4782,7 @@ function _simulate_discrete_households(report::CompilationReport,
         @inbounds for idx_a in eachindex(active_hhs_vec)
             h = active_hhs_vec[idx_a]
             step_inf_h = step_inf_glob
+            hh_advanced = glob_advanced || step_inf_glob
             if hazard_mode === :probability
                 if hh.β_local > 0.0
                     mβl, eβl = frexp(hh.β_local); mdl, edl = frexp(hh_denom[h])
@@ -4666,11 +4793,13 @@ function _simulate_discrete_households(report::CompilationReport,
                         p_l = _lr_me_to_f64(pl_v, pl_e)
                         if p_l == 1.0
                             step_inf_h = true
+                            hh_advanced = true
                         else
                             lrv, lre = p_l > 0.0 ? _lr_me_norm(-log1p(-p_l), 0) : (pl_v, pl_e)
                             dhv, dhe = _lr_me_mul(lrv, lre, I_eff_hh_v[h], I_eff_hh_e[h])
                             A_hh_v[h], A_hh_e[h] = _lr_me_add(A_hh_v[h], A_hh_e[h], dhv, dhe)
                             A_hh[h] = _lr_me_to_f64(A_hh_v[h], A_hh_e[h])
+                            dhv > 0.0 && (hh_advanced = true)
                         end
                     end
                 end
@@ -4682,14 +4811,17 @@ function _simulate_discrete_households(report::CompilationReport,
                     dhv, dhe = _lr_me_mul(lrv, lre, I_eff_hh_v[h], I_eff_hh_e[h])
                     A_hh_v[h], A_hh_e[h] = _lr_me_add(A_hh_v[h], A_hh_e[h], dhv, dhe)
                     A_hh[h] = _lr_me_to_f64(A_hh_v[h], A_hh_e[h])
+                    dhv > 0.0 && (hh_advanced = true)
                 end
             end
-            s_list = hh_susc_lists[h]
-            while hh_cursor[h] <= length(s_list)
-                i_s = s_list[hh_cursor[h]]
-                _hh_disc_reached(h, i_s, step_inf_h) || break
-                push!(pending_inf, (h, i_s))
-                hh_cursor[h] += 1
+            if hh_advanced
+                s_list = hh_susc_lists[h]
+                while hh_cursor[h] <= length(s_list)
+                    i_s = s_list[hh_cursor[h]]
+                    _hh_disc_reached(h, i_s, step_inf_h) || break
+                    push!(pending_inf, (h, i_s))
+                    hh_cursor[h] += 1
+                end
             end
         end
 
