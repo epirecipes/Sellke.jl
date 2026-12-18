@@ -373,11 +373,13 @@ function _summarize_rare_estimates(log_est::Vector{Float64}, method::Symbol,
     end
     # Work in log-space shifted by max to avoid Float64 underflow when prob ~ 1e-100
     lmax = maximum(log_est)
-    if !isfinite(lmax)
+    if lmax == -Inf
         # Zero observed hits: Clopper-Pearson exact 95% upper confidence bound is only valid
         # for unweighted Bernoulli (:naive_mc); weighted IS estimators report (0.0, NaN).
         upper_ci = (method === :naive_mc && M >= 1) ? (1.0 - 0.05^(1.0 / Float64(M))) : NaN
         return RareEventResult(0.0, 0.0, (0.0, upper_ci), Inf, 0.0, M, method, tilt_param, 1.0, k)
+    elseif !isfinite(lmax)
+        return RareEventResult(Inf, NaN, (NaN, NaN), NaN, 0.0, M, method, tilt_param, NaN, k)
     end
     scaled = [isfinite(le) ? exp(le - lmax) : 0.0 for le in log_est]
     s_mean = sum(scaled) / M
@@ -848,28 +850,51 @@ function rare_event_final_size(S0::Integer, I0::Integer, β::Real,
 
         log_est = Vector{Float64}(undef, M)
         H_buf = Vector{Float64}(undef, kf)
+        ln_same_sigma = tilted && dwell_dist isa LogNormal && d_prop isa LogNormal &&
+                        Float64(dwell_dist.σ) == Float64(d_prop.σ) && Float64(dwell_dist.σ) > 0.0
+        ln_μ0 = ln_same_sigma ? Float64(dwell_dist.μ) : 0.0
+        ln_μ1 = ln_same_sigma ? Float64(d_prop.μ) : 0.0
+        ln_σ = ln_same_sigma ? Float64(d_prop.σ) : 1.0
+        ln_mid = 0.5 * ln_μ0 + 0.5 * ln_μ1
+        ln_norm = ln_same_sigma ? Normal(ln_μ1, ln_σ) : Normal(0.0, 1.0)
         for rep in 1:M
             noise = SellkeNoise(seed, rep)
             cum_H = 0.0
             log_w = 0.0
             for j in 1:i0
-                τ = draw_dwell(noise, d_prop, UInt64(j), 0, 1)
-                cum_H += _scaled_β_tau_over_N(τ)
-                if tilted
-                    log_w += _log_dwell_lr(dwell_dist, d_prop, τ)
+                if ln_same_sigma
+                    u_j = draw_uniform(noise, LANE_DWELL, UInt64(j), 0, 1)
+                    log_τ = Float64(Distributions.invlogccdf(ln_norm, log1p(-u_j)))
+                    τ = exp(log_τ)
+                    d_mid = log_τ - ln_mid
+                    log_w += d_mid == 0.0 ? 0.0 : (-(d_mid / ln_σ) * ((ln_μ1 - ln_μ0) / ln_σ))
+                else
+                    τ = draw_dwell(noise, d_prop, UInt64(j), 0, 1)
+                    if tilted
+                        log_w += _log_dwell_lr(dwell_dist, d_prop, τ)
+                    end
                 end
+                cum_H += _scaled_β_tau_over_N(τ)
             end
             H_buf[1] = cum_H
             for m in 2:kf
-                τ = draw_dwell(noise, d_prop, UInt64(i0 + m - 1), 0, 1)
-                cum_H += _scaled_β_tau_over_N(τ)
-                if tilted
-                    log_w += _log_dwell_lr(dwell_dist, d_prop, τ)
+                if ln_same_sigma
+                    u_m = draw_uniform(noise, LANE_DWELL, UInt64(i0 + m - 1), 0, 1)
+                    log_τ = Float64(Distributions.invlogccdf(ln_norm, log1p(-u_m)))
+                    τ = exp(log_τ)
+                    d_mid = log_τ - ln_mid
+                    log_w += d_mid == 0.0 ? 0.0 : (-(d_mid / ln_σ) * ((ln_μ1 - ln_μ0) / ln_σ))
+                else
+                    τ = draw_dwell(noise, d_prop, UInt64(i0 + m - 1), 0, 1)
+                    if tilted
+                        log_w += _log_dwell_lr(dwell_dist, d_prop, τ)
+                    end
                 end
+                cum_H += _scaled_β_tau_over_N(τ)
                 H_buf[m] = cum_H
             end
             lp_rb = rb_order_stat_logprob(H_buf, s0)
-            log_est[rep] = lp_rb + log_w
+            log_est[rep] = (isinf(lp_rb) && lp_rb < 0.0) ? -Inf : (lp_rb + log_w)
         end
         return _summarize_rare_estimates(log_est, method, tinfo.tilt_param, kf)
     elseif method === :stopping_is

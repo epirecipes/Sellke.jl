@@ -4493,18 +4493,32 @@ function _carry_event_heap(event_heap::BinaryMinHeap{_AutoEvent},
                 t_new, t_new_raw = if old_had_one || old_λ_tot <= 0.0
                     e_new = draw_exp(noise, LANE_CARRY, ev.entity_id, 520, iv_seq)
                     raw_steps = e_new / new_λ_tot
-                    steps = max(1.0, ceil(raw_steps - 1e-12))
-                    (t_iv + steps * dt, t_iv + raw_steps * dt)
+                    τ_raw = isfinite(raw_steps) ? (raw_steps * dt) : (isfinite(e_new) ? exp(log(e_new) - log(new_λ_tot) + log(dt)) : Inf)
+                    τ_d = (isfinite(raw_steps) && raw_steps < ldexp(1.0, 53)) ? (max(1.0, ceil(raw_steps - 1e-12)) * dt) : τ_raw
+                    isfinite(τ_d) || (τ_d = τ_raw)
+                    (t_iv + τ_d, t_iv + τ_raw)
                 else
                     # Conditionally de-quantize discrete Geometric(p_old) step count m -> exact Exponential(dt / old_λ_tot)
-                    m_old = max(1.0, round(rem_old / dt))
-                    u_deq = draw_uniform(noise, LANE_CARRY, ev.entity_id, 540, iv_seq)
-                    p_old_step = -expm1(-old_λ_tot)
-                    frac = old_λ_tot < 1e-12 ? u_deq : (-log1p(-u_deq * p_old_step) / old_λ_tot)
-                    rem_cont_steps = (m_old - 1.0) + frac
-                    rem_new_steps = rem_cont_steps * (old_λ_tot / new_λ_tot)
-                    steps = max(1.0, ceil(rem_new_steps - 1e-12))
-                    (t_iv + steps * dt, t_iv + rem_new_steps * dt)
+                    q_old = rem_old / dt
+                    if !isfinite(q_old) || q_old >= ldexp(1.0, 53)
+                        τ_raw = rem_old > 0.0 ? exp(log(rem_old) + log(old_λ_tot) - log(new_λ_tot)) : 0.0
+                        τ_d = τ_raw <= 0.0 ? dt : _quantize_dwell_to_grid(τ_raw, dt, :ceil)
+                        (t_iv + τ_d, t_iv + τ_raw)
+                    else
+                        m_old = max(1.0, round(q_old))
+                        u_deq = draw_uniform(noise, LANE_CARRY, ev.entity_id, 540, iv_seq)
+                        p_old_step = -expm1(-old_λ_tot)
+                        frac = old_λ_tot < 1e-12 ? u_deq : (-log1p(-u_deq * p_old_step) / old_λ_tot)
+                        rem_cont_steps = (m_old - 1.0) + frac
+                        λ_rat = old_λ_tot / new_λ_tot
+                        rem_new_steps = (isfinite(λ_rat) && λ_rat > 0.0) ? (rem_cont_steps * λ_rat) :
+                                        (rem_cont_steps > 0.0 ? exp(log(rem_cont_steps) + log(old_λ_tot) - log(new_λ_tot)) : 0.0)
+                        τ_raw = isfinite(rem_new_steps) ? (rem_new_steps * dt) :
+                                (rem_cont_steps > 0.0 ? exp(log(rem_cont_steps) + log(old_λ_tot) - log(new_λ_tot) + log(dt)) : 0.0)
+                        τ_d = (isfinite(rem_new_steps) && rem_new_steps < ldexp(1.0, 53)) ? (max(1.0, ceil(rem_new_steps - 1e-12)) * dt) : τ_raw
+                        isfinite(τ_d) || (τ_d = τ_raw)
+                        (t_iv + τ_d, t_iv + τ_raw)
+                    end
                 end
                 chosen_k = K_new == 1 ? 1 : _draw_cat_carry(noise, λ_weights, ev.entity_id, iv_seq, 500)
                 push!(out, _AutoEvent(t_new, ev.seq, ev.entity_id, ev.src_u,
@@ -4527,7 +4541,9 @@ function _carry_event_heap(event_heap::BinaryMinHeap{_AutoEvent},
                     x_r = old_sp.total_rate * span
                     x_r < 1e-12 ? (lo_r + u_deq * span) : (lo_r - log1p(-u_deq * (-expm1(-x_r))) / old_sp.total_rate)
                 end
-                rem_new = rem_cont * (old_sp.total_rate / new_sp.total_rate)
+                rate_ratio = old_sp.total_rate / new_sp.total_rate
+                rem_new = (isfinite(rate_ratio) && rate_ratio > 0.0) ? (rem_cont * rate_ratio) :
+                          (rem_cont > 0.0 ? exp(log(rem_cont) + log(old_sp.total_rate) - log(new_sp.total_rate)) : 0.0)
                 chosen_k = if length(new_sp.rx_idxs) == 1
                     1
                 else
@@ -4903,7 +4919,16 @@ function _reactivate_or_carry_absorbing_occ!(
                         elseif dt !== nothing && hazard_mode === :probability && new_sp.policy === :markov
                             pk = new_sp.rates[kn]
                             (0.0 <= pk <= 1.0) || throw(DomainError(pk, "SellkeDiscrete(hazard_mode=:probability): exit probability must lie in [0, 1]; got $pk."))
-                            pk <= 0.0 ? Inf : (pk == 1.0 ? dt : (draw_exp(noise, LANE_CARRY, eid_a, 100 + kn, iv_seq) / (-log1p(-pk)) * dt))
+                            if pk <= 0.0
+                                Inf
+                            elseif pk == 1.0
+                                dt
+                            else
+                                e_r = draw_exp(noise, LANE_CARRY, eid_a, 100 + kn, iv_seq)
+                                λ_r = -log1p(-pk)
+                                q_r = e_r / λ_r
+                                isfinite(q_r) ? (q_r * dt) : (isfinite(e_r) ? exp(log(e_r) - log(λ_r) + log(dt)) : Inf)
+                            end
                         else
                             draw_from_dist(noise, LANE_CARRY, d_new_k, eid_a, 100 + kn, iv_seq)
                         end

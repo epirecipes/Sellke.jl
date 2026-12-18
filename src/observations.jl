@@ -575,27 +575,57 @@ end
     r_p = μp / ϕp
     if !(μf isa AbstractFloat && ϕf isa AbstractFloat) &&
        (ϕp < 1e-150 || ϕp > 1e150 || μp < 1e-150 || μp > 1e150) &&
-       !_is_nested_dual(μf) && !_is_nested_dual(ϕf) && ϕp > 0.0 && μp >= 0.0
+       ϕp > 0.0 && μp >= 0.0
         log1p_r = if isfinite(r_p) && r_p < 1e250
             log1p(r_p)
         else
             dl = log(μp) - log(ϕp)
-            dl + log1p(exp(-dl))
+            dl > 40.0 ? dl : (dl + log1p(exp(-dl)))
         end
         v0 = if r_p < 1e-3
             μp * (1.0 - r_p * (0.5 - r_p * (1.0 / 3.0 - r_p * (0.25 - r_p * (0.2 - r_p / 6.0)))))
         else
             ϕp * log1p_r
         end
-        dμ = isfinite(r_p) ? (1.0 / (1.0 + r_p)) : 0.0
-        dϕ = if r_p < 1e-3
+        dμ_v = isfinite(r_p) ? (1.0 / (1.0 + r_p)) : 0.0
+        dϕ_v = if r_p < 1e-3
             r_p * r_p * (0.5 - r_p * (2.0 / 3.0 - r_p * (0.75 - r_p * (0.8 - (5.0 / 6.0) * r_p))))
         elseif isfinite(r_p)
             log1p_r - r_p / (1.0 + r_p)
         else
             log1p_r - 1.0
         end
-        return convert(T, v0) + convert(T, dμ) * (μf - convert(T, μp)) + convert(T, dϕ) * (ϕf - convert(T, ϕp))
+        dμ = μf - convert(T, μp)
+        dϕ = ϕf - convert(T, ϕp)
+        res = convert(T, v0) + convert(T, dμ_v) * dμ + convert(T, dϕ_v) * dϕ
+        if _is_nested_dual(μf) || _is_nested_dual(ϕf)
+            # Exact 2nd-order terms: g_μμ = -ϕ/(ϕ+μ)^2, g_μϕ = μ/(ϕ+μ)^2, g_ϕϕ = -μ^2/(ϕ*(ϕ+μ)^2)
+            l_sum = if μp == 0.0
+                log(ϕp)
+            elseif ϕp >= μp
+                log(ϕp) + log1p(μp / ϕp)
+            else
+                log(μp) + log1p(ϕp / μp)
+            end
+            l_gμμ = log(ϕp) - 2.0 * l_sum
+            gμμ = l_gμμ > 709.782712893384 ? -Inf : (l_gμμ < -745.1332191019412 ? 0.0 : -exp(l_gμμ))
+            gμϕ = if μp == 0.0
+                0.0
+            else
+                l_gμϕ = log(μp) - 2.0 * l_sum
+                l_gμϕ > 709.782712893384 ? Inf : (l_gμϕ < -745.1332191019412 ? 0.0 : exp(l_gμϕ))
+            end
+            gϕϕ = if μp == 0.0
+                0.0
+            else
+                l_gϕϕ = 2.0 * log(μp) - log(ϕp) - 2.0 * l_sum
+                l_gϕϕ > 709.782712893384 ? -Inf : (l_gϕϕ < -745.1332191019412 ? 0.0 : -exp(l_gϕϕ))
+            end
+            res += _scale_partials_safe(0.0, dμ * dμ, 0.5 * gμμ) +
+                   _scale_partials_safe(0.0, dμ * dϕ, gμϕ) +
+                   _scale_partials_safe(0.0, dϕ * dϕ, 0.5 * gϕϕ)
+        end
+        return res
     end
     if r_p < 1e-3
         # Exact Poisson-limit Horner expansion avoids μ/ϕ underflow & AD ∂/∂ϕ cancellation
@@ -603,6 +633,60 @@ end
         return μf * (one(T) - r * (convert(T, 0.5) - r * (convert(T, 1.0 / 3.0) - r * (convert(T, 0.25) - r * (convert(T, 0.2) - r / convert(T, 6.0))))))
     end
     return ϕf * _log1p_ratio(μf, ϕf)
+end
+
+# Combined `log(ϕ) - ϕ * log(1 + μ/ϕ)` for tiny `ϕ < 1e-150` with nested Duals:
+# avoids adding `(-Inf)` (from ∂²log(ϕ)/∂ϕ² = -1/ϕ²) and `(+Inf)` (from ∂²(-ϕ log(1+μ/ϕ))/∂ϕ² = +μ²/(ϕ(ϕ+μ)²)).
+@inline function _log_phi_minus_phi_log1p_ratio(μf::T, ϕf::T) where {T <: Real}
+    μp = _primal_val(μf)
+    ϕp = _primal_val(ϕf)
+    r_p = μp / ϕp
+    log1p_r = if isfinite(r_p) && r_p < 1e250
+        log1p(r_p)
+    else
+        dl = log(μp) - log(ϕp)
+        dl > 40.0 ? dl : (dl + log1p(exp(-dl)))
+    end
+    phi_l1p = if r_p < 1e-3
+        μp * (1.0 - r_p * (0.5 - r_p * (1.0 / 3.0 - r_p * (0.25 - r_p * (0.2 - r_p / 6.0)))))
+    else
+        ϕp * log1p_r
+    end
+    v0 = log(ϕp) - phi_l1p
+    h_μ = isfinite(r_p) ? -inv(1.0 + r_p) : 0.0
+    dϕ_l1p = if r_p < 1e-3
+        r_p * r_p * (0.5 - r_p * (2.0 / 3.0 - r_p * (0.75 - r_p * (0.8 - (5.0 / 6.0) * r_p))))
+    elseif isfinite(r_p)
+        log1p_r - r_p / (1.0 + r_p)
+    else
+        log1p_r - 1.0
+    end
+    h_ϕ = isinf(inv(ϕp)) ? Inf : (inv(ϕp) - dϕ_l1p)
+    l_sum = if μp == 0.0
+        log(ϕp)
+    elseif ϕp >= μp
+        log(ϕp) + log1p(μp / ϕp)
+    else
+        log(μp) + log1p(ϕp / μp)
+    end
+    l_hμμ = log(ϕp) - 2.0 * l_sum
+    h_μμ = l_hμμ > 709.782712893384 ? Inf : (l_hμμ < -745.1332191019412 ? 0.0 : exp(l_hμμ))
+    h_μϕ = if μp == 0.0
+        0.0
+    else
+        l_hμϕ = log(μp) - 2.0 * l_sum
+        l_hμϕ > 709.782712893384 ? -Inf : (l_hμϕ < -745.1332191019412 ? 0.0 : -exp(l_hμϕ))
+    end
+    l_hϕϕ = -2.0 * log(ϕp)
+    h_ϕϕ = l_hϕϕ > 709.782712893384 ? -Inf : -exp(l_hϕϕ)
+    dμ = μf - convert(T, μp)
+    dϕ = ϕf - convert(T, ϕp)
+    return convert(T, v0) +
+           _scale_partials_safe(0.0, dμ, h_μ) +
+           _scale_partials_safe(0.0, dϕ, h_ϕ) +
+           _scale_partials_safe(0.0, dμ * dμ, 0.5 * h_μμ) +
+           _scale_partials_safe(0.0, dμ * dϕ, h_μϕ) +
+           _scale_partials_safe(0.0, dϕ * dϕ, 0.5 * h_ϕϕ)
 end
 
 @inline function _ldexp_ad(x::T, e::Int) where {T <: Real}
@@ -718,37 +802,36 @@ end
     if has_inf_lμ || has_inf_lϕ
         # Exact non-cancelling chain rule when lμ or lϕ carries an infinite AD partial
         base = convert(T, _logpmf_negbin_logmean(y, lμp, ϕp))
-        res = base
-        if has_inf_lμ || !(lμ isa AbstractFloat)
-            slope_lμ = if diff_lp <= 0.0
-                e_d = exp(diff_lp)
-                (yp - ϕp * e_d) / (1.0 + e_d)
-            else
-                e_m = exp(-diff_lp)
-                (yp * e_m - ϕp) / (1.0 + e_m)
-            end
-            if slope_lμ != 0.0
-                res += _scale_partials_safe(0.0, lμ, slope_lμ)
-            end
+        slope_lμ = if diff_lp <= 0.0
+            e_d = exp(diff_lp)
+            (yp - ϕp * e_d) / (1.0 + e_d)
+        else
+            e_m = exp(-diff_lp)
+            (yp * e_m - ϕp) / (1.0 + e_m)
         end
-        if has_inf_lϕ || !(ϕf isa AbstractFloat)
-            # ∂/∂ϕ [loggamma(y+ϕ) - loggamma(ϕ) + y*lμ + ϕ*lϕ - (ϕ+y)*log(ϕ+μ)]
-            # = ∑_{j=1}^{y-1} 1/(ϕ+j) + (1/ϕ)*(exp(diff_lp) - (y-1))/(exp(diff_lp)+1) - log(1+exp(diff_lp)) + 1/(1+exp(-diff_lp))
-            log1p_ed = diff_lp > 40.0 ? diff_lp : (diff_lp > 0.0 ? (diff_lp + log1p(exp(-diff_lp))) : log1p(exp(diff_lp)))
-            sig_ed = diff_lp <= 0.0 ? (exp(diff_lp) / (1.0 + exp(diff_lp))) : (1.0 / (1.0 + exp(-diff_lp)))
-            slope_ϕ = if yp == 0
-                sig_ed - log1p_ed
-            else
-                num_rat = diff_lp <= 0.0 ? ((exp(diff_lp) - (yp - 1.0)) / (1.0 + exp(diff_lp))) :
-                                           ((1.0 - (yp - 1.0) * exp(-diff_lp)) / (1.0 + exp(-diff_lp)))
-                s_rest = (SpecialFunctions.digamma(yp + ϕp) - SpecialFunctions.digamma(1.0 + ϕp)) + sig_ed - log1p_ed
-                num_rat == 0.0 ? s_rest : (num_rat / ϕp + s_rest)
+        log1p_ed = diff_lp > 40.0 ? diff_lp : (diff_lp > 0.0 ? (diff_lp + log1p(exp(-diff_lp))) : log1p(exp(diff_lp)))
+        sig_ed = diff_lp <= 0.0 ? (exp(diff_lp) / (1.0 + exp(diff_lp))) : (1.0 / (1.0 + exp(-diff_lp)))
+        num_rat = yp == 0 ? 0.0 : (diff_lp <= 0.0 ? ((exp(diff_lp) - (yp - 1.0)) / (1.0 + exp(diff_lp))) :
+                                                    ((1.0 - (yp - 1.0) * exp(-diff_lp)) / (1.0 + exp(-diff_lp))))
+        s_rest = yp == 0 ? (sig_ed - log1p_ed) :
+                 ((SpecialFunctions.digamma(yp + ϕp) - SpecialFunctions.digamma(1.0 + ϕp)) + sig_ed - log1p_ed)
+        # Combine lμ and singular (num_rat / ϕp) * ϕf slot-by-slot so co-varying (μ, ϕ) never form (+Inf)+(-Inf)=NaN
+        t_comb = if has_inf_lμ && num_rat != 0.0 && isinf(num_rat / ϕp)
+            _combine_ratio_partials_2(0.0, lμ, slope_lμ, 1.0, ϕf, num_rat, ϕp)
+        else
+            r_tmp = zero(T)
+            if slope_lμ != 0.0 && (has_inf_lμ || !(lμ isa AbstractFloat))
+                r_tmp += _scale_partials_safe(0.0, lμ, slope_lμ)
             end
-            if slope_ϕ != 0.0
-                res += _scale_partials_safe(0.0, ϕf, slope_ϕ)
+            if num_rat != 0.0 && (has_inf_lϕ || !(ϕf isa AbstractFloat))
+                r_tmp += _scale_partials_log_safe(0.0, num_rat > 0.0 ? ϕf : -ϕf, log(abs(num_rat)) - log(ϕp))
             end
+            r_tmp
         end
-        return res
+        if s_rest != 0.0 && (has_inf_lϕ || !(ϕf isa AbstractFloat))
+            t_comb += _scale_partials_safe(0.0, ϕf, s_rest)
+        end
+        return base + t_comb
     end
     # lϕ - log_sum = -log1p(exp(diff_l)) = -(diff_l + log1p(exp(-diff_l))) when diff_l >= 0
     neg_l1p = if diff_lp >= 0
@@ -876,8 +959,19 @@ end
             yϕ = yf + ϕf
             lg_diff = (ϕf - one(T)) * log(yf) + (yϕ - T(0.5)) * log1p(ϕf / yf) - ϕf +
                       _stirling_B(yϕ) - _stirling_B(yf)
+            if 0.0 < ϕp < 1e-150 && (_is_nested_dual(ϕf) || _is_nested_dual(μf))
+                return lg_diff - SpecialFunctions.loggamma(ϕf + one(T)) +
+                       _log_phi_minus_phi_log1p_ratio(μf, ϕf) - yf * _log1p_ratio(ϕf, μf)
+            end
             return lg_diff - _safe_loggamma_ad(ϕf) - _phi_log1p_ratio(μf, ϕf) - yf * _log1p_ratio(ϕf, μf)
         end
+    end
+    if 0.0 < ϕp < 1e-150 && (_is_nested_dual(ϕf) || _is_nested_dual(μf))
+        return SpecialFunctions.loggamma(yf + ϕf) -
+               SpecialFunctions.loggamma(ϕf + one(T)) -
+               SpecialFunctions.loggamma(yf + one(T)) +
+               _log_phi_minus_phi_log1p_ratio(μf, ϕf) -
+               yf * _log1p_ratio(ϕf, μf)
     end
     return SpecialFunctions.loggamma(yf + ϕf) -
            _safe_loggamma_ad(ϕf) -
@@ -1081,8 +1175,30 @@ function _loglik_from_base(obs::NegativeBinomialReporting, sig::AbstractVector{<
         is_unf = _primal_val(μ_k) <= floatmin(Float64) * 1e6 && _primal_val(y_obs[k]) != 0
         if (is_ovf || is_unf) && isfinite(ρp) && isfinite(sp) && isfinite(bgp) &&
            ((ρp > 0 && sp > 0) || (is_unf && bgp > 0))
-            log_μ = _log_affine_mean_ad(ρ_T, sig_T, bg_T)
-            ll += _logpmf_negbin_logmean(y_obs[k], log_μ, obs.ϕ)
+            μp_k = _primal_val(μ_k)
+            ϕp_k = _primal_val(obs.ϕ)
+            yp_k = _primal_val(y_obs[k])
+            if is_unf && μp_k > 0.0 && ϕp_k > 0.0 && isfinite(ϕp_k) && isfinite(yp_k) && isinteger(yp_k) && yp_k >= 0 &&
+               !(μ_k isa AbstractFloat && obs.ϕ isa AbstractFloat) && !_is_nested_dual(μ_k) && !_is_nested_dual(obs.ϕ)
+                # Exact slot-by-slot combination on finite-partial (μ_k, ϕ) before log(μ_k) overflows ∂/∂μ to +Inf
+                lμp_k = log(μp_k)
+                diff_lp = lμp_k - log(ϕp_k)
+                v0 = _logpmf_negbin_logmean(yp_k, lμp_k, ϕp_k)
+                slope_lμ = diff_lp <= 0.0 ? ((yp_k - ϕp_k * exp(diff_lp)) / (1.0 + exp(diff_lp))) :
+                                            ((yp_k * exp(-diff_lp) - ϕp_k) / (1.0 + exp(-diff_lp)))
+                log1p_ed = diff_lp > 40.0 ? diff_lp : (diff_lp > 0.0 ? (diff_lp + log1p(exp(-diff_lp))) : log1p(exp(diff_lp)))
+                sig_ed = diff_lp <= 0.0 ? (exp(diff_lp) / (1.0 + exp(diff_lp))) : (1.0 / (1.0 + exp(-diff_lp)))
+                num_rat = yp_k == 0 ? 0.0 : (diff_lp <= 0.0 ? ((exp(diff_lp) - (yp_k - 1.0)) / (1.0 + exp(diff_lp))) :
+                                                              ((1.0 - (yp_k - 1.0) * exp(-diff_lp)) / (1.0 + exp(-diff_lp))))
+                s_rest = yp_k == 0 ? (sig_ed - log1p_ed) :
+                         ((SpecialFunctions.digamma(yp_k + ϕp_k) - SpecialFunctions.digamma(1.0 + ϕp_k)) + sig_ed - log1p_ed)
+                ϕ_T = convert(T, obs.ϕ)
+                ll += _combine_ratio_partials_2(v0, μ_k, slope_lμ, μp_k, ϕ_T, num_rat, ϕp_k) +
+                      _scale_partials_safe(0.0, ϕ_T, s_rest)
+            else
+                log_μ = _log_affine_mean_ad(ρ_T, sig_T, bg_T)
+                ll += _logpmf_negbin_logmean(y_obs[k], log_μ, obs.ϕ)
+            end
         else
             ll += _logpmf_negbin_mean_disp(y_obs[k], μ_k, obs.ϕ)
         end

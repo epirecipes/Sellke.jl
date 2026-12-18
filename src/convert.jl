@@ -2362,7 +2362,9 @@ function _chain_binomial_step!(u_next::AbstractVector{Int}, u::AbstractVector{In
         end
         lam = (rv_e > 0.0 ? rv_e : 0.0) * dt
         isfinite(lam) || throw(DomainError(lam, "Entry reaction Poisson mean overflowed to $lam at t=$t_eval."))
-        if lam > 0.0
+        if lam >= 9.0e18
+            throw(OverflowError("SellkeChainBinomial entry reaction Poisson mean $lam exceeds Int range at t=$t_eval."))
+        elseif lam > 0.0
             counts[r_idx] = rand(rng, Poisson(lam))
         end
     end

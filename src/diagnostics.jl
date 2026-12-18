@@ -633,6 +633,37 @@ function _gamma_logq_ad(a::Real, z::Real)
                 SpecialFunctions.loggamma(aa + one(T))
             end
             log_c = aa * _safe_log_ad(zz) - lg1pa
+            if _dual_has_inf(log_c) && !_is_nested_dual(aa) && !_is_nested_dual(zz)
+                lg1pa_p = a_primal < 1e-4 ?
+                    a_primal * (-0.5772156649015329 + a_primal * (0.8224670334241132 +
+                    a_primal * (-0.4006856343865314 + a_primal * (0.2705808084277845 -
+                    a_primal * 0.2073855510286740)))) :
+                    SpecialFunctions.loggamma(a_primal + 1.0)
+                log_c_p = a_primal * log(z_primal) - lg1pa_p
+                c_p = exp(log_c_p)
+                t_p = -z_primal
+                s1_p = t_p / (a_primal + 1.0)
+                ds1_da_p = -t_p / ((a_primal + 1.0) * (a_primal + 1.0))
+                for k in 2:60
+                    t_p *= -z_primal / Float64(k)
+                    ak = a_primal + Float64(k)
+                    add_k = t_p / ak
+                    s1_p += add_k
+                    ds1_da_p -= add_k / ak
+                    abs(add_k) <= 1e-16 * max(1.0, abs(s1_p)) && break
+                end
+                q0 = -expm1(log_c_p) - a_primal * c_p * s1_p
+                q0 > 0.0 || return convert(T, -Inf)
+                log_q0 = log(q0)
+                l_dz = log(a_primal) + (a_primal - 1.0) * log(z_primal) - z_primal - lg1pa_p - log_q0
+                dlogc_da = log(z_primal) - SpecialFunctions.digamma(a_primal + 1.0)
+                fac_a = -(dlogc_da * (1.0 + a_primal * s1_p) + s1_p + a_primal * ds1_da_p)
+                if !(aa isa AbstractFloat) && fac_a != 0.0
+                    l_da = log_c_p + log(abs(fac_a)) - log_q0
+                    return _combine_log_partials_2(log_q0, zz, -1.0, l_dz, aa, sign(fac_a), l_da)
+                end
+                return _scale_partials_log_safe(log_q0, -zz, l_dz)
+            end
             c_val = exp(log_c)
             term = -zz
             s1 = term / (aa + one(T))
@@ -685,7 +716,7 @@ function _gamma_logq_ad(a::Real, z::Real)
         r2 = _safe_div_ad(aa - convert(T, 2.0), zz)
         asym_s = one(T) + r1 * (one(T) + r2)
         log_pref = a_primal > 100.0 ?
-                   (_stirling_log_poisson_pdf_ad(aa, zz) - _safe_log_ad(zz)) :
+                   _stirling_log_poisson_pdf_ad(aa, zz) :
                    (-zz + (aa - one(T)) * _safe_log_ad(zz) - SpecialFunctions.loggamma(aa))
         return log_pref + log(asym_s)
     end
@@ -912,6 +943,106 @@ end
     return _scale_partials_safe(v0, x, slope)
 end
 
+# Extended-exponent (mantissa, exponent) Float64 arithmetic: eliminates intermediate
+# overflow/underflow across ±10^15 dynamic range while preserving exact bit-for-bit cancellation.
+@inline _fe_from_f64(x::Float64)::Tuple{Float64, Int} = x == 0.0 ? (0.0, 0) : frexp(x)
+@inline _fe_neg(a::Tuple{Float64, Int})::Tuple{Float64, Int} = (-a[1], a[2])
+@inline function _fe_mul(a::Tuple{Float64, Int}, b::Tuple{Float64, Int})::Tuple{Float64, Int}
+    (a[1] == 0.0 || b[1] == 0.0) && return (0.0, 0)
+    m, de = frexp(a[1] * b[1])
+    return (m, a[2] + b[2] + de)
+end
+@inline function _fe_div(a::Tuple{Float64, Int}, b::Tuple{Float64, Int})::Tuple{Float64, Int}
+    a[1] == 0.0 && return (0.0, 0)
+    m, de = frexp(a[1] / b[1])
+    return (m, a[2] - b[2] + de)
+end
+@inline function _fe_add(a::Tuple{Float64, Int}, b::Tuple{Float64, Int})::Tuple{Float64, Int}
+    a[1] == 0.0 && return b
+    b[1] == 0.0 && return a
+    if a[2] < b[2]
+        a, b = b, a
+    end
+    de = a[2] - b[2]
+    de > 60 && return a
+    s = a[1] + ldexp(b[1], -de)
+    s == 0.0 && return (0.0, 0)
+    m, dm = frexp(s)
+    return (m, a[2] + dm)
+end
+@inline function _fe_exp(l::Float64)::Tuple{Float64, Int}
+    if l == -Inf
+        return (0.0, 0)
+    end
+    k2 = round(Int, l / 0.6931471805599453)
+    r = (l - Float64(k2) * 0.6931471803691238) - Float64(k2) * 1.9082149292705877e-10
+    m, de = frexp(exp(r))
+    return (m, k2 + de)
+end
+@inline function _fe_to_f64(a::Tuple{Float64, Int}, log_mult::Float64 = 0.0)::Float64
+    m, e = a
+    m == 0.0 && return 0.0
+    isnan(m) && return NaN
+    if log_mult == 0.0
+        return ldexp(m, clamp(e, -2000, 2000))
+    elseif log_mult == -Inf
+        return copysign(0.0, m)
+    elseif log_mult == Inf
+        return copysign(Inf, m)
+    elseif isnan(log_mult)
+        return NaN
+    elseif abs(log_mult) > 1e6
+        return log_mult > 0.0 ? copysign(Inf, m) : copysign(0.0, m)
+    end
+    k2 = round(Int, log_mult / 0.6931471805599453)
+    r = (log_mult - Float64(k2) * 0.6931471803691238) - Float64(k2) * 1.9082149292705877e-10
+    return ldexp(m * exp(r), clamp(e + k2, -2000, 2000))
+end
+
+@inline function _combine_ratio_slot(px::Float64, ax::Float64, xp::Float64,
+                                     pθ::Float64, aθ::Float64, θp::Float64,
+                                     log_mult::Float64)::Float64
+    x_z = (px == 0.0) || (ax == 0.0)
+    θ_z = (pθ == 0.0) || (aθ == 0.0)
+    if x_z && θ_z
+        return 0.0
+    elseif x_z
+        (isnan(pθ) || isnan(aθ)) && return NaN
+        if isinf(pθ) || isinf(aθ)
+            return log_mult == -Inf ? 0.0 : copysign(Inf, pθ * aθ)
+        end
+        return _fe_to_f64(_fe_div(_fe_mul(_fe_from_f64(aθ), _fe_from_f64(pθ)), _fe_from_f64(θp)), log_mult)
+    elseif θ_z
+        (isnan(px) || isnan(ax)) && return NaN
+        if isinf(px) || isinf(ax)
+            return log_mult == -Inf ? 0.0 : copysign(Inf, px * ax)
+        end
+        return _fe_to_f64(_fe_div(_fe_mul(_fe_from_f64(ax), _fe_from_f64(px)), _fe_from_f64(xp)), log_mult)
+    end
+    (isnan(px) || isnan(ax) || isnan(pθ) || isnan(aθ)) && return NaN
+    if !isfinite(px) || !isfinite(ax) || !isfinite(pθ) || !isfinite(aθ)
+        inf1 = isinf(px) || isinf(ax)
+        inf2 = isinf(pθ) || isinf(aθ)
+        s1 = copysign(1.0, px) * copysign(1.0, ax)
+        s2 = copysign(1.0, pθ) * copysign(1.0, aθ)
+        if inf1 && inf2
+            return s1 == s2 ? (log_mult == -Inf ? 0.0 : s1 * Inf) : NaN
+        elseif inf1
+            return log_mult == -Inf ? 0.0 : s1 * Inf
+        else
+            return log_mult == -Inf ? 0.0 : s2 * Inf
+        end
+    end
+    # Common-denominator form preserves exact bit-for-bit cancellation for x = c * θ
+    f_xp = _fe_from_f64(xp)
+    f_θp = _fe_from_f64(θp)
+    num1 = _fe_mul(_fe_mul(_fe_from_f64(ax), _fe_from_f64(px)), f_θp)
+    num2 = _fe_mul(_fe_mul(_fe_from_f64(aθ), _fe_from_f64(pθ)), f_xp)
+    s_num = _fe_add(num1, num2)
+    s_num[1] == 0.0 && return 0.0
+    return _fe_to_f64(_fe_div(s_num, _fe_mul(f_xp, f_θp)), log_mult)
+end
+
 @inline function _combine_ratio_partials_2(v0::Float64,
                                            xT::T, ax::Float64, xp::Float64,
                                            θT::T, aθ::Float64, θp::Float64,
@@ -927,6 +1058,21 @@ end
         lx = log_mult + log(abs(ax)) - log(xp)
         return _scale_partials_log_safe(v0, ax > 0.0 ? xT : -xT, lx)
     end
+    if hasproperty(xT, :value) && hasproperty(xT, :partials) && xT.value isa Float64 &&
+       hasproperty(θT, :value) && hasproperty(θT, :partials) && θT.value isa Float64
+        ps = map((px, pθ) -> _combine_ratio_slot(Float64(px), ax, xp, Float64(pθ), aθ, θp, log_mult),
+                 xT.partials.values, θT.partials.values)
+        return T(v0, typeof(xT.partials)(ps))
+    elseif hasproperty(xT, :val) && hasproperty(xT, :der) && xT.val isa Float64 &&
+           hasproperty(θT, :val) && hasproperty(θT, :der) && θT.val isa Float64
+        return T(v0, _combine_ratio_slot(Float64(xT.der), ax, xp, Float64(θT.der), aθ, θp, log_mult))
+    elseif hasproperty(xT, :v) && hasproperty(xT, :der) && xT.v isa Float64 &&
+           hasproperty(θT, :v) && hasproperty(θT, :der) && θT.v isa Float64
+        return T(v0, _combine_ratio_slot(Float64(xT.der), ax, xp, Float64(θT.der), aθ, θp, log_mult))
+    end
+    # Fallback for nested Duals or exotic Real types (strip Float64 primals first)
+    dxT = xT - convert(T, _primal_f64(xT))
+    dθT = θT - convert(T, _primal_f64(θT))
     _, ex = frexp(xp)
     _, eθ = frexp(θp)
     if abs(ex - eθ) <= 500
@@ -939,7 +1085,7 @@ end
         if m > 0.0 && isfinite(m)
             nx = cx / m
             nθ = cθ / m
-            comb = convert(T, nx) * xT + convert(T, nθ) * θT
+            comb = convert(T, nx) * dxT + convert(T, nθ) * dθT
             l_tot = log_mult + log(m) - log(xp) - log(sx_p)
             return _scale_partials_log_safe(v0, comb, l_tot)
         end
@@ -954,8 +1100,186 @@ end
         nx = sign(ax) * exp(lx - l_max)
         nθ = sign(aθ) * exp(lθ - l_max)
     end
-    comb = convert(T, nx) * xT + convert(T, nθ) * θT
+    comb = convert(T, nx) * dxT + convert(T, nθ) * dθT
     return _scale_partials_log_safe(v0, comb, l_max)
+end
+
+@inline function _combine_log_slot_2(p1::Float64, s1::Float64, l1::Float64,
+                                     p2::Float64, s2::Float64, l2::Float64)::Float64
+    z1 = (p1 == 0.0) || (s1 == 0.0) || (l1 == -Inf)
+    z2 = (p2 == 0.0) || (s2 == 0.0) || (l2 == -Inf)
+    if z1 && z2
+        return 0.0
+    elseif z1
+        return _scale_log_partial(copysign(abs(p2), p2 * s2), l2)
+    elseif z2
+        return _scale_log_partial(copysign(abs(p1), p1 * s1), l1)
+    end
+    (isnan(p1) || isnan(p2) || isnan(l1) || isnan(l2)) && return NaN
+    t1_s = copysign(1.0, p1) * copysign(1.0, s1)
+    t2_s = copysign(1.0, p2) * copysign(1.0, s2)
+    inf1 = isinf(p1) || (isinf(l1) && l1 > 0.0)
+    inf2 = isinf(p2) || (isinf(l2) && l2 > 0.0)
+    if inf1 && inf2
+        return t1_s == t2_s ? (t1_s * Inf) : NaN
+    elseif inf1
+        return t1_s * Inf
+    elseif inf2
+        return t2_s * Inf
+    end
+    lt1 = log(abs(p1)) + l1
+    lt2 = log(abs(p2)) + l2
+    if lt1 < lt2
+        lt1, lt2 = lt2, lt1
+        t1_s, t2_s = t2_s, t1_s
+    end
+    if t1_s == t2_s
+        ls = lt1 + log1p(exp(lt2 - lt1))
+    else
+        lt2 == lt1 && return 0.0
+        ls = lt1 + log(-expm1(lt2 - lt1))
+    end
+    ls > 709.782712893384 && return t1_s * Inf
+    ls < -745.1332191019412 && return copysign(0.0, t1_s)
+    return t1_s * exp(ls)
+end
+
+@inline function _combine_log_partials_2(v0::Float64,
+                                         x1::T, s1::Float64, l1::Float64,
+                                         x2::T, s2::Float64, l2::Float64) where {T <: Real}
+    z1 = (s1 == 0.0) || (x1 isa AbstractFloat) || (l1 == -Inf)
+    z2 = (s2 == 0.0) || (x2 isa AbstractFloat) || (l2 == -Inf)
+    if z1 && z2
+        return convert(T, v0)
+    elseif z1
+        return _scale_partials_log_safe(v0, s2 > 0.0 ? x2 : -x2, l2)
+    elseif z2
+        return _scale_partials_log_safe(v0, s1 > 0.0 ? x1 : -x1, l1)
+    end
+    if hasproperty(x1, :value) && hasproperty(x1, :partials) && x1.value isa Float64 &&
+       hasproperty(x2, :value) && hasproperty(x2, :partials) && x2.value isa Float64
+        ps = map((p1, p2) -> _combine_log_slot_2(Float64(p1), s1, l1, Float64(p2), s2, l2),
+                 x1.partials.values, x2.partials.values)
+        return T(v0, typeof(x1.partials)(ps))
+    elseif hasproperty(x1, :val) && hasproperty(x1, :der) && x1.val isa Float64 &&
+           hasproperty(x2, :val) && hasproperty(x2, :der) && x2.val isa Float64
+        return T(v0, _combine_log_slot_2(Float64(x1.der), s1, l1, Float64(x2.der), s2, l2))
+    elseif hasproperty(x1, :v) && hasproperty(x1, :der) && x1.v isa Float64 &&
+           hasproperty(x2, :v) && hasproperty(x2, :der) && x2.v isa Float64
+        return T(v0, _combine_log_slot_2(Float64(x1.der), s1, l1, Float64(x2.der), s2, l2))
+    end
+    return _scale_partials_log_safe(v0, s1 > 0.0 ? x1 : -x1, l1) +
+           _scale_partials_log_safe(0.0, s2 > 0.0 ? x2 : -x2, l2)
+end
+
+@inline function _lognormal_logpdf_slot(px::Float64, xp::Float64, pμ::Float64,
+                                        pσ::Float64, σp::Float64, zp_ln::Float64,
+                                        lp_mult::Float64, neg_sign::Bool)::Float64
+    (px == 0.0 && pμ == 0.0 && pσ == 0.0) && return 0.0
+    (isnan(px) || isnan(pμ) || isnan(pσ)) && return NaN
+    if isfinite(px) && isfinite(pμ) && isfinite(pσ)
+        d_lx = _fe_div(_fe_from_f64(px), _fe_from_f64(xp))
+        d_lσ = _fe_div(_fe_from_f64(pσ), _fe_from_f64(σp))
+        d_y = _fe_add(d_lx, _fe_from_f64(-pμ))
+        d_z = _fe_add(_fe_div(d_y, _fe_from_f64(σp)), _fe_mul(_fe_from_f64(-zp_ln), d_lσ))
+        res_fe = _fe_add(_fe_add(_fe_neg(d_lx), _fe_neg(d_lσ)), _fe_mul(_fe_from_f64(-zp_ln), d_z))
+        neg_sign && (res_fe = _fe_neg(res_fe))
+        return _fe_to_f64(res_fe, lp_mult)
+    end
+    s_acc = 0.0
+    if isinf(px)
+        q_zs = zp_ln / σp
+        s_cx = zp_ln == 0.0 ? -1.0 : ((isinf(q_zs) || abs(q_zs) > 1e150) ? -sign(zp_ln) :
+                                      (1.0 + q_zs == 0.0 ? 0.0 : -sign(1.0 + q_zs)))
+        if s_cx != 0.0
+            s_acc = copysign(1.0, px) * s_cx
+        end
+    end
+    if isinf(pμ) && zp_ln != 0.0
+        s_t = copysign(1.0, pμ) * sign(zp_ln)
+        if s_acc == 0.0
+            s_acc = s_t
+        elseif s_acc != s_t
+            return NaN
+        end
+    end
+    if isinf(pσ) && zp_ln * zp_ln != 1.0
+        s_t = copysign(1.0, pσ) * sign(zp_ln * zp_ln - 1.0)
+        if s_acc == 0.0
+            s_acc = s_t
+        elseif s_acc != s_t
+            return NaN
+        end
+    end
+    s_acc == 0.0 && return 0.0
+    neg_sign && (s_acc = -s_acc)
+    return lp_mult == -Inf ? 0.0 : (s_acc * Inf)
+end
+
+@inline function _lognormal_logpdf_partials(v0::Float64, lp_mult::Float64, neg_sign::Bool,
+                                            xT::T, xp::Float64, μT::T,
+                                            σT::T, σp::Float64, zp_ln::Float64) where {T <: Real}
+    if hasproperty(xT, :value) && hasproperty(xT, :partials) && xT.value isa Float64 &&
+       hasproperty(μT, :value) && hasproperty(μT, :partials) && μT.value isa Float64 &&
+       hasproperty(σT, :value) && hasproperty(σT, :partials) && σT.value isa Float64
+        ps = map((px, pμ, pσ) -> _lognormal_logpdf_slot(Float64(px), xp, Float64(pμ), Float64(pσ), σp, zp_ln, lp_mult, neg_sign),
+                 xT.partials.values, μT.partials.values, σT.partials.values)
+        return T(v0, typeof(xT.partials)(ps))
+    elseif hasproperty(xT, :val) && hasproperty(xT, :der) && xT.val isa Float64 &&
+           hasproperty(μT, :val) && hasproperty(μT, :der) && μT.val isa Float64 &&
+           hasproperty(σT, :val) && hasproperty(σT, :der) && σT.val isa Float64
+        return T(v0, _lognormal_logpdf_slot(Float64(xT.der), xp, Float64(μT.der), Float64(σT.der), σp, zp_ln, lp_mult, neg_sign))
+    elseif hasproperty(xT, :v) && hasproperty(xT, :der) && xT.v isa Float64 &&
+           hasproperty(μT, :v) && hasproperty(μT, :der) && μT.v isa Float64 &&
+           hasproperty(σT, :v) && hasproperty(σT, :der) && σT.v isa Float64
+        return T(v0, _lognormal_logpdf_slot(Float64(xT.der), xp, Float64(μT.der), Float64(σT.der), σp, zp_ln, lp_mult, neg_sign))
+    end
+    q_zs = zp_ln / σp
+    dx_num = (isinf(q_zs) || abs(q_zs) > 1e150) ? (-sign(zp_ln)) : (-(1.0 + q_zs))
+    dσ_num = zp_ln * zp_ln - 1.0
+    sgn = neg_sign ? -1.0 : 1.0
+    res = _combine_ratio_partials_2(v0, xT, sgn * dx_num, xp, σT, sgn * dσ_num, σp, lp_mult)
+    if !(μT isa AbstractFloat) && zp_ln != 0.0
+        res += _scale_partials_log_safe(0.0, (sgn * zp_ln) > 0.0 ? μT : -μT, lp_mult + log(abs(zp_ln)) - log(σp))
+    end
+    return res
+end
+
+@inline function _lognormal_tail_slot(px::Float64, xp::Float64, pμ::Float64,
+                                      pσ::Float64, σp::Float64, w_p::Float64,
+                                      log_mult::Float64, neg_sign::Bool)::Float64
+    (px == 0.0 && pμ == 0.0 && pσ == 0.0) && return 0.0
+    (isnan(px) || isnan(pμ) || isnan(pσ)) && return NaN
+    if isfinite(px) && isfinite(pμ) && isfinite(pσ)
+        d_lx = _fe_div(_fe_from_f64(px), _fe_from_f64(xp))
+        d_lσ = _fe_div(_fe_from_f64(pσ), _fe_from_f64(σp))
+        d_y = _fe_add(d_lx, _fe_from_f64(-pμ))
+        d_w = _fe_add(_fe_div(d_y, _fe_from_f64(σp)), _fe_mul(_fe_from_f64(-w_p), d_lσ))
+        neg_sign && (d_w = _fe_neg(d_w))
+        return _fe_to_f64(d_w, log_mult)
+    end
+    return 0.0
+end
+
+@inline function _lognormal_tail_partials(v0::Float64, log_mult::Float64, neg_sign::Bool,
+                                          xT::T, xp::Float64, μT::T,
+                                          σT::T, σp::Float64, w_p::Float64) where {T <: Real}
+    if hasproperty(xT, :value) && hasproperty(xT, :partials) && xT.value isa Float64 &&
+       hasproperty(μT, :value) && hasproperty(μT, :partials) && μT.value isa Float64 &&
+       hasproperty(σT, :value) && hasproperty(σT, :partials) && σT.value isa Float64
+        ps = map((px, pμ, pσ) -> _lognormal_tail_slot(Float64(px), xp, Float64(pμ), Float64(pσ), σp, w_p, log_mult, neg_sign),
+                 xT.partials.values, μT.partials.values, σT.partials.values)
+        return T(v0, typeof(xT.partials)(ps))
+    elseif hasproperty(xT, :val) && hasproperty(xT, :der) && xT.val isa Float64 &&
+           hasproperty(μT, :val) && hasproperty(μT, :der) && μT.val isa Float64 &&
+           hasproperty(σT, :val) && hasproperty(σT, :der) && σT.val isa Float64
+        return T(v0, _lognormal_tail_slot(Float64(xT.der), xp, Float64(μT.der), Float64(σT.der), σp, w_p, log_mult, neg_sign))
+    elseif hasproperty(xT, :v) && hasproperty(xT, :der) && xT.v isa Float64 &&
+           hasproperty(μT, :v) && hasproperty(μT, :der) && μT.v isa Float64 &&
+           hasproperty(σT, :v) && hasproperty(σT, :der) && σT.v isa Float64
+        return T(v0, _lognormal_tail_slot(Float64(xT.der), xp, Float64(μT.der), Float64(σT.der), σp, w_p, log_mult, neg_sign))
+    end
+    return convert(T, v0)
 end
 
 @inline function _log1mexp_ad(lq::T) where {T <: Real}
@@ -1059,9 +1383,21 @@ end
         xp <= 0.0 && return T(-Inf)
         isinf(xp) && return zero(T)
         # F(x) = 0.5 * erfc(-z), where z = (log(x) - μ) / (σ * sqrt(2))
-        nz = _safe_div_ad(convert(T, μ) - _safe_log_ad(convert(T, x)), convert(T, σ) * convert(T, sqrt(2.0)))
+        xT_ln = convert(T, x)
+        μT_ln = convert(T, μ)
+        σT_ln = convert(T, σ)
+        nz = _safe_div_ad(μT_ln - _safe_log_ad(xT_ln), σT_ln * convert(T, sqrt(2.0)))
         nzp = _primal_f64(nz)
-        nzp < -27.0 && return zero(T)
+        if nzp < -7.0 && (_dual_has_inf(nz) || nzp < -27.0)
+            if !_is_nested_dual(xT_ln) && !_is_nested_dual(μT_ln) && !_is_nested_dual(σT_ln)
+                σp_ln = _primal_f64(σT_ln)
+                w_p = -sqrt(2.0) * nzp
+                return _lognormal_tail_partials(0.0, -nzp * nzp - 0.5 * log(2π), false,
+                                                xT_ln, xp, μT_ln, σT_ln, σp_ln, w_p)
+            elseif nzp < -27.29
+                return zero(T)
+            end
+        end
         if nzp > 1e153
             return _scale_partials_safe(-Inf, nz, -Inf)
         elseif nzp > 1e9
@@ -1403,7 +1739,11 @@ end
             ez = exp(up)
             lpp = log(kp) - log(λp) + (kp - 1.0) * lrp - ez
             dα = 1.0 / kp - lrp * expm1(up)
-            ax_w = kp == 1.0 ? -ez : (kp - 1.0 - kp * ez)
+            if kp == 1.0
+                return _combine_ratio_partials_2(lpp, xT, -1.0, λp, λT, expm1(up), λp) +
+                       _scale_partials_safe(0.0, kT, dα)
+            end
+            ax_w = kp - 1.0 - kp * ez
             aλ_w = kp * expm1(up)
             return _combine_ratio_partials_2(lpp, xT, ax_w, xp, λT, aλ_w, λp) + _scale_partials_safe(0.0, kT, dα)
         end
@@ -1472,13 +1812,10 @@ end
         zp_ln = _primal_f64(z)
         if abs(zp_ln) > 1e153
             return _scale_partials_safe(-Inf, z, -copysign(Inf, zp_ln))
-        elseif _dual_has_inf(lx) || _dual_has_inf(z)
+        elseif (_dual_has_inf(lx) || _dual_has_inf(z)) && !_is_nested_dual(xT) && !_is_nested_dual(μT) && !_is_nested_dual(σT)
             σp = _primal_f64(σT)
             lpp = -log(xp) - log(σp) - 0.5 * log(2π) - 0.5 * zp_ln * zp_ln
-            dx_num = -(1.0 + zp_ln / σp)
-            dσ_num = zp_ln * zp_ln - 1.0
-            dμ_val = zp_ln / σp
-            return _combine_ratio_partials_2(lpp, xT, dx_num, xp, σT, dσ_num, σp) + _scale_partials_safe(0.0, μT, dμ_val)
+            return _lognormal_logpdf_partials(lpp, 0.0, false, xT, xp, μT, σT, σp, zp_ln)
         end
         z2 = z * z
         return -lx - _safe_log_ad(σT) - convert(T, 0.5 * log(2π)) - convert(T, 0.5) * z2
@@ -1647,7 +1984,19 @@ end
             return _scale_partials_safe(-Inf, u, -Inf)
         end
         ez = exp(up)
-        ez == 0.0 && return zero(T)
+        if ez == 0.0
+            if !_is_nested_dual(kT) && !_is_nested_dual(λT) && !_is_nested_dual(xT)
+                kp = _primal_f64(kT)
+                λp = _primal_f64(λT)
+                lrp = log(xp) - log(λp)
+                res = _combine_ratio_partials_2(0.0, xT, -1.0, xp, λT, 1.0, λp, log(kp) + up)
+                if !(kT isa AbstractFloat) && lrp != 0.0
+                    res += _scale_partials_log_safe(0.0, lrp > 0.0 ? -kT : kT, up + log(abs(lrp)))
+                end
+                return res
+            end
+            return zero(T)
+        end
         if _dual_has_inf(log_z)
             kp = _primal_f64(kT)
             λp = _primal_f64(λT)
@@ -1683,17 +2032,35 @@ end
                 lp_p = kp * (log(xp) - log(θp)) - SpecialFunctions.loggamma(kp + 1.0)
                 lp_p < -745.1332191019412 ? 0.0 : (lp_p > -0.6931471805599453 ? log(-expm1(lp_p)) : log1p(-exp(lp_p)))
             end : _safe_logccdf(Gamma(kp, 1.0), zp)
-            log_pdf_z = (zp > 0.0 && kp > 100.0) ? (_stirling_log_poisson_pdf_f64(kp, zp) + log(zp)) :
-                        (kp * (log(xp) - log(θp)) - zp - SpecialFunctions.loggamma(kp))
-            res = _combine_ratio_partials_2(logq0, xT, -1.0, xp, θT, 1.0, θp, log_pdf_z - logq0)
+            log_mult_g = if kp == 1.0 && zp > 0.0
+                log(zp)
+            elseif zp > 1e8 * max(1.0, kp)
+                log(zp) - log1p(((kp - 1.0) / zp) * (1.0 + (kp - 2.0) / zp))
+            elseif zp > max(50.0, 15.0 * abs(kp))
+                inv_z_p = 1.0 / zp
+                R_p = 1.0
+                t_p = 1.0
+                for m_i in 1:18
+                    nxt_p = t_p * (kp - Float64(m_i)) * inv_z_p
+                    m_i > 1 && abs(nxt_p) > abs(t_p) && break
+                    t_p = nxt_p
+                    R_p += t_p
+                    abs(t_p) <= 1e-16 * abs(R_p) && break
+                end
+                log(zp) - log(R_p)
+            else
+                log_pdf_z = (zp > 0.0 && kp > 100.0) ? (_stirling_log_poisson_pdf_f64(kp, zp) + log(zp)) :
+                            (kp * (log(xp) - log(θp)) - zp - SpecialFunctions.loggamma(kp))
+                log_pdf_z - logq0
+            end
+            res = _combine_ratio_partials_2(logq0, xT, -1.0, xp, θT, 1.0, θp, log_mult_g)
             if !(kT isa AbstractFloat) && zp > 0.0
                 res += _gamma_logq_ad(kT, convert(T, zp)) - convert(T, logq0)
             elseif !(kT isa AbstractFloat) && zp == 0.0
                 lp_p = kp * (log(xp) - log(θp)) - SpecialFunctions.loggamma(kp + 1.0)
-                if exp(lp_p) > 0.0
-                    p0 = exp(lp_p)
-                    dk = -p0 * ((log(xp) - log(θp)) - SpecialFunctions.digamma(kp + 1.0)) / max(1e-300, 1.0 - p0)
-                    res += _scale_partials_safe(0.0, kT, dk)
+                fac_k = -((log(xp) - log(θp)) - SpecialFunctions.digamma(kp + 1.0))
+                if fac_k != 0.0 && isfinite(logq0)
+                    res += _scale_partials_log_safe(0.0, fac_k > 0.0 ? kT : -kT, lp_p + log(abs(fac_k)) - logq0)
                 end
             end
             return res
@@ -1726,9 +2093,21 @@ end
         if μ isa Float64 && σ isa Float64 && x isa AbstractFloat
             return Distributions.logccdf(d, xp)
         end
-        z = _safe_div_ad(_safe_log_ad(convert(T, x)) - convert(T, μ), convert(T, σ) * convert(T, sqrt(2.0)))
+        xT_ln = convert(T, x)
+        μT_ln = convert(T, μ)
+        σT_ln = convert(T, σ)
+        z = _safe_div_ad(_safe_log_ad(xT_ln) - μT_ln, σT_ln * convert(T, sqrt(2.0)))
         zp_ln = _primal_f64(z)
-        zp_ln < -27.0 && return zero(T)
+        if zp_ln < -7.0 && (_dual_has_inf(z) || zp_ln < -27.0)
+            if !_is_nested_dual(xT_ln) && !_is_nested_dual(μT_ln) && !_is_nested_dual(σT_ln)
+                σp_ln = _primal_f64(σT_ln)
+                w_p = sqrt(2.0) * zp_ln
+                return _lognormal_tail_partials(0.0, -zp_ln * zp_ln - 0.5 * log(2π), true,
+                                                xT_ln, xp, μT_ln, σT_ln, σp_ln, w_p)
+            elseif zp_ln < -27.29
+                return zero(T)
+            end
+        end
         if zp_ln > 1e153
             return _scale_partials_safe(-Inf, z, -Inf)
         elseif zp_ln > 1e9

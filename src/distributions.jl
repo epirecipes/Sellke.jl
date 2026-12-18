@@ -289,13 +289,20 @@ function weibull_mean_cv(μ::Real, cv::Real)
         targetT = log1p(cvT * cvT)
         oneT = one(T)
         twoT = convert(T, 2.0)
-        for _ in 1:2
-            invk = oneT / kT
-            u1 = oneT + invk
-            u2 = oneT + twoT * invk
-            fv = SpecialFunctions.loggamma(u2) - twoT * SpecialFunctions.loggamma(u1) - targetT
-            df = (twoT * invk * invk) * (SpecialFunctions.digamma(u1) - SpecialFunctions.digamma(u2))
-            kT = kT - fv / df
+        if _dual_has_inf(cvT) && !_is_nested_dual(cvT)
+            invk0 = 1.0 / k0
+            df0 = (2.0 * invk0 * invk0) * (SpecialFunctions.digamma(1.0 + invk0) - SpecialFunctions.digamma(1.0 + 2.0 * invk0))
+            slope_k = (2.0 * cv0) / ((1.0 + cv0 * cv0) * df0)
+            kT = _scale_partials_safe(k0, cvT, slope_k)
+        else
+            for _ in 1:2
+                invk = oneT / kT
+                u1 = oneT + invk
+                u2 = oneT + twoT * invk
+                fv = SpecialFunctions.loggamma(u2) - twoT * SpecialFunctions.loggamma(u1) - targetT
+                df = (twoT * invk * invk) * (SpecialFunctions.digamma(u1) - SpecialFunctions.digamma(u2))
+                kT = kT - fv / df
+            end
         end
         inv_kT = _safe_div_ad(one(T), kT)
     end
@@ -316,7 +323,42 @@ function weibull_mean_sd(μ::Real, σ::Real)
     (isfinite(μ0) && μ0 > 0.0) || throw(DomainError(μ, "weibull_mean_sd requires mean μ > 0."))
     (isfinite(σ0) && σ0 > 0.0) || throw(DomainError(σ, "weibull_mean_sd requires sd σ > 0."))
     T = promote_type(typeof(float(μ)), typeof(float(σ)))
-    return weibull_mean_cv(convert(T, μ), _safe_div_ad(convert(T, σ), convert(T, μ)))
+    μT = convert(T, μ)
+    σT = convert(T, σ)
+    cvT = _safe_div_ad(σT, μT)
+    w = weibull_mean_cv(μT, cvT)
+    if _dual_has_inf(cvT) && !_is_nested_dual(μT) && !_is_nested_dual(σT)
+        k0 = _primal_f64(Distributions.shape(w))
+        cv0 = _primal_f64(cvT)
+        invk0 = 1.0 / k0
+        lg0 = SpecialFunctions.loggamma(1.0 + invk0)
+        λ0 = lg0 > 650.0 ? exp(log(μ0) - lg0) : (μ0 / exp(lg0))
+        c_λ = if cv0 < 1e-4
+            ζ2 = π * π / 6.0
+            ζ3 = 1.2020569031595942
+            ζ4 = (π * π) * (π * π) / 90.0
+            c1 = ζ3 / ζ2
+            c2 = 2.5 * c1 * c1 - 1.75 * ζ4 / ζ2
+            x0 = (cv0 / sqrt(ζ2)) * (1.0 - 0.25 * (cv0 * cv0))
+            dx0_dcv = (1.0 - 0.75 * cv0 * cv0) / sqrt(ζ2)
+            dinvk_dcv = dx0_dcv * (1.0 + x0 * (2.0 * c1 + 3.0 * c2 * x0))
+            SpecialFunctions.digamma(1.0 + invk0) * dinvk_dcv
+        else
+            (cv0 / (1.0 + cv0 * cv0)) * SpecialFunctions.digamma(1.0 + invk0) /
+            (SpecialFunctions.digamma(1.0 + 2.0 * invk0) - SpecialFunctions.digamma(1.0 + invk0))
+        end
+        f_μ = 1.0 + cv0 * c_λ
+        f_σ = -c_λ
+        λT = convert(T, λ0)
+        if f_μ != 0.0
+            λT += _scale_partials_log_safe(0.0, f_μ > 0.0 ? μT : -μT, log(abs(f_μ)) - lg0)
+        end
+        if f_σ != 0.0
+            λT += _scale_partials_log_safe(0.0, f_σ > 0.0 ? σT : -σT, log(abs(f_σ)) - lg0)
+        end
+        return Weibull(Distributions.shape(w), λT)
+    end
+    return w
 end
 
 """
@@ -1171,6 +1213,54 @@ end
     return log(xs) - convert(T, Float64(sh) * log(2.0))
 end
 
+@inline function _dual_max_abs_partial(x)::Float64
+    x isa Union{AbstractFloat, Integer} && return 0.0
+    m = 0.0
+    if hasproperty(x, :partials)
+        for p in x.partials
+            pm = max(abs(_primal_f64(p)), _dual_max_abs_partial(p))
+            isnan(pm) && return Inf
+            pm > m && (m = pm)
+        end
+    elseif hasproperty(x, :der)
+        p = getproperty(x, :der)
+        pm = max(abs(_primal_f64(p)), _dual_max_abs_partial(p))
+        isnan(pm) && return Inf
+        pm > m && (m = pm)
+    end
+    if hasproperty(x, :value)
+        vm = _dual_max_abs_partial(getproperty(x, :value))
+        isnan(vm) && return Inf
+        vm > m && (m = vm)
+    elseif hasproperty(x, :val)
+        vm = _dual_max_abs_partial(getproperty(x, :val))
+        isnan(vm) && return Inf
+        vm > m && (m = vm)
+    end
+    return m
+end
+
+@inline function _dual_has_nan(x)::Bool
+    if x isa Union{AbstractFloat, Integer}
+        return isnan(x)
+    end
+    isnan(_primal_val(x)) && return true
+    if hasproperty(x, :partials)
+        for p in x.partials
+            _dual_has_nan(p) && return true
+        end
+    end
+    if hasproperty(x, :der) && _dual_has_nan(getproperty(x, :der))
+        return true
+    end
+    if hasproperty(x, :value) && _dual_has_nan(getproperty(x, :value))
+        return true
+    elseif hasproperty(x, :val) && _dual_has_nan(getproperty(x, :val))
+        return true
+    end
+    return false
+end
+
 @inline function _safe_div_ad(a::T, b::T) where {T <: Real}
     bp = _primal_f64(b)
     if (a isa AbstractFloat && b isa AbstractFloat) || (1e-150 < abs(bp) < 1e150) || bp == 0.0 || !isfinite(bp)
@@ -1181,22 +1271,26 @@ end
     isinf(q) && return convert(T, q)
     num = q == 0.0 ? a : (a - convert(T, q) * b)
     _, e = frexp(bp)
+    s_lin = ldexp(1.0, clamp(-e, -1020, 1020))
+    b_sl = b * s_lin
     nested = _is_nested_dual(a) || _is_nested_dual(b)
     if nested
+        if !_dual_has_inf(b_sl) && abs(bp * s_lin) >= 1e-150 && abs(bp * s_lin) <= 1e150
+            q_sl = convert(T, q) + (num * s_lin) / b_sl
+            _dual_has_nan(q_sl) || return q_sl
+        end
         s_n = ldexp(1.0, clamp(-e, -500, 500))
         b_sn = b * s_n
         if !_dual_has_inf(b_sn) && abs(bp * s_n) >= 1e-150 && abs(bp * s_n) <= 1e150
-            return convert(T, q) + (num * s_n) / b_sn
+            q_sn = convert(T, q) + (num * s_n) / b_sn
+            _dual_has_nan(q_sn) || return q_sn
         end
-        s_lin = ldexp(1.0, clamp(-e, -1020, 1020))
         return convert(T, q) + (num * s_lin) / (bp * s_lin)
     end
-    s = ldexp(1.0, clamp(-e, -1020, 1020))
-    b_s = b * s
-    if _dual_has_inf(b_s)
-        return convert(T, q) + (num * s) / (bp * s)
+    if _dual_has_inf(b_sl)
+        return convert(T, q) + (num * s_lin) / (bp * s_lin)
     end
-    return convert(T, q) + (num * s) / b_s
+    return convert(T, q) + (num * s_lin) / b_sl
 end
 
 # R27-M10 / R27-M11: Shared near-unity log-ratio helper preserving adjacent-ULP discrimination
@@ -1219,6 +1313,16 @@ end
         t <= 0.0 && return 1.0
         isinf(t) && return 0.0
         return clamp(exp(_safe_logccdf(d, t)), 0.0, 1.0)
+    elseif d isa Gamma || d isa Erlang
+        t <= 0.0 && return 1.0
+        isinf(t) && return 0.0
+        k = Float64(Distributions.shape(d))
+        θ = Float64(Distributions.scale(d))
+        if t / θ == 0.0
+            lp = k * (log(t) - log(θ)) - SpecialFunctions.loggamma(k + 1.0)
+            return lp < -745.1332191019412 ? 1.0 : clamp(-expm1(lp), 0.0, 1.0)
+        end
+        return Float64(Distributions.ccdf(d, t))
     elseif d isa Distributions.MixtureModel
         ps = Distributions.probs(d)
         cs = Distributions.components(d)
@@ -1280,6 +1384,16 @@ end
         lc = _safe_logccdf(d, t)
         isfinite(lc) || return 1.0
         return clamp(-expm1(lc), 0.0, 1.0)
+    elseif d isa Gamma || d isa Erlang
+        t <= 0.0 && return 0.0
+        isinf(t) && return 1.0
+        k = Float64(Distributions.shape(d))
+        θ = Float64(Distributions.scale(d))
+        if t / θ == 0.0
+            lp = k * (log(t) - log(θ)) - SpecialFunctions.loggamma(k + 1.0)
+            return lp < -745.1332191019412 ? 0.0 : clamp(exp(lp), 0.0, 1.0)
+        end
+        return Float64(Distributions.cdf(d, t))
     elseif d isa Distributions.MixtureModel
         ps = Distributions.probs(d)
         cs = Distributions.components(d)
@@ -1549,8 +1663,12 @@ end
         isinf(t) && return -Inf
         k = Float64(Distributions.shape(d))
         θ = Float64(Distributions.scale(d))
+        z = t / θ
+        if z == 0.0
+            lp = k * (log(t) - log(θ)) - SpecialFunctions.loggamma(k + 1.0)
+            return lp < -745.1332191019412 ? 0.0 : (lp > -0.6931471805599453 ? log(-expm1(lp)) : log1p(-exp(lp)))
+        end
         if k > 50.0
-            z = t / θ
             isinf(z) && return -Inf
             p, q = SpecialFunctions.gamma_inc(k, z, 0)
             if !(q > floatmin(Float64) && isfinite(q))

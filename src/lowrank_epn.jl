@@ -764,8 +764,8 @@ struct GammaLinearTraits <: AbstractCorrelatedTraits
     corr::Float64
     function GammaLinearTraits(sus_shape::Real; inf_mean::Real = 1.0, corr::Real = 0.5)
         k, b, r = Float64(sus_shape), Float64(inf_mean), Float64(corr)
-        (isfinite(k) && k > 0.0 && isfinite(b) && b > 0.0 && isfinite(r) && 0.0 <= r <= 1.0) ||
-            throw(ArgumentError("GammaLinearTraits requires sus_shape > 0, inf_mean > 0, corr ∈ [0, 1]."))
+        (isfinite(k) && k > 0.0 && isfinite(inv(k)) && isfinite(b) && b > 0.0 && isfinite(r) && 0.0 <= r <= 1.0) ||
+            throw(ArgumentError("GammaLinearTraits requires sus_shape > 0 with finite 1/sus_shape, inf_mean > 0, corr ∈ [0, 1]."))
         return new(k, b, r)
     end
 end

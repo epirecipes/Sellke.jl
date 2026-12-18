@@ -53,7 +53,7 @@ end
     end
     if wa < 1e-4
         ms, es = frexp(w.max_sus); mw, ew = frexp(wa)
-        return ldexp(ms * mw * (1.0 - 0.5 * wa), es + ew)
+        return ldexp(ms * mw * (1.0 - wa * (0.5 - wa * (1.0 / 6.0 - wa / 24.0))), es + ew)
     end
     return w.max_sus * (-expm1(-wa))
 end
