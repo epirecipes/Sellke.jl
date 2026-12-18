@@ -2357,7 +2357,7 @@ window.Quarto = {
 <tr class="odd">
 <td style="text-align: left;">Large-<span class="math inline">N</span> discrete-time well-mixed Markov / Reed–Frost (<span class="math inline">N \sim 10^5\text{--}10^8</span>)</td>
 <td style="text-align: left;"><code>SciMLBase.DiscreteProblem</code> + <code>SellkeChainBinomial()</code></td>
-<td style="text-align: left;"><strong>Exact</strong> match to <code>SellkeDiscrete</code> (<span class="math inline">O(1)</span> in <span class="math inline">N</span>)</td>
+<td style="text-align: left;"><strong>Exact</strong> match to <code>SellkeDiscrete</code> (<span class="math inline">O(1)</span> in <span class="math inline">N</span>; <code>expand_erlang</code> is an <span class="math inline">O(\Delta t)</span> approximation)</td>
 </tr>
 <tr class="even">
 <td style="text-align: left;">Very large <span class="math inline">N</span> deterministic / diffusion limit</td>
@@ -2450,8 +2450,9 @@ Sellke ConversionReport
   targets:
     JumpProblem       exact (Erlang)  [ready]                                    (via expand_erlang = true)
         Exact Erlang linear-chain CTMC expansion via JumpProcesses.jl (fastest for small integer shape k &lt;= 8).
-    DiscreteProblem   exact (Erlang)  [ready]                                    (via expand_erlang = true)
-        Exact Erlang-expanded O(1)-in-N chain-binomial matching `SellkeDiscrete`; solve with `SellkeChainBinomial()` or `FunctionMap()`.
+    DiscreteProblem   approximate     [ready]                                    (via expand_erlang = true)
+        Erlang-expanded O(1)-in-N chain-binomial (`O(dt)` multi-stage discretization approximation of `Gamma(k, θ)`); solve with `SellkeChainBinomial()` or `FunctionMap()`.
+        ! Erlang-expanded `DiscreteProblem` discretizes each linear-chain stage at step `dt`, producing an `O(dt)` negative-binomial dwell approximation rather than quantized continuous `Gamma(k, θ)`.
     PDMPProblem       exact (Erlang)  [load PiecewiseDeterministicMarkovProcesses] (via expand_erlang = true)
         Exact Erlang-expanded PDMP via `to_pdmp_problem(prob; expand_erlang = true, ...)`
     ODEProblem        approximate     [ready]                                    (via expand_erlang = true)
@@ -2521,8 +2522,8 @@ Sellke ConversionReport
 <span id="cb5-9"><a href="#cb5-9" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Exact targets for Gamma(3) SIR       : &quot;</span>, [c.target for c <span class="kw">in</span> <span class="fu">exact_targets</span>(rep_g3)])</span>
 <span id="cb5-10"><a href="#cb5-10" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Approximate targets for Gamma(3) SIR : &quot;</span>, [c.target for c <span class="kw">in</span> <span class="fu">approximate_targets</span>(rep_g3)])</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <div class="cell-output cell-output-stdout">
-<pre><code>Exact targets for Gamma(3) SIR       : [:JumpProblem, :DiscreteProblem, :PDMPProblem]
-Approximate targets for Gamma(3) SIR : [:ODEProblem, :SDEProblem]</code></pre>
+<pre><code>Exact targets for Gamma(3) SIR       : [:JumpProblem, :PDMPProblem]
+Approximate targets for Gamma(3) SIR : [:DiscreteProblem, :ODEProblem, :SDEProblem]</code></pre>
 </div>
 </div>
 </section>
@@ -2585,9 +2586,9 @@ Markov SIR mean newly infected (M=1000): JumpProblem = 147.68, SellkeFinalSize =
 <span id="cb9-26"><a href="#cb9-26" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;  SellkeFinalSize (time-free) : &quot;</span>, <span class="fu">round</span>(<span class="fl">1000</span> <span class="op">*</span> t_fs <span class="op">/</span> n_reps; digits <span class="op">=</span> <span class="fl">3</span>), <span class="st">&quot; ms/rep&quot;</span>)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <div class="cell-output cell-output-stdout">
 <pre><code>N = 2000 (30 reps):
-  JumpProblem (SortingDirect) : 0.107 ms/rep
-  SellkeOrderStat (full path) : 0.273 ms/rep
-  SellkeFinalSize (time-free) : 0.199 ms/rep</code></pre>
+  JumpProblem (SortingDirect) : 0.106 ms/rep
+  SellkeOrderStat (full path) : 0.329 ms/rep
+  SellkeFinalSize (time-free) : 0.361 ms/rep</code></pre>
 </div>
 </div>
 </section>
@@ -2672,7 +2673,7 @@ Gamma(3) SIR mean newly infected (M=1000): JumpProblem(Erlang) = 153.26, SellkeF
 </section>
 <section id="mean-field-odeproblem-chemical-langevin-sdeproblem" class="level2">
 <h2 class="anchored" data-anchor-id="mean-field-odeproblem-chemical-langevin-sdeproblem">4. Mean-Field <code>ODEProblem</code> &amp; Chemical Langevin <code>SDEProblem</code></h2>
-<p><code>ODEProblem(prob)</code> and <code>SDEProblem(prob)</code> require <strong>no additional packages</strong> (both are core <code>SciMLBase</code> + <code>Catalyst</code> lowerings). They support: - exact Erlang stage expansion (<code>expand_erlang = true</code>), including <code>:equilibrium</code> uniform initial stage splitting, - explicit non-Erlang approximations (<code>approximate = :markov_surrogate</code> using moment-and-routing-matched rates, or <code>approximate = :erlang</code> using moment-matched stages), and - coupled <code>ContinuousFlow</code> <code>(xd, xc)</code> ODEs.</p>
+<p><code>ODEProblem(prob)</code> and <code>SDEProblem(prob)</code> require <strong>no additional packages</strong> (both are core <code>SciMLBase</code> + <code>Catalyst</code> lowerings). Both support exact Erlang stage expansion (<code>expand_erlang = true</code>, including <code>:equilibrium</code> stationary initial stage splitting) and explicit non-Erlang approximations (<code>approximate = :markov_surrogate</code> using moment-and-routing-matched rates, or <code>approximate = :erlang</code> using moment-matched stages); <code>ODEProblem(prob)</code> additionally supports coupled <code>ContinuousFlow</code> <code>(xd, xc)</code> ODEs.</p>
 <div id="18" class="cell" data-execution_count="1">
 <div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb17"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb17-1"><a href="#cb17-1" aria-hidden="true" tabindex="-1"></a><span class="co"># Minimal RK4 integrator so this vignette needs no external ODE solver package</span></span>
 <span id="cb17-2"><a href="#cb17-2" aria-hidden="true" tabindex="-1"></a><span class="kw">function</span> <span class="fu">rk4_final</span>(oprob<span class="op">::</span><span class="dt">ODEProblem</span>; n_steps<span class="op">::</span><span class="dt">Int </span><span class="op">=</span> <span class="fl">800</span>)</span>
@@ -2737,7 +2738,7 @@ Weibull moment-matched Erlang ODE dim: 7 (vs Markov surrogate dim 3)</code></pre
 </section>
 <section id="o1-in-n-vectorized-chain-binomial-discreteproblem-sellkechainbinomial" class="level2">
 <h2 class="anchored" data-anchor-id="o1-in-n-vectorized-chain-binomial-discreteproblem-sellkechainbinomial">5. <span class="math inline">O(1)</span>-in-<span class="math inline">N</span> Vectorized Chain-Binomial <code>DiscreteProblem</code> &amp; <code>SellkeChainBinomial</code></h2>
-<p>While <code>SellkeDiscrete()</code> tracks individual thresholds (giving exact coupling, individual heterogeneity, discrete renewal, and transmission trees), for large well-mixed Markov / Reed–Frost / Erlang populations you can convert directly to an <strong><span class="math inline">O(1)</span>-in-<span class="math inline">N</span> vectorized chain-binomial <code>SciMLBase.DiscreteProblem</code></strong> and solve it with the built-in <code>SellkeChainBinomial()</code> solver (or <code>FunctionMap()</code> from <code>OrdinaryDiffEq</code>):</p>
+<p>While <code>SellkeDiscrete()</code> tracks individual thresholds (giving exact coupling, individual heterogeneity, discrete renewal, and transmission trees), for large well-mixed Markov / Reed–Frost populations (or <span class="math inline">O(\Delta t)</span> Erlang-expanded approximations) you can convert directly to an <strong><span class="math inline">O(1)</span>-in-<span class="math inline">N</span> vectorized chain-binomial <code>SciMLBase.DiscreteProblem</code></strong> and solve it with the built-in <code>SellkeChainBinomial()</code> solver (or <code>FunctionMap()</code> from <code>OrdinaryDiffEq</code>):</p>
 <div id="20" class="cell" data-execution_count="1">
 <div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb19"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb19-1"><a href="#cb19-1" aria-hidden="true" tabindex="-1"></a><span class="co"># 5a. Exact Reed–Frost (:probability mode) parity with SellkeDiscrete</span></span>
 <span id="cb19-2"><a href="#cb19-2" aria-hidden="true" tabindex="-1"></a>rf_rn <span class="op">=</span> <span class="pp">@reaction_network</span> <span class="cf">begin</span></span>
@@ -2768,7 +2769,7 @@ Weibull moment-matched Erlang ODE dim: 7 (vs Markov surrogate dim 3)</code></pre
 <span id="cb19-27"><a href="#cb19-27" aria-hidden="true" tabindex="-1"></a>        <span class="st">&quot; ms -&gt; final (S, I, R) = &quot;</span>, sol_10m.u[<span class="kw">end</span>])</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <div class="cell-output cell-output-stdout">
 <pre><code>Reed–Frost mean Z (M=1000): DiscreteProblem/ChainBinomial = 75.66, SellkeDiscrete = 75.64
-N = 10,000,000 (120 steps) solved in 0.094 ms -&gt; final (S, I, R) = [1545893, 1898, 8452209]</code></pre>
+N = 10,000,000 (120 steps) solved in 0.1 ms -&gt; final (S, I, R) = [1545893, 1898, 8452209]</code></pre>
 </div>
 </div>
 </section>
@@ -2816,7 +2817,7 @@ Coupled ContinuousFlow JumpProblem type : JumpProblem
 Coupled ContinuousFlow ODE final [S,I,R,xc] = [47.166, 0.08, 152.754, 0.001]</code></pre>
 </div>
 </div>
-<p>If <code>PiecewiseDeterministicMarkovProcesses.jl</code> is loaded in your environment, the same call lowers directly via <code>to_pdmp_problem(prob_markov; continuous_flow = cf, phantom_rate = 0.2)</code> (where <code>phantom_rate &gt; 0</code> appends a zero-stoichiometry null-jump channel so <code>PDMP.CHV</code> never divides by zero upon epidemic extinction <span class="math inline">I = 0</span>).</p>
+<p>In an environment where <code>PiecewiseDeterministicMarkovProcesses.jl</code> is installed and loaded alongside a compatible <code>JumpProcesses.jl</code> version, the same call lowers directly via <code>to_pdmp_problem(prob_markov; continuous_flow = cf, phantom_rate = 0.2)</code> (where <code>phantom_rate &gt; 0</code> appends a zero-stoichiometry null-jump channel so <code>PDMP.CHV</code> never divides by zero upon epidemic extinction <span class="math inline">I = 0</span>).</p>
 </section>
 <section id="references" class="level2">
 <h2 class="anchored" data-anchor-id="references">References</h2>

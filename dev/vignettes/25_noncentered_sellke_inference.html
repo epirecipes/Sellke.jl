@@ -2415,16 +2415,16 @@ True β = 0.42 lies inside 95% CI? false</code></pre>
 <span id="cb5-28"><a href="#cb5-28" aria-hidden="true" tabindex="-1"></a>        <span class="fu">round</span>(<span class="fu">mean</span>(lbfs); digits <span class="op">=</span> <span class="fl">3</span>), <span class="st">&quot; ± &quot;</span>, <span class="fu">round</span>(<span class="fu">std</span>(lbfs) <span class="op">/</span> <span class="fu">sqrt</span>(<span class="fu">length</span>(lbfs)); digits <span class="op">=</span> <span class="fl">3</span>))</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <div class="cell-output cell-output-stdout">
 <pre><code>Gamma(3) model SMC (seed 9):
-NCPInferenceResult (method=:ncp_smc, draws=64, accept=59.4%, logZ=-16.703)
-  β         : mean = 0.6156 ± 0.0656,  95% CI = [0.517, 0.75],  ESS = 41.0
+NCPInferenceResult (method=:ncp_smc, draws=64, accept=64.1%, logZ=-16.785)
+  β         : mean = 0.6047 ± 0.0771,  95% CI = [0.4418, 0.7697],  ESS = 37.0
 
-  Annealing steps: 2  (schedule: [0.0, 0.27, 1.0])
+  Annealing steps: 2  (schedule: [0.0, 0.24, 1.0])
 
 Exponential model SMC (seed 9):
-NCPInferenceResult (method=:ncp_smc, draws=64, accept=59.4%, logZ=-16.828)
-  β         : mean = 0.7237 ± 0.0743,  95% CI = [0.5792, 0.8448],  ESS = 38.2
+NCPInferenceResult (method=:ncp_smc, draws=64, accept=65.6%, logZ=-16.886)
+  β         : mean = 0.7178 ± 0.0656,  95% CI = [0.5764, 0.8232],  ESS = 39.9
 
-Log Bayes factor (Gamma(3) vs Exponential, 5 SMC seeds): 0.276 ± 0.108</code></pre>
+Log Bayes factor (Gamma(3) vs Exponential, 5 SMC seeds): 0.242 ± 0.14</code></pre>
 </div>
 </div>
 <hr>

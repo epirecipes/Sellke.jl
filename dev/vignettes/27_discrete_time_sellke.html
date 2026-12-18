@@ -2325,7 +2325,7 @@ window.Quarto = {
 <p>The continuous-time Sellke construction has an <strong>exact discrete-time analogue</strong> implemented by <code>SellkeDiscrete</code>. At each discrete step <span class="math inline">t_k = t_0 + k\,\Delta t</span>, cumulative infection pressure advances by the per-step log-escape hazard <span class="math inline">\Delta\Lambda_k = -\ln q_k \ge 0</span>, and every susceptible <span class="math inline">i</span> whose threshold <span class="math inline">Q_i \sim \mathrm{Exp}(1)</span> falls in <span class="math inline">(\Lambda_{k-1}, \Lambda_k]</span> becomes infected synchronously at <span class="math inline">t_{k+1}</span>.</p>
 <p>Unlike Euler–Maruyama or tau-leaping approximations, <strong>populations can never go negative</strong> under either parameterization:</p>
 <ul>
-<li><code>hazard_mode = :exp_survival</code> <em>(default)</em>: maps nonnegative Catalyst hazard rates <span class="math inline">h(u, t)</span> through the exact survival probability <span class="math inline">p_{\text{step}} = 1 - \exp(-h(u, t)\,\Delta t) \in [0, 1)</span> and converges pathwise to continuous-time <code>SellkeIndividual()</code> as <span class="math inline">\Delta t \to 0</span>.</li>
+<li><code>hazard_mode = :exp_survival</code> <em>(default)</em>: maps nonnegative Catalyst hazard rates <span class="math inline">h(u, t)</span> through the exact survival probability <span class="math inline">p_{\text{step}} = 1 - \exp(-h(u, t)\,\Delta t) \in [0, 1)</span> and converges to continuous-time <code>SellkeIndividual()</code> as <span class="math inline">\Delta t \to 0</span> (pathwise for closed models without births, and in distribution when open-population Poisson births are present).</li>
 <li><code>hazard_mode = :probability</code>: interprets reaction parameters directly as per-contact or per-step probabilities <span class="math inline">p \in [0, 1]</span> (Reed–Frost escape probability <span class="math inline">q_k = (1 - p)^{I_k}</span>), validating <span class="math inline">p \in [0, 1]</span> and handling deterministic <span class="math inline">p = 1</span> cleanly.</li>
 </ul>
 </section>
@@ -2416,7 +2416,7 @@ Discrete   SellkeDiscrete(dt=0.05) =&gt; mean Z = 161.44</code></pre>
 <div class="cell-output cell-output-stdout">
 <div class="ansi-escaped-output">
 <pre><span class="ansi-yellow-fg ansi-bold">┌ </span><span class="ansi-yellow-fg ansi-bold">Warning: </span>Unknown distribution mean for `DiscreteNonParametric([3.0, 4.0, 5.0, 6.0], [0.1, 0.4, 0.35, 0.15])` on `I --&gt; R`; using fallback rate 1.0 in Markovian surrogate. Pass `(~ DiscreteNonParametric([3.0, 4.0, 5.0, 6.0], [0.1, 0.4, 0.35, 0.15]), mean_rate = r)` to override.
-<span class="ansi-yellow-fg ansi-bold">└ </span><span class="ansi-bright-black-fg">@ Sellke ~/work/Sellke.jl/Sellke.jl/src/dsl.jl:1346</span>
+<span class="ansi-yellow-fg ansi-bold">└ </span><span class="ansi-bright-black-fg">@ Sellke ~/work/Sellke.jl/Sellke.jl/src/dsl.jl:1507</span>
 Discrete renewal final infected (no intervention): 103
 Discrete renewal final infected (day-6 lockdown) : 13
 </pre>
@@ -2452,7 +2452,7 @@ Discrete renewal final infected (day-6 lockdown) : 13
 </section>
 <section id="discrete-time-contact-networks-households-transmission-trees" class="level2">
 <h2 class="anchored" data-anchor-id="discrete-time-contact-networks-households-transmission-trees">5. Discrete-Time Contact Networks, Households &amp; Transmission Trees</h2>
-<p>Pass any <code>AbstractContactStructure</code> (<code>NetworkContact</code>, <code>Households</code>, <code>MultiLayer</code>, <code>SpatialKernel</code>) directly via <code>SellkeDiscrete(; dt = ..., contact = ...)</code>. With <code>save_transmission_tree = true</code>, every child is guaranteed to have a strictly positive discrete generation time (<span class="math inline">t_{\text{inf}}(\text{child}) &gt; t_{\text{inf}}(\text{parent})</span>):</p>
+<p>Pass any <code>AbstractContactStructure</code> (<code>NetworkContact</code>, <code>Households</code>, <code>MultiLayer</code>, <code>SpatialKernel</code>) directly via <code>SellkeDiscrete(; dt = ..., contact = ...)</code>. With <code>save_transmission_tree = true</code> (supported for <code>NetworkContact</code>, <code>MultiLayer</code>, and <code>SpatialKernel</code>; <code>Households</code> uses two-level aggregate hazards), every child is guaranteed to have a strictly positive discrete generation time (<span class="math inline">t_{\text{inf}}(\text{child}) &gt; t_{\text{inf}}(\text{parent})</span>):</p>
 <div id="10" class="cell" data-execution_count="1">
 <div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb8"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb8-1"><a href="#cb8-1" aria-hidden="true" tabindex="-1"></a><span class="co"># 2-nearest-neighbour ring contact network (N = 100)</span></span>
 <span id="cb8-2"><a href="#cb8-2" aria-hidden="true" tabindex="-1"></a>N_net <span class="op">=</span> <span class="fl">100</span></span>
@@ -2493,7 +2493,7 @@ Discrete households final infected: 134 / 196</code></pre>
 <section id="scope-caveats" class="level2">
 <h2 class="anchored" data-anchor-id="scope-caveats">Scope &amp; Caveats</h2>
 <ul>
-<li><strong>Native synchronous semantics vs. sampled CTMC:</strong> <code>SellkeDiscrete</code> uses synchronous beginning-of-step frozen hazards (newly infected individuals do not transmit or recover in the same step), matching Reed–Frost and chain-binomial models natively. An exact continuous-time CTMC sampled on the same grid has kernel <span class="math inline">e^{\Delta Q}</span> with <span class="math inline">O(\Delta)</span> global weak discrepancy from the synchronous discrete kernel.</li>
+<li><strong>Native synchronous semantics vs. sampled CTMC:</strong> <code>SellkeDiscrete</code> uses synchronous beginning-of-step frozen hazards (newly infected individuals do not transmit in the same step, and recover in the same step only if assigned a zero-duration <code>Dirac(0.0)</code> / zero-valued discrete dwell, which is drained immediately at the step boundary), matching Reed–Frost and chain-binomial models natively. An exact continuous-time CTMC sampled on the same grid has kernel <span class="math inline">e^{\Delta Q}</span> with <span class="math inline">O(\Delta)</span> global weak discrepancy from the synchronous discrete kernel.</li>
 <li><strong>Mutually exclusive competing exits:</strong> For mutually exclusive probability rows <span class="math inline">(p_1, \dots, p_M)</span> with <span class="math inline">p_\bullet = \sum_j p_j \le 1</span>, use total-exit hazard <span class="math inline">-\log(1 - p_\bullet)</span> with categorical destination mark <span class="math inline">p_j / p_\bullet</span> (<code>discrete_competing_exit</code>, Vignette 28) rather than naive independent <span class="math inline">-\log(1 - p_j)</span> clocks.</li>
 </ul>
 </section>

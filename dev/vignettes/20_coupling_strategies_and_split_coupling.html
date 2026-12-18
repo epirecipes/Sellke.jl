@@ -2301,7 +2301,7 @@ window.Quarto = {
 <header id="title-block-header" class="quarto-title-block default">
 <div class="quarto-title">
 <h1 class="title">20. Coupling Strategies: Order-Statistic, Individual &amp; Anderson Split Coupling</h1>
-<p class="subtitle lead">Comparing independent runs, Fréchet–Hoeffding order-statistic coupling, entity-keyed individual coupling, and Anderson (2012) split-coupled Poisson clocks across monotone, pulse, and non-monotone seasonal interventions</p>
+<p class="subtitle lead">Comparing independent runs, pathwise monotone order-statistic coupling, entity-keyed individual coupling, and Anderson (2012) split-coupled Poisson clocks across monotone, pulse, and non-monotone seasonal interventions</p>
 </div>
 
 
@@ -2325,7 +2325,7 @@ window.Quarto = {
 <p>This vignette benchmarks <strong>four coupling schemes</strong> directly in <code>Sellke.jl</code> (<code>compare_couplings</code>, <code>simulate_split_coupled</code>):</p>
 <ol type="1">
 <li><strong>Independent (<code>:independent</code>):</strong> reference baseline (<span class="math inline">\mathrm{Corr} \approx 0</span>, <span class="math inline">\mathrm{VRF} \approx 1</span>).</li>
-<li><strong>Order-Statistic Sellke (<code>:order_stat</code>):</strong> shares Rényi order-statistic spacings (<code>SellkeOrderStat</code>), yielding Fréchet–Hoeffding monotone coupling for well-mixed single-strain models.</li>
+<li><strong>Order-Statistic Sellke (<code>:order_stat</code>):</strong> shares Rényi order-statistic spacings (<code>SellkeOrderStat</code>), yielding pathwise monotone (comonotonic order-statistic) coupling for well-mixed single-strain models.</li>
 <li><strong>Entity-Keyed Individual Sellke (<code>:individual</code>):</strong> shares personal thresholds and dwells keyed by <code>(entity_id, visit_idx)</code> (<code>SellkeIndividual</code> / <code>SellkeHybrid</code>), essential for heterogeneous, network, and <code>StatePulse</code> models.</li>
 <li><strong>Anderson (2012) Split-Coupled CTMC (<code>:split</code>):</strong> drives shared reaction channels at common rate <span class="math inline">\min(a_j(x), b_j(y))</span> and unmatched residuals at <span class="math inline">(a_j - b_j)_+</span>, <span class="math inline">(b_j - a_j)_+</span> (<code>simulate_split_coupled</code>).</li>
 </ol>

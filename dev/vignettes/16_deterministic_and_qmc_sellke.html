@@ -2327,7 +2327,7 @@ window.Quarto = {
 <p>In the classical Sellke (1983) construction, an epidemic trajectory is <em>conditionally</em> deterministic once random resistance thresholds <span class="math inline">\mathbf{Q}</span> and infectious durations <span class="math inline">\boldsymbol{\tau}</span> are drawn. Going one step further, replacing pseudo-random draws with structured deterministic or low-discrepancy sequences yields <strong>truly deterministic, zero-variance Sellke trajectories</strong> and <strong>Quasi-Monte Carlo (QMC) ensembles</strong> across any <code>SellkeProblem</code>:</p>
 <ol type="1">
 <li><strong>Harmonic &amp; Midpoint Order-Statistic Thresholds (<code>DeterministicSellke</code>):</strong> using Rényi’s exact identity <span class="math inline">Q_{(k)} = \sum_{j=1}^k E_j / (S_0 - j + 1)</span> with <span class="math inline">E_j \equiv 1</span> produces the exact expected order statistics <span class="math inline">q_k^{\mathrm{harm}} = H_{S_0} - H_{S_0 - k}</span>, whose spacing <span class="math inline">\Delta q_k = (S_0 - k + 1)^{-1}</span> yields the exact expected threshold spacing (in cumulative hazard) while keeping integer counts.</li>
-<li><strong>Stratified vs. Mean Sojourns (<code>dwell_mode = :stratified</code> vs. <code>:mean</code>):</strong> collapsing random sojourns to a constant <span class="math inline">\mathbb{E}[\tau]</span> alters wave shape via Jensen’s inequality; assigning van der Corput radical-inverse quantiles <span class="math inline">\phi_2(i) \in (0, 1)</span> preserves full sojourn dispersion across every cohort.</li>
+<li><strong>Stratified vs. Mean Sojourns (<code>dwell_mode = :stratified</code> vs. <code>:mean</code>):</strong> collapsing random sojourns to a constant <span class="math inline">\mathbb{E}[\tau]</span> alters wave shape via Jensen’s inequality; assigning base-2 van der Corput radical-inverse quantiles <span class="math inline">\phi_2(i) \in (0, 1)</span> to primary single-stage dwells (and cycling through 64 Farey-safe <span class="math inline">\sqrt{p}</span> Weyl coordinates across competing, multi-stage, and auxiliary lanes) preserves full sojourn dispersion across every cohort.</li>
 <li><strong>Continuum Measure-Valued Sellke (<code>continuum_sellke</code>):</strong> passing from empirical threshold/sojourn measures to their continuum limits directly recovers the exact deterministic Kermack–McKendrick renewal equation.</li>
 <li><strong>Randomized QMC Ensembles (<code>QMCSellkeNoise</code>, <code>qmc_ensemble</code>):</strong> driving leading high-variance Sellke coordinates with Cranley–Patterson shifted Halton points delivers unbiased expectation estimates with shift-based standard errors and empirical Variance Reduction Factors (VRFs).</li>
 </ol>
@@ -2414,10 +2414,10 @@ Max error vs. exact harmonic numbers (S0 = 20): 4.440892098500626e-16</code></pr
 <div class="cell-output cell-output-stdout">
 <pre><code>SIR comparison (N = 1000, R0 = 2.5):
   Continuum Sellke (FLLN)       : attack = 875.1, peak I = 241.6
-  Harmonic + Stratified dwells  : attack = 870, peak I = 237
-  Midpoint + Stratified dwells  : attack = 870, peak I = 237
+  Harmonic + Stratified dwells  : attack = 873, peak I = 241
+  Midpoint + Stratified dwells  : attack = 873, peak I = 243
   Harmonic + Mean dwells (Dirac): attack = 875, peak I = 466  &lt;- distorted sharper peak!
-  Median   + Stratified dwells  : attack = 949, peak I = 370</code></pre>
+  Median   + Stratified dwells  : attack = 950, peak I = 374</code></pre>
 </div>
 </div>
 <section id="convergence-scaling-with-population-size-n" class="level3">
@@ -2437,9 +2437,9 @@ Max error vs. exact harmonic numbers (S0 = 20): 4.440892098500626e-16</code></pr
 <span id="cb7-11"><a href="#cb7-11" aria-hidden="true" tabindex="-1"></a><span class="cf">end</span></span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <div class="cell-output cell-output-stdout">
 <pre><code>Attack-fraction convergence toward continuum limit (0.893):
-  N =  100 : z_det = 0.8571 (|err| = 0.0359)
-  N =  500 : z_det = 0.8837 (|err| = 0.0093)
-  N = 2000 : z_det = 0.8903 (|err| = 0.0027)</code></pre>
+  N =  100 : z_det = 0.898 (|err| = 0.005)
+  N =  500 : z_det = 0.8898 (|err| = 0.0032)
+  N = 2000 : z_det = 0.8918 (|err| = 0.0012)</code></pre>
 </div>
 </div>
 <hr>
@@ -2447,7 +2447,7 @@ Max error vs. exact harmonic numbers (S0 = 20): 4.440892098500626e-16</code></pr
 </section>
 <section id="non-markovian-models-time-varying-interventions" class="level2">
 <h2 class="anchored" data-anchor-id="non-markovian-models-time-varying-interventions">3. Non-Markovian Models &amp; Time-Varying <code>@interventions</code></h2>
-<p>Both <code>deterministic_sellke</code> and <code>continuum_sellke</code> work seamlessly on non-exponential <code>@sellke_network</code> models, and <code>deterministic_sellke</code> automatically dispatches to <code>SellkeHybrid</code> when <code>@interventions</code> are present:</p>
+<p>Both <code>deterministic_sellke</code> and <code>continuum_sellke</code> work seamlessly on single-susceptible, single-exit SIR/renewal non-exponential <code>@sellke_network</code> models, and <code>deterministic_sellke</code> (which also handles multi-stage and multi-group networks) automatically dispatches to <code>SellkeHybrid</code> when <code>@interventions</code> are present:</p>
 <div id="10" class="cell" data-execution_count="1">
 <div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb9"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb9-1"><a href="#cb9-1" aria-hidden="true" tabindex="-1"></a>sir_gamma <span class="op">=</span> <span class="pp">@sellke_network</span> <span class="cf">begin</span></span>
 <span id="cb9-2"><a href="#cb9-2" aria-hidden="true" tabindex="-1"></a>    β <span class="op">/</span> (S <span class="op">+</span> I <span class="op">+</span> R), S <span class="op">+</span> I <span class="op">--&gt;</span> <span class="fl">2</span>I</span>
@@ -2476,8 +2476,8 @@ Max error vs. exact harmonic numbers (S0 = 20): 4.440892098500626e-16</code></pr
 <div class="cell-output cell-output-stdout">
 <pre><code>Gamma(k=4) SIR (N = 510):
   Continuum renewal : final size = 446.7, peak I = 190.8
-  Deterministic     : final size = 445, peak I = 190
-  Deterministic w/ 45% mitigation on [10, 35]: final size = 348, peak I = 125</code></pre>
+  Deterministic     : final size = 447, peak I = 192
+  Deterministic w/ 45% mitigation on [10, 35]: final size = 355, peak I = 125</code></pre>
 </div>
 </div>
 <hr>

@@ -2392,12 +2392,13 @@ window.Quarto = {
 <span id="cb1-29"><a href="#cb1-29" aria-hidden="true" tabindex="-1"></a>s_thin <span class="op">=</span> <span class="fu">solve</span>(prob, <span class="fu">SellkeHybrid</span>(<span class="fu">ThinningInversion</span>((xc, u, t1, t2) <span class="op">-&gt;</span> (β <span class="op">*</span> (<span class="fl">1</span> <span class="op">+</span> ε) <span class="op">/</span> N) <span class="op">*</span> u[<span class="fl">1</span>] <span class="op">*</span> u[<span class="fl">2</span>] <span class="op">+</span> <span class="fl">1e-9</span>)); noise <span class="op">=</span> tape)</span>
 <span id="cb1-30"><a href="#cb1-30" aria-hidden="true" tabindex="-1"></a></span>
 <span id="cb1-31"><a href="#cb1-31" aria-hidden="true" tabindex="-1"></a><span class="pp">@assert</span> s_cal.u <span class="op">==</span> s_ana.u <span class="op">==</span> s_quad.u</span>
-<span id="cb1-32"><a href="#cb1-32" aria-hidden="true" tabindex="-1"></a>max_dt <span class="op">=</span> <span class="fu">maximum</span>(<span class="fu">abs</span>.(s_cal.events.times <span class="op">.-</span> s_ana.events.times))</span>
-<span id="cb1-33"><a href="#cb1-33" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Pathwise CalendarTime == Analytic == Quadrature(QuadGK): max |Δt| = &quot;</span>, <span class="fu">round</span>(max_dt; sigdigits <span class="op">=</span> <span class="fl">2</span>))</span>
-<span id="cb1-34"><a href="#cb1-34" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;CHV null jumps: &quot;</span>, s_chv.hybrid_metadata.n_null_jumps, <span class="st">&quot; | Thinning rejected jumps: &quot;</span>, s_thin.hybrid_metadata.n_null_jumps)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<span id="cb1-32"><a href="#cb1-32" aria-hidden="true" tabindex="-1"></a>max_dt <span class="op">=</span> <span class="fu">max</span>(<span class="fu">maximum</span>(<span class="fu">abs</span>.(s_cal.events.times <span class="op">.-</span> s_ana.events.times)),</span>
+<span id="cb1-33"><a href="#cb1-33" aria-hidden="true" tabindex="-1"></a>             <span class="fu">maximum</span>(<span class="fu">abs</span>.(s_quad.events.times <span class="op">.-</span> s_ana.events.times)))</span>
+<span id="cb1-34"><a href="#cb1-34" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Pathwise CalendarTime == Analytic == Quadrature(QuadGK): max |Δt| = &quot;</span>, <span class="fu">round</span>(max_dt; sigdigits <span class="op">=</span> <span class="fl">2</span>))</span>
+<span id="cb1-35"><a href="#cb1-35" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;CHV null jumps: &quot;</span>, s_chv.hybrid_metadata.n_null_jumps, <span class="st">&quot; | Thinning rejected jumps: &quot;</span>, s_thin.hybrid_metadata.n_null_jumps)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <div class="cell-output cell-output-stdout">
-<pre><code>Pathwise CalendarTime == Analytic == Quadrature(QuadGK): max |Δt| = 1.9e-9
-CHV null jumps: 2 | Thinning rejected jumps: 20</code></pre>
+<pre><code>Pathwise CalendarTime == Analytic == Quadrature(QuadGK): max |Δt| = 1.3e-9
+CHV null jumps: 5 | Thinning rejected jumps: 21</code></pre>
 </div>
 </div>
 </section>

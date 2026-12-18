@@ -2320,7 +2320,7 @@ window.Quarto = {
 
 <section id="cause-conditioned-transmissiontree-attribution" class="level2">
 <h2 class="anchored" data-anchor-id="cause-conditioned-transmissiontree-attribution">Cause-Conditioned <code>TransmissionTree</code> Attribution</h2>
-<p>Passing <code>save_transmission_tree = true</code> to <code>SellkeIndividual</code> (or <code>SellkeNetwork</code>) records the full individual transmission genealogy using a dynamic <span class="math inline">O(\log I)</span> Fenwick tree keyed on a dedicated Philox4x64 lane (<code>LANE_DONOR</code>). Because <code>LANE_DONOR</code> is completely isolated from threshold and dwell lanes, turning tree recording on or off leaves the epidemic trajectory <strong>bit-for-bit invariant</strong>.</p>
+<p>Passing <code>save_transmission_tree = true</code> to <code>SellkeIndividual</code> (or <code>SellkeNetwork</code> on <code>NetworkContact</code>, <code>MultiLayer</code>, or <code>SpatialKernel</code> graphs; <code>Households</code> does not record trees) records the full individual transmission genealogy using a dynamic <span class="math inline">O(\log I)</span> Fenwick tree keyed on a dedicated Philox4x64 lane (<code>LANE_DONOR</code>). Because <code>LANE_DONOR</code> is completely isolated from threshold and dwell lanes, turning tree recording on or off leaves the epidemic trajectory <strong>bit-for-bit invariant</strong>.</p>
 <p>In heterogeneous infectivity models, donor sampling automatically performs <strong>size-biased attribution</strong> proportional to each active infective’s weight <span class="math inline">\iota_j</span>:</p>
 <div id="2" class="cell" data-execution_count="1">
 <div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb1"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb1-1"><a href="#cb1-1" aria-hidden="true" tabindex="-1"></a><span class="im">using</span> <span class="bu">Catalyst</span></span>
@@ -2362,7 +2362,7 @@ Mean offspring         : 0.97</code></pre>
 </section>
 <section id="dated-newick-export-phylodynamics.jl-bridge" class="level2">
 <h2 class="anchored" data-anchor-id="dated-newick-export-phylodynamics.jl-bridge">Dated Newick Export &amp; <code>Phylodynamics.jl</code> Bridge</h2>
-<p><code>to_newick(tree)</code> serializes the transmission tree into a dated binary Newick phylogeny (internal splits at exact transmission times, tips at recovery or censoring times). When <code>Phylodynamics.jl</code> is loaded, <code>to_phylotree(tree)</code> converts directly to a <code>Phylodynamics.PhyloTree</code>:</p>
+<p><code>to_newick(tree)</code> serializes the transmission tree into a dated Newick phylogeny (binary internal splits at exact transmission times, tips at recovery times or at the last recorded event time by default—pass <code>t_end</code> to extend active tips to the censoring horizon; when a simulation starts with multiple founders, their lineages are joined under a single artificial root, which is multifurcating when there are three or more founders). When <code>Phylodynamics.jl</code> is loaded, <code>to_phylotree(tree)</code> converts directly to a <code>Phylodynamics.PhyloTree</code>:</p>
 <div id="4" class="cell" data-execution_count="1">
 <div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb3"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb3-1"><a href="#cb3-1" aria-hidden="true" tabindex="-1"></a>nwk <span class="op">=</span> <span class="fu">to_newick</span>(tree; prefix <span class="op">=</span> <span class="st">&quot;host_&quot;</span>)</span>
 <span id="cb3-2"><a href="#cb3-2" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Newick prefix (first 120 chars): &quot;</span>, <span class="fu">first</span>(nwk, <span class="fu">min</span>(<span class="fl">120</span>, <span class="fu">length</span>(nwk))), <span class="st">&quot;...&quot;</span>)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
@@ -2376,8 +2376,8 @@ Mean offspring         : 0.97</code></pre>
 </section>
 <section id="right-censored-sellke_residuals-goodness-of-fit" class="level2">
 <h2 class="anchored" data-anchor-id="right-censored-sellke_residuals-goodness-of-fit">Right-Censored <code>sellke_residuals</code> Goodness-of-Fit</h2>
-<p>For any trajectory simulated without <code>saveat</code> coarsening, the implied Sellke infection thresholds <span class="math inline">Q_i = \Lambda(T_i)</span> of infected individuals and right-censored thresholds <span class="math inline">\Lambda(t_{\mathrm{end}})</span> of remaining susceptibles are i.i.d. <span class="math inline">\mathrm{Exp}(1)</span> right-censored at <span class="math inline">\Lambda(t_{\mathrm{end}})</span> under the true model.</p>
-<p><code>sellke_residuals(sol)</code> computes: - Exact right-censored counting-process <strong>martingale score</strong> <span class="math inline">M = N_{\mathrm{events}} - \sum_i Q_i</span> (exact theoretical mean <span class="math inline">0</span>!), and - <strong>Kaplan–Meier survival calibration</strong> <span class="math inline">\sup_q |\hat{S}_{\mathrm{KM}}(q) - e^{-q}|</span> avoiding the bias of naive uncensored KS tests:</p>
+<p>For any uncoarsened (<code>saveat = nothing</code>) continuous-time, well-mixed, autonomous, homogeneous trajectory without <code>@flow</code>, <code>@infectivity</code>, interventions, births/re-entry into the driven class, or custom <code>[threshold]</code> distributions, the latent Sellke infection thresholds <span class="math inline">Q_i</span> are i.i.d. <span class="math inline">\mathrm{Exp}(1)</span>, and the implied observed thresholds <span class="math inline">Q_i = \Lambda(T_i)</span> of infected individuals together with right-censored thresholds <span class="math inline">\Lambda(t_{\mathrm{end}})</span> of remaining susceptibles are jointly right-censored at the realized total pressure <span class="math inline">\Lambda(t_{\mathrm{end}})</span> under the true model.</p>
+<p><code>sellke_residuals(sol)</code> computes: - Exact right-censored counting-process <strong>martingale score</strong> <span class="math inline">M = N_{\mathrm{events}} - \sum_i Q_i</span> (exact theoretical mean <span class="math inline">0</span>!), and - <strong>Kaplan–Meier survival calibration</strong> <span class="math inline">\sup_{q \le q_{\max}} |\hat{S}_{\mathrm{KM}}(q) - e^{-q}|</span> (evaluated over both left- and right-hand limits at observed event times) avoiding the bias of naive uncensored KS tests:</p>
 <div id="6" class="cell" data-execution_count="1">
 <div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb6"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb6-1"><a href="#cb6-1" aria-hidden="true" tabindex="-1"></a>sir <span class="op">=</span> <span class="pp">@reaction_network</span> <span class="cf">begin</span></span>
 <span id="cb6-2"><a href="#cb6-2" aria-hidden="true" tabindex="-1"></a>    β <span class="op">/</span> N, S <span class="op">+</span> I <span class="op">--&gt;</span> <span class="fl">2</span>I</span>
@@ -2395,7 +2395,7 @@ Mean offspring         : 0.97</code></pre>
 <div class="cell-output cell-output-stdout">
 <pre><code>Observed infections   : 124 | Right-censored susceptibles: 66
 Martingale score      : -19.392 (z = -1.74)
-KM max error vs Exp(1): 0.062</code></pre>
+KM max error vs Exp(1): 0.067</code></pre>
 </div>
 </div>
 </section>
