@@ -17,9 +17,37 @@ function _lift_lineage_atom(a::LineageAtom, lbl::Symbol)::LineageAtom
     return LineageAtom(Symbol(a.species, :_, lbl), copy(a.tags))
 end
 
+function _species_multiset(atoms::Vector{LineageAtom})::Dict{Symbol, Int}
+    d = Dict{Symbol, Int}()
+    for a in atoms
+        d[a.species] = get(d, a.species, 0) + 1
+    end
+    return d
+end
+
+function _recompute_untagged_resources(lhs::Vector{LineageAtom}, rhs::Vector{LineageAtom})::Vector{Symbol}
+    untagged_rhs = Dict{Symbol, Int}()
+    for a in rhs
+        isempty(a.tags) && (untagged_rhs[a.species] = get(untagged_rhs, a.species, 0) + 1)
+    end
+    res = Symbol[]
+    for a in lhs
+        isempty(a.tags) || continue
+        cnt = get(untagged_rhs, a.species, 0)
+        if cnt > 0
+            untagged_rhs[a.species] = cnt - 1
+        else
+            push!(res, a.species)
+        end
+    end
+    return res
+end
+
 function _lift_lineage_rule(lr::LineageRule, new_tag::Symbol, s_label::Symbol,
                             donor_label::Union{Nothing, Symbol} = nothing,
-                            donor_base::Union{Nothing, Symbol} = nothing)::LineageRule
+                            donor_base::Union{Nothing, Symbol} = nothing;
+                            expected_lhs::Union{Nothing, Dict{Symbol, Int}} = nothing,
+                            expected_rhs::Union{Nothing, Dict{Symbol, Int}} = nothing)::LineageRule
     if donor_label === nothing || donor_base === nothing || donor_label === s_label
         lhs = LineageAtom[_lift_lineage_atom(a, s_label) for a in lr.lhs]
         rhs = LineageAtom[_lift_lineage_atom(a, s_label) for a in lr.rhs]
@@ -32,13 +60,13 @@ function _lift_lineage_rule(lr::LineageRule, new_tag::Symbol, s_label::Symbol,
             for p in lr.offspring
         ]
         rem = LineageAtom[_lift_lineage_atom(a, s_label) for a in lr.removals]
-        res = Symbol[Symbol(sp, :_, s_label) for sp in lr.resources]
+        res = _recompute_untagged_resources(lhs, rhs)
         ds = lr.donor_species === nothing ? nothing : Symbol(lr.donor_species, :_, s_label)
         return LineageRule(new_tag, lhs, rhs, cont, off, rem, res, ds, lr.role)
     end
     # Cross-stratum lift: lift donor-stratum catalyst occurrences (whether tagged or untagged)
     # on LHS and their matched RHS continuation / retained-catalyst occurrences to donor_label;
-    # recipient resources and newborn offspring lift to s_label (F32, F33).
+    # recipient resources and newborn offspring lift to s_label (F32, F33, V30).
     donor_tags = Set{Symbol}()
     n_untagged_donor_lhs = 0
     lhs = LineageAtom[]
@@ -54,9 +82,12 @@ function _lift_lineage_rule(lr::LineageRule, new_tag::Symbol, s_label::Symbol,
             push!(lhs, _lift_lineage_atom(a, s_label))
         end
     end
-    # Identify exact RHS indices of donor continuations using the same preference rule as
-    # _build_lineage_rule (prefer first same-species RHS match per donor tag) so matching
-    # never depends on hash lookup.
+    # V30: Reject cross-stratum donor continuations that change species (incompatible with Catalyst catalyst retention)
+    for p in lr.continuations
+        if !isempty(p.first.tags) && (p.first.tags[1] in donor_tags) && p.second.species !== donor_base
+            throw(ArgumentError("Cannot unambiguously stratify cross-stratum LineageRule `$(lr.rx_tag)` across strata ($s_label, $donor_label): donor continuation `$(p.first.species):$(p.first.tags[1]) => $(p.second.species):$(p.second.tags[1])` changes species and contradicts Catalyst catalyst retention. Construct the stratified model explicitly with `@for`."))
+        end
+    end
     rhs_donor_indices = Set{Int}()
     for tg in donor_tags
         idxs = [k for (k, a) in enumerate(lr.rhs) if length(a.tags) == 1 && a.tags[1] === tg]
@@ -64,7 +95,6 @@ function _lift_lineage_rule(lr::LineageRule, new_tag::Symbol, s_label::Symbol,
         same_i = findfirst(k -> lr.rhs[k].species === donor_base, idxs)
         push!(rhs_donor_indices, same_i === nothing ? idxs[1] : idxs[same_i])
     end
-    # Also match retained untagged catalyst occurrences on RHS (F33: e.g. `S:s + I --> E:s + I`)
     rem_untagged_donor = n_untagged_donor_lhs
     for (k, a) in enumerate(lr.rhs)
         rem_untagged_donor <= 0 && break
@@ -77,6 +107,13 @@ function _lift_lineage_rule(lr::LineageRule, new_tag::Symbol, s_label::Symbol,
         _lift_lineage_atom(a, (k in rhs_donor_indices) ? donor_label : s_label)
         for (k, a) in enumerate(lr.rhs)
     ]
+    # V30: Validate lifted LHS/RHS multisets against the actual expanded Catalyst reaction stoichiometry
+    if expected_lhs !== nothing && _species_multiset(lhs) != expected_lhs
+        throw(ArgumentError("Cannot unambiguously stratify cross-stratum LineageRule `$(lr.rx_tag)` across strata ($s_label, $donor_label): lifted LHS $(_species_multiset(lhs)) contradicts expanded Catalyst substrates $expected_lhs. Construct the stratified model explicitly with `@for`."))
+    end
+    if expected_rhs !== nothing && _species_multiset(rhs) != expected_rhs
+        throw(ArgumentError("Cannot unambiguously stratify cross-stratum LineageRule `$(lr.rx_tag)` across strata ($s_label, $donor_label): lifted RHS $(_species_multiset(rhs)) contradicts expanded Catalyst products $expected_rhs. Construct the stratified model explicitly with `@for`."))
+    end
     cont = Pair{LineageAtom, LineageAtom}[]
     for p in lr.continuations
         lbl = (!isempty(p.first.tags) && p.first.tags[1] in donor_tags) ? donor_label : s_label
@@ -90,7 +127,7 @@ function _lift_lineage_rule(lr::LineageRule, new_tag::Symbol, s_label::Symbol,
         _lift_lineage_atom(a, (!isempty(a.tags) && a.tags[1] in donor_tags) ? donor_label : s_label)
         for a in lr.removals
     ]
-    res = Symbol[Symbol(sp, :_, s_label) for sp in lr.resources]
+    res = _recompute_untagged_resources(lhs, rhs)
     ds = lr.donor_species === nothing ? nothing :
          (lr.donor_species === donor_base ? Symbol(lr.donor_species, :_, donor_label) : Symbol(lr.donor_species, :_, s_label))
     return LineageRule(new_tag, lhs, rhs, cont, off, rem, res, ds, lr.role)
@@ -395,14 +432,19 @@ function _stratify_impl(rn, adapted, axis_name, labels, K, mixing, split_params,
         return nt
     end
 
-    function _clone_misc(old_misc, s::Int; donor_s::Int = 0, donor_base::Union{Nothing, Symbol} = nothing)
+    function _clone_misc(old_misc, s::Int; donor_s::Int = 0, donor_base::Union{Nothing, Symbol} = nothing,
+                         expected_lhs::Union{Nothing, Dict{Symbol, Int}} = nothing,
+                         expected_rhs::Union{Nothing, Dict{Symbol, Int}} = nothing)
         old_misc === nothing && return nothing
         if old_misc isa NamedTuple && haskey(old_misc, :sellke_rx) && old_misc.sellke_rx isa Symbol
             old_tag = old_misc.sellke_rx
             nt = _fresh_strat_tag(old_tag, s)
             if meta !== nothing && haskey(meta.lineage_rules, old_tag)
                 d_lbl = donor_s > 0 ? labels[donor_s] : nothing
-                new_lineage_rules[nt] = _lift_lineage_rule(meta.lineage_rules[old_tag], nt, labels[s], d_lbl, donor_base)
+                new_lineage_rules[nt] = _lift_lineage_rule(
+                    meta.lineage_rules[old_tag], nt, labels[s], d_lbl, donor_base;
+                    expected_lhs = expected_lhs, expected_rhs = expected_rhs
+                )
             end
             return merge(old_misc, (sellke_rx = nt,))
         end
@@ -411,7 +453,9 @@ function _stratify_impl(rn, adapted, axis_name, labels, K, mixing, split_params,
 
     orig_cat_rxs = Catalyst.reactions(isempty(ModelingToolkitBase.get_systems(rn)) ? rn : Catalyst.flatten(rn))
     function _clone_rx_meta(r_idx::Int, old_misc, s::Int, sd::Dict{Any, Any};
-                            donor_s::Int = 0, donor_base::Union{Nothing, Symbol} = nothing)
+                            donor_s::Int = 0, donor_base::Union{Nothing, Symbol} = nothing,
+                            expected_lhs::Union{Nothing, Dict{Symbol, Int}} = nothing,
+                            expected_rhs::Union{Nothing, Dict{Symbol, Int}} = nothing)
         out = Pair{Symbol, Any}[]
         om = orig_cat_rxs[r_idx].metadata
         if !isempty(om)
@@ -425,7 +469,8 @@ function _stratify_impl(rn, adapted, axis_name, labels, K, mixing, split_params,
                 push!(out, k => v)
             end
         end
-        rmeta = _clone_misc(old_misc, s; donor_s = donor_s, donor_base = donor_base)
+        rmeta = _clone_misc(old_misc, s; donor_s = donor_s, donor_base = donor_base,
+                            expected_lhs = expected_lhs, expected_rhs = expected_rhs)
         rmeta !== nothing && push!(out, :misc => rmeta)
         return out
     end
@@ -547,7 +592,19 @@ function _stratify_impl(rn, adapted, axis_name, labels, K, mixing, split_params,
                 r_prods = prod_ord
                 r_prod_s = Int[prod_acc[sp_v] for sp_v in prod_ord]
 
-                meta_vec = _clone_rx_meta(r_idx, rx.misc, s, sd; donor_s = i, donor_base = adapted.species_names[cat_idx])
+                exp_lhs = Dict{Symbol, Int}()
+                exp_lhs[Symbol(adapted.species_names[src_idx], :_, labels[s])] = 1
+                k_cat = Symbol(adapted.species_names[cat_idx], :_, labels[i])
+                exp_lhs[k_cat] = get(exp_lhs, k_cat, 0) + 1
+                exp_rhs = Dict{Symbol, Int}()
+                exp_rhs[k_cat] = 1
+                for (pi, dn) in pos_net
+                    k_p = Symbol(adapted.species_names[pi], :_, labels[s])
+                    exp_rhs[k_p] = get(exp_rhs, k_p, 0) + dn
+                end
+
+                meta_vec = _clone_rx_meta(r_idx, rx.misc, s, sd; donor_s = i, donor_base = adapted.species_names[cat_idx],
+                                          expected_lhs = exp_lhs, expected_rhs = exp_rhs)
                 kw = isempty(meta_vec) ? NamedTuple() : (metadata = meta_vec,)
                 push!(new_rxs, Catalyst.Reaction(r_rate, r_subs, r_prods, r_sub_s, r_prod_s; kw...))
             end

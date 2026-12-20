@@ -1369,6 +1369,10 @@ function _analyze_donor_linearity(report::CompilationReport, groups::Vector{_Dri
                     if lr.donor_species === nothing
                         return (false, rx_donor_sp, "TransmissionTree requires a uniparental donor on infection reaction `$(adapted.reactions[r_idx].id)`; got LineageRule role `:$(lr.role)`.")
                     end
+                    # V32: Verify every retained catalyst continuation preserves species identity (no unsupported identity swaps/removals)
+                    if !isempty(lr.removals) || any(p -> p.first.species !== p.second.species, lr.continuations)
+                        return (false, rx_donor_sp, "TransmissionTree does not support identity-changing continuation or removal in LineageRule on reaction `$(adapted.reactions[r_idx].id)`.")
+                    end
                     # F38: Verify the declared offspring species matches the net infection destination
                     dst_r = sc.reaction_dests[r_idx]
                     dst_sym = dst_r === nothing ? nothing : adapted.species_names[dst_r]
@@ -2586,26 +2590,45 @@ function _simulate_individual(report::CompilationReport,
         if ok_lin
             rx_donor_sp = copy(rx_donor_sp_raw)
             in_inf_sub = _compute_infectious_subsystem(sc, auto_exits_vec, groups, entry_rxs, rx_donor_sp, plan.active_auto)
+            lrules_chk = adapted.system_metadata === nothing ? nothing : adapted.system_metadata.lineage_rules
+            incompatible_tree_reason = nothing
             for grp in groups
                 in_inf_sub[grp.src_sp] && continue
                 for r_idx in grp.rx_idxs
                     haskey(rx_donor_sp, r_idx) && continue
                     d_r = sc.reaction_dests[r_idx]
                     if d_r !== nothing && in_inf_sub[d_r]
+                        # V33: Validate explicit LineageRules on every reaction entering the infectious subsystem,
+                        # including reactions annotated with non-infection roles such as `[sellke_role = :birth]`.
+                        rx_m = adapted.reactions[r_idx].misc
+                        r_tag = (rx_m isa NamedTuple && haskey(rx_m, :sellke_rx)) ? Symbol(rx_m.sellke_rx) : nothing
+                        lr_e = (lrules_chk !== nothing && r_tag !== nothing) ? get(lrules_chk, r_tag, nothing) : nothing
+                        if lr_e !== nothing
+                            if lr_e.role === :biparental_birth || !isempty(lr_e.offspring) ||
+                               !isempty(lr_e.removals) || any(p -> p.first.species !== p.second.species, lr_e.continuations)
+                                incompatible_tree_reason = "TransmissionTree does not support LineageRule (role `:$(lr_e.role)`) on reaction `$(adapted.reactions[r_idx].id)` entering infectious compartment `$(adapted.species_names[d_r])`."
+                                break
+                            end
+                        end
                         rx_donor_sp[r_idx] = 0
                     end
                 end
+                incompatible_tree_reason !== nothing && break
             end
-            fenwick_pools = Dict{Int, _FenwickPool}()
-            for u_idx in plan.active_auto
-                if in_inf_sub[u_idx]
-                    fenwick_pools[u_idx] = _FenwickPool(max(16, u0[u_idx] + 16))
+            if incompatible_tree_reason !== nothing
+                @warn "TransmissionTree disabled (returning `nothing`): $incompatible_tree_reason"
+            else
+                fenwick_pools = Dict{Int, _FenwickPool}()
+                for u_idx in plan.active_auto
+                    if in_inf_sub[u_idx]
+                        fenwick_pools[u_idx] = _FenwickPool(max(16, u0[u_idx] + 16))
+                    end
                 end
+                tree = _TreeTracker(
+                    rx_donor_sp, in_inf_sub, String[], fenwick_pools, Dict{UInt64, Int}(),
+                    Int[], Int[], Float64[], Float64[], Symbol[], Union{Symbol, Nothing}[], UInt64[]
+                )
             end
-            tree = _TreeTracker(
-                rx_donor_sp, in_inf_sub, String[], fenwick_pools, Dict{UInt64, Int}(),
-                Int[], Int[], Float64[], Float64[], Symbol[], Union{Symbol, Nothing}[], UInt64[]
-            )
         else
             @warn "TransmissionTree disabled (returning `nothing`): $why"
         end

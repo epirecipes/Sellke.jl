@@ -49,7 +49,7 @@ Meanwhile, `Sellke.jl`'s core API revolves around `Catalyst.ReactionSystem` $\to
    - `pack_entity_id` (`UInt16` class + `UInt48` rank) cannot injectively represent arbitrary-depth genealogical paths `(founder, [k_1, k_2, ...])`.
    - Define `LineageKey(hi::UInt64, lo::UInt64)` mapped directly to Philox `(entity_id = key.hi, sub_id = key.lo)`:
      - Founder `k` (`k >= 1`): `founder_lineage_key(k)` = deterministic domain-separated 128-bit Philox hash of `(0, k)` (strictly ordered by `k` when comparing founders, with `founder_id` and `depth` tracked alongside for diagnostics).
-     - `j`-th offspring (`j >= 1`) of parent `p`: `child_lineage_key(p, j)` folds `(p.hi, p.lo, UInt64(j))` through `philox4x64_10` under a fixed domain-separation key, yielding a deterministic, $O(1)$-time, $O(1)$-space, thread-invariant 128-bit key with collision probability $< 2^{-128}$ at arbitrary pedigree depth—requiring no shared mutable ID map across coupled arms or threads.
+     - `j`-th offspring (`j >= 1`) of parent `p`: `child_lineage_key(p, j)` folds `(p.hi, p.lo, UInt64(j))` through `philox4x64_10` under a fixed domain-separation key, yielding a deterministic, $O(1)$-time, $O(1)$-space, thread-invariant 128-bit key with idealized pairwise collision probability $2^{-128} + 2^{-191}$ (same-class pairs) or $2^{-128} + 2^{-192}$ (mixed offspring/action-introduction pairs) and population-wide birthday bound $\le \binom{n}{2}(2^{-128} + 2^{-191})$ at arbitrary pedigree depth—requiring no shared mutable ID map across coupled arms or threads.
    - Key birth opportunities by `(parent.lineage, opportunity_ordinal)` and child mark/mutation/segregation/mate draws by `(child.lineage, draw_step)`.
    - Optionally record exact lineage paths `(founder_index, Tuple/Vector of local ordinals)` when requested for small oracle diagnostics.
    - Store biological identity in `IndividualRecord{ID, M}` (`id`, `lineage`, `parent1`, `parent2`, `birth_time`, `mark`, `birth_count`, `alive`) and never equate vector storage slot with biological identity. Two-parent events record both `parent1` (primary reproductive parent) and `parent2` (selected from a stable-key-sorted eligible pool) as a pedigree DAG rather than forcing a single-parent transmission tree.
@@ -66,7 +66,7 @@ Meanwhile, `Sellke.jl`'s core API revolves around `Catalyst.ReactionSystem` $\to
 
 ## Consequences
 
-- **Positive:** Zero disruption to the hardened compartmental `SellkeProblem` core; $O(1)$ thread-invariant arbitrary-depth lineage coupling with `< 2^-128` collision risk; $O(1)$ machine-precision cubic inversion for moving-optimum hazards; clean scan-vs-heap oracle verification; directly reusable by both `QuantitativeGenetics.jl` and future marked epidemic models.
+- **Positive:** Zero disruption to the hardened compartmental `SellkeProblem` core; $O(1)$ thread-invariant arbitrary-depth lineage coupling with $\approx \binom{n}{2} 2^{-128}$ birthday collision risk; $O(1)$ machine-precision cubic inversion for moving-optimum hazards; clean scan-vs-heap oracle verification; directly reusable by both `QuantitativeGenetics.jl` and future marked epidemic models.
 - **Trade-off:** `MarkedPopulationProblem` remains explicitly namespaced under `Sellke.Experimental` until downstream `QuantitativeGeneticsSellkeExt` integration and real-world pedigree workloads validate its public API stability.
 
 ## Related Notes

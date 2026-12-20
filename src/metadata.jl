@@ -53,6 +53,8 @@ FlowSpec(var_names::Vector{Symbol}, u0_fns::Vector{Any}, rhs_fns::Vector{Any},
 
 A single reactant or product atom parsed from ReMASTER-style `:tag` lineage notation,
 such as `I:1`, `I:p`, `X:(p1, p2)`, or an untagged species `S`.
+
+Treat `tags` as immutable when using `LineageAtom` or `LineageRule` as dictionary/set keys.
 """
 struct LineageAtom
     species::Symbol
@@ -108,6 +110,19 @@ function Base.:(==)(a::LineageRule, b::LineageRule)
            a.resources == b.resources &&
            a.donor_species == b.donor_species &&
            a.role == b.role
+end
+
+function Base.hash(r::LineageRule, h::UInt)
+    h = hash(:LineageRule, h)
+    h = hash(r.rx_tag, h)
+    h = hash(r.lhs, h)
+    h = hash(r.rhs, h)
+    h = hash(r.continuations, h)
+    h = hash(r.offspring, h)
+    h = hash(r.removals, h)
+    h = hash(r.resources, h)
+    h = hash(r.donor_species, h)
+    return hash(r.role, h)
 end
 
 """
@@ -231,10 +246,13 @@ end
 """
     sellke_extend(rs1::ReactionSystem, rs2::ReactionSystem)
 
-Extends incomplete `ReactionSystem` components (e.g. built with `Catalyst.@network_component`)
-via `ModelingToolkitBase.extend` and merges any system-level `SellkeSystemMetadata` from both
-systems (detecting conflicting keys as hard errors). Complete systems returned directly by
-`@sellke_network` / `@reaction_network` cannot be passed to `ModelingToolkitBase.extend`.
+Extends incomplete `ReactionSystem` components (built with [`@sellke_component`](@ref) or
+`Catalyst.@network_component`) via `ModelingToolkitBase.extend` and merges any system-level
+`SellkeSystemMetadata` from both systems (detecting conflicting keys as hard errors).
+Components built with [`@sellke_component`](@ref) retain full reaction-level `sellke_rx`
+linkage through `complete(sellke_extend(c1, c2))`, `adapt_reaction_system`, `stratify`, and
+`SellkeIndividual`. Complete systems returned directly by `@sellke_network` /
+`@reaction_network` cannot be passed to `ModelingToolkitBase.extend`.
 """
 function sellke_extend(rs1::ReactionSystem, rs2::ReactionSystem)
     merged_sys = ModelingToolkitBase.extend(rs1, rs2)

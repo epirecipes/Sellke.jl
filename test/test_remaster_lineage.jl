@@ -308,6 +308,7 @@ using Sellke.Experimental
             intrinsic_hazard = d_haz,
             crowding_rate = c_rate,
             noise = SellkeNoise(77, 1),
+            clock_structure = SeparableClock(),
         )
         sol_r_heap = solve(prob_rules, MarkedHeapSolver(); save_events = true, save_pedigree = true)
         sol_d_heap = solve(prob_direct, MarkedHeapSolver(); save_events = true, save_pedigree = true)

@@ -2088,3 +2088,25 @@ macro sellke_network(name, ex)
     cat_call = Expr(:macrocall, GlobalRef(Catalyst, Symbol("@reaction_network")), __source__, name, parsed.lowered_block)
     return _emit_sellke_network(cat_call, parsed)
 end
+
+"""
+    @sellke_component [name] begin ... end
+
+Construct an incomplete composable `Catalyst.ReactionSystem` component (wrapping
+`Catalyst.@network_component`) with full `@sellke_network` DSL features, reaction-level
+`sellke_rx` linkage, and `SellkeSystemMetadata` (including ReMASTER `:tag` `LineageRule`s).
+
+Compose two components with `complete(sellke_extend(c1, c2))` while retaining all
+reaction-level metadata through `adapt_reaction_system`, `stratify`, and `SellkeIndividual`.
+"""
+macro sellke_component(ex)
+    parsed = _parse_sellke_block(ex)
+    cat_call = Expr(:macrocall, GlobalRef(Catalyst, Symbol("@network_component")), __source__, parsed.lowered_block)
+    return _emit_sellke_network(cat_call, parsed)
+end
+
+macro sellke_component(name, ex)
+    parsed = _parse_sellke_block(ex)
+    cat_call = Expr(:macrocall, GlobalRef(Catalyst, Symbol("@network_component")), __source__, name, parsed.lowered_block)
+    return _emit_sellke_network(cat_call, parsed)
+end

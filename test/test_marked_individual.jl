@@ -242,7 +242,7 @@ const SE = Sellke.Experimental
             prob = MarkedPopulationProblem(
                 initial_individuals = [founder_individual(i, 0.0) for i in 1:n0_d],
                 tspan = (0.0, 1.0),
-                birth_rate = (p, s, t) -> 0.0,
+                birth_rate = ConstantBirthRate(0.0),
                 offspring_mark = (p, m, s, t, d) -> p.mark,
                 intrinsic_hazard = ConstantHazard(d_rate),
                 noise = SellkeNoise(901, rep),
@@ -262,7 +262,7 @@ const SE = Sellke.Experimental
             prob = MarkedPopulationProblem(
                 initial_individuals = [founder_individual(i, 0.0) for i in 1:n0_b],
                 tspan = (0.0, 1.0),
-                birth_rate = (p, s, t) -> b_rate,
+                birth_rate = ConstantBirthRate(b_rate),
                 offspring_mark = (p, m, s, t, d) -> p.mark,
                 intrinsic_hazard = ConstantHazard(0.0),
                 noise = SellkeNoise(902, rep),
@@ -430,13 +430,13 @@ const SE = Sellke.Experimental
         mk_fn(p, m, s, t, d) = p.mark + 0.2 * draw_mutation_normal(d)
         prob_A = MarkedPopulationProblem(
             initial_individuals = founders_A, tspan = (0.0, 5.0),
-            birth_rate = (p, s, t) -> 0.8, offspring_mark = mk_fn,
+            birth_rate = ConstantBirthRate(0.8), offspring_mark = mk_fn,
             intrinsic_hazard = haz, crowding_rate = LinearCrowdingRate(50.0),
             noise = SellkeNoise(31415, 1),
         )
         prob_B = MarkedPopulationProblem(
             initial_individuals = founders_B, tspan = (0.0, 5.0),
-            birth_rate = (p, s, t) -> 0.8, offspring_mark = mk_fn,
+            birth_rate = ConstantBirthRate(0.8), offspring_mark = mk_fn,
             intrinsic_hazard = haz, crowding_rate = LinearCrowdingRate(50.0),
             noise = SellkeNoise(31415, 1),
         )
@@ -455,7 +455,7 @@ const SE = Sellke.Experimental
         mk_thin(p, m, s, t, d) = iseven(d.opportunity) ? nothing : (p.mark + 0.2 * draw_mutation_normal(d))
         prob_T = MarkedPopulationProblem(
             initial_individuals = founders_A, tspan = (0.0, 5.0),
-            birth_rate = (p, s, t) -> 0.8, offspring_mark = mk_thin,
+            birth_rate = ConstantBirthRate(0.8), offspring_mark = mk_thin,
             intrinsic_hazard = haz, crowding_rate = LinearCrowdingRate(50.0),
             noise = SellkeNoise(31415, 1), coupling_guarantee = :shared_candidates,
         )
@@ -479,7 +479,7 @@ const SE = Sellke.Experimental
 
         prob_sex = MarkedPopulationProblem(
             initial_individuals = founders, tspan = (0.0, 3.0),
-            birth_rate = (p, s, t) -> 0.6,
+            birth_rate = ConstantBirthRate(0.6),
             offspring_mark = sexual_mark,
             mate_selector = mate_sel,
             intrinsic_hazard = ConstantHazard(0.2),
@@ -500,7 +500,7 @@ const SE = Sellke.Experimental
         prob_re = MarkedPopulationProblem(
             initial_individuals = [founder_individual(1, 0.0)],
             tspan = (0.0, 5.0),
-            birth_rate = (p, s, t) -> 0.0,
+            birth_rate = ConstantBirthRate(0.0),
             offspring_mark = (p, m, s, t, d) -> p.mark,
             intrinsic_hazard = ConstantHazard(0.0),
             actions = [act_cull, act_reintro],
@@ -526,6 +526,7 @@ const SE = Sellke.Experimental
             actions = [act_bad],
             environment = (b = 0.5, r = 0.2, w = 3.0, optimum = opt),
             noise = SellkeNoise(1, 1),
+            clock_structure = SeparableClock(),
         )
         @test_throws DomainError solve(prob_bad, MarkedHeapSolver())
         @test_throws DomainError solve(prob_bad, MarkedScanSolver())
@@ -534,7 +535,7 @@ const SE = Sellke.Experimental
         prob_many = MarkedPopulationProblem(
             initial_individuals = [founder_individual(i, 0.0) for i in 1:10],
             tspan = (0.0, 10.0),
-            birth_rate = (p, s, t) -> 2.0,
+            birth_rate = ConstantBirthRate(2.0),
             offspring_mark = (p, m, s, t, d) -> p.mark,
             intrinsic_hazard = ConstantHazard(2.0),
             noise = SellkeNoise(44, 1),

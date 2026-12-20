@@ -260,22 +260,147 @@ struct PedigreeEdge{ID}
 end
 
 # ---------------------------------------------------------------------------
-# Integrated Intrinsic-Hazard & Crowding Primitives (SK-02)
+# Extended-Exponent Floating-Point & IEEE Bit-Bisection Helpers (V01-V07)
+# ---------------------------------------------------------------------------
+
+struct _EF
+    m::Float64  # 0.0 or 0.5 <= abs(m) < 1.0
+    e::Int
+end
+
+@inline function _ef(x::Float64)::_EF
+    x == 0.0 && return _EF(0.0, 0)
+    m, e = frexp(x)
+    return _EF(m, e)
+end
+
+@inline _ef_neg(a::_EF)::_EF = _EF(-a.m, a.e)
+@inline _ef_ldexp(a::_EF, k::Int)::_EF = a.m == 0.0 ? _EF(0.0, 0) : _EF(a.m, a.e + k)
+
+@inline function _ef_add(a::_EF, b::_EF)::_EF
+    a.m == 0.0 && return b
+    b.m == 0.0 && return a
+    if a.e < b.e
+        a, b = b, a
+    end
+    de = b.e - a.e
+    de < -100 && return a
+    s = a.m + ldexp(b.m, de)
+    s == 0.0 && return _EF(0.0, 0)
+    ms, es = frexp(s)
+    return _EF(ms, a.e + es)
+end
+
+@inline _ef_sub(a::_EF, b::_EF)::_EF = _ef_add(a, _ef_neg(b))
+
+@inline function _ef_mul(a::_EF, b::_EF)::_EF
+    (a.m == 0.0 || b.m == 0.0) && return _EF(0.0, 0)
+    mp, ep = frexp(a.m * b.m)
+    return _EF(mp, a.e + b.e + ep)
+end
+
+@inline function _ef_div(a::_EF, b::_EF)::_EF
+    a.m == 0.0 && return _EF(0.0, 0)
+    mq, eq = frexp(a.m / b.m)
+    return _EF(mq, a.e - b.e + eq)
+end
+
+@inline function _ef_to_f64(a::_EF)::Float64
+    a.m == 0.0 && return 0.0
+    a.e > 1024 && return copysign(Inf, a.m)
+    a.e < -1075 && return 0.0
+    return ldexp(a.m, a.e)
+end
+
+@inline function _ef_cmp(a::_EF, b::_EF)::Int
+    sa = a.m == 0.0 ? 0 : (a.m > 0.0 ? 1 : -1)
+    sb = b.m == 0.0 ? 0 : (b.m > 0.0 ? 1 : -1)
+    sa != sb && return sa < sb ? -1 : 1
+    sa == 0 && return 0
+    if a.e != b.e
+        return (a.e < b.e) == (sa > 0) ? -1 : 1
+    end
+    return a.m < b.m ? -1 : (a.m > b.m ? 1 : 0)
+end
+
+@inline _ef_ge(a::_EF, b::_EF)::Bool = _ef_cmp(a, b) >= 0
+@inline _ef_lt(a::_EF, b::_EF)::Bool = _ef_cmp(a, b) < 0
+
+# Exact TwoSum in extended-exponent representation for compensated segment accumulation (V05)
+@inline function _ef_twosum(a::_EF, b::_EF)::Tuple{_EF, _EF}
+    a.m == 0.0 && return (b, _EF(0.0, 0))
+    b.m == 0.0 && return (a, _EF(0.0, 0))
+    if a.e < b.e
+        a, b = b, a
+    end
+    de = b.e - a.e
+    de < -107 && return (a, b)
+    bs = ldexp(b.m, de)
+    s = a.m + bs
+    bb = s - a.m
+    err = (a.m - (s - bb)) + (bs - bb)
+    hi = if s == 0.0
+        _EF(0.0, 0)
+    else
+        ms, es = frexp(s)
+        _EF(ms, a.e + es)
+    end
+    lo = if err == 0.0
+        _EF(0.0, 0)
+    else
+        me, ee = frexp(err)
+        _EF(me, a.e + ee)
+    end
+    return (hi, lo)
+end
+
+@inline function _ef_comp_add(s_hi::_EF, s_lo::_EF, x::_EF)::Tuple{_EF, _EF}
+    hi1, err1 = _ef_twosum(s_hi, x)
+    lo1 = _ef_add(s_lo, err1)
+    return _ef_twosum(hi1, lo1)
+end
+
+# Strictly order-preserving bijection between finite Float64 and UInt64 for exact 64-step bit-bisection (V01, V06)
+@inline function _f64_to_ordered_u64(x::Float64)::UInt64
+    xn = x == 0.0 ? 0.0 : x
+    u = reinterpret(UInt64, xn)
+    return (u & 0x8000000000000000) != 0 ? ~u : (u ⊻ 0x8000000000000000)
+end
+
+@inline function _ordered_u64_to_f64(k::UInt64)::Float64
+    u = (k & 0x8000000000000000) != 0 ? (k ⊻ 0x8000000000000000) : ~k
+    return reinterpret(Float64, u)
+end
+
+@inline function _validate_hazard_interval(t0::Float64, t1::Float64)
+    (isfinite(t0) && isfinite(t1)) ||
+        throw(DomainError((t0, t1), "Hazard interval endpoints must be finite; got ($t0, $t1)."))
+    return nothing
+end
+
+@inline function _validate_hazard_target(target::Float64)
+    isnan(target) && throw(DomainError(target, "invert_hazard target must not be NaN."))
+    return nothing
+end
+
+# ---------------------------------------------------------------------------
+# Integrated Intrinsic-Hazard, Birth-Hazard & Crowding Primitives (SK-02)
 # ---------------------------------------------------------------------------
 
 """
     AbstractIntrinsicHazard
 
-Abstract supertype for integrated intrinsic death hazard specifications supporting
+Abstract supertype for integrated hazard specifications supporting
 `hazard_integral(h, mark, t0, t1, env)`, `hazard_knots(h, env)`, and
-`invert_hazard(h, mark, t0, t1, target, env)`.
+`invert_hazard(h, mark, t0, t1, target, env)`. Can be passed as `intrinsic_hazard`
+or as `birth_hazard` in [`MarkedPopulationProblem`](@ref).
 """
 abstract type AbstractIntrinsicHazard end
 
 """
     ConstantHazard(rate::Real)
 
-Constant non-negative intrinsic mortality hazard `h(t) = rate`.
+Constant non-negative hazard `h(t) = rate`.
 """
 struct ConstantHazard <: AbstractIntrinsicHazard
     rate::Float64
@@ -288,15 +413,47 @@ end
 
 @inline hazard_knots(::ConstantHazard, env) = ()
 @inline function hazard_integral(h::ConstantHazard, mark, t0::Float64, t1::Float64, env)::Float64
+    _validate_hazard_interval(t0, t1)
     t1 <= t0 && return 0.0
-    return h.rate * (t1 - t0)
+    h.rate == 0.0 && return 0.0
+    L_ef = _ef_sub(_ef(t1), _ef(t0))
+    return _ef_to_f64(_ef_mul(_ef(h.rate), L_ef))
 end
 @inline function invert_hazard(h::ConstantHazard, mark, t0::Float64, t1::Float64, target::Float64, env)::Tuple{Bool, Float64}
+    _validate_hazard_interval(t0, t1)
+    _validate_hazard_target(target)
     target <= 0.0 && return (true, t0)
-    (t1 <= t0 || h.rate == 0.0) && return (false, 0.0)
-    H_seg = h.rate * (t1 - t0)
-    H_seg < target && return (false, H_seg)
-    return (true, min(t1, t0 + target / h.rate))
+    t1 <= t0 && return (false, 0.0)
+    h.rate == 0.0 && return (false, 0.0)
+    L_ef = _ef_sub(_ef(t1), _ef(t0))
+    H_ef = _ef_mul(_ef(h.rate), L_ef)
+    # V07: Finite hazard on a finite interval never crosses an infinite threshold even if H_seg overflows Float64
+    isinf(target) && return (false, _ef_to_f64(H_ef))
+    target_ef = _ef(target)
+    _ef_lt(H_ef, target_ef) && return (false, _ef_to_f64(H_ef))
+    dt = _ef_to_f64(_ef_div(target_ef, _ef(h.rate)))
+    return (true, clamp(t0 + dt, t0, t1))
+end
+
+# Relative-offset exact inversion on [τa, τb] for ConstantHazard (eliminates t0 ~ 1e16 rounding loss, V14)
+@inline function _invert_hazard_rel(h::ConstantHazard, mark, t0::Float64, τa::Float64, τb::Float64,
+                                    target::Float64, env)::Tuple{Bool, Float64}
+    _validate_hazard_target(target)
+    target <= 0.0 && return (true, τa)
+    (τb <= τa || h.rate == 0.0) && return (false, 0.0)
+    L_ef = _ef_sub(_ef(τb), _ef(τa))
+    H_ef = _ef_mul(_ef(h.rate), L_ef)
+    isinf(target) && return (false, _ef_to_f64(H_ef))
+    target_ef = _ef(target)
+    _ef_lt(H_ef, target_ef) && return (false, _ef_to_f64(H_ef))
+    dt = _ef_to_f64(_ef_div(target_ef, _ef(h.rate)))
+    return (true, clamp(τa + dt, τa, τb))
+end
+
+@inline function _hazard_integral_rel(h::ConstantHazard, mark, t0::Float64, τa::Float64, τb::Float64, env)::Float64
+    τb <= τa && return 0.0
+    h.rate == 0.0 && return 0.0
+    return _ef_to_f64(_ef_mul(_ef(h.rate), _ef_sub(_ef(τb), _ef(τa))))
 end
 
 """
@@ -329,7 +486,8 @@ struct PiecewiseLinearOptimum
         (isfinite(ls) && isfinite(rs)) || throw(ArgumentError("left_slope and right_slope must be finite."))
         sl = Vector{Float64}(undef, max(0, length(ks) - 1))
         @inbounds for i in 1:(length(ks) - 1)
-            sl[i] = (vs[i + 1] - vs[i]) / (ks[i + 1] - ks[i])
+            sl[i] = _ef_to_f64(_ef_div(_ef_sub(_ef(vs[i + 1]), _ef(vs[i])),
+                                       _ef_sub(_ef(ks[i + 1]), _ef(ks[i]))))
         end
         return new(ks, vs, sl, ls, rs)
     end
@@ -348,118 +506,118 @@ function ramp_hold_optimum(; initial::Real = 0.0, speed::Real = 0.0,
     st_f = Float64(stop)
     (isfinite(init_f) && isfinite(sp_f) && isfinite(t0_f)) ||
         throw(ArgumentError("ramp_hold_optimum requires finite initial, speed, and t0."))
+    isnan(st_f) && throw(ArgumentError("ramp_hold_optimum stop must not be NaN."))
     if !isfinite(st_f) || st_f <= t0_f
         return PiecewiseLinearOptimum([t0_f], [init_f]; left_slope = 0.0,
                                       right_slope = (st_f <= t0_f ? 0.0 : sp_f))
     end
-    return PiecewiseLinearOptimum([t0_f, st_f], [init_f, init_f + sp_f * (st_f - t0_f)];
+    val_end = init_f + sp_f * (st_f - t0_f)
+    isfinite(val_end) || throw(ArgumentError("ramp_hold_optimum endpoint value overflows Float64."))
+    return PiecewiseLinearOptimum([t0_f, st_f], [init_f, val_end];
                                   left_slope = 0.0, right_slope = 0.0)
+end
+
+# Exact overflow/underflow-safe segment (value, slope) in extended-exponent _EF (V04)
+@inline function _optimum_segment_value_slope_ef(opt::PiecewiseLinearOptimum, t::Float64)::Tuple{_EF, _EF}
+    ks = opt.knots
+    vs = opt.values
+    if t < ks[1]
+        v_ef = _ef(opt.left_slope)
+        θ_ef = _ef_add(_ef(vs[1]), _ef_mul(v_ef, _ef_sub(_ef(t), _ef(ks[1]))))
+        return (θ_ef, v_ef)
+    elseif t >= ks[end]
+        v_ef = _ef(opt.right_slope)
+        θ_ef = _ef_add(_ef(vs[end]), _ef_mul(v_ef, _ef_sub(_ef(t), _ef(ks[end]))))
+        return (θ_ef, v_ef)
+    end
+    idx = clamp(searchsortedlast(ks, t), 1, length(ks) - 1)
+    v_ef = _ef_div(_ef_sub(_ef(vs[idx + 1]), _ef(vs[idx])),
+                   _ef_sub(_ef(ks[idx + 1]), _ef(ks[idx])))
+    θ_ef = _ef_add(_ef(vs[idx]), _ef_mul(v_ef, _ef_sub(_ef(t), _ef(ks[idx]))))
+    return (θ_ef, v_ef)
 end
 
 @inline function (opt::PiecewiseLinearOptimum)(t::Real)::Float64
     tf = Float64(t)
-    ks = opt.knots
-    vs = opt.values
-    if tf <= ks[1]
-        return vs[1] + opt.left_slope * (tf - ks[1])
-    elseif tf >= ks[end]
-        return vs[end] + opt.right_slope * (tf - ks[end])
-    end
-    idx = searchsortedlast(ks, tf)
-    idx = clamp(idx, 1, length(ks) - 1)
-    return vs[idx] + opt.slopes[idx] * (tf - ks[idx])
+    isfinite(tf) || throw(DomainError(tf, "PiecewiseLinearOptimum evaluation requires finite t; got $tf."))
+    θ_ef, _ = _optimum_segment_value_slope_ef(opt, tf)
+    return _ef_to_f64(θ_ef)
 end
 
 @inline function _optimum_segment_value_slope(opt::PiecewiseLinearOptimum, t::Float64)::Tuple{Float64, Float64}
-    ks = opt.knots
-    vs = opt.values
-    if t < ks[1]
-        return (vs[1] + opt.left_slope * (t - ks[1]), opt.left_slope)
-    elseif t >= ks[end]
-        return (vs[end] + opt.right_slope * (t - ks[end]), opt.right_slope)
-    end
-    idx = searchsortedlast(ks, t)
-    idx = clamp(idx, 1, length(ks) - 1)
-    sl = opt.slopes[idx]
-    return (vs[idx] + sl * (t - ks[idx]), sl)
+    θ_ef, v_ef = _optimum_segment_value_slope_ef(opt, t)
+    return (_ef_to_f64(θ_ef), _ef_to_f64(v_ef))
 end
 
-# Overflow/underflow-safe completed-square integral of (b - r) + (z - (θ0 + v*s))^2 / (2w) over [0, u]
-# Uses frexp/ldexp exponent scaling so intermediate squaring never overflows or underflows (F01, F02).
+# Overflow/underflow-free completed-square integral & rate in _EF (V01-V04)
+@inline function _quad_ramp_seg_integral_ef(u_ef::_EF, x_ef::_EF, v_ef::_EF, a_ef::_EF, w_ef::_EF)::_EF
+    u_ef.m <= 0.0 && return _EF(0.0, 0)
+    lin_ef = _ef_mul(a_ef, u_ef)
+    vu_ef = _ef_mul(v_ef, u_ef)
+    xm_ef = _ef_sub(x_ef, _ef_ldexp(vu_ef, -1))
+    if xm_ef.m == 0.0 && vu_ef.m == 0.0
+        return lin_ef
+    end
+    xm2 = _ef_mul(xm_ef, xm_ef)
+    vu2_12 = _ef_div(_ef_mul(vu_ef, vu_ef), _ef(12.0))
+    q_ef = _ef_div(_ef_mul(u_ef, _ef_add(xm2, vu2_12)), _ef_ldexp(w_ef, 1))
+    return _ef_add(lin_ef, q_ef)
+end
+
+@inline function _quad_ramp_seg_rate_ef(u_ef::_EF, x_ef::_EF, v_ef::_EF, a_ef::_EF, w_ef::_EF)::_EF
+    d_ef = _ef_sub(x_ef, _ef_mul(v_ef, u_ef))
+    d_ef.m == 0.0 && return a_ef
+    q_ef = _ef_div(_ef_mul(d_ef, d_ef), _ef_ldexp(w_ef, 1))
+    return _ef_add(a_ef, q_ef)
+end
+
 @inline function _quad_ramp_seg_integral(u::Float64, x::Float64, v::Float64, bm_r::Float64, w::Float64)::Float64
     u <= 0.0 && return 0.0
-    lin = bm_r * u
-    vu = v * u
-    xm = x - 0.5 * vu
-    if xm == 0.0 && vu == 0.0
-        return lin
-    end
-    s = max(abs(xm), abs(vu))
-    if !isfinite(s)
-        return Inf
-    end
-    _, es = frexp(s)
-    xm_n = ldexp(xm, -es)
-    vu_n = ldexp(vu, -es)
-    num = xm_n * xm_n + (vu_n * vu_n) / 12.0
-    mu, eu = frexp(u)
-    mw, ew = frexp(w)
-    # u * (xm^2 + vu^2/12) / (2w) = (mu * num / mw) * 2^(eu + 2*es - (ew + 1))
-    q_term = ldexp((mu * num) / mw, eu + 2 * es - (ew + 1))
-    return lin + q_term
+    return _ef_to_f64(_quad_ramp_seg_integral_ef(_ef(u), _ef(x), _ef(v), _ef(bm_r), _ef(w)))
 end
 
-# Overflow/underflow-safe instantaneous rate at offset u: (b - r) + (x - v*u)^2 / (2w) (F02)
 @inline function _quad_ramp_seg_rate(u::Float64, x::Float64, v::Float64, bm_r::Float64, w::Float64)::Float64
-    d = x - v * u
-    d == 0.0 && return bm_r
-    ad = abs(d)
-    !isfinite(ad) && return Inf
-    md, ed = frexp(ad)
-    mw, ew = frexp(w)
-    return bm_r + ldexp((md * md) / mw, 2 * ed - (ew + 1))
+    return _ef_to_f64(_quad_ramp_seg_rate_ef(_ef(u), _ef(x), _ef(v), _ef(bm_r), _ef(w)))
 end
 
-# Overflow-safe target / (bm_r + x^2 / (2w)) for constant-optimum segment v == 0
-@inline function _div_target_const_quad_rate(target::Float64, x::Float64, bm_r::Float64, w::Float64)::Float64
-    rate = _quad_ramp_seg_rate(0.0, x, 0.0, bm_r, w)
-    if isfinite(rate)
-        return rate <= 0.0 ? Inf : (target / rate)
+# Certified full-exponent-range inversion of _quad_ramp_seg_integral_ef(u) == target_ef over [0, L_f64]
+# Uses exact _EF arithmetic + optional Cardano/linear seed + safeguarded Newton + IEEE UInt64 bit-bisection (V01-V04).
+function _invert_quad_ramp_seg_ef(L_f64::Float64, x_ef::_EF, v_ef::_EF,
+                                  a_ef::_EF, w_ef::_EF, target_ef::_EF)::Tuple{Bool, Float64}
+    target_ef.m <= 0.0 && return (true, 0.0)
+    L_f64 <= 0.0 && return (false, 0.0)
+    L_ef = _ef(L_f64)
+    H_L_ef = _quad_ramp_seg_integral_ef(L_ef, x_ef, v_ef, a_ef, w_ef)
+    if _ef_lt(H_L_ef, target_ef)
+        return (false, _ef_to_f64(H_L_ef))
     end
-    # rate overflowed (x^2 / (2w) > floatmax), so bm_r is negligible relative to x^2 / (2w)
-    mt, et = frexp(target)
-    md, ed = frexp(abs(x))
-    mw, ew = frexp(w)
-    return ldexp((mt * mw) / (md * md), et + (ew + 1) - 2 * ed)
-end
-
-# Exact depressed-cubic initial guess + safeguarded target-relative Newton-bisection
-# over [0, L] for _quad_ramp_seg_integral(u) == target (F01, F02).
-function _invert_quad_ramp_seg(L::Float64, x::Float64, v::Float64,
-                               bm_r::Float64, w::Float64, target::Float64)::Tuple{Bool, Float64}
-    target <= 0.0 && return (true, 0.0)
-    L <= 0.0 && return (false, 0.0)
-    H_L = _quad_ramp_seg_integral(L, x, v, bm_r, w)
-    if H_L < target
-        return (false, H_L)
-    elseif H_L == target
-        return (true, L)
-    end
-    if v == 0.0
-        u0 = _div_target_const_quad_rate(target, x, bm_r, w)
-        !isfinite(u0) && return (false, 0.0)
-        return (true, clamp(u0, 0.0, L))
+    if v_ef.m == 0.0
+        rate_ef = _quad_ramp_seg_rate_ef(_EF(0.0, 0), x_ef, v_ef, a_ef, w_ef)
+        rate_ef.m <= 0.0 && return (false, 0.0)
+        u0 = clamp(_ef_to_f64(_ef_div(target_ef, rate_ef)), 0.0, L_f64)
+        # Ensure certified leftmost IEEE crossing: H(prevfloat(u)) < target <= H(u)
+        while u0 < L_f64 && _ef_lt(_quad_ramp_seg_integral_ef(_ef(u0), x_ef, v_ef, a_ef, w_ef), target_ef)
+            u0 = nextfloat(u0)
+        end
+        while u0 > 0.0 && _ef_ge(_quad_ramp_seg_integral_ef(_ef(prevfloat(u0)), x_ef, v_ef, a_ef, w_ef), target_ef)
+            u0 = prevfloat(u0)
+        end
+        return (true, u0)
     end
 
+    # Certified bracket invariant: H_ef(lo) < target_ef <= H_ef(hi)
     lo = 0.0
-    hi = L
-    u = NaN
-    # Use analytic Cardano cubic guess only when well-scaled and free of (y + x) / v cancellation
-    if abs(v * L) > 1e-5 * max(abs(x), 1e-300) &&
-       1e-80 < w < 1e80 && abs(x) < 1e80 && abs(v) < 1e80 && bm_r < 1e80 && target < 1e80
-        c0 = 6.0 * w * bm_r
-        y0 = -x
-        q = y0 * (y0 * y0 + c0) + 6.0 * w * v * target
+    hi = L_f64
+
+    # Try well-scaled analytic Cardano seed or linear seed to narrow bracket immediately
+    u_seed = NaN
+    x_f = _ef_to_f64(x_ef); v_f = _ef_to_f64(v_ef); a_f = _ef_to_f64(a_ef); w_f = _ef_to_f64(w_ef); t_f = _ef_to_f64(target_ef)
+    if isfinite(x_f) && isfinite(v_f) && isfinite(a_f) && isfinite(w_f) && isfinite(t_f) &&
+       1e-80 < w_f < 1e80 && abs(x_f) < 1e80 && abs(v_f) < 1e80 && a_f < 1e80 && t_f < 1e80 &&
+       abs(v_f * L_f64) > 1e-5 * max(abs(x_f), 1e-300)
+        c0 = 6.0 * w_f * a_f
+        y0 = -x_f
+        q = y0 * (y0 * y0 + c0) + 6.0 * w_f * v_f * t_f
         if isfinite(c0) && isfinite(q)
             y = if c0 == 0.0
                 cbrt(q)
@@ -470,67 +628,79 @@ function _invert_quad_ramp_seg(L::Float64, x::Float64, v::Float64,
                 A = cbrt(h + copysign(disc, h))
                 A == 0.0 ? 0.0 : (A - p / A)
             end
-            u_c = (y + x) / v
+            u_c = (y + x_f) / v_f
             if isfinite(u_c) && lo < u_c < hi
-                u = u_c
+                u_seed = u_c
             end
         end
     end
-    if !(isfinite(u) && lo < u < hi)
-        # Local linear estimate u ≈ target / rate(0) handles tiny v and tiny w cleanly
-        u_lin = _div_target_const_quad_rate(target, x, bm_r, w)
-        if isfinite(u_lin) && lo < u_lin < hi
-            u = u_lin
-        else
-            u = 0.5 * (lo + hi)
+    if !(isfinite(u_seed) && lo < u_seed < hi)
+        rate0_ef = _quad_ramp_seg_rate_ef(_EF(0.0, 0), x_ef, v_ef, a_ef, w_ef)
+        if rate0_ef.m > 0.0
+            u_lin = _ef_to_f64(_ef_div(target_ef, rate0_ef))
+            if isfinite(u_lin) && lo < u_lin < hi
+                u_seed = u_lin
+            end
         end
     end
 
-    # Safeguarded Newton + geometric/arithmetic bisection with target-relative & ULP stopping (F01)
-    rtol_f = 1e-13 * target
-    for iter in 1:80
-        Hu = _quad_ramp_seg_integral(u, x, v, bm_r, w)
-        if !isfinite(Hu)
+    u = if isfinite(u_seed) && lo < u_seed < hi
+        u_seed
+    else
+        lo_b = reinterpret(UInt64, lo)
+        hi_b = reinterpret(UInt64, hi)
+        reinterpret(Float64, lo_b + ((hi_b - lo_b) >> 1))
+    end
+
+    # Guaranteed convergence in <= 128 iterations: every 2nd step does ordered-UInt64 bit-bisection
+    # (which shrinks the entire [0, floatmax] IEEE space to adjacent floats in <= 63 steps) interleaved
+    # with safeguarded _EF Newton steps for 1-3 iteration quadratic convergence in normal regimes.
+    for iter in 1:128
+        lo_b = reinterpret(UInt64, lo)
+        hi_b = reinterpret(UInt64, hi)
+        (lo_b + UInt64(1) >= hi_b) && break
+
+        u_ef = _ef(u)
+        Hu_ef = _quad_ramp_seg_integral_ef(u_ef, x_ef, v_ef, a_ef, w_ef)
+        if _ef_ge(Hu_ef, target_ef)
             hi = u
         else
-            fu = Hu - target
-            abs(fu) <= rtol_f && return (true, clamp(u, 0.0, L))
-            if fu < 0.0
-                lo = u
-            else
-                hi = u
-            end
+            lo = u
         end
-        (nextfloat(lo) >= hi || (hi - lo) <= 4.0 * eps(max(lo, hi))) && break
 
-        u_new = NaN
-        if isfinite(Hu) && (iter % 8 != 0)
-            dfu = _quad_ramp_seg_rate(u, x, v, bm_r, w)
-            if isfinite(dfu) && dfu > 0.0
-                u_new = u - (Hu - target) / dfu
-            end
-        end
-        if !(isfinite(u_new) && lo < u_new < hi)
-            if lo == 0.0 && hi > 1e-100
-                H_hi = _quad_ramp_seg_integral(hi, x, v, bm_r, w)
-                if !isfinite(H_hi) || H_hi > 1e12 * target
-                    u_new = max(nextfloat(0.0), sqrt(hi * max(nextfloat(0.0), floatmin(Float64))))
-                    if !(lo < u_new < hi)
-                        u_new = 0.5 * (lo + hi)
+        lo_b = reinterpret(UInt64, lo)
+        hi_b = reinterpret(UInt64, hi)
+        (lo_b + UInt64(1) >= hi_b) && break
+
+        u_next = NaN
+        if (iter & 1) == 1
+            dHu_ef = _quad_ramp_seg_rate_ef(u_ef, x_ef, v_ef, a_ef, w_ef)
+            if dHu_ef.m > 0.0
+                diff_ef = _ef_sub(Hu_ef, target_ef)
+                step_f = _ef_to_f64(_ef_div(diff_ef, dHu_ef))
+                if isfinite(step_f)
+                    cand = u - step_f
+                    if isfinite(cand) && lo < cand < hi
+                        u_next = cand
                     end
-                else
-                    u_new = 0.5 * (lo + hi)
                 end
-            elseif lo > 0.0 && hi / lo > 16.0
-                u_new = sqrt(lo * hi)
-            else
-                u_new = 0.5 * (lo + hi)
             end
         end
-        u = u_new
+        if !(isfinite(u_next) && lo < u_next < hi)
+            u_next = reinterpret(Float64, lo_b + ((hi_b - lo_b) >> 1))
+        end
+        u = u_next
     end
-    u_final = isfinite(u) ? clamp(u, lo, hi) : (0.5 * (lo + hi))
-    return (true, clamp(u_final, 0.0, L))
+    return (true, clamp(hi, 0.0, L_f64))
+end
+
+function _invert_quad_ramp_seg(L::Float64, x::Float64, v::Float64,
+                               bm_r::Float64, w::Float64, target::Float64)::Tuple{Bool, Float64}
+    _validate_hazard_target(target)
+    target <= 0.0 && return (true, 0.0)
+    L <= 0.0 && return (false, 0.0)
+    isinf(target) && return (false, _quad_ramp_seg_integral(L, x, v, bm_r, w))
+    return _invert_quad_ramp_seg_ef(L, _ef(x), _ef(v), _ef(bm_r), _ef(w), _ef(target))
 end
 
 """
@@ -591,70 +761,146 @@ end
     return opt.knots
 end
 
-function hazard_integral(h::QuadraticRampHazard, mark, t0::Float64, t1::Float64, env)::Float64
-    t1 <= t0 && return 0.0
-    bf, rf, wf, opt = _resolve_quad_params(h, env)
-    bm_r = bf - rf
-    z = Float64(h.trait_of(mark))
-    isfinite(z) || throw(DomainError(z, "QuadraticRampHazard requires finite trait value z; got $z."))
+# Coalesce redundant collinear interior knots so hazard_integral & invert_hazard are strictly
+# invariant under redundant knot insertion, and accumulate via exact _EF TwoSum (V03-V05).
+function _active_opt_breaks(opt::PiecewiseLinearOptimum, t0::Float64, t1::Float64)::Vector{Float64}
     ks = opt.knots
-    acc = 0.0
+    breaks = Float64[]
     cur = t0
+    _, prev_v = _optimum_segment_value_slope_ef(opt, cur)
     @inbounds for k in ks
         if k > cur && k < t1
-            θc, vc = _optimum_segment_value_slope(opt, cur)
-            acc += _quad_ramp_seg_integral(k - cur, z - θc, vc, bm_r, wf)
+            _, next_v = _optimum_segment_value_slope_ef(opt, k)
+            if _ef_cmp(next_v, prev_v) != 0
+                push!(breaks, k)
+                prev_v = next_v
+            end
             cur = k
         end
     end
-    θc, vc = _optimum_segment_value_slope(opt, cur)
-    acc += _quad_ramp_seg_integral(t1 - cur, z - θc, vc, bm_r, wf)
-    return acc
+    return breaks
+end
+
+function hazard_integral(h::QuadraticRampHazard, mark, t0::Float64, t1::Float64, env)::Float64
+    _validate_hazard_interval(t0, t1)
+    t1 <= t0 && return 0.0
+    bf, rf, wf, opt = _resolve_quad_params(h, env)
+    a_ef = _ef_sub(_ef(bf), _ef(rf))
+    w_ef = _ef(wf)
+    z = Float64(h.trait_of(mark))
+    isfinite(z) || throw(DomainError(z, "QuadraticRampHazard requires finite trait value z; got $z."))
+    z_ef = _ef(z)
+    breaks = _active_opt_breaks(opt, t0, t1)
+    s_hi = _EF(0.0, 0)
+    s_lo = _EF(0.0, 0)
+    cur = t0
+    @inbounds for k in breaks
+        θc_ef, vc_ef = _optimum_segment_value_slope_ef(opt, cur)
+        L_ef = _ef_sub(_ef(k), _ef(cur))
+        H_seg_ef = _quad_ramp_seg_integral_ef(L_ef, _ef_sub(z_ef, θc_ef), vc_ef, a_ef, w_ef)
+        s_hi, s_lo = _ef_comp_add(s_hi, s_lo, H_seg_ef)
+        cur = k
+    end
+    θc_ef, vc_ef = _optimum_segment_value_slope_ef(opt, cur)
+    L_last_ef = _ef_sub(_ef(t1), _ef(cur))
+    H_last_ef = _quad_ramp_seg_integral_ef(L_last_ef, _ef_sub(z_ef, θc_ef), vc_ef, a_ef, w_ef)
+    s_hi, s_lo = _ef_comp_add(s_hi, s_lo, H_last_ef)
+    return _ef_to_f64(_ef_add(s_hi, s_lo))
 end
 
 function invert_hazard(h::QuadraticRampHazard, mark, t0::Float64, t1::Float64,
                        target::Float64, env)::Tuple{Bool, Float64}
+    _validate_hazard_interval(t0, t1)
+    _validate_hazard_target(target)
     target <= 0.0 && return (true, t0)
     t1 <= t0 && return (false, 0.0)
     bf, rf, wf, opt = _resolve_quad_params(h, env)
-    bm_r = bf - rf
+    a_ef = _ef_sub(_ef(bf), _ef(rf))
+    w_ef = _ef(wf)
     z = Float64(h.trait_of(mark))
     isfinite(z) || throw(DomainError(z, "QuadraticRampHazard requires finite trait value z; got $z."))
-    ks = opt.knots
-    # Accumulate forward consistently with hazard_integral (fixes F03 repeated-subtraction drift)
-    H_acc = 0.0
+    z_ef = _ef(z)
+    if isinf(target)
+        return (false, hazard_integral(h, mark, t0, t1, env))
+    end
+    target_ef = _ef(target)
+    breaks = _active_opt_breaks(opt, t0, t1)
+    s_hi = _EF(0.0, 0)
+    s_lo = _EF(0.0, 0)
     cur = t0
-    @inbounds for k in ks
-        if k > cur && k < t1
-            θc, vc = _optimum_segment_value_slope(opt, cur)
-            L_seg = k - cur
-            H_seg = _quad_ramp_seg_integral(L_seg, z - θc, vc, bm_r, wf)
-            H_next = H_acc + H_seg
-            if H_next >= target
-                rem_seg = max(0.0, target - H_acc)
-                hit, val = _invert_quad_ramp_seg(L_seg, z - θc, vc, bm_r, wf, rem_seg)
-                return (true, hit ? min(k, cur + val) : k)
+    @inbounds for k in breaks
+        θc_ef, vc_ef = _optimum_segment_value_slope_ef(opt, cur)
+        L_seg = k - cur
+        L_ef = _ef_sub(_ef(k), _ef(cur))
+        x_ef = _ef_sub(z_ef, θc_ef)
+        H_seg_ef = _quad_ramp_seg_integral_ef(L_ef, x_ef, vc_ef, a_ef, w_ef)
+        n_hi, n_lo = _ef_comp_add(s_hi, s_lo, H_seg_ef)
+        H_next_ef = _ef_add(n_hi, n_lo)
+        if _ef_ge(H_next_ef, target_ef)
+            rem_ef = _ef_sub(_ef_sub(target_ef, s_hi), s_lo)
+            rem_ef.m < 0.0 && (rem_ef = _EF(0.0, 0))
+            if isfinite(L_seg)
+                hit, val = _invert_quad_ramp_seg_ef(L_seg, x_ef, vc_ef, a_ef, w_ef, rem_ef)
+                hit || throw(ErrorException("Internal numerical error inverting QuadraticRampHazard segment [$cur, $k]."))
+                return (true, clamp(cur + val, cur, k))
+            else
+                # Representable-endpoint fallback when k - cur overflows Float64
+                lo_k = _f64_to_ordered_u64(cur)
+                hi_k = _f64_to_ordered_u64(k)
+                while lo_k + UInt64(1) < hi_k
+                    mid_k = lo_k + ((hi_k - lo_k) >> 1)
+                    mid = _ordered_u64_to_f64(mid_k)
+                    Hm_ef = _quad_ramp_seg_integral_ef(_ef_sub(_ef(mid), _ef(cur)), x_ef, vc_ef, a_ef, w_ef)
+                    if _ef_ge(Hm_ef, rem_ef)
+                        hi_k = mid_k
+                    else
+                        lo_k = mid_k
+                    end
+                end
+                return (true, clamp(_ordered_u64_to_f64(hi_k), cur, k))
             end
-            H_acc = H_next
-            cur = k
         end
+        s_hi, s_lo = n_hi, n_lo
+        cur = k
     end
-    θc, vc = _optimum_segment_value_slope(opt, cur)
+    θc_ef, vc_ef = _optimum_segment_value_slope_ef(opt, cur)
     L_last = t1 - cur
-    H_last = _quad_ramp_seg_integral(L_last, z - θc, vc, bm_r, wf)
-    H_tot = H_acc + H_last
-    if H_tot < target
-        return (false, H_tot)
+    L_last_ef = _ef_sub(_ef(t1), _ef(cur))
+    x_ef = _ef_sub(z_ef, θc_ef)
+    H_last_ef = _quad_ramp_seg_integral_ef(L_last_ef, x_ef, vc_ef, a_ef, w_ef)
+    n_hi, n_lo = _ef_comp_add(s_hi, s_lo, H_last_ef)
+    H_tot_ef = _ef_add(n_hi, n_lo)
+    if _ef_lt(H_tot_ef, target_ef)
+        return (false, _ef_to_f64(H_tot_ef))
     end
-    rem_last = max(0.0, target - H_acc)
-    hit, val = _invert_quad_ramp_seg(L_last, z - θc, vc, bm_r, wf, rem_last)
-    return (true, hit ? min(t1, cur + val) : t1)
+    rem_last_ef = _ef_sub(_ef_sub(target_ef, s_hi), s_lo)
+    rem_last_ef.m < 0.0 && (rem_last_ef = _EF(0.0, 0))
+    if isfinite(L_last)
+        hit, val = _invert_quad_ramp_seg_ef(L_last, x_ef, vc_ef, a_ef, w_ef, rem_last_ef)
+        hit || throw(ErrorException("Internal numerical error inverting QuadraticRampHazard segment [$cur, $t1]."))
+        return (true, clamp(cur + val, cur, t1))
+    else
+        lo_k = _f64_to_ordered_u64(cur)
+        hi_k = _f64_to_ordered_u64(t1)
+        while lo_k + UInt64(1) < hi_k
+            mid_k = lo_k + ((hi_k - lo_k) >> 1)
+            mid = _ordered_u64_to_f64(mid_k)
+            Hm_ef = _quad_ramp_seg_integral_ef(_ef_sub(_ef(mid), _ef(cur)), x_ef, vc_ef, a_ef, w_ef)
+            if _ef_ge(Hm_ef, rem_last_ef)
+                hi_k = mid_k
+            else
+                lo_k = mid_k
+            end
+        end
+        return (true, clamp(_ordered_u64_to_f64(hi_k), cur, t1))
+    end
 end
 
 # Generic fallback for arbitrary user-supplied callable `intrinsic_hazard(mark, t0, t1, env)`
 @inline hazard_knots(::Any, env) = ()
 
 @inline function hazard_integral(h, mark, t0::Float64, t1::Float64, env)::Float64
+    _validate_hazard_interval(t0, t1)
     t1 <= t0 && return 0.0
     val = Float64(h(mark, t0, t1, env))
     if val < 0.0
@@ -665,42 +911,228 @@ end
     return val
 end
 
-# Exact leftmost-crossing generalized inverse T = inf{t ∈ [t0, t1] : H(t0, t) >= target} (F04).
+# Exact leftmost-crossing generalized inverse T = inf{t ∈ [t0, t1] : H(t0, t) >= target}
+# via ordered-UInt64 IEEE-754 bit-bisection (guaranteed exact leftmost Float64 in <= 64 steps, V06, V07).
 function invert_hazard(h, mark, t0::Float64, t1::Float64, target::Float64, env)::Tuple{Bool, Float64}
+    _validate_hazard_interval(t0, t1)
+    _validate_hazard_target(target)
     target <= 0.0 && return (true, t0)
     t1 <= t0 && return (false, 0.0)
     H_tot = hazard_integral(h, mark, t0, t1, env)
-    if H_tot < target
+    if isinf(target) || H_tot < target
         return (false, H_tot)
     end
-    # Strictly maintain H(t0, lo) < target <= H(t0, hi) so flat plateaus return the leftmost crossing
-    lo = t0
-    hi = t1
-    for _ in 1:80
-        (nextfloat(lo) >= hi || (hi - lo) <= 4.0 * eps(max(abs(lo), abs(hi), 1e-300))) && break
-        mid = lo + 0.5 * (hi - lo)
-        (mid <= lo || mid >= hi) && break
+    lo_k = _f64_to_ordered_u64(t0)
+    hi_k = _f64_to_ordered_u64(t1)
+    while lo_k + UInt64(1) < hi_k
+        mid_k = lo_k + ((hi_k - lo_k) >> 1)
+        mid = _ordered_u64_to_f64(mid_k)
         H_mid = hazard_integral(h, mark, t0, mid, env)
         if H_mid >= target
-            hi = mid
+            hi_k = mid_k
         else
-            lo = mid
+            lo_k = mid_k
         end
     end
-    return (true, clamp(hi, t0, t1))
+    return (true, clamp(_ordered_u64_to_f64(hi_k), t0, t1))
 end
 
-# Fast-path constant birth-rate callable used by @marked_rules so MarkedHeapSolver
-# avoids materializing state.individuals while preserving exactness for custom closures (F07)
-struct _ConstantBirthRate
+# Relative-offset fallback for non-ConstantHazard intrinsic hazards
+@inline function _hazard_integral_rel(h, mark, t0::Float64, τa::Float64, τb::Float64, env)::Float64
+    τb <= τa && return 0.0
+    return hazard_integral(h, mark, t0 + τa, t0 + τb, env)
+end
+
+@inline function _invert_hazard_rel(h, mark, t0::Float64, τa::Float64, τb::Float64,
+                                    target::Float64, env)::Tuple{Bool, Float64}
+    hit, val = invert_hazard(h, mark, t0 + τa, t0 + τb, target, env)
+    hit || return (false, val)
+    return (true, clamp(val - t0, τa, τb))
+end
+
+# ---------------------------------------------------------------------------
+# Integrated Birth-Hazard & Crowding-Integral Helpers (V08)
+# ---------------------------------------------------------------------------
+
+"""
+    birth_hazard_integral(bh, rec, state, t0, t1) -> Float64
+
+Evaluate the integrated per-individual birth hazard `∫_{t0}^{t1} b(rec, state, s) ds`
+for an [`AbstractIntrinsicHazard`](@ref) or user-supplied 4-argument callable
+`bh(rec, state, t0, t1)`.
+"""
+@inline function birth_hazard_integral(bh::AbstractIntrinsicHazard, rec, state::MarkedPopulationState,
+                                       t0::Float64, t1::Float64)::Float64
+    return hazard_integral(bh, rec.mark, t0, t1, state.environment)
+end
+@inline function birth_hazard_integral(bh, rec, state::MarkedPopulationState,
+                                       t0::Float64, t1::Float64)::Float64
+    _validate_hazard_interval(t0, t1)
+    t1 <= t0 && return 0.0
+    val = Float64(bh(rec, state, t0, t1))
+    if val < 0.0
+        val >= -1e-12 && return 0.0
+        throw(DomainError(val, "birth_hazard returned negative integral $val on [$t0, $t1]."))
+    end
+    isfinite(val) || throw(DomainError(val, "birth_hazard returned non-finite integral $val on [$t0, $t1]."))
+    return val
+end
+
+"""
+    invert_birth_hazard(bh, rec, state, t0, t1, target) -> Tuple{Bool, Float64}
+
+Invert the integrated birth hazard `∫_{t0}^{t} b(rec, state, s) ds >= target` on `[t0, t1]`,
+returning `(true, t_hit)` (exact leftmost crossing) or `(false, H_tot)`.
+"""
+@inline function invert_birth_hazard(bh::AbstractIntrinsicHazard, rec, state::MarkedPopulationState,
+                                     t0::Float64, t1::Float64, target::Float64)::Tuple{Bool, Float64}
+    return invert_hazard(bh, rec.mark, t0, t1, target, state.environment)
+end
+function invert_birth_hazard(bh, rec, state::MarkedPopulationState,
+                             t0::Float64, t1::Float64, target::Float64)::Tuple{Bool, Float64}
+    _validate_hazard_interval(t0, t1)
+    _validate_hazard_target(target)
+    target <= 0.0 && return (true, t0)
+    t1 <= t0 && return (false, 0.0)
+    H_tot = birth_hazard_integral(bh, rec, state, t0, t1)
+    if isinf(target) || H_tot < target
+        return (false, H_tot)
+    end
+    lo_k = _f64_to_ordered_u64(t0)
+    hi_k = _f64_to_ordered_u64(t1)
+    while lo_k + UInt64(1) < hi_k
+        mid_k = lo_k + ((hi_k - lo_k) >> 1)
+        mid = _ordered_u64_to_f64(mid_k)
+        H_mid = birth_hazard_integral(bh, rec, state, t0, mid)
+        if H_mid >= target
+            hi_k = mid_k
+        else
+            lo_k = mid_k
+        end
+    end
+    return (true, clamp(_ordered_u64_to_f64(hi_k), t0, t1))
+end
+
+@inline function _birth_hazard_integral_rel(bh::ConstantHazard, rec, state::MarkedPopulationState,
+                                            t0::Float64, τa::Float64, τb::Float64)::Float64
+    return _hazard_integral_rel(bh, rec.mark, t0, τa, τb, state.environment)
+end
+@inline function _birth_hazard_integral_rel(bh, rec, state::MarkedPopulationState,
+                                            t0::Float64, τa::Float64, τb::Float64)::Float64
+    τb <= τa && return 0.0
+    return birth_hazard_integral(bh, rec, state, t0 + τa, t0 + τb)
+end
+
+@inline function _invert_birth_hazard_rel(bh::ConstantHazard, rec, state::MarkedPopulationState,
+                                          t0::Float64, τa::Float64, τb::Float64,
+                                          target::Float64)::Tuple{Bool, Float64}
+    return _invert_hazard_rel(bh, rec.mark, t0, τa, τb, target, state.environment)
+end
+@inline function _invert_birth_hazard_rel(bh, rec, state::MarkedPopulationState,
+                                          t0::Float64, τa::Float64, τb::Float64,
+                                          target::Float64)::Tuple{Bool, Float64}
+    hit, val = invert_birth_hazard(bh, rec, state, t0 + τa, t0 + τb, target)
+    hit || return (false, val)
+    return (true, clamp(val - t0, τa, τb))
+end
+
+"""
+    crowding_hazard_integral(ci, state, t0, t1) -> Float64
+
+Evaluate the integrated shared crowding hazard `∫_{t0}^{t1} c(state, s) ds` for an
+[`AbstractIntrinsicHazard`](@ref) or user-supplied 3-argument callable `ci(state, t0, t1)`.
+"""
+@inline function crowding_hazard_integral(ci::AbstractIntrinsicHazard, state::MarkedPopulationState,
+                                          t0::Float64, t1::Float64)::Float64
+    return hazard_integral(ci, state.n_alive, t0, t1, state.environment)
+end
+@inline function crowding_hazard_integral(ci, state::MarkedPopulationState,
+                                          t0::Float64, t1::Float64)::Float64
+    _validate_hazard_interval(t0, t1)
+    t1 <= t0 && return 0.0
+    val = Float64(ci(state, t0, t1))
+    if val < 0.0
+        val >= -1e-12 && return 0.0
+        throw(DomainError(val, "crowding_integral returned negative integral $val on [$t0, $t1]."))
+    end
+    isfinite(val) || throw(DomainError(val, "crowding_integral returned non-finite integral $val on [$t0, $t1]."))
+    return val
+end
+
+"""
+    invert_crowding_hazard(ci, state, t0, t1, target) -> Tuple{Bool, Float64}
+
+Invert the integrated shared crowding hazard `∫_{t0}^{t} c(state, s) ds >= target` on
+`[t0, t1]`, returning `(true, t_hit)` (exact leftmost crossing) or `(false, H_tot)`.
+"""
+@inline function invert_crowding_hazard(ci::AbstractIntrinsicHazard, state::MarkedPopulationState,
+                                        t0::Float64, t1::Float64, target::Float64)::Tuple{Bool, Float64}
+    return invert_hazard(ci, state.n_alive, t0, t1, target, state.environment)
+end
+function invert_crowding_hazard(ci, state::MarkedPopulationState,
+                                t0::Float64, t1::Float64, target::Float64)::Tuple{Bool, Float64}
+    _validate_hazard_interval(t0, t1)
+    _validate_hazard_target(target)
+    target <= 0.0 && return (true, t0)
+    t1 <= t0 && return (false, 0.0)
+    H_tot = crowding_hazard_integral(ci, state, t0, t1)
+    if isinf(target) || H_tot < target
+        return (false, H_tot)
+    end
+    lo_k = _f64_to_ordered_u64(t0)
+    hi_k = _f64_to_ordered_u64(t1)
+    while lo_k + UInt64(1) < hi_k
+        mid_k = lo_k + ((hi_k - lo_k) >> 1)
+        mid = _ordered_u64_to_f64(mid_k)
+        H_mid = crowding_hazard_integral(ci, state, t0, mid)
+        if H_mid >= target
+            hi_k = mid_k
+        else
+            lo_k = mid_k
+        end
+    end
+    return (true, clamp(_ordered_u64_to_f64(hi_k), t0, t1))
+end
+
+@inline function _crowding_hazard_integral_rel(ci::ConstantHazard, state::MarkedPopulationState,
+                                               t0::Float64, τa::Float64, τb::Float64)::Float64
+    return _hazard_integral_rel(ci, state.n_alive, t0, τa, τb, state.environment)
+end
+@inline function _crowding_hazard_integral_rel(ci, state::MarkedPopulationState,
+                                               t0::Float64, τa::Float64, τb::Float64)::Float64
+    τb <= τa && return 0.0
+    return crowding_hazard_integral(ci, state, t0 + τa, t0 + τb)
+end
+
+@inline function _invert_crowding_hazard_rel(ci::ConstantHazard, state::MarkedPopulationState,
+                                             t0::Float64, τa::Float64, τb::Float64,
+                                             target::Float64)::Tuple{Bool, Float64}
+    return _invert_hazard_rel(ci, state.n_alive, t0, τa, τb, target, state.environment)
+end
+@inline function _invert_crowding_hazard_rel(ci, state::MarkedPopulationState,
+                                             t0::Float64, τa::Float64, τb::Float64,
+                                             target::Float64)::Tuple{Bool, Float64}
+    hit, val = invert_crowding_hazard(ci, state, t0 + τa, t0 + τb, target)
+    hit || return (false, val)
+    return (true, clamp(val - t0, τa, τb))
+end
+
+"""
+    ConstantBirthRate(rate::Real)
+
+Constant non-negative per-individual birth rate `b(rec, state, t) = rate`, certified
+for automatic [`SeparableClock`](@ref) selection and `O(1)` rate lookup.
+"""
+struct ConstantBirthRate
     rate::Float64
-    function _ConstantBirthRate(rate::Real)
+    function ConstantBirthRate(rate::Real)
         rf = Float64(rate)
-        (isfinite(rf) && rf >= 0.0) || throw(ArgumentError("Birth rate must be finite and >= 0; got $rf."))
+        (isfinite(rf) && rf >= 0.0) || throw(ArgumentError("ConstantBirthRate requires finite rate >= 0; got $rf."))
         return new(rf)
     end
 end
-@inline (br::_ConstantBirthRate)(rec, state, t)::Float64 = br.rate
+const _ConstantBirthRate = ConstantBirthRate
+@inline (br::ConstantBirthRate)(rec, state, t)::Float64 = br.rate
 
 # Crowding rate helpers
 """
@@ -731,28 +1163,45 @@ struct ZeroCrowdingRate end
 # ---------------------------------------------------------------------------
 
 """
-    MarkedPopulationProblem(; initial_individuals, tspan, birth_rate, offspring_mark,
+    MarkedPopulationProblem(; initial_individuals, tspan, offspring_mark,
+                            birth_rate = nothing,
+                            birth_hazard = nothing,
                             intrinsic_hazard = ConstantHazard(0.0),
-                            crowding_rate = ZeroCrowdingRate(),
+                            crowding_rate = nothing,
+                            crowding_integral = nothing,
                             mate_selector = nothing,
                             actions = MarkedAction[],
                             environment = nothing,
                             census_fn = state -> state.n_alive,
                             noise = SellkeNoise(1, 1),
                             coupling_guarantee = :lineage_keyed,
-                            clock_structure = SeparableClock(),
-                            hazard_knots_fn = nothing)
+                            clock_structure = nothing,
+                            hazard_knots_fn = nothing,
+                            require_mate = false)
 
 Immutable problem specification for a continuous-time marked parent-linked population
 process with integrated clocks (ADR-009 / SK-01 & SK-02).
+
+- Piecewise-constant intensities between events, scheduled actions, and `hazard_knots_fn`
+  breakpoints are specified via `birth_rate(rec, state, t)` and `crowding_rate(state, t)`.
+- Continuous time-varying birth or crowding intensities are specified via the integrated
+  interfaces `birth_hazard(rec, state, t0, t1)` (or an [`AbstractIntrinsicHazard`](@ref))
+  and `crowding_integral(state, t0, t1)` (or an [`AbstractIntrinsicHazard`](@ref)).
+- When `clock_structure === nothing`, built-in separable primitives (`ConstantBirthRate`,
+  `ZeroCrowdingRate`, `LinearCrowdingRate`, and `AbstractIntrinsicHazard` with no
+  `hazard_knots_fn`) default to [`SeparableClock`](@ref); arbitrary user closures default
+  safely to [`GeneralClock`](@ref) unless the caller explicitly certifies
+  `clock_structure = SeparableClock()`.
 """
-struct MarkedPopulationProblem{ID, M, BR, OM, IH, CR, MS, CF, E, NT <: AbstractSellkeNoise, CS <: AbstractMarkedClockStructure, KF}
+struct MarkedPopulationProblem{ID, M, BR, BH, OM, IH, CR, CI, MS, CF, E, NT <: AbstractSellkeNoise, CS <: AbstractMarkedClockStructure, KF}
     initial_individuals::Vector{IndividualRecord{ID, M}}
     tspan::Tuple{Float64, Float64}
     birth_rate::BR
+    birth_hazard::BH
     offspring_mark::OM
     intrinsic_hazard::IH
     crowding_rate::CR
+    crowding_integral::CI
     mate_selector::MS
     actions::Vector{MarkedAction}
     environment::E
@@ -766,26 +1215,50 @@ end
 
 function MarkedPopulationProblem(; initial_individuals::AbstractVector{<:IndividualRecord{ID, M}},
                                  tspan::Tuple{<:Real, <:Real},
-                                 birth_rate,
+                                 birth_rate = nothing,
+                                 birth_hazard = nothing,
                                  offspring_mark,
                                  intrinsic_hazard = ConstantHazard(0.0),
-                                 crowding_rate = ZeroCrowdingRate(),
+                                 crowding_rate = nothing,
+                                 crowding_integral = nothing,
                                  mate_selector = nothing,
                                  actions::AbstractVector{<:MarkedAction} = MarkedAction[],
                                  environment = nothing,
                                  census_fn = state -> state.n_alive,
                                  noise::AbstractSellkeNoise = SellkeNoise(1, 1),
                                  coupling_guarantee::Symbol = :lineage_keyed,
-                                 clock_structure::AbstractMarkedClockStructure = SeparableClock(),
+                                 clock_structure::Union{Nothing, AbstractMarkedClockStructure} = nothing,
                                  hazard_knots_fn = nothing,
                                  require_mate::Bool = false) where {ID, M}
     t0, t1 = Float64(tspan[1]), Float64(tspan[2])
     (isfinite(t0) && isfinite(t1) && t1 >= t0) ||
         throw(ArgumentError("MarkedPopulationProblem requires finite tspan with t1 >= t0; got ($t0, $t1)."))
+    isfinite(t1 - t0) ||
+        throw(ArgumentError("MarkedPopulationProblem requires representable finite elapsed span t1 - t0; got ($t0, $t1) with span $(t1 - t0)."))
+    if birth_rate !== nothing && birth_hazard !== nothing
+        throw(ArgumentError("Specify at most one of `birth_rate` (piecewise-constant) or `birth_hazard` (integrated); got both."))
+    end
+    eff_birth_rate = (birth_rate === nothing && birth_hazard === nothing) ? ConstantBirthRate(0.0) : birth_rate
+    if crowding_rate !== nothing && crowding_integral !== nothing
+        throw(ArgumentError("Specify at most one of `crowding_rate` (piecewise-constant) or `crowding_integral` (integrated); got both."))
+    end
+    eff_crowding_rate = (crowding_rate === nothing && crowding_integral === nothing) ? ZeroCrowdingRate() : crowding_rate
     coupling_guarantee in (:lineage_keyed, :shared_candidates, :common_time_change, :marginal_only) ||
         throw(ArgumentError("Unsupported coupling_guarantee `:$coupling_guarantee`."))
     if require_mate && mate_selector === nothing
         throw(ArgumentError("`require_mate = true` requires a non-nothing `mate_selector`."))
+    end
+    # V10: Default arbitrary user closures safely to GeneralClock(); built-in separable primitives get SeparableClock()
+    eff_clock = if clock_structure !== nothing
+        clock_structure
+    else
+        trusted_birth = (birth_hazard === nothing && eff_birth_rate isa ConstantBirthRate) ||
+                        (birth_hazard isa AbstractIntrinsicHazard)
+        trusted_crowd = (crowding_integral === nothing && (eff_crowding_rate isa ZeroCrowdingRate || eff_crowding_rate isa LinearCrowdingRate)) ||
+                        (crowding_integral isa AbstractIntrinsicHazard)
+        trusted_intr  = intrinsic_hazard isa AbstractIntrinsicHazard
+        (trusted_birth && trusted_crowd && trusted_intr && hazard_knots_fn === nothing) ?
+            SeparableClock() : GeneralClock()
     end
     # Deep-copy founder records so problem remains immutable across solves
     founders = IndividualRecord{ID, M}[
@@ -810,9 +1283,9 @@ function MarkedPopulationProblem(; initial_individuals::AbstractVector{<:Individ
     # Stable sort preserves declared order for tied action times
     sort!(acts; by = a -> a.time, alg = Base.Sort.MergeSort)
     return MarkedPopulationProblem(
-        founders, (t0, t1), birth_rate, offspring_mark, intrinsic_hazard,
-        crowding_rate, mate_selector, acts, environment, census_fn, noise,
-        coupling_guarantee, clock_structure, hazard_knots_fn, require_mate
+        founders, (t0, t1), eff_birth_rate, birth_hazard, offspring_mark, intrinsic_hazard,
+        eff_crowding_rate, crowding_integral, mate_selector, acts, environment, census_fn, noise,
+        coupling_guarantee, eff_clock, hazard_knots_fn, require_mate
     )
 end
 
@@ -850,8 +1323,8 @@ function supports(prob::MarkedPopulationProblem{ID, M}, alg::AbstractMarkedSolve
     elseif !_coupling_supports_equivalence(prob.coupling_guarantee, equivalence)
         push!(reasons, "Declared coupling_guarantee `:$(prob.coupling_guarantee)` does not certify requested equivalence `:$equivalence`.")
     end
-    if !(ID === LineageKey || ID <: Integer)
-        push!(reasons, "Unsupported IndividualRecord ID type `$ID`; requires LineageKey or Integer.")
+    if !(ID === LineageKey || (ID <: Integer && ID !== Bool))
+        push!(reasons, "Unsupported IndividualRecord ID type `$ID`; requires LineageKey or non-Bool Integer.")
     end
     # Certify ordinary keyed tapes (SellkeNoise & SplitSellkeNoise) initially (ADR-009 / Section 8.2)
     if !(prob.noise isa SellkeNoise || prob.noise isa SplitSellkeNoise)
@@ -860,8 +1333,8 @@ function supports(prob::MarkedPopulationProblem{ID, M}, alg::AbstractMarkedSolve
     if alg isa MarkedHeapSolver && !(prob.clock_structure isa SeparableClock)
         push!(reasons, "MarkedHeapSolver requires `clock_structure = SeparableClock()`; got $(typeof(prob.clock_structure)). Use MarkedScanSolver() for GeneralClock().")
     end
-    if prob.tspan[2] < prob.tspan[1] || !isfinite(prob.tspan[1]) || !isfinite(prob.tspan[2])
-        push!(reasons, "Invalid tspan $(prob.tspan); finite t0 <= t1 required.")
+    if prob.tspan[2] < prob.tspan[1] || !isfinite(prob.tspan[1]) || !isfinite(prob.tspan[2]) || !isfinite(prob.tspan[2] - prob.tspan[1])
+        push!(reasons, "Invalid tspan $(prob.tspan); finite t0 <= t1 with representable finite t1 - t0 required.")
     end
     for r in prob.initial_individuals
         if r.alive && r.birth_time > prob.tspan[1]
@@ -869,8 +1342,9 @@ function supports(prob::MarkedPopulationProblem{ID, M}, alg::AbstractMarkedSolve
             break
         end
     end
-    # Check QuadraticRampHazard epoch validity at initial environment
-    if prob.intrinsic_hazard isa QuadraticRampHazard
+    # Check QuadraticRampHazard epoch validity at initial environment unless a t0 action initializes env (V20)
+    has_t0_action = any(a -> a.time == prob.tspan[1], prob.actions)
+    if prob.intrinsic_hazard isa QuadraticRampHazard && !has_t0_action
         try
             _resolve_quad_params(prob.intrinsic_hazard, prob.environment)
         catch e
@@ -898,6 +1372,8 @@ struct MarkedPopulationSolution{ID, M, C}
     coupling_guarantee::Symbol
     tspan::Tuple{Float64, Float64}
     initial_founders::Vector{IndividualRecord{ID, M}}
+    t_reached::Float64
+    lifecycle::Union{Nothing, Vector{Tuple{Symbol, ID, Union{Nothing, ID}, Union{Nothing, ID}, Float64}}}
 end
 
 MarkedPopulationSolution{ID, M, C}(t, n, census, events, individuals, pedigree,
@@ -906,6 +1382,16 @@ MarkedPopulationSolution{ID, M, C}(t, n, census, events, individuals, pedigree,
         t, n, census, events, individuals, pedigree, retcode, first_ext, n_events, coupling_guarantee,
         isempty(t) ? (0.0, 0.0) : (t[1], t[end]),
         IndividualRecord{ID, M}[],
+        isempty(t) ? 0.0 : t[end],
+        nothing,
+    )
+
+MarkedPopulationSolution{ID, M, C}(t, n, census, events, individuals, pedigree,
+                                   retcode, first_ext, n_events, coupling_guarantee,
+                                   tspan, initial_founders) where {ID, M, C} =
+    MarkedPopulationSolution{ID, M, C}(
+        t, n, census, events, individuals, pedigree, retcode, first_ext, n_events, coupling_guarantee,
+        tspan, initial_founders, tspan[2], nothing,
     )
 
 # ---------------------------------------------------------------------------
@@ -975,9 +1461,12 @@ function _build_marked_ruleset(entries::Vector{Tuple{Any, LineageRule, Union{Not
             (isempty(lr.removals) && isempty(lr.resources) && length(lr.offspring) == 1) ||
                 throw(ArgumentError("MarkedPopulationProblem birth rules must retain all parent(s) and produce exactly one offspring (e.g. `$sp:p --> $sp:p + $sp:p` or `$sp:p1 + $sp:p2 --> $sp:p1 + $sp:p2 + $sp:(p1, p2)`)."))
             if lr.role === :biparental_birth
+                # V24: Offspring parent tags must match the two distinct declared LHS parent tags
+                lhs_tags = Symbol[lr.lhs[1].tags[1], lr.lhs[2].tags[1]]
+                off_tags = lr.offspring[1].first
                 (length(lr.lhs) == 2 && length(lr.rhs) == 3 && length(lr.continuations) == 2 &&
-                 length(lr.offspring[1].first) == 2) ||
-                    throw(ArgumentError("Biparental birth rules must have exact form `$sp:p1 + $sp:p2 --> $sp:p1 + $sp:p2 + $sp:(p1, p2)`."))
+                 length(off_tags) == 2 && off_tags[1] != off_tags[2] && Set(off_tags) == Set(lhs_tags)) ||
+                    throw(ArgumentError("Biparental birth rules must have exact form `$sp:p1 + $sp:p2 --> $sp:p1 + $sp:p2 + $sp:(p1, p2)` with two distinct parental tags."))
                 is_biparental = true
             else
                 (length(lr.lhs) == 1 && length(lr.rhs) == 2 && length(lr.continuations) == 1 &&
@@ -1102,7 +1591,7 @@ function MarkedPopulationProblem(rules::MarkedRuleSet;
                                  census_fn = state -> state.n_alive,
                                  noise::AbstractSellkeNoise = SellkeNoise(1, 1),
                                  coupling_guarantee::Symbol = :lineage_keyed,
-                                 clock_structure::AbstractMarkedClockStructure = SeparableClock(),
+                                 clock_structure::Union{Nothing, AbstractMarkedClockStructure} = nothing,
                                  hazard_knots_fn = nothing) where {ID, M}
     if rules.is_biparental
         mate_selector !== nothing ||
@@ -1111,11 +1600,19 @@ function MarkedPopulationProblem(rules::MarkedRuleSet;
         throw(ArgumentError("Clonal birth rule in MarkedRuleSet (`$(rules.species):p --> $(rules.species):p + $(rules.species):p`) cannot be combined with `mate_selector`; declare a biparental rule `$(rules.species):p1 + $(rules.species):p2 --> $(rules.species):p1 + $(rules.species):p2 + $(rules.species):(p1, p2)` instead."))
     end
 
-    br_fn = if rules.birth_rule === nothing
-        _ConstantBirthRate(0.0)
+    br_fn = nothing
+    bh_obj = nothing
+    if rules.birth_rule === nothing
+        br_fn = ConstantBirthRate(0.0)
     else
         r_b = rules.birth_rule.rate
-        r_b isa Real ? _ConstantBirthRate(r_b) : r_b
+        if r_b isa Real
+            br_fn = ConstantBirthRate(r_b)
+        elseif r_b isa AbstractIntrinsicHazard
+            bh_obj = r_b
+        else
+            br_fn = r_b
+        end
     end
 
     ih_obj = if rules.death_intrinsic_rule === nothing
@@ -1125,16 +1622,20 @@ function MarkedPopulationProblem(rules::MarkedRuleSet;
         r_i isa Real ? ConstantHazard(Float64(r_i)) : r_i
     end
 
-    cr_obj = if rules.death_crowding_rule === nothing
-        ZeroCrowdingRate()
+    cr_obj = nothing
+    ci_obj = nothing
+    if rules.death_crowding_rule === nothing
+        cr_obj = ZeroCrowdingRate()
     else
         r_c = rules.death_crowding_rule.rate
         if r_c isa Real
             rf_c = Float64(r_c)
             (isfinite(rf_c) && rf_c >= 0.0) || throw(ArgumentError("Crowding rate coefficient must be finite and >= 0; got $rf_c."))
-            rf_c == 0.0 ? ZeroCrowdingRate() : LinearCrowdingRate(1.0 / rf_c)
+            cr_obj = rf_c == 0.0 ? ZeroCrowdingRate() : LinearCrowdingRate(1.0 / rf_c)
+        elseif r_c isa AbstractIntrinsicHazard
+            ci_obj = r_c
         else
-            r_c
+            cr_obj = r_c
         end
     end
 
@@ -1142,9 +1643,11 @@ function MarkedPopulationProblem(rules::MarkedRuleSet;
         initial_individuals = initial_individuals,
         tspan = tspan,
         birth_rate = br_fn,
+        birth_hazard = bh_obj,
         offspring_mark = offspring_mark,
         intrinsic_hazard = ih_obj,
         crowding_rate = cr_obj,
+        crowding_integral = ci_obj,
         mate_selector = mate_selector,
         actions = actions,
         environment = environment,
@@ -1210,7 +1713,36 @@ function _reconstruct_pedigree_nodes(sol::MarkedPopulationSolution{ID, M, C}) wh
         end
     end
 
-    # 4. Merge birth, introduction, death, and cull events from sol.events (F23, F24)
+    # 4. Merge persistent lifecycle records (recorded whenever save_pedigree = true, independent of save_events, V26)
+    if sol.lifecycle !== nothing
+        for (lkind, sid, p1, p2, ltime) in sol.lifecycle
+            if lkind === :introduction
+                if !haskey(nodes, sid)
+                    nodes[sid] = _PedigreeNode{ID}(sid, p1, p2, ltime, Inf, false, true)
+                else
+                    nd = nodes[sid]
+                    if !nd.birth_authoritative
+                        nd.birth_time = ltime
+                        nd.parent1 = p1
+                        nd.parent2 = p2
+                        nd.birth_authoritative = true
+                    end
+                end
+            elseif lkind === :removal
+                if !haskey(nodes, sid)
+                    nodes[sid] = _PedigreeNode{ID}(sid, p1, p2, t0, ltime, false, false)
+                else
+                    nd = nodes[sid]
+                    nd.alive = false
+                    if ltime < nd.death_time
+                        nd.death_time = ltime
+                    end
+                end
+            end
+        end
+    end
+
+    # 5. Merge birth, introduction, death, and cull events from sol.events (F23, F24)
     if sol.events !== nothing
         for ev in sol.events
             sid = ev.subject_id
@@ -1254,25 +1786,31 @@ function _reconstruct_pedigree_nodes(sol::MarkedPopulationSolution{ID, M, C}) wh
         end
     end
 
-    # Kahn topological sort over the pedigree DAG (tie-breaking by (birth_time, id)) with cycle detection (F26)
+    # Kahn topological sort over the pedigree DAG (tie-breaking by (birth_time, id)) with
+    # complete cycle & dangling-parent validation including singleton graphs (F26, V27).
     raw = collect(values(nodes))
     sort!(raw; by = nd -> (nd.birth_time, nd.id))
     n = length(raw)
-    n <= 1 && return raw
+    n == 0 && return raw
 
     id_to_raw = Dict{ID, Int}(nd.id => i for (i, nd) in enumerate(raw))
     indeg = zeros(Int, n)
     out_edges = [Int[] for _ in 1:n]
     for (i, nd) in enumerate(raw)
-        p1i = nd.parent1 === nothing ? 0 : get(id_to_raw, nd.parent1, 0)
-        p2i = nd.parent2 === nothing ? 0 : get(id_to_raw, nd.parent2, 0)
-        if p1i > 0
+        p1i = 0
+        if nd.parent1 !== nothing
+            p1i = get(id_to_raw, nd.parent1, 0)
+            p1i > 0 || throw(ArgumentError("Pedigree references missing parent ID $(nd.parent1) for individual $(nd.id)."))
             push!(out_edges[p1i], i)
             indeg[i] += 1
         end
-        if p2i > 0 && p2i != p1i
-            push!(out_edges[p2i], i)
-            indeg[i] += 1
+        if nd.parent2 !== nothing
+            p2i = get(id_to_raw, nd.parent2, 0)
+            p2i > 0 || throw(ArgumentError("Pedigree references missing parent ID $(nd.parent2) for individual $(nd.id)."))
+            if p2i != p1i
+                push!(out_edges[p2i], i)
+                indeg[i] += 1
+            end
         end
     end
 
@@ -1492,11 +2030,15 @@ function to_newick(sol::MarkedPopulationSolution{ID, M, C};
             throw(ArgumentError("`to_newick(::MarkedPopulationSolution)` requires a clonal tree (all `parent2 === nothing`); biparental pedigrees form a DAG rather than a tree. Use `pedigree_summary(sol)` or `offspring_counts(sol)` instead."))
         end
     end
-    t_horizon = t_end === nothing ? sol.tspan[2] : Float64(t_end)
+    t_horizon = t_end === nothing ? sol.t_reached : Float64(t_end)
     isfinite(t_horizon) || throw(ArgumentError("`to_newick` requires finite `t_end`; got $t_end."))
-    # F25: Reject historical extant_only queries when removal times were not recorded
-    if extant_only && t_horizon < sol.tspan[2] && sol.events === nothing && any(nd -> !nd.alive, ordered)
-        throw(ArgumentError("Historical `to_newick(..., t_end = $t_horizon, extant_only = true)` for t_end < tspan[2] = $(sol.tspan[2]) requires `save_events = true` so individual death/cull times are known."))
+    # V37: Reject queries extending beyond actual completed simulation time (e.g. MaxIters truncation)
+    if t_horizon > sol.t_reached
+        throw(ArgumentError("Cannot export phylogeny at t_end = $t_horizon beyond completed simulation time t_reached = $(sol.t_reached) (retcode = $(sol.retcode))."))
+    end
+    # V26 / F25: Reject historical queries whenever introduction/removal lifecycle history was not recorded
+    if t_horizon < sol.t_reached && sol.events === nothing && sol.lifecycle === nothing
+        throw(ArgumentError("Historical `to_newick(..., t_end = $t_horizon)` for t_end < t_reached = $(sol.t_reached) requires `save_pedigree = true` or `save_events = true` so individual introduction and removal times are recorded."))
     end
 
     n = length(ordered)

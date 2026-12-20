@@ -476,10 +476,13 @@ const _LINEAGE_DOMAIN_K1 = 0x696e656167653132  # "ineage12"
 Deterministic, thread-invariant 128-bit biological lineage key mapped directly into
 Philox4x64 counter coordinates `(entity_id = key.hi, sub_id = key.lo)` (ADR-009).
 Provides `O(1)` memory and time at arbitrary pedigree depth with no shared mutable ID map
-across coupled simulation arms. Founders occupy `hi == 0` (deterministically disjoint from
-folded offspring and action-introduced keys with `hi != 0`); among `n` folded keys, the
-idealized birthday collision probability is approximately `1 - exp(-n(n-1) / 2^129)`
-(pairwise collision probability `2^-128 + 2^-191` due to remapping `hi == 0 -> 1`).
+across coupled simulation arms. Founders occupy `hi == 0` (deterministically disjoint from folded offspring keys remapping
+`hi == 0 -> 1` and action-introduced keys remapping `hi == 0 -> 2`). Under an idealized
+independent-uniform model, pairwise collision probability is `(2^64 + 2) / 2^192 = 2^-128 + 2^-191`
+for same-class folded pairs (two offspring or two auto-introduction keys) and
+`(2^64 + 1) / 2^192 = 2^-128 + 2^-192` for mixed offspring/auto-introduction pairs, giving a
+population-wide birthday upper bound of at most `n(n - 1) / 2 * (2^-128 + 2^-191) ≈ 1 - exp(-n(n - 1) / 2^129)`
+across `n` folded keys.
 """
 struct LineageKey
     hi::UInt64
