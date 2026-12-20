@@ -6,10 +6,35 @@
 module Experimental
 
 using Distributions
-using ..Sellke: AbstractSellkeNoise, SellkeNoise, LANE_Q_IND, LANE_DWELL, draw_exp, draw_dwell, _balance_lowrank_factors
+using DataStructures: BinaryMinHeap
+using Roots
+using SciMLBase
+using ..Sellke: AbstractSellkeNoise, SellkeNoise, SplitSellkeNoise,
+                LANE_Q_IND, LANE_DWELL,
+                LANE_MARK_BIRTH, LANE_MARK_DEATH_INTRINSIC, LANE_MARK_DEATH_CROWDING,
+                LANE_MARK_MUTATION, LANE_MARK_SEGREGATION, LANE_MARK_MATE,
+                LANE_MARK_ENV, LANE_MARK_OBS,
+                LineageKey, founder_lineage_key, child_lineage_key,
+                philox4x64_10, draw_uniform, draw_exp, draw_normal, draw_dwell,
+                _balance_lowrank_factors
 
 export LowRankMixing, lowrank_final_size,
-       DSASpec, dsa_survival_curve, dsa_loglikelihood
+       DSASpec, dsa_survival_curve, dsa_loglikelihood,
+       AbstractMarkedClockStructure, SeparableClock, GeneralClock,
+       AbstractMarkedSolver, MarkedScanSolver, MarkedHeapSolver,
+       IndividualRecord, founder_individual, MarkedDraws,
+       draw_mutation_normal, draw_mutation_uniform,
+       draw_segregation_normal, draw_segregation_uniform,
+       draw_mate_uniform, draw_env_uniform, draw_obs_uniform,
+       MarkedPopulationState, living_individuals_sorted,
+       MarkedAction, ActionContext, set_environment!, introduce!, cull!,
+       EventRecord, PedigreeEdge,
+       AbstractIntrinsicHazard, ConstantHazard, PiecewiseLinearOptimum,
+       ramp_hold_optimum, QuadraticRampHazard,
+       hazard_integral, hazard_knots, invert_hazard,
+       LinearCrowdingRate, ZeroCrowdingRate,
+       MarkedPopulationProblem, SupportReport, supports,
+       MarkedPopulationSolution
 
 # ---------------------------------------------------------------------------
 # 1. Low-Rank Separable Geometric Clocks (w_i' * H(t) >= Q_i in R^R)
@@ -355,5 +380,8 @@ function dsa_loglikelihood(spec::DSASpec,
     end
     return ll
 end
+
+include("marked_events.jl")
+include("solvers/marked_individual.jl")
 
 end # module Experimental

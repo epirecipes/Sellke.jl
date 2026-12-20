@@ -29,6 +29,15 @@ const LANE_HET_INF = UInt64(12)  # Individual infectivity factors ι_i
 const LANE_THRESH  = UInt64(13)  # Generalized driven thresholds ([threshold = Dist])
 const LANE_CARRY   = UInt64(14)  # Mid-flight quantile-carry multi-exit resampling
 const LANE_PULSE   = UInt64(15)  # Random active-pool selection for StatePulse interventions
+# Dedicated marked-population event lanes (ADR-009 / SK-01)
+const LANE_MARK_BIRTH           = UInt64(16)  # Parent birth-opportunity clocks / thinning candidates
+const LANE_MARK_DEATH_INTRINSIC = UInt64(17)  # Individual intrinsic-hazard death thresholds
+const LANE_MARK_DEATH_CROWDING  = UInt64(18)  # Individual shared-crowding death thresholds
+const LANE_MARK_MUTATION        = UInt64(19)  # Offspring mutation / continuous mark transmission draws
+const LANE_MARK_SEGREGATION     = UInt64(20)  # Mendelian / segregation draws
+const LANE_MARK_MATE            = UInt64(21)  # Mate-choice draws conditioned on sorted eligible pool
+const LANE_MARK_ENV             = UInt64(22)  # Stochastic environment draws
+const LANE_MARK_OBS             = UInt64(23)  # Observation / survey noise draws
 
 """
     philox4x64_10(c0::UInt64, c1::UInt64, c2::UInt64, c3::UInt64,
@@ -144,6 +153,20 @@ Strictly positive and monotone in the underlying uniform `U`.
                           entity_id::Integer, sub_id::Integer, step::Integer)::Float64
     u = draw_uniform(noise, lane, entity_id, sub_id, step)
     return -log1p(-u)
+end
+
+"""
+    draw_normal(noise::AbstractSellkeNoise, lane::UInt64, entity_id::Integer,
+                sub_id::Integer, step::Integer) -> Float64
+
+Draw a deterministic standard normal `Z = Φ⁻¹(U)` from the noise tape via the
+52-bit open-interval uniform `draw_uniform`. Suitable for signed trait mutations
+and continuous mark increments (unlike `draw_dwell`, which enforces non-negativity).
+"""
+@inline function draw_normal(noise::AbstractSellkeNoise, lane::UInt64,
+                             entity_id::Integer, sub_id::Integer, step::Integer)::Float64
+    u = draw_uniform(noise, lane, entity_id, sub_id, step)
+    return Float64(Distributions.quantile(Distributions.Normal(), u))
 end
 
 """
@@ -443,6 +466,61 @@ Deterministically pack `(class_id, rank_or_agent)` into a collision-free 64-bit
     return (UInt64(class_id) << 48) | UInt64(rank_or_agent)
 end
 
+# Fixed domain-separation keys for collision-resistant 128-bit Philox lineage folding (ADR-009)
+const _LINEAGE_DOMAIN_K0 = 0x73656c6c6b655f6c  # "sellke_l"
+const _LINEAGE_DOMAIN_K1 = 0x696e656167653132  # "ineage12"
+
+"""
+    LineageKey(hi::UInt64, lo::UInt64)
+
+Deterministic, thread-invariant 128-bit biological lineage key mapped directly into
+Philox4x64 counter coordinates `(entity_id = key.hi, sub_id = key.lo)` (ADR-009).
+Provides `O(1)` memory and time at arbitrary pedigree depth with `< 2^-128` collision
+risk and no shared mutable ID map across coupled simulation arms.
+"""
+struct LineageKey
+    hi::UInt64
+    lo::UInt64
+end
+
+Base.isless(a::LineageKey, b::LineageKey) = (a.hi < b.hi) || (a.hi == b.hi && a.lo < b.lo)
+
+"""
+    founder_lineage_key(founder_idx::Integer) -> LineageKey
+
+Construct the deterministic 128-bit `LineageKey` for 1-based founder `founder_idx`.
+Founders occupy `hi == 0` with `lo == UInt64(founder_idx)` so founder ordering matches
+`founder_idx` directly and cannot collide with folded offspring keys.
+"""
+@inline function founder_lineage_key(founder_idx::Integer)::LineageKey
+    founder_idx >= 1 || throw(ArgumentError("founder_lineage_key requires founder_idx >= 1; got $founder_idx."))
+    return LineageKey(UInt64(0), UInt64(founder_idx))
+end
+
+"""
+    child_lineage_key(parent::LineageKey, local_birth_ordinal::Integer) -> LineageKey
+
+Derive the deterministic 128-bit `LineageKey` for the `local_birth_ordinal`-th child
+(`>= 1`) of `parent` by folding `(parent.hi, parent.lo, local_birth_ordinal)` through
+one `philox4x64_10` block under a fixed domain-separation key (ADR-009). Guarantees
+`hi != 0` so offspring keys are strictly disjoint from founder keys.
+"""
+@inline function child_lineage_key(parent::LineageKey, local_birth_ordinal::Integer)::LineageKey
+    local_birth_ordinal >= 1 ||
+        throw(ArgumentError("child_lineage_key requires local_birth_ordinal >= 1; got $local_birth_ordinal."))
+    w = philox4x64_10(parent.hi, parent.lo, UInt64(local_birth_ordinal), UInt64(1),
+                      _LINEAGE_DOMAIN_K0, _LINEAGE_DOMAIN_K1)
+    hi = w[1] == UInt64(0) ? UInt64(1) : w[1]
+    return LineageKey(hi, w[2])
+end
+
+@inline draw_uniform(noise::AbstractSellkeNoise, lane::UInt64, key::LineageKey, step::Integer)::Float64 =
+    draw_uniform(noise, lane, key.hi, key.lo, step)
+@inline draw_exp(noise::AbstractSellkeNoise, lane::UInt64, key::LineageKey, step::Integer)::Float64 =
+    draw_exp(noise, lane, key.hi, key.lo, step)
+@inline draw_normal(noise::AbstractSellkeNoise, lane::UInt64, key::LineageKey, step::Integer)::Float64 =
+    draw_normal(noise, lane, key.hi, key.lo, step)
+
 # ===========================================================================
 # SplitSellkeNoise (Per-Lane Mixing for Sobol' GSA & Selective Coupling)
 # ===========================================================================
@@ -468,25 +546,39 @@ const SELLKE_LANE_GROUPS = Dict{Symbol, Tuple{Vararg{UInt64}}}(
     :het_inf    => (LANE_HET_INF,),
     :carry      => (LANE_CARRY,),
     :pulse      => (LANE_PULSE,),
+    :mark_birth           => (LANE_MARK_BIRTH,),
+    :mark_death_intrinsic => (LANE_MARK_DEATH_INTRINSIC,),
+    :mark_death_crowding  => (LANE_MARK_DEATH_CROWDING,),
+    :mark_mutation        => (LANE_MARK_MUTATION,),
+    :mark_segregation     => (LANE_MARK_SEGREGATION,),
+    :mark_mate            => (LANE_MARK_MATE,),
+    :mark_env             => (LANE_MARK_ENV,),
+    :mark_obs             => (LANE_MARK_OBS,),
+    :marked     => (LANE_MARK_BIRTH, LANE_MARK_DEATH_INTRINSIC, LANE_MARK_DEATH_CROWDING,
+                    LANE_MARK_MUTATION, LANE_MARK_SEGREGATION, LANE_MARK_MATE,
+                    LANE_MARK_ENV, LANE_MARK_OBS),
     :all        => (LANE_Q_ORD, LANE_PERM, LANE_Q_IND, LANE_DWELL, LANE_BRANCH,
                     LANE_INIT, LANE_REENTRY, LANE_CHANNEL, LANE_DONOR, LANE_NULL,
-                    LANE_HET_SUS, LANE_HET_INF, LANE_THRESH, LANE_CARRY, LANE_PULSE),
+                    LANE_HET_SUS, LANE_HET_INF, LANE_THRESH, LANE_CARRY, LANE_PULSE,
+                    LANE_MARK_BIRTH, LANE_MARK_DEATH_INTRINSIC, LANE_MARK_DEATH_CROWDING,
+                    LANE_MARK_MUTATION, LANE_MARK_SEGREGATION, LANE_MARK_MATE,
+                    LANE_MARK_ENV, LANE_MARK_OBS),
 )
 
-function _lanes_to_mask(lanes)::UInt32
-    mask = UInt32(0)
+function _lanes_to_mask(lanes)::UInt64
+    mask = UInt64(0)
     items = (lanes isa Symbol || lanes isa Integer) ? (lanes,) : lanes
     for item in items
         if item isa Symbol
             haskey(SELLKE_LANE_GROUPS, item) ||
                 throw(ArgumentError("Unknown Sellke lane group `:$item`. Valid groups: $(sort(collect(keys(SELLKE_LANE_GROUPS))))."))
             for lid in SELLKE_LANE_GROUPS[item]
-                mask |= (UInt32(1) << Int(lid))
+                mask |= (UInt64(1) << Int(lid))
             end
         elseif item isa Integer
-            (1 <= item <= 31) ||
-                throw(ArgumentError("Lane ID must lie in 1:31; got $item."))
-            mask |= (UInt32(1) << Int(item))
+            (1 <= item <= 63) ||
+                throw(ArgumentError("Lane ID must lie in 1:63; got $item."))
+            mask |= (UInt64(1) << Int(item))
         else
             throw(ArgumentError("Unsupported lane specifier `$item` of type $(typeof(item))."))
         end
@@ -495,7 +587,7 @@ function _lanes_to_mask(lanes)::UInt32
 end
 
 """
-    SplitSellkeNoise(seed_a, rep_a, seed_b, rep_b, lane_mask::UInt32)
+    SplitSellkeNoise(seed_a, rep_a, seed_b, rep_b, lane_mask::UInt64)
 
 Zero-allocation `isbits` noise tape that draws lanes whose bit is `0` in `lane_mask`
 from `(seed_a, rep_a)` and lanes whose bit is `1` from `(seed_b, rep_b)`.
@@ -506,8 +598,11 @@ struct SplitSellkeNoise <: AbstractSellkeNoise
     rep_a::UInt64
     seed_b::UInt64
     rep_b::UInt64
-    lane_mask::UInt32
+    lane_mask::UInt64
 end
+
+SplitSellkeNoise(seed_a::Integer, rep_a::Integer, seed_b::Integer, rep_b::Integer, lane_mask::Integer) =
+    SplitSellkeNoise(seed_a % UInt64, rep_a % UInt64, seed_b % UInt64, rep_b % UInt64, UInt64(lane_mask))
 
 """
     mix_noise(a::SellkeNoise, b::SellkeNoise; lanes) -> SplitSellkeNoise
@@ -537,7 +632,7 @@ end
 
 @inline function philox_word(noise::SplitSellkeNoise, lane::UInt64,
                              entity_id::UInt64, sub_id::UInt64, step::Integer)::UInt64
-    use_b = (lane <= UInt64(31)) && (((noise.lane_mask >> Int(lane)) & UInt32(1)) != UInt32(0))
+    use_b = (lane <= UInt64(63)) && (((noise.lane_mask >> Int(lane)) & UInt64(1)) != UInt64(0))
     k0 = use_b ? noise.seed_b : noise.seed_a
     k1 = use_b ? noise.rep_b  : noise.rep_a
     s0 = UInt64(step - 1)

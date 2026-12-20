@@ -12,3 +12,4 @@ Numbered design decisions recording the context, options evaluated, final frozen
 - [ADR-006: Non-Exponential Initial-Condition Semantics (`:fresh`, `:growth(r)`, `:equilibrium`, `InitialHistory`)](adr-006-initial-conditions.md)
 - [ADR-007: Continuous-Hazard Inversion via Calendar-Time Reference, `CHV`, Thinning & Quadrature](adr-007-chv-and-pdmp.md)
 - [ADR-008: Multi-Oracle Verification Strategy (Milestone-Aligned Gates, Erlang CTMC & Valid Calibration)](adr-008-verification-strategy.md)
+- [ADR-009: Marked Parent-Linked Population Processes & Integrated Clocks in `Sellke.Experimental` (`SK-01` / `SK-02`)](adr-009-marked-population-events.md)

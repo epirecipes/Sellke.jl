@@ -187,12 +187,12 @@ function sellke_sobol(prob::SellkeProblem,
     else
         Symbol[Symbol(l) for l in lanes]
     end
-    seen_mask = UInt32(0)
+    seen_mask = UInt64(0)
     for l in lane_list
         haskey(SELLKE_LANE_GROUPS, l) ||
             throw(ArgumentError("Unknown lane group `:$l` in sellke_sobol."))
         ml = _lanes_to_mask(l)
-        if (seen_mask & ml) != UInt32(0)
+        if (seen_mask & ml) != UInt64(0)
             throw(ArgumentError("sellke_sobol lane groups must be pairwise disjoint; `:$l` overlaps an earlier lane group in $lane_list."))
         end
         seen_mask |= ml

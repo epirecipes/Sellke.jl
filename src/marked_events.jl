@@ -1,0 +1,741 @@
+# ===========================================================================
+# Marked Parent-Linked Population Processes & Integrated Clocks (ADR-009)
+# SK-01 (Parent-linked events, lineage keys, supports) + SK-02 (Clock math)
+# Included inside `Sellke.Experimental`.
+# ===========================================================================
+
+# ---------------------------------------------------------------------------
+# Clock Structure Traits & Solver Algorithms
+# ---------------------------------------------------------------------------
+
+"""
+    AbstractMarkedClockStructure
+
+Trait describing how event intensities depend on population state in a
+[`MarkedPopulationProblem`](@ref):
+- [`SeparableClock`](@ref): per-parent birth rate depends only on `(parent.mark, env)`
+  between actions, intrinsic death hazard depends only on `(mark, t, env)`, and
+  crowding hazard is a shared scalar rate `c(N, t, env)`. Supports `O(log N)`
+  [`MarkedHeapSolver`](@ref) as well as [`MarkedScanSolver`](@ref).
+- [`GeneralClock`](@ref): arbitrary state-dependent birth/crowding/mate rates.
+  Solved by the reference [`MarkedScanSolver`](@ref).
+"""
+abstract type AbstractMarkedClockStructure end
+
+"""
+    SeparableClock()
+
+Clock trait certifying separable birth, intrinsic-death, and shared scalar crowding
+rates between scheduled actions, enabling `O(log N)` [`MarkedHeapSolver`](@ref).
+"""
+struct SeparableClock <: AbstractMarkedClockStructure end
+
+"""
+    GeneralClock()
+
+Clock trait for arbitrary state-dependent rates; uses the transparent `O(N)`
+[`MarkedScanSolver`](@ref) reference engine.
+"""
+struct GeneralClock <: AbstractMarkedClockStructure end
+
+"""
+    AbstractMarkedSolver
+
+Abstract supertype for marked-population event solvers in `Sellke.Experimental`.
+"""
+abstract type AbstractMarkedSolver end
+
+"""
+    MarkedScanSolver(; max_events = 10_000_000, tie_tol = 0.0)
+
+Transparent `O(N)` linear-scan reference solver for [`MarkedPopulationProblem`](@ref).
+Supports both [`SeparableClock`](@ref) and [`GeneralClock`](@ref) and serves as the
+event-by-event testing oracle for [`MarkedHeapSolver`](@ref).
+"""
+struct MarkedScanSolver <: AbstractMarkedSolver
+    max_events::Int
+    tie_tol::Float64
+    function MarkedScanSolver(; max_events::Integer = 10_000_000, tie_tol::Real = 0.0)
+        me = Int(max_events)
+        tt = Float64(tie_tol)
+        me >= 1 || throw(ArgumentError("MarkedScanSolver requires max_events >= 1; got $me."))
+        (isfinite(tt) && tt >= 0.0) || throw(ArgumentError("MarkedScanSolver requires finite tie_tol >= 0; got $tt."))
+        return new(me, tt)
+    end
+end
+
+"""
+    MarkedHeapSolver(; max_events = 10_000_000, tie_tol = 0.0)
+
+Accelerated `O(log N)` min-heap solver with versioned lazy invalidation and scalar
+shared crowding clock `C(t)` for [`SeparableClock`](@ref) problems (ADR-009 / SK-02).
+"""
+struct MarkedHeapSolver <: AbstractMarkedSolver
+    max_events::Int
+    tie_tol::Float64
+    function MarkedHeapSolver(; max_events::Integer = 10_000_000, tie_tol::Real = 0.0)
+        me = Int(max_events)
+        tt = Float64(tie_tol)
+        me >= 1 || throw(ArgumentError("MarkedHeapSolver requires max_events >= 1; got $me."))
+        (isfinite(tt) && tt >= 0.0) || throw(ArgumentError("MarkedHeapSolver requires finite tie_tol >= 0; got $tt."))
+        return new(me, tt)
+    end
+end
+
+# ---------------------------------------------------------------------------
+# Individual, Draw, State, Action, Event & Pedigree Types
+# ---------------------------------------------------------------------------
+
+"""
+    IndividualRecord{ID, M}
+
+Biological individual record for [`MarkedPopulationProblem`](@ref) (ADR-009).
+Biological identity is carried by `id` and `lineage::LineageKey`, never by
+internal vector storage slot.
+"""
+mutable struct IndividualRecord{ID, M}
+    const id::ID
+    const lineage::LineageKey
+    const parent1::Union{Nothing, ID}
+    const parent2::Union{Nothing, ID}
+    const birth_time::Float64
+    mark::M
+    birth_count::Int
+    alive::Bool
+    const lineage_path::Union{Nothing, Tuple{Int, Vector{Int}}}
+end
+
+function IndividualRecord(id::ID, lineage::LineageKey, mark::M;
+                          parent1::Union{Nothing, ID} = nothing,
+                          parent2::Union{Nothing, ID} = nothing,
+                          birth_time::Real = 0.0,
+                          birth_count::Integer = 0,
+                          alive::Bool = true,
+                          lineage_path::Union{Nothing, Tuple{Int, Vector{Int}}} = nothing) where {ID, M}
+    bt = Float64(birth_time)
+    isfinite(bt) || throw(ArgumentError("IndividualRecord birth_time must be finite; got $bt."))
+    bc = Int(birth_count)
+    bc >= 0 || throw(ArgumentError("IndividualRecord birth_count must be >= 0; got $bc."))
+    return IndividualRecord{ID, M}(id, lineage, parent1, parent2, bt, mark, bc, alive, lineage_path)
+end
+
+"""
+    founder_individual(idx::Integer, mark::M; birth_time = 0.0, track_path = false) -> IndividualRecord{LineageKey, M}
+
+Construct a 1-based founder `IndividualRecord` with deterministic `LineageKey`
+identity `founder_lineage_key(idx)`.
+"""
+function founder_individual(idx::Integer, mark::M; birth_time::Real = 0.0,
+                            track_path::Bool = false) where {M}
+    key = founder_lineage_key(idx)
+    lp = track_path ? (Int(idx), Int[]) : nothing
+    return IndividualRecord{LineageKey, M}(key, key, nothing, nothing, Float64(birth_time), mark, 0, true, lp)
+end
+
+"""
+    MarkedDraws{NT <: AbstractSellkeNoise}
+
+Keyed noise handle passed to `offspring_mark` and `mate_selector` callbacks so
+user callbacks draw purely from deterministic Philox lanes without global RNG state.
+"""
+struct MarkedDraws{NT <: AbstractSellkeNoise}
+    noise::NT
+    child_key::LineageKey
+    parent_key::LineageKey
+    opportunity::Int
+end
+
+@inline draw_mutation_normal(d::MarkedDraws, step::Integer = 1)::Float64 =
+    draw_normal(d.noise, LANE_MARK_MUTATION, d.child_key, step)
+@inline draw_mutation_uniform(d::MarkedDraws, step::Integer = 1)::Float64 =
+    draw_uniform(d.noise, LANE_MARK_MUTATION, d.child_key, step)
+@inline draw_segregation_normal(d::MarkedDraws, step::Integer = 1)::Float64 =
+    draw_normal(d.noise, LANE_MARK_SEGREGATION, d.child_key, step)
+@inline draw_segregation_uniform(d::MarkedDraws, step::Integer = 1)::Float64 =
+    draw_uniform(d.noise, LANE_MARK_SEGREGATION, d.child_key, step)
+@inline draw_mate_uniform(d::MarkedDraws, step::Integer = 1)::Float64 =
+    draw_uniform(d.noise, LANE_MARK_MATE, d.child_key, step)
+@inline draw_env_uniform(d::MarkedDraws, step::Integer = 1)::Float64 =
+    draw_uniform(d.noise, LANE_MARK_ENV, d.child_key, step)
+@inline draw_obs_uniform(d::MarkedDraws, step::Integer = 1)::Float64 =
+    draw_uniform(d.noise, LANE_MARK_OBS, d.child_key, step)
+
+"""
+    MarkedPopulationState{ID, M, E}
+
+Read-only population snapshot passed to rate, mark, mate, and census callbacks.
+`individuals` contains living records (use [`living_individuals_sorted`](@ref)
+when canonical `LineageKey` order is required).
+"""
+struct MarkedPopulationState{ID, M, E}
+    individuals::Vector{IndividualRecord{ID, M}}
+    n_alive::Int
+    t::Float64
+    crowding_clock::Float64
+    environment::E
+end
+
+"""
+    living_individuals_sorted(state::MarkedPopulationState) -> Vector{IndividualRecord}
+
+Return living individuals sorted in canonical `LineageKey` order (invariant to
+internal slot recycling or input ordering).
+"""
+function living_individuals_sorted(state::MarkedPopulationState{ID, M, E}) where {ID, M, E}
+    out = IndividualRecord{ID, M}[rec for rec in state.individuals if rec.alive]
+    sort!(out; by = r -> r.lineage)
+    return out
+end
+
+"""
+    MarkedAction(time, apply!; id = :action, invalidates = :all, can_introduce = false)
+
+Scheduled deterministic intervention/policy action at `time`.
+`apply!(ctx)` receives a mutable action context supporting:
+- `ctx.t`: action time
+- `ctx.environment`: current environment
+- `set_environment!(ctx, new_env)`: replace environment
+- `introduce!(ctx, mark; founder_id = nothing)`: introduce a new individual (requires `can_introduce = true`)
+- `cull!(ctx, predicate)`: remove living individuals matching `predicate(rec) == true`
+
+`invalidates` declares which cached clocks must be refreshed (`:none`, `:intrinsic`,
+`:crowding`, `:births`, or `:all`).
+"""
+struct MarkedAction{F}
+    time::Float64
+    id::Symbol
+    apply!::F
+    invalidates::Symbol
+    can_introduce::Bool
+    function MarkedAction(time::Real, apply!::F;
+                          id::Symbol = :action,
+                          invalidates::Symbol = :all,
+                          can_introduce::Bool = false) where {F}
+        tf = Float64(time)
+        isfinite(tf) || throw(ArgumentError("MarkedAction time must be finite; got $tf."))
+        invalidates in (:none, :intrinsic, :crowding, :births, :all) ||
+            throw(ArgumentError("MarkedAction invalidates must be :none, :intrinsic, :crowding, :births, or :all; got :$invalidates."))
+        return new{F}(tf, id, apply!, invalidates, can_introduce)
+    end
+end
+
+"""
+    EventRecord{ID, M}
+
+Structured biological/policy event record emitted when `save_events = true`.
+"""
+struct EventRecord{ID, M}
+    time::Float64
+    kind::Symbol
+    subject_id::Union{Nothing, ID}
+    parent1_id::Union{Nothing, ID}
+    parent2_id::Union{Nothing, ID}
+    local_ordinal::Int
+    pre_n::Int
+    post_n::Int
+    cause::Symbol
+    mark::Union{Nothing, M}
+end
+
+"""
+    PedigreeEdge{ID}
+
+Directed parent-to-offspring pedigree DAG edge (`parent2_id === nothing` for clonal births).
+"""
+struct PedigreeEdge{ID}
+    child_id::ID
+    parent1_id::Union{Nothing, ID}
+    parent2_id::Union{Nothing, ID}
+    birth_time::Float64
+    local_ordinal::Int
+end
+
+# ---------------------------------------------------------------------------
+# Integrated Intrinsic-Hazard & Crowding Primitives (SK-02)
+# ---------------------------------------------------------------------------
+
+"""
+    AbstractIntrinsicHazard
+
+Abstract supertype for integrated intrinsic death hazard specifications supporting
+`hazard_integral(h, mark, t0, t1, env)`, `hazard_knots(h, env)`, and
+`invert_hazard(h, mark, t0, t1, target, env)`.
+"""
+abstract type AbstractIntrinsicHazard end
+
+"""
+    ConstantHazard(rate::Real)
+
+Constant non-negative intrinsic mortality hazard `h(t) = rate`.
+"""
+struct ConstantHazard <: AbstractIntrinsicHazard
+    rate::Float64
+    function ConstantHazard(rate::Real)
+        rf = Float64(rate)
+        (isfinite(rf) && rf >= 0.0) || throw(ArgumentError("ConstantHazard requires finite rate >= 0; got $rf."))
+        return new(rf)
+    end
+end
+
+@inline hazard_knots(::ConstantHazard, env) = ()
+@inline function hazard_integral(h::ConstantHazard, mark, t0::Float64, t1::Float64, env)::Float64
+    t1 <= t0 && return 0.0
+    return h.rate * (t1 - t0)
+end
+@inline function invert_hazard(h::ConstantHazard, mark, t0::Float64, t1::Float64, target::Float64, env)::Tuple{Bool, Float64}
+    target <= 0.0 && return (true, t0)
+    (t1 <= t0 || h.rate == 0.0) && return (false, 0.0)
+    H_seg = h.rate * (t1 - t0)
+    H_seg < target && return (false, H_seg)
+    return (true, min(t1, t0 + target / h.rate))
+end
+
+"""
+    PiecewiseLinearOptimum(knots::Vector{Float64}, values::Vector{Float64};
+                           left_slope = 0.0, right_slope = 0.0)
+
+Continuous piecewise-linear moving optimum `θ(t)` with knot times `knots` (strictly
+increasing), values `values` at each knot, constant slope `left_slope` for `t < knots[1]`,
+and constant slope `right_slope` for `t > knots[end]`.
+"""
+struct PiecewiseLinearOptimum
+    knots::Vector{Float64}
+    values::Vector{Float64}
+    slopes::Vector{Float64}
+    left_slope::Float64
+    right_slope::Float64
+    function PiecewiseLinearOptimum(knots::AbstractVector{<:Real},
+                                    values::AbstractVector{<:Real};
+                                    left_slope::Real = 0.0,
+                                    right_slope::Real = 0.0)
+        ks = Float64.(collect(knots))
+        vs = Float64.(collect(values))
+        length(ks) >= 1 || throw(ArgumentError("PiecewiseLinearOptimum requires at least 1 knot."))
+        length(ks) == length(vs) || throw(ArgumentError("knots and values must have equal length."))
+        all(isfinite, ks) && all(isfinite, vs) || throw(ArgumentError("knots and values must be finite."))
+        for i in 2:length(ks)
+            ks[i] > ks[i - 1] || throw(ArgumentError("PiecewiseLinearOptimum knots must be strictly increasing."))
+        end
+        ls, rs = Float64(left_slope), Float64(right_slope)
+        (isfinite(ls) && isfinite(rs)) || throw(ArgumentError("left_slope and right_slope must be finite."))
+        sl = Vector{Float64}(undef, max(0, length(ks) - 1))
+        @inbounds for i in 1:(length(ks) - 1)
+            sl[i] = (vs[i + 1] - vs[i]) / (ks[i + 1] - ks[i])
+        end
+        return new(ks, vs, sl, ls, rs)
+    end
+end
+
+"""
+    ramp_hold_optimum(; initial = 0.0, speed = 0.0, stop = Inf, t0 = 0.0) -> PiecewiseLinearOptimum
+
+Convenience constructor for `θ(t) = initial + speed * clamp(t - t0, 0, stop - t0)`.
+"""
+function ramp_hold_optimum(; initial::Real = 0.0, speed::Real = 0.0,
+                           stop::Real = Inf, t0::Real = 0.0)::PiecewiseLinearOptimum
+    init_f = Float64(initial)
+    sp_f = Float64(speed)
+    t0_f = Float64(t0)
+    st_f = Float64(stop)
+    (isfinite(init_f) && isfinite(sp_f) && isfinite(t0_f)) ||
+        throw(ArgumentError("ramp_hold_optimum requires finite initial, speed, and t0."))
+    if !isfinite(st_f) || st_f <= t0_f
+        return PiecewiseLinearOptimum([t0_f], [init_f]; left_slope = 0.0,
+                                      right_slope = (st_f <= t0_f ? 0.0 : sp_f))
+    end
+    return PiecewiseLinearOptimum([t0_f, st_f], [init_f, init_f + sp_f * (st_f - t0_f)];
+                                  left_slope = 0.0, right_slope = 0.0)
+end
+
+@inline function (opt::PiecewiseLinearOptimum)(t::Real)::Float64
+    tf = Float64(t)
+    ks = opt.knots
+    vs = opt.values
+    if tf <= ks[1]
+        return vs[1] + opt.left_slope * (tf - ks[1])
+    elseif tf >= ks[end]
+        return vs[end] + opt.right_slope * (tf - ks[end])
+    end
+    idx = searchsortedlast(ks, tf)
+    idx = clamp(idx, 1, length(ks) - 1)
+    return vs[idx] + opt.slopes[idx] * (tf - ks[idx])
+end
+
+@inline function _optimum_segment_value_slope(opt::PiecewiseLinearOptimum, t::Float64)::Tuple{Float64, Float64}
+    ks = opt.knots
+    vs = opt.values
+    if t < ks[1]
+        return (vs[1] + opt.left_slope * (t - ks[1]), opt.left_slope)
+    elseif t >= ks[end]
+        return (vs[end] + opt.right_slope * (t - ks[end]), opt.right_slope)
+    end
+    idx = searchsortedlast(ks, t)
+    idx = clamp(idx, 1, length(ks) - 1)
+    sl = opt.slopes[idx]
+    return (vs[idx] + sl * (t - ks[idx]), sl)
+end
+
+# Exact completed-square integral of (b - r) + (z - (θ0 + v*s))^2 / (2w) over [0, u]
+@inline function _quad_ramp_seg_integral(u::Float64, x::Float64, v::Float64, bm_r::Float64, w::Float64)::Float64
+    u <= 0.0 && return 0.0
+    vu = v * u
+    xm = x - 0.5 * vu
+    return bm_r * u + (u / (2.0 * w)) * (xm * xm + (vu * vu) / 12.0)
+end
+
+# Exact instantaneous rate at offset u: (b - r) + (x - v*u)^2 / (2w)
+@inline function _quad_ramp_seg_rate(u::Float64, x::Float64, v::Float64, bm_r::Float64, w::Float64)::Float64
+    d = x - v * u
+    return bm_r + (d * d) / (2.0 * w)
+end
+
+# Exact O(1) depressed-cubic inversion + safeguarded Newton polish for _quad_ramp_seg_integral(u) == target
+@inline function _invert_quad_ramp_seg(L::Float64, x::Float64, v::Float64,
+                                       bm_r::Float64, w::Float64, target::Float64)::Tuple{Bool, Float64}
+    target <= 0.0 && return (true, 0.0)
+    L <= 0.0 && return (false, 0.0)
+    H_L = _quad_ramp_seg_integral(L, x, v, bm_r, w)
+    if H_L < target
+        return (false, H_L)
+    elseif H_L == target
+        return (true, L)
+    end
+    if v == 0.0
+        rate = bm_r + (x * x) / (2.0 * w)
+        rate <= 0.0 && return (false, 0.0)
+        return (true, clamp(target / rate, 0.0, L))
+    end
+    # Exact depressed cubic: y^3 + c0*y = q where y = v*u - x, y0 = -x, c0 = 6*w*bm_r >= 0
+    c0 = 6.0 * w * bm_r
+    y0 = -x
+    q = y0 * (y0 * y0 + c0) + 6.0 * w * v * target
+    y = if c0 == 0.0
+        cbrt(q)
+    else
+        p = c0 / 3.0
+        h = 0.5 * q
+        # Overflow-safe discriminant sqrt(h^2 + p^3)
+        disc = hypot(h, p * sqrt(p))
+        A = cbrt(h + copysign(disc, h))
+        A == 0.0 ? 0.0 : (A - p / A)
+    end
+    u = clamp((y + x) / v, 0.0, L)
+    lo = 0.0
+    hi = L
+    # Safeguarded Newton-bisection polish to full 53-bit precision
+    tol = 1e-14 * max(1.0, target)
+    for _ in 1:12
+        fu = _quad_ramp_seg_integral(u, x, v, bm_r, w) - target
+        abs(fu) <= tol && break
+        if fu < 0.0
+            lo = u
+        else
+            hi = u
+        end
+        (hi - lo) <= 64.0 * eps(max(1.0, hi)) && break
+        dfu = _quad_ramp_seg_rate(u, x, v, bm_r, w)
+        u_new = dfu > 0.0 ? (u - fu / dfu) : (0.5 * (lo + hi))
+        if !(lo < u_new < hi)
+            u_new = 0.5 * (lo + hi)
+        end
+        u = u_new
+    end
+    return (true, clamp(u, 0.0, L))
+end
+
+"""
+    QuadraticRampHazard(; b, r, w, optimum, trait_of = identity)
+
+Exact intrinsic death hazard for the continuous-time clonal quantitative-genetics
+process (Section 5.2 & 8.3):
+`d_i(t) = (b - r) + (z_i - θ(t))^2 / (2w)` with `b >= max(r, 0)` and `w > 0`, where
+`θ(t)` is a [`PiecewiseLinearOptimum`](@ref) (or read from `env` if `optimum === nothing`).
+Uses the exact completed-square segment integral and exact `O(1)` depressed-cubic +
+safeguarded Newton inversion.
+"""
+struct QuadraticRampHazard{OPT, F} <: AbstractIntrinsicHazard
+    b::Float64
+    r::Float64
+    w::Float64
+    optimum::OPT
+    trait_of::F
+    function QuadraticRampHazard(; b::Real, r::Real, w::Real,
+                                 optimum::OPT = nothing,
+                                 trait_of::F = identity) where {OPT, F}
+        bf, rf, wf = Float64(b), Float64(r), Float64(w)
+        (isfinite(bf) && bf >= 0.0) || throw(ArgumentError("QuadraticRampHazard requires finite b >= 0; got $bf."))
+        isfinite(rf) || throw(ArgumentError("QuadraticRampHazard requires finite r; got $rf."))
+        bf >= max(rf, 0.0) ||
+            throw(ArgumentError("QuadraticRampHazard requires b >= max(r, 0) for non-negative mortality; got b=$bf, r=$rf."))
+        (isfinite(wf) && wf > 0.0) || throw(ArgumentError("QuadraticRampHazard requires finite w > 0; got $wf."))
+        return new{OPT, F}(bf, rf, wf, optimum, trait_of)
+    end
+end
+
+@inline function _resolve_quad_params(h::QuadraticRampHazard, env)
+    if h.optimum !== nothing
+        return (h.b, h.r, h.w, h.optimum)
+    end
+    # Allow environment NamedTuple/struct to override (b, r, w, optimum) across scheduled actions
+    b_e = hasproperty(env, :b) ? Float64(getproperty(env, :b)) : h.b
+    r_e = hasproperty(env, :r) ? Float64(getproperty(env, :r)) : h.r
+    w_e = hasproperty(env, :w) ? Float64(getproperty(env, :w)) : h.w
+    opt_e = getproperty(env, :optimum)
+    b_e >= max(r_e, 0.0) ||
+        throw(DomainError((b_e, r_e), "QuadraticRampHazard epoch violates b >= max(r, 0): b=$b_e, r=$r_e."))
+    w_e > 0.0 || throw(DomainError(w_e, "QuadraticRampHazard epoch requires w > 0; got $w_e."))
+    return (b_e, r_e, w_e, opt_e)
+end
+
+@inline function hazard_knots(h::QuadraticRampHazard, env)
+    _, _, _, opt = _resolve_quad_params(h, env)
+    return opt isa PiecewiseLinearOptimum ? opt.knots : ()
+end
+
+function hazard_integral(h::QuadraticRampHazard, mark, t0::Float64, t1::Float64, env)::Float64
+    t1 <= t0 && return 0.0
+    bf, rf, wf, opt = _resolve_quad_params(h, env)
+    bm_r = bf - rf
+    z = Float64(h.trait_of(mark))
+    ks = opt.knots
+    acc = 0.0
+    cur = t0
+    @inbounds for k in ks
+        if k > cur && k < t1
+            θc, vc = _optimum_segment_value_slope(opt, cur)
+            acc += _quad_ramp_seg_integral(k - cur, z - θc, vc, bm_r, wf)
+            cur = k
+        end
+    end
+    θc, vc = _optimum_segment_value_slope(opt, cur)
+    acc += _quad_ramp_seg_integral(t1 - cur, z - θc, vc, bm_r, wf)
+    return acc
+end
+
+function invert_hazard(h::QuadraticRampHazard, mark, t0::Float64, t1::Float64,
+                       target::Float64, env)::Tuple{Bool, Float64}
+    target <= 0.0 && return (true, t0)
+    t1 <= t0 && return (false, 0.0)
+    bf, rf, wf, opt = _resolve_quad_params(h, env)
+    bm_r = bf - rf
+    z = Float64(h.trait_of(mark))
+    ks = opt.knots
+    rem = target
+    consumed = 0.0
+    cur = t0
+    @inbounds for k in ks
+        if k > cur && k < t1
+            θc, vc = _optimum_segment_value_slope(opt, cur)
+            hit, val = _invert_quad_ramp_seg(k - cur, z - θc, vc, bm_r, wf, rem)
+            if hit
+                return (true, cur + val)
+            end
+            consumed += val
+            rem -= val
+            cur = k
+        end
+    end
+    θc, vc = _optimum_segment_value_slope(opt, cur)
+    hit, val = _invert_quad_ramp_seg(t1 - cur, z - θc, vc, bm_r, wf, rem)
+    if hit
+        return (true, cur + val)
+    end
+    return (false, consumed + val)
+end
+
+# Generic fallback for arbitrary user-supplied callable `intrinsic_hazard(mark, t0, t1, env)`
+@inline hazard_knots(::Any, env) = ()
+
+@inline function hazard_integral(h, mark, t0::Float64, t1::Float64, env)::Float64
+    t1 <= t0 && return 0.0
+    val = Float64(h(mark, t0, t1, env))
+    if val < 0.0
+        val >= -1e-12 && return 0.0
+        throw(DomainError(val, "intrinsic_hazard returned negative integral $val on [$t0, $t1]."))
+    end
+    isfinite(val) || throw(DomainError(val, "intrinsic_hazard returned non-finite integral $val on [$t0, $t1]."))
+    return val
+end
+
+function invert_hazard(h, mark, t0::Float64, t1::Float64, target::Float64, env)::Tuple{Bool, Float64}
+    target <= 0.0 && return (true, t0)
+    t1 <= t0 && return (false, 0.0)
+    H_tot = hazard_integral(h, mark, t0, t1, env)
+    if H_tot < target
+        return (false, H_tot)
+    elseif H_tot == target
+        return (true, t1)
+    end
+    # Safeguarded Brent/bisection root-find on monotone residual H(t0, t) - target
+    f(t) = hazard_integral(h, mark, t0, t, env) - target
+    t_star = Roots.find_zero(f, (t0, t1), Roots.Brent(); xatol = 1e-13, xrtol = 1e-13)
+    return (true, clamp(Float64(t_star), t0, t1))
+end
+
+# Crowding rate helpers
+"""
+    LinearCrowdingRate(K::Real)
+
+Shared crowding hazard `c(N, t) = N / K` (`K > 0`).
+"""
+struct LinearCrowdingRate
+    K::Float64
+    function LinearCrowdingRate(K::Real)
+        Kf = Float64(K)
+        (isfinite(Kf) && Kf > 0.0) || throw(ArgumentError("LinearCrowdingRate requires finite K > 0; got $Kf."))
+        return new(Kf)
+    end
+end
+@inline (cr::LinearCrowdingRate)(state::MarkedPopulationState, t::Float64)::Float64 = Float64(state.n_alive) / cr.K
+
+"""
+    ZeroCrowdingRate()
+
+Zero crowding hazard (`c = 0.0`).
+"""
+struct ZeroCrowdingRate end
+@inline (::ZeroCrowdingRate)(::MarkedPopulationState, ::Float64)::Float64 = 0.0
+
+# ---------------------------------------------------------------------------
+# MarkedPopulationProblem & supports()
+# ---------------------------------------------------------------------------
+
+"""
+    MarkedPopulationProblem(; initial_individuals, tspan, birth_rate, offspring_mark,
+                            intrinsic_hazard = ConstantHazard(0.0),
+                            crowding_rate = ZeroCrowdingRate(),
+                            mate_selector = nothing,
+                            actions = MarkedAction[],
+                            environment = nothing,
+                            census_fn = state -> state.n_alive,
+                            noise = SellkeNoise(1, 1),
+                            coupling_guarantee = :lineage_keyed,
+                            clock_structure = SeparableClock(),
+                            hazard_knots_fn = nothing)
+
+Immutable problem specification for a continuous-time marked parent-linked population
+process with integrated clocks (ADR-009 / SK-01 & SK-02).
+"""
+struct MarkedPopulationProblem{ID, M, BR, OM, IH, CR, MS, CF, E, NT <: AbstractSellkeNoise, CS <: AbstractMarkedClockStructure, KF}
+    initial_individuals::Vector{IndividualRecord{ID, M}}
+    tspan::Tuple{Float64, Float64}
+    birth_rate::BR
+    offspring_mark::OM
+    intrinsic_hazard::IH
+    crowding_rate::CR
+    mate_selector::MS
+    actions::Vector{MarkedAction}
+    environment::E
+    census_fn::CF
+    noise::NT
+    coupling_guarantee::Symbol
+    clock_structure::CS
+    hazard_knots_fn::KF
+end
+
+function MarkedPopulationProblem(; initial_individuals::AbstractVector{<:IndividualRecord{ID, M}},
+                                 tspan::Tuple{<:Real, <:Real},
+                                 birth_rate,
+                                 offspring_mark,
+                                 intrinsic_hazard = ConstantHazard(0.0),
+                                 crowding_rate = ZeroCrowdingRate(),
+                                 mate_selector = nothing,
+                                 actions::AbstractVector{<:MarkedAction} = MarkedAction[],
+                                 environment = nothing,
+                                 census_fn = state -> state.n_alive,
+                                 noise::AbstractSellkeNoise = SellkeNoise(1, 1),
+                                 coupling_guarantee::Symbol = :lineage_keyed,
+                                 clock_structure::AbstractMarkedClockStructure = SeparableClock(),
+                                 hazard_knots_fn = nothing) where {ID, M}
+    t0, t1 = Float64(tspan[1]), Float64(tspan[2])
+    (isfinite(t0) && isfinite(t1) && t1 >= t0) ||
+        throw(ArgumentError("MarkedPopulationProblem requires finite tspan with t1 >= t0; got ($t0, $t1)."))
+    coupling_guarantee in (:lineage_keyed, :shared_candidates, :common_time_change, :marginal_only) ||
+        throw(ArgumentError("Unsupported coupling_guarantee `:$coupling_guarantee`."))
+    # Deep-copy founder records so problem remains immutable across solves
+    founders = IndividualRecord{ID, M}[
+        IndividualRecord{ID, M}(r.id, r.lineage, r.parent1, r.parent2, r.birth_time,
+                                deepcopy(r.mark), r.birth_count, r.alive,
+                                r.lineage_path === nothing ? nothing : (r.lineage_path[1], copy(r.lineage_path[2])))
+        for r in initial_individuals
+    ]
+    # Validate unique IDs and unique LineageKeys
+    seen_ids = Set{ID}()
+    seen_keys = Set{LineageKey}()
+    for r in founders
+        r.id in seen_ids && throw(ArgumentError("Duplicate founder id $(r.id) in initial_individuals."))
+        r.lineage in seen_keys && throw(ArgumentError("Duplicate founder LineageKey $(r.lineage) in initial_individuals."))
+        push!(seen_ids, r.id)
+        push!(seen_keys, r.lineage)
+    end
+    acts = MarkedAction[a for a in actions]
+    # Stable sort preserves declared order for tied action times
+    sort!(acts; by = a -> a.time, alg = Base.Sort.MergeSort)
+    return MarkedPopulationProblem(
+        founders, (t0, t1), birth_rate, offspring_mark, intrinsic_hazard,
+        crowding_rate, mate_selector, acts, environment, census_fn, noise,
+        coupling_guarantee, clock_structure, hazard_knots_fn
+    )
+end
+
+"""
+    SupportReport(supported::Bool, reasons::Vector{String})
+
+Diagnostic result returned by [`supports`](@ref).
+"""
+struct SupportReport
+    supported::Bool
+    reasons::Vector{String}
+end
+
+"""
+    supports(prob::MarkedPopulationProblem, alg::AbstractMarkedSolver,
+             equivalence::Symbol = :lineage_replay) -> SupportReport
+
+Validate counts, identities, noise-tape certification, clock compatibility, and
+equivalence contracts before solving (Section 8.2 / ADR-009).
+"""
+function supports(prob::MarkedPopulationProblem, alg::AbstractMarkedSolver,
+                  equivalence::Symbol = :lineage_replay)::SupportReport
+    reasons = String[]
+    if !(equivalence in (:counts, :identities, :lineage_replay, :marginal))
+        push!(reasons, "Unknown equivalence contract `:$equivalence`; expected :counts, :identities, :lineage_replay, or :marginal.")
+    end
+    # Certify ordinary keyed tapes (SellkeNoise & SplitSellkeNoise) initially (ADR-009 / Section 8.2)
+    if !(prob.noise isa SellkeNoise || prob.noise isa SplitSellkeNoise)
+        push!(reasons, "Noise tape $(typeof(prob.noise)) is not certified for MarkedPopulationProblem; use SellkeNoise or SplitSellkeNoise.")
+    end
+    if alg isa MarkedHeapSolver && !(prob.clock_structure isa SeparableClock)
+        push!(reasons, "MarkedHeapSolver requires `clock_structure = SeparableClock()`; got $(typeof(prob.clock_structure)). Use MarkedScanSolver() for GeneralClock().")
+    end
+    if prob.tspan[2] < prob.tspan[1] || !isfinite(prob.tspan[1]) || !isfinite(prob.tspan[2])
+        push!(reasons, "Invalid tspan $(prob.tspan); finite t0 <= t1 required.")
+    end
+    # Check QuadraticRampHazard epoch validity at initial environment
+    if prob.intrinsic_hazard isa QuadraticRampHazard
+        try
+            _resolve_quad_params(prob.intrinsic_hazard, prob.environment)
+        catch e
+            push!(reasons, "Invalid QuadraticRampHazard at initial environment: $(sprint(showerror, e))")
+        end
+    end
+    return SupportReport(isempty(reasons), reasons)
+end
+
+"""
+    MarkedPopulationSolution{ID, M, C}
+
+Result returned by `solve(prob::MarkedPopulationProblem, alg::AbstractMarkedSolver; ...)`.
+"""
+struct MarkedPopulationSolution{ID, M, C}
+    t::Vector{Float64}
+    n::Vector{Int}
+    census::Vector{C}
+    events::Union{Nothing, Vector{EventRecord{ID, M}}}
+    individuals::Vector{IndividualRecord{ID, M}}
+    pedigree::Union{Nothing, Vector{PedigreeEdge{ID}}}
+    retcode::SciMLBase.ReturnCode.T
+    first_extinction_time::Union{Nothing, Float64}
+    n_events::Int
+    coupling_guarantee::Symbol
+end

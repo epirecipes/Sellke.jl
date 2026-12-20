@@ -1,0 +1,76 @@
+---
+type: decision
+title: ADR-009 — Marked Parent-Linked Population Processes & Integrated Clocks in Sellke.Experimental (SK-01 / SK-02)
+description: Placing MarkedPopulationProblem in Sellke.Experimental, widening SplitSellkeNoise lane masks to UInt64 with 8 marked-process lanes, 128-bit Philox lineage keys, SeparableClock vs GeneralClock traits, and exact cubic ramp hazard inversion.
+tags:
+  - decision
+  - marked-events
+  - quantitative-genetics
+  - coupling
+  - integrated-clocks
+  - experimental
+status: frozen
+updated: 2026-12-19
+---
+
+# ADR-009: Marked Parent-Linked Population Processes & Integrated Clocks in `Sellke.Experimental` (`SK-01` / `SK-02`)
+
+## Context
+
+`QuantitativeGenetics.jl` (see `lab/reviews/QuantitativeGenetics_implementation_plan.md`, Section 8) requires a continuous-time, individual-based stochastic event simulator for eco-evolutionary birth–death processes with:
+1. **Parent-linked births** where a reproducing parent remains alive and creates a child whose continuous mark $z'$ depends on its parent(s), pre-event state, and keyed randomness (as opposed to compartmental `∅ → X` arrivals).
+2. **Time-varying intrinsic hazards** (e.g., quadratic stabilizing selection around a piecewise-linear moving optimum $\theta(t)$) combined with **shared crowding hazards** $C(t) = \int_0^t c(N(s), s)\,ds$, where a newborn entering at $\tau_i$ receives target $C(\tau_i) + E_i^C$ and never inherits pre-birth crowding pressure.
+3. **Stable, thread-invariant, reordering-invariant coupling** across policy arms using `SellkeNoise`.
+
+Meanwhile, `Sellke.jl`'s core API revolves around `Catalyst.ReactionSystem` $\to$ `SellkeProblem` $\to$ compartmental solvers (`SellkeFinalSize`, `SellkeIndividual`, `SellkeHybrid`, `SellkeDiscrete`, `SellkeRTC`, `SellkeOrderStat`). Placing `MarkedPopulationProblem` in `Sellke.Experimental` keeps the hardened compartmental epidemic core untouched while housing all keyed Sellke/integrated-hazard event engines in one package and enabling future marked epidemic models (e.g., continuous antigenic evolution).
+
+## Decision
+
+1. **Namespace & Ownership (`Sellke.Experimental`):**
+   - Implement `MarkedPopulationProblem`, individual/event/action records, clock traits, hazard integrators, and solvers in `src/marked_events.jl` and `src/solvers/marked_individual.jl`, exported from `Sellke.Experimental` (alongside existing `LowRankMixing` and `DSASpec` in `src/experimental.jl`).
+   - Keep quantitative-genetics domain types (`TraitMark`, environmental trajectories, mating kernels, trait summaries) downstream in `QuantitativeGeneticsSellkeExt`; `Sellke.Experimental` owns only generic marked-event scheduling, clock operations, lineage keying, and generic callback contracts.
+   - Preserve 100% backwards compatibility with all existing `SellkeProblem` solvers, lanes `1..15`, and seeded replay test vectors.
+
+2. **`SellkeNoise` Lane Mask Widening & Marked-Process Lanes (`SK-01`):**
+   - Widen `SplitSellkeNoise.lane_mask` and `_lanes_to_mask` from `UInt32` (lanes `1:31`) to `UInt64` (lanes `1:63`), preserving `SplitSellkeNoise(sa, ra, sb, rb, mask::Integer)` backwards compatibility.
+   - Allocate 8 dedicated non-overlapping lanes (`16..23`) without altering lanes `1..15`:
+     - `LANE_MARK_BIRTH = UInt64(16)` — per-parent birth-opportunity thresholds / thinning candidates
+     - `LANE_MARK_DEATH_INTRINSIC = UInt64(17)` — per-individual intrinsic-hazard death thresholds
+     - `LANE_MARK_DEATH_CROWDING = UInt64(18)` — per-individual shared-crowding death thresholds
+     - `LANE_MARK_MUTATION = UInt64(19)` — offspring mutation / continuous mark increments
+     - `LANE_MARK_SEGREGATION = UInt64(20)` — Mendelian / segregation draws
+     - `LANE_MARK_MATE = UInt64(21)` — mate-choice draws conditioned on sorted eligible pool
+     - `LANE_MARK_ENV = UInt64(22)` — stochastic environment draws
+     - `LANE_MARK_OBS = UInt64(23)` — survey / observation noise draws
+   - Add corresponding `SELLKE_LANE_GROUPS` entries (`:marked`, `:mark_birth`, `:mark_death_intrinsic`, `:mark_death_crowding`, `:mark_mutation`, `:mark_segregation`, `:mark_mate`, `:mark_env`, `:mark_obs`) and include them in `:all`.
+   - Add `draw_normal(noise, lane, entity_id, sub_id, step)` using `Distributions.quantile(Normal(), draw_uniform(...))` for signed Gaussian mark increments (leaving `draw_dwell` / `draw_from_dist` non-negative checks untouched).
+
+3. **Collision-Resistant 128-Bit Philox Lineage Keys (`SK-01`):**
+   - `pack_entity_id` (`UInt16` class + `UInt48` rank) cannot injectively represent arbitrary-depth genealogical paths `(founder, [k_1, k_2, ...])`.
+   - Define `LineageKey(hi::UInt64, lo::UInt64)` mapped directly to Philox `(entity_id = key.hi, sub_id = key.lo)`:
+     - Founder `k` (`k >= 1`): `founder_lineage_key(k)` = deterministic domain-separated 128-bit Philox hash of `(0, k)` (strictly ordered by `k` when comparing founders, with `founder_id` and `depth` tracked alongside for diagnostics).
+     - `j`-th offspring (`j >= 1`) of parent `p`: `child_lineage_key(p, j)` folds `(p.hi, p.lo, UInt64(j))` through `philox4x64_10` under a fixed domain-separation key, yielding a deterministic, $O(1)$-time, $O(1)$-space, thread-invariant 128-bit key with collision probability $< 2^{-128}$ at arbitrary pedigree depth—requiring no shared mutable ID map across coupled arms or threads.
+   - Key birth opportunities by `(parent.lineage, opportunity_ordinal)` and child mark/mutation/segregation/mate draws by `(child.lineage, draw_step)`.
+   - Optionally record exact lineage paths `(founder_index, Tuple/Vector of local ordinals)` when requested for small oracle diagnostics.
+   - Store biological identity in `IndividualRecord{ID, M}` (`id`, `lineage`, `parent1`, `parent2`, `birth_time`, `mark`, `birth_count`, `alive`) and never equate vector storage slot with biological identity. Two-parent events record both `parent1` (primary reproductive parent) and `parent2` (selected from a stable-key-sorted eligible pool) as a pedigree DAG rather than forcing a single-parent transmission tree.
+
+4. **Clock Structure Traits, Exact Ramp Inversion & Dual Solvers (`SK-02`):**
+   - Separate clock regimes via explicit traits:
+     - `SeparableClock()` — per-parent birth rate constant between actions (or depending only on individual mark & epoch), analytic/piecewise intrinsic hazard, and shared crowding rate `c(N, t)` depending only on scalar census $N$ and time $t$. Solved in $O(\log N)$ per event via `MarkedHeapSolver` (min-heaps with versioned lazy invalidation + scalar shared crowding clock $C(t)$).
+     - `GeneralClock()` — arbitrary state-dependent birth/death/mate rates. Solved via `MarkedScanSolver` (transparent $O(N)$ linear scan that also serves as the event-by-event testing oracle for `MarkedHeapSolver`).
+   - Provide `QuadraticRampHazard` implementing the exact completed-square piecewise-linear ramp integral
+     $$H_i(t, t + u) = (b - r) u + \frac{u}{2w}\left[\left(x - \frac{vu}{2}\right)^2 + \frac{v^2 u^2}{12}\right]$$
+     split at every knot and scheduled action, inverted in $O(1)$ via exact depressed-cubic formula + safeguarded Newton polish (with generic safeguarded bracketed inversion for arbitrary user-supplied monotone `intrinsic_hazard` callables). Validate $b \ge \max(r, 0)$ across all scheduled epochs.
+   - Provide `supports(problem, algorithm, equivalence)` certifying `SellkeNoise` and `SplitSellkeNoise` (rejecting uncertified tapes such as `DeterministicSellkeNoise` / `QMCSellkeNoise` for stochastic coupling, and rejecting `MarkedHeapSolver` on `GeneralClock` problems).
+   - **Tie-breaking & absorbing-zero semantics:** At any scheduled time $t$: (1) pre-action census if $t \in \text{saveat}$, (2) scheduled actions in declared order (invalidating affected cached clocks and carrying unused threshold residuals), (3) exact tied stochastic events in stable `LineageKey` order after revalidation, (4) post-action census. Zero abundance is absorbing when no future scheduled action can add individuals; if future actions exist (e.g., reintroduction), advance through them while preserving `first_extinction_time`. `saveat` never redraws noise or alters event timing.
+
+## Consequences
+
+- **Positive:** Zero disruption to the hardened compartmental `SellkeProblem` core; $O(1)$ thread-invariant arbitrary-depth lineage coupling with `< 2^-128` collision risk; $O(1)$ machine-precision cubic inversion for moving-optimum hazards; clean scan-vs-heap oracle verification; directly reusable by both `QuantitativeGenetics.jl` and future marked epidemic models.
+- **Trade-off:** `MarkedPopulationProblem` remains explicitly namespaced under `Sellke.Experimental` until downstream `QuantitativeGeneticsSellkeExt` integration and real-world pedigree workloads validate its public API stability.
+
+## Related Notes
+
+- [ADR-004: Philox4x64 Keyed Quantile Noise Tape (`SellkeNoise`)](adr-004-quantile-noise-tape.md)
+- [ADR-007: Continuous-Hazard Inversion via Calendar-Time Reference, `CHV`, Thinning & Quadrature](adr-007-chv-and-pdmp.md)
+- [ADR-008: Multi-Oracle Verification Strategy](adr-008-verification-strategy.md)
