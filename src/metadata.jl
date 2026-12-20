@@ -243,21 +243,98 @@ function _sellke_spec_equal(a, b)::Bool
     return false
 end
 
+function _rx_sellke_tag(rx)::Union{Nothing, Symbol}
+    om = rx.metadata
+    isempty(om) && return nothing
+    for pr in om
+        if first(pr) === :misc
+            v = last(pr)
+            if v isa NamedTuple && haskey(v, :sellke_rx) && v.sellke_rx isa Symbol
+                return v.sellke_rx
+            end
+        end
+    end
+    return nothing
+end
+
+function _rx_structural_sig(rx)
+    subs = sort!(Tuple{String, Int}[(string(s), Int(st)) for (s, st) in zip(rx.substrates, rx.substoich)])
+    prods = sort!(Tuple{String, Int}[(string(p), Int(st)) for (p, st) in zip(rx.products, rx.prodstoich)])
+    return (string(rx.rate), subs, prods, rx.only_use_rate)
+end
+
+function _lineage_rule_semantics_equal(a::LineageRule, b::LineageRule)::Bool
+    return a.lhs == b.lhs &&
+           a.rhs == b.rhs &&
+           a.continuations == b.continuations &&
+           a.offspring == b.offspring &&
+           a.removals == b.removals &&
+           a.resources == b.resources &&
+           a.donor_species == b.donor_species &&
+           a.role == b.role
+end
+
 """
     sellke_extend(rs1::ReactionSystem, rs2::ReactionSystem)
 
 Extends incomplete `ReactionSystem` components (built with [`@sellke_component`](@ref) or
 `Catalyst.@network_component`) via `ModelingToolkitBase.extend` and merges any system-level
-`SellkeSystemMetadata` from both systems (detecting conflicting keys as hard errors).
+`SellkeSystemMetadata` from both systems (detecting conflicting keys or conflicting
+`LineageRule` annotations on structurally identical reactions as hard errors).
 Components built with [`@sellke_component`](@ref) retain full reaction-level `sellke_rx`
-linkage through `complete(sellke_extend(c1, c2))`, `adapt_reaction_system`, `stratify`, and
-`SellkeIndividual`. Complete systems returned directly by `@sellke_network` /
-`@reaction_network` cannot be passed to `ModelingToolkitBase.extend`.
+linkage for non-conflicting reactions through `complete(sellke_extend(c1, c2))`,
+`adapt_reaction_system`, `stratify`, and `SellkeIndividual`. Complete systems returned
+directly by `@sellke_network` / `@reaction_network` cannot be passed to
+`ModelingToolkitBase.extend`.
 """
 function sellke_extend(rs1::ReactionSystem, rs2::ReactionSystem)
     merged_sys = ModelingToolkitBase.extend(rs1, rs2)
     m1 = get_sellke_metadata(rs1)
     m2 = get_sellke_metadata(rs2)
+
+    # W28: Detect structurally merged Catalyst reactions carrying conflicting or dropped LineageRules
+    surviving_tags = Set{Symbol}()
+    for rx in Catalyst.reactions(merged_sys)
+        tg = _rx_sellke_tag(rx)
+        tg !== nothing && push!(surviving_tags, tg)
+    end
+    sig_to_lr1 = Dict{Any, Tuple{Symbol, LineageRule}}()
+    if m1 !== nothing && !isempty(m1.lineage_rules)
+        for rx in Catalyst.reactions(rs1)
+            tg = _rx_sellke_tag(rx)
+            if tg !== nothing && haskey(m1.lineage_rules, tg)
+                sig_to_lr1[_rx_structural_sig(rx)] = (tg, m1.lineage_rules[tg])
+            end
+        end
+    end
+    sig_to_lr2 = Dict{Any, Tuple{Symbol, LineageRule}}()
+    if m2 !== nothing && !isempty(m2.lineage_rules)
+        for rx in Catalyst.reactions(rs2)
+            tg = _rx_sellke_tag(rx)
+            if tg !== nothing && haskey(m2.lineage_rules, tg)
+                sig_to_lr2[_rx_structural_sig(rx)] = (tg, m2.lineage_rules[tg])
+            end
+        end
+    end
+    dropped_dup_tags = Set{Symbol}()
+    for (sig, (tg1, lr1)) in sig_to_lr1
+        if haskey(sig_to_lr2, sig)
+            tg2, lr2 = sig_to_lr2[sig]
+            if !_lineage_rule_semantics_equal(lr1, lr2)
+                throw(ArgumentError("Conflicting LineageRule metadata on structurally identical reaction merged during sellke_extend: `$(lr1.rx_tag)` (role `:$(lr1.role)`) vs `$(lr2.rx_tag)` (role `:$(lr2.role)`)."))
+            end
+            !(tg1 in surviving_tags) && push!(dropped_dup_tags, tg1)
+            !(tg2 in surviving_tags) && push!(dropped_dup_tags, tg2)
+        elseif !(tg1 in surviving_tags)
+            throw(ArgumentError("LineageRule `$(lr1.rx_tag)` from first component lost its reaction linkage when merged with an untagged structurally identical reaction during sellke_extend."))
+        end
+    end
+    for (sig, (tg2, lr2)) in sig_to_lr2
+        if !haskey(sig_to_lr1, sig) && !(tg2 in surviving_tags)
+            throw(ArgumentError("LineageRule `$(lr2.rx_tag)` from second component lost its reaction linkage when merged with an untagged structurally identical reaction during sellke_extend."))
+        end
+    end
+
     if m1 === nothing && m2 === nothing
         return merged_sys
     elseif m1 === nothing
@@ -302,8 +379,13 @@ function sellke_extend(rs1::ReactionSystem, rs2::ReactionSystem)
         else
             m1.interventions !== nothing ? m1.interventions : m2.interventions
         end
-        lrules = copy(m2.lineage_rules)
+        lrules = Dict{Symbol, LineageRule}()
+        for (k, v) in m2.lineage_rules
+            (k in dropped_dup_tags) && continue
+            lrules[k] = v
+        end
         for (k, v) in m1.lineage_rules
+            (k in dropped_dup_tags) && continue
             if haskey(lrules, k) && lrules[k] != v
                 error("Conflicting Sellke lineage rule metadata for key `$k` during sellke_extend.")
             end

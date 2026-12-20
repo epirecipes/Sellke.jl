@@ -104,21 +104,24 @@ ad_age = adapt_reaction_system(rn_age)
 lrules_age = get_lineage_rules(rn_age)
 
 println("Lifted transmission LineageRules (LHS -> RHS, verified against Catalyst stoichiometry):")
+n_verified_trans = 0
 for rx in ad_age.reactions
     r_tag = (rx.misc isa NamedTuple && haskey(rx.misc, :sellke_rx)) ? rx.misc.sellke_rx : nothing
     r_tag === nothing && continue
     lr = get(lrules_age, r_tag, nothing)
     (lr === nothing || lr.role != :transmission) && continue
-    # Verify complete LHS & RHS stoichiometric multisets match Catalyst's expanded reaction (V36)
+    # Verify complete LHS & RHS stoichiometric multisets match Catalyst's expanded reaction (V36, W35)
     cat_lhs = Dict(ad_age.species_names[si] => st for (si, st) in rx.substrates)
     cat_rhs = Dict(ad_age.species_names[si] => st for (si, st) in rx.products)
     lr_lhs = Dict{Symbol, Int}(); for a in lr.lhs; lr_lhs[a.species] = get(lr_lhs, a.species, 0) + 1; end
     lr_rhs = Dict{Symbol, Int}(); for a in lr.rhs; lr_rhs[a.species] = get(lr_rhs, a.species, 0) + 1; end
     @assert lr_lhs == cat_lhs && lr_rhs == cat_rhs
+    n_verified_trans += 1
     lhs_str = join([isempty(a.tags) ? string(a.species) : "$(a.species):$(a.tags[1])" for a in lr.lhs], " + ")
     rhs_str = join([isempty(a.tags) ? string(a.species) : "$(a.species):$(a.tags[1])" for a in lr.rhs], " + ")
     println("  ", lhs_str, " --> ", rhs_str, "  (donor=", lr.donor_species, ")")
 end
+@assert n_verified_trans == 4  # Non-vacuous check: all 2x2 lifted transmission rules verified!
 
 u0_age = [:S_child => 50, :E_child => 0, :I_child => 2, :R_child => 0,
           :S_adult => 50, :E_adult => 0, :I_adult => 2, :R_adult => 0]
@@ -144,7 +147,7 @@ println("Cross-stratum transmissions recorded: ",
 2. **Integrated intrinsic mortality clock** $\int_{t_0}^{t} h(z_i, s)\,\mathrm{d}s$ (solved via extended-exponent completed-square integrals and certified Newton/IEEE-bit-bisection inversion for piecewise-linear moving optima in `QuadraticRampHazard`, scanning active optimum segments), and
 3. **Shared scalar crowding clock** $C(t) = \int_{t_0}^{t} c(N(s), s)\,\mathrm{d}s$ (piecewise-constant via `crowding_rate` or continuous time-varying via `crowding_integral`, so newborns never inherit pre-birth crowding pressure).
 
-**Complexity note:** For separable problems (`clock_structure = SeparableClock()`), individual priority-queue updates (`MarkedHeapSolver`) cost $O(\log N)$ amortized per heap operation. Full per-event cost additionally includes any detached living-population snapshot constructed for user callbacks (`offspring_mark`, `mate_selector`, censuses, $\Omega(N)$ in current population size $N$ and mark copy cost), canonical candidate sorting for mating or culls ($O(N \log N)$), and periodic heap compaction ($O(S_{\text{alloc}})$ over allocated slot capacity). Arbitrary user closures default safely to `GeneralClock()` (`MarkedScanSolver`) unless `SeparableClock()` is certified explicitly; built-in primitives (`ConstantBirthRate`, `LinearCrowdingRate`, `ZeroCrowdingRate`, `ConstantHazard`, `QuadraticRampHazard`) select `SeparableClock()` automatically.
+**Complexity note:** For separable problems (`clock_structure = SeparableClock()`), individual priority-queue updates in `MarkedHeapSolver` cost $O(\log N)$ amortized per heap operation, and `QuadraticRampHazard` inversion is $O(1)$ per linear optimum segment (scanning $O(K)$ optimum knots). End-to-end per-event cost additionally includes detached living-population snapshots constructed for user callbacks (`offspring_mark`, `mate_selector`, censuses: $O(S_{\text{alloc}} + N)$ plus mark-copy cost), canonical candidate sorting for mating or culls ($O(N \log N)$), and periodic heap compaction ($O(S_{\text{alloc}} + N)$ via bottom-up heapification over allocated slot capacity $S_{\text{alloc}}$). Arbitrary user closures default safely to `GeneralClock()` (`MarkedScanSolver`) unless `SeparableClock()` is certified explicitly; built-in primitives (`ConstantBirthRate`, `LinearCrowdingRate`, `ZeroCrowdingRate`, `ConstantHazard`, `QuadraticRampHazard`) select `SeparableClock()` automatically.
 
 Using `@marked_rules`, we declare a clonal quantitative-genetics birth–death process under a moving stabilizing optimum $\theta(t) = v \min(t, t_{\text{stop}})$:
 
@@ -286,12 +289,22 @@ end
 
 tips_all = parse_newick_tips(nwk_all)
 tips_ext = parse_newick_tips(nwk_ext)
+# Verify exact expected tip-label sets & per-tip dates against reconstructed pedigree (W35)
+nodes_rec = Sellke.Experimental._reconstruct_pedigree_nodes(sol_heap)
+expected_all_labels = Set("ind_$i" for i in eachindex(nodes_rec))
+expected_ext_labels = Set("ext_$i" for (i, nd) in enumerate(nodes_rec) if nd.alive)
+@assert Set(first.(tips_all)) == expected_all_labels && length(tips_all) == ps.n_total
+@assert Set(first.(tips_ext)) == expected_ext_labels && length(tips_ext) == ps.n_alive
+# Check every complete-tree tip root-to-tip distance matches min(death_time, t_reached) - t_root (t_root = 0.0)
+dist_map_all = Dict(tips_all)
+max_date_err = maximum(abs(dist_map_all["ind_$i"] - min(nd.death_time, sol_heap.t_reached))
+                       for (i, nd) in enumerate(nodes_rec))
 ext_dists = [d for (_, d) in tips_ext]
-@assert length(tips_all) == ps.n_total && length(unique(first.(tips_all))) == ps.n_total
-@assert length(tips_ext) == ps.n_alive && length(unique(first.(tips_ext))) == ps.n_alive
-@assert maximum(ext_dists) - minimum(ext_dists) < 1e-10
-println("Complete Newick : ", length(nwk_all), " chars, parsed unique tips = ", length(tips_all), " (expected ", ps.n_total, ")")
-println("Extant Newick   : ", length(nwk_ext), " chars, parsed unique tips = ", length(tips_ext),
+@assert max_date_err < 1e-10
+@assert all(d -> isapprox(d, sol_heap.t_reached; atol = 1e-10), ext_dists)
+println("Complete Newick : ", length(nwk_all), " chars, exact tip labels = ", length(tips_all),
+        " (expected ", ps.n_total, "), max date error = ", round(max_date_err; sigdigits = 3))
+println("Extant Newick   : ", length(nwk_ext), " chars, exact tip labels = ", length(tips_ext),
         " (expected ", ps.n_alive, "), ultrametric spread = ", round(maximum(ext_dists) - minimum(ext_dists); sigdigits = 3))
 ```
 

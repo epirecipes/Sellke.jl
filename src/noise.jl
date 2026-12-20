@@ -476,13 +476,15 @@ const _LINEAGE_DOMAIN_K1 = 0x696e656167653132  # "ineage12"
 Deterministic, thread-invariant 128-bit biological lineage key mapped directly into
 Philox4x64 counter coordinates `(entity_id = key.hi, sub_id = key.lo)` (ADR-009).
 Provides `O(1)` memory and time at arbitrary pedigree depth with no shared mutable ID map
-across coupled simulation arms. Founders occupy `hi == 0` (deterministically disjoint from folded offspring keys remapping
-`hi == 0 -> 1` and action-introduced keys remapping `hi == 0 -> 2`). Under an idealized
-independent-uniform model, pairwise collision probability is `(2^64 + 2) / 2^192 = 2^-128 + 2^-191`
-for same-class folded pairs (two offspring or two auto-introduction keys) and
-`(2^64 + 1) / 2^192 = 2^-128 + 2^-192` for mixed offspring/auto-introduction pairs, giving a
-population-wide birthday upper bound of at most `n(n - 1) / 2 * (2^-128 + 2^-191) ≈ 1 - exp(-n(n - 1) / 2^129)`
-across `n` folded keys.
+across coupled simulation arms. Founders occupy literal keys `(hi = UInt64(0), lo = UInt64(k))` (`k >= 1`), deterministically
+disjoint from folded offspring keys remapping `hi == 0 -> 1` and action-introduced keys
+remapping `hi == 0 -> 2`. Under an idealized independent-uniform model, pairwise collision
+probability is `p_same = (2^64 + 2) / 2^192 = 2^-128 + 2^-191` for same-class folded pairs
+(two offspring or two auto-introduction keys) and `p_mix = (2^64 + 1) / 2^192 = 2^-128 + 2^-192`
+for mixed offspring/auto-introduction pairs. Across `n` folded keys, the union bound on any
+collision is at most `binomial(n, 2) * p_same`; in the small-risk regime `n << 2^64`, this
+agrees with the Poisson birthday approximation `1 - exp(-binomial(n, 2) * p_same)` (the two
+diverge once `n` approaches `2^64`, where `0.5` vs `1 - exp(-0.5) ≈ 0.3935`).
 """
 struct LineageKey
     hi::UInt64

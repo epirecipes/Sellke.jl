@@ -1369,9 +1369,11 @@ function _analyze_donor_linearity(report::CompilationReport, groups::Vector{_Dri
                     if lr.donor_species === nothing
                         return (false, rx_donor_sp, "TransmissionTree requires a uniparental donor on infection reaction `$(adapted.reactions[r_idx].id)`; got LineageRule role `:$(lr.role)`.")
                     end
-                    # V32: Verify every retained catalyst continuation preserves species identity (no unsupported identity swaps/removals)
-                    if !isempty(lr.removals) || any(p -> p.first.species !== p.second.species, lr.continuations)
-                        return (false, rx_donor_sp, "TransmissionTree does not support identity-changing continuation or removal in LineageRule on reaction `$(adapted.reactions[r_idx].id)`.")
+                    # V32 & W31: Verify every retained catalyst continuation preserves species identity and
+                    # no non-source reactant is removed (explicit removal of consumed source `S:s` is valid!)
+                    src_sym = adapted.species_names[grp.src_sp]
+                    if any(a -> a.species !== src_sym, lr.removals) || any(p -> p.first.species !== p.second.species, lr.continuations)
+                        return (false, rx_donor_sp, "TransmissionTree does not support identity-changing continuation or non-source removal in LineageRule on reaction `$(adapted.reactions[r_idx].id)`.")
                     end
                     # F38: Verify the declared offspring species matches the net infection destination
                     dst_r = sc.reaction_dests[r_idx]
@@ -2594,6 +2596,7 @@ function _simulate_individual(report::CompilationReport,
             incompatible_tree_reason = nothing
             for grp in groups
                 in_inf_sub[grp.src_sp] && continue
+                src_sym_g = adapted.species_names[grp.src_sp]
                 for r_idx in grp.rx_idxs
                     haskey(rx_donor_sp, r_idx) && continue
                     d_r = sc.reaction_dests[r_idx]
@@ -2605,7 +2608,8 @@ function _simulate_individual(report::CompilationReport,
                         lr_e = (lrules_chk !== nothing && r_tag !== nothing) ? get(lrules_chk, r_tag, nothing) : nothing
                         if lr_e !== nothing
                             if lr_e.role === :biparental_birth || !isempty(lr_e.offspring) ||
-                               !isempty(lr_e.removals) || any(p -> p.first.species !== p.second.species, lr_e.continuations)
+                               any(a -> a.species !== src_sym_g, lr_e.removals) ||
+                               any(p -> p.first.species !== p.second.species, lr_e.continuations)
                                 incompatible_tree_reason = "TransmissionTree does not support LineageRule (role `:$(lr_e.role)`) on reaction `$(adapted.reactions[r_idx].id)` entering infectious compartment `$(adapted.species_names[d_r])`."
                                 break
                             end
@@ -2614,6 +2618,53 @@ function _simulate_individual(report::CompilationReport,
                     end
                 end
                 incompatible_tree_reason !== nothing && break
+            end
+            # W29: Validate active net-entry reactions (`entry_rxs`) creating individuals in `in_inf_sub`
+            if incompatible_tree_reason === nothing && lrules_chk !== nothing
+                for r_idx in entry_rxs
+                    arx = adapted.reactions[r_idx]
+                    enters_inf = any(p -> p.second > 0 && in_inf_sub[p.first], arx.net)
+                    enters_inf || continue
+                    rx_m = arx.misc
+                    r_tag = (rx_m isa NamedTuple && haskey(rx_m, :sellke_rx)) ? Symbol(rx_m.sellke_rx) : nothing
+                    lr_e = r_tag === nothing ? nothing : get(lrules_chk, r_tag, nothing)
+                    if lr_e !== nothing
+                        if lr_e.role === :biparental_birth || !isempty(lr_e.offspring) ||
+                           !isempty(lr_e.removals) || any(p -> p.first.species !== p.second.species, lr_e.continuations)
+                            incompatible_tree_reason = "TransmissionTree does not support LineageRule (role `:$(lr_e.role)`) on net-entry reaction `$(arx.id)` entering the infectious subsystem."
+                            break
+                        end
+                    end
+                end
+            end
+            # W30: Validate autonomous transitions inside `in_inf_sub` (node transfer requires identity-preserving continuation)
+            if incompatible_tree_reason === nothing && lrules_chk !== nothing
+                for u_idx in plan.active_auto
+                    in_inf_sub[u_idx] || continue
+                    spec_u = auto_exits_vec[u_idx]
+                    spec_u === nothing && continue
+                    src_sym_u = adapted.species_names[u_idx]
+                    for rx_list in (spec_u.rx_idxs, spec_u.branch_rx_idxs, spec_u.ext_rx_idxs)
+                        for r_idx in rx_list
+                            d_r = sc.reaction_dests[r_idx]
+                            (d_r !== nothing && in_inf_sub[d_r]) || continue
+                            dst_sym_u = adapted.species_names[d_r]
+                            arx = adapted.reactions[r_idx]
+                            rx_m = arx.misc
+                            r_tag = (rx_m isa NamedTuple && haskey(rx_m, :sellke_rx)) ? Symbol(rx_m.sellke_rx) : nothing
+                            lr_a = r_tag === nothing ? nothing : get(lrules_chk, r_tag, nothing)
+                            if lr_a !== nothing
+                                has_valid_cont = any(p -> p.first.species === src_sym_u && p.second.species === dst_sym_u, lr_a.continuations)
+                                if !has_valid_cont || !isempty(lr_a.removals) || !isempty(lr_a.offspring)
+                                    incompatible_tree_reason = "TransmissionTree does not support autonomous transition `$(arx.id)` with LineageRule (role `:$(lr_a.role)`) that removes or does not continue `$src_sym_u => $dst_sym_u`."
+                                    break
+                                end
+                            end
+                        end
+                        incompatible_tree_reason !== nothing && break
+                    end
+                    incompatible_tree_reason !== nothing && break
+                end
             end
             if incompatible_tree_reason !== nothing
                 @warn "TransmissionTree disabled (returning `nothing`): $incompatible_tree_reason"
