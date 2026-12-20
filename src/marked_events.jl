@@ -739,3 +739,249 @@ struct MarkedPopulationSolution{ID, M, C}
     n_events::Int
     coupling_guarantee::Symbol
 end
+
+# ---------------------------------------------------------------------------
+# ReMASTER-Style `@marked_rules` DSL for MarkedPopulationProblem (ADR-010)
+# ---------------------------------------------------------------------------
+
+"""
+    MarkedRule(rate, rule::LineageRule, kind::Symbol)
+
+A single declarative marked-population event rule pairing a rate/hazard specification
+with a ReMASTER-style `LineageRule`.
+"""
+struct MarkedRule{R}
+    rate::R
+    rule::LineageRule
+    kind::Symbol
+end
+
+"""
+    MarkedRuleSet
+
+Compiled collection of ReMASTER-style [`MarkedRule`](@ref) entries built by
+[`@marked_rules`](@ref), declaring parent-retaining clonal (`X:p --> X:p + X:p`)
+or biparental (`X:p1 + X:p2 --> X:p1 + X:p2 + X:(p1, p2)`) births and intrinsic /
+crowding deaths (`X:p --> ∅`) for a single marked individual species.
+"""
+struct MarkedRuleSet
+    species::Symbol
+    rules::Vector{MarkedRule}
+    birth_rule::Union{Nothing, MarkedRule}
+    death_intrinsic_rule::Union{Nothing, MarkedRule}
+    death_crowding_rule::Union{Nothing, MarkedRule}
+    is_biparental::Bool
+end
+
+function _build_marked_ruleset(entries::Vector{Tuple{Any, LineageRule, Union{Nothing, Symbol}}})::MarkedRuleSet
+    isempty(entries) &&
+        throw(ArgumentError("@marked_rules requires at least one reaction rule."))
+    species_seen = Set{Symbol}()
+    for (_, lr, _) in entries
+        for a in lr.lhs
+            push!(species_seen, a.species)
+        end
+        for a in lr.rhs
+            push!(species_seen, a.species)
+        end
+    end
+    length(species_seen) == 1 ||
+        throw(ArgumentError("@marked_rules currently supports a single tracked individual species per MarkedRuleSet; found $(sort!(collect(species_seen)))."))
+    sp = first(species_seen)
+
+    rules = MarkedRule[]
+    birth_rule::Union{Nothing, MarkedRule} = nothing
+    death_intrinsic_rule::Union{Nothing, MarkedRule} = nothing
+    death_crowding_rule::Union{Nothing, MarkedRule} = nothing
+    is_biparental = false
+
+    for (rate, lr, chan) in entries
+        if lr.role === :birth || lr.role === :biparental_birth
+            chan === nothing ||
+                throw(ArgumentError("`channel = :$chan` is only valid on death rules (`$sp:p --> ∅`), not birth rule `$(lr.rx_tag)`."))
+            birth_rule === nothing ||
+                throw(ArgumentError("@marked_rules supports at most one birth rule; got duplicate birth rule `$(lr.rx_tag)`."))
+            (isempty(lr.removals) && length(lr.offspring) == 1) ||
+                throw(ArgumentError("MarkedPopulationProblem birth rules must retain all parent(s) and produce exactly one offspring (e.g. `$sp:p --> $sp:p + $sp:p` or `$sp:p1 + $sp:p2 --> $sp:p1 + $sp:p2 + $sp:(p1, p2)`)."))
+            if lr.role === :biparental_birth
+                length(lr.offspring[1].first) == 2 ||
+                    throw(ArgumentError("Biparental birth rules require exactly 2 parent tags `:(p1, p2)`; got `$(lr.offspring[1].first)`."))
+                is_biparental = true
+            end
+            mr = MarkedRule(rate, lr, lr.role)
+            birth_rule = mr
+            push!(rules, mr)
+        elseif lr.role === :death
+            (length(lr.removals) == 1 && isempty(lr.continuations) && isempty(lr.offspring)) ||
+                throw(ArgumentError("MarkedPopulationProblem death rules must remove a single tagged individual (`$sp:p --> ∅`)."))
+            eff_chan = if chan !== nothing
+                chan in (:intrinsic, :crowding) ||
+                    throw(ArgumentError("Unsupported death channel `:$chan`; expected `:intrinsic` or `:crowding`."))
+                chan
+            elseif rate isa LinearCrowdingRate || rate isa ZeroCrowdingRate
+                :crowding
+            elseif rate isa AbstractIntrinsicHazard
+                :intrinsic
+            elseif death_intrinsic_rule === nothing
+                :intrinsic
+            else
+                throw(ArgumentError("Multiple unlabelled death rules in @marked_rules; annotate crowding mortality with `[channel = :crowding]` or pass `LinearCrowdingRate(...)`."))
+            end
+            if eff_chan === :crowding
+                death_crowding_rule === nothing ||
+                    throw(ArgumentError("Duplicate crowding death rule in @marked_rules."))
+                mr = MarkedRule(rate, lr, :death_crowding)
+                death_crowding_rule = mr
+                push!(rules, mr)
+            else
+                death_intrinsic_rule === nothing ||
+                    throw(ArgumentError("Duplicate intrinsic death rule in @marked_rules."))
+                mr = MarkedRule(rate, lr, :death_intrinsic)
+                death_intrinsic_rule = mr
+                push!(rules, mr)
+            end
+        else
+            throw(ArgumentError("Unsupported rule role `:$(lr.role)` in @marked_rules; expected parent-retaining birth (`$sp:p --> $sp:p + $sp:p` or `$sp:p1 + $sp:p2 --> $sp:p1 + $sp:p2 + $sp:(p1, p2)`) or individual death (`$sp:p --> ∅`)."))
+        end
+    end
+
+    return MarkedRuleSet(sp, rules, birth_rule, death_intrinsic_rule, death_crowding_rule, is_biparental)
+end
+
+function _parse_marked_rule_channel(meta_ex)
+    (meta_ex isa Expr && meta_ex.head === :vect) ||
+        throw(ArgumentError("@marked_rules metadata must be a bracket list like `[channel = :crowding]`; got `$meta_ex`."))
+    chan = nothing
+    for item in meta_ex.args
+        if item isa Expr && item.head === :(=) && item.args[1] === :channel
+            rhs = item.args[2]
+            chan = rhs isa QuoteNode ? rhs.value : Symbol(rhs)
+        else
+            throw(ArgumentError("@marked_rules unknown metadata key `$item`; supported keys: `channel`."))
+        end
+    end
+    return chan
+end
+
+"""
+    @marked_rules begin
+        b, X:p --> X:p + X:p
+        h, X:p --> ∅
+        c, X:p --> ∅, [channel = :crowding]
+    end
+
+Declare a [`MarkedRuleSet`](@ref) using ReMASTER-style `:tag` parent–child lineage
+syntax (ADR-010) for clonal (`X:p --> X:p + X:p`) or biparental
+(`X:p1 + X:p2 --> X:p1 + X:p2 + X:(p1, p2)`) marked birth–death processes.
+
+Pass the resulting `MarkedRuleSet` directly to `MarkedPopulationProblem(rules; ...)`.
+"""
+macro marked_rules(block_ex)
+    (block_ex isa Expr && block_ex.head === :block) ||
+        throw(ArgumentError("@marked_rules expects a `begin ... end` block."))
+    entry_exprs = Any[]
+    idx = 0
+    for st in block_ex.args
+        st isa LineNumberNode && continue
+        (st isa Expr && st.head === :tuple && (length(st.args) == 2 || length(st.args) == 3)) ||
+            throw(ArgumentError("@marked_rules line must have form `rate, LHS --> RHS [, [channel = :crowding]]`; got `$st`."))
+        idx += 1
+        rate_ex = st.args[1]
+        rx_ex = st.args[2]
+        chan = length(st.args) == 3 ? _parse_marked_rule_channel(st.args[3]) : nothing
+        _, rule = parse_lineage_reaction(rx_ex; rx_tag = Symbol(:marked_rule_, idx))
+        rule_ex = _lineage_rule_expr(rule)
+        chan_ex = chan === nothing ? :nothing : QuoteNode(chan)
+        push!(entry_exprs, :(($(esc(rate_ex)), $rule_ex, $chan_ex)))
+    end
+    return :($(GlobalRef(@__MODULE__, :_build_marked_ruleset))(
+        Tuple{Any, $(GlobalRef(parentmodule(@__MODULE__), :LineageRule)), Union{Nothing, Symbol}}[$(entry_exprs...)]
+    ))
+end
+
+"""
+    MarkedPopulationProblem(rules::MarkedRuleSet; initial_individuals, tspan,
+                            offspring_mark, mate_selector = nothing, ...)
+
+Construct a [`MarkedPopulationProblem`](@ref) directly from a ReMASTER-style
+[`MarkedRuleSet`](@ref) produced by [`@marked_rules`](@ref).
+
+- Scalar birth rates are wrapped as constant per-individual birth rate closures.
+- Scalar intrinsic death rates are wrapped as `ConstantHazard(rate)`.
+- Scalar crowding death rates `c >= 0` are wrapped as per-competitor crowding hazard
+  `N * c` (`ZeroCrowdingRate()` if `c == 0`, else `LinearCrowdingRate(1 / c)`); pass
+  `LinearCrowdingRate(K)` directly to specify carrying capacity `K` (`N / K`).
+- Biparental rules (`X:p1 + X:p2 --> X:p1 + X:p2 + X:(p1, p2)`) require a non-`nothing`
+  `mate_selector`; clonal rules (`X:p --> X:p + X:p`) reject a non-`nothing` `mate_selector`.
+"""
+function MarkedPopulationProblem(rules::MarkedRuleSet;
+                                 initial_individuals::AbstractVector{<:IndividualRecord{ID, M}},
+                                 tspan::Tuple{<:Real, <:Real},
+                                 offspring_mark,
+                                 mate_selector = nothing,
+                                 actions::AbstractVector{<:MarkedAction} = MarkedAction[],
+                                 environment = nothing,
+                                 census_fn = state -> state.n_alive,
+                                 noise::AbstractSellkeNoise = SellkeNoise(1, 1),
+                                 coupling_guarantee::Symbol = :lineage_keyed,
+                                 clock_structure::AbstractMarkedClockStructure = SeparableClock(),
+                                 hazard_knots_fn = nothing) where {ID, M}
+    if rules.is_biparental
+        mate_selector !== nothing ||
+            throw(ArgumentError("Biparental rule in MarkedRuleSet (`$(rules.species):p1 + $(rules.species):p2 --> $(rules.species):p1 + $(rules.species):p2 + $(rules.species):(p1, p2)`) requires a `mate_selector` callback."))
+    elseif rules.birth_rule !== nothing && mate_selector !== nothing
+        throw(ArgumentError("Clonal birth rule in MarkedRuleSet (`$(rules.species):p --> $(rules.species):p + $(rules.species):p`) cannot be combined with `mate_selector`; declare a biparental rule `$(rules.species):p1 + $(rules.species):p2 --> $(rules.species):p1 + $(rules.species):p2 + $(rules.species):(p1, p2)` instead."))
+    end
+
+    br_fn = if rules.birth_rule === nothing
+        (_, _, _) -> 0.0
+    else
+        r_b = rules.birth_rule.rate
+        if r_b isa Real
+            rf_b = Float64(r_b)
+            (isfinite(rf_b) && rf_b >= 0.0) || throw(ArgumentError("Birth rate must be finite and >= 0; got $rf_b."))
+            let b_const = rf_b
+                (_, _, _) -> b_const
+            end
+        else
+            r_b
+        end
+    end
+
+    ih_obj = if rules.death_intrinsic_rule === nothing
+        ConstantHazard(0.0)
+    else
+        r_i = rules.death_intrinsic_rule.rate
+        r_i isa Real ? ConstantHazard(Float64(r_i)) : r_i
+    end
+
+    cr_obj = if rules.death_crowding_rule === nothing
+        ZeroCrowdingRate()
+    else
+        r_c = rules.death_crowding_rule.rate
+        if r_c isa Real
+            rf_c = Float64(r_c)
+            (isfinite(rf_c) && rf_c >= 0.0) || throw(ArgumentError("Crowding rate coefficient must be finite and >= 0; got $rf_c."))
+            rf_c == 0.0 ? ZeroCrowdingRate() : LinearCrowdingRate(1.0 / rf_c)
+        else
+            r_c
+        end
+    end
+
+    return MarkedPopulationProblem(
+        initial_individuals = initial_individuals,
+        tspan = tspan,
+        birth_rate = br_fn,
+        offspring_mark = offspring_mark,
+        intrinsic_hazard = ih_obj,
+        crowding_rate = cr_obj,
+        mate_selector = mate_selector,
+        actions = actions,
+        environment = environment,
+        census_fn = census_fn,
+        noise = noise,
+        coupling_guarantee = coupling_guarantee,
+        clock_structure = clock_structure,
+        hazard_knots_fn = hazard_knots_fn,
+    )
+end

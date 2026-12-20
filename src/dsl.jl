@@ -388,6 +388,294 @@ function _is_zero_source_arrow(rx_ex)::Bool
     return lhs === :∅ || lhs === :Ø || lhs === 0 || lhs === :nothing
 end
 
+# ---------------------------------------------------------------------------
+# ReMASTER-Style `:tag` Parent–Child Lineage Parser (ADR-010)
+# ---------------------------------------------------------------------------
+
+function _expr_has_lineage_tag(ex)::Bool
+    ex isa Expr || return false
+    if ex.head === :call && !isempty(ex.args) && ex.args[1] === :(:)
+        return true
+    end
+    for a in ex.args
+        _expr_has_lineage_tag(a) && return true
+    end
+    return false
+end
+
+function _split_lineage_arrow(rx_ex)
+    if rx_ex isa Expr && rx_ex.head === :(-->) && length(rx_ex.args) == 2
+        return (rx_ex.args[1], rx_ex.args[2], :(-->), :head)
+    elseif rx_ex isa Expr && rx_ex.head === :(=>) && length(rx_ex.args) == 2
+        return (rx_ex.args[1], rx_ex.args[2], :(=>), :head)
+    elseif rx_ex isa Expr && rx_ex.head === :call && length(rx_ex.args) == 3 &&
+           rx_ex.args[1] in (:(-->), :⟶, :→, :(=>), :⇒)
+        return (rx_ex.args[2], rx_ex.args[3], rx_ex.args[1], :call)
+    end
+    return nothing
+end
+
+function _rebuild_lineage_arrow(lhs, rhs, op::Symbol, kind::Symbol)
+    return kind === :head ? Expr(op, lhs, rhs) : Expr(:call, op, lhs, rhs)
+end
+
+# In Julia, `+` binds tighter than `:`, so `S + I:1` parses as `(:)(S + I, 1)` and
+# `I:1 + I:1` parses as `(:)(I, 1 + I, 1)`. Flattening `:` and `+` in strict
+# left-to-right infix order recovers the exact linear token stream for both
+# unparenthesized ReMASTER notation and parenthesized `(I:1) + (I:1)`.
+function _flatten_lineage_side!(tokens::Vector{Any}, ex)
+    if ex isa Expr && ex.head === :call && !isempty(ex.args)
+        op = ex.args[1]
+        if op === :(:) || op === :+
+            for i in 2:length(ex.args)
+                i > 2 && push!(tokens, op)
+                _flatten_lineage_side!(tokens, ex.args[i])
+            end
+            return tokens
+        end
+    end
+    push!(tokens, ex)
+    return tokens
+end
+
+function _parse_lineage_tag_token(tok)::Vector{Symbol}
+    if tok isa Symbol
+        return Symbol[tok]
+    elseif tok isa Integer
+        return Symbol[Symbol(tok)]
+    elseif tok isa Expr && tok.head === :tuple
+        isempty(tok.args) &&
+            throw(ArgumentError("Empty lineage tag tuple `()` is not allowed."))
+        tags = Symbol[]
+        for a in tok.args
+            if a isa Symbol
+                push!(tags, a)
+            elseif a isa Integer
+                push!(tags, Symbol(a))
+            else
+                throw(ArgumentError("Invalid lineage tag `$a` in tuple `$tok`; tags must be symbols or integers."))
+            end
+        end
+        return tags
+    else
+        throw(ArgumentError("Invalid lineage tag `$tok`; expected a symbol (e.g. `:p`), integer (e.g. `:1`), or tuple of tags (e.g. `:(p1, p2)`)."))
+    end
+end
+
+function _parse_lineage_side(ex; side_label::String = "side")
+    if ex === :∅ || ex === :Ø || ex === 0 || ex === :nothing
+        return (LineageAtom[], ex)
+    end
+    tokens = _flatten_lineage_side!(Any[], ex)
+    raw_terms = Vector{Vector{Any}}()
+    cur = Any[]
+    for tok in tokens
+        if tok === :+
+            push!(raw_terms, cur)
+            cur = Any[]
+        else
+            push!(cur, tok)
+        end
+    end
+    push!(raw_terms, cur)
+
+    atoms = LineageAtom[]
+    clean_terms = Any[]
+    for term in raw_terms
+        if isempty(term)
+            throw(ArgumentError("Empty term in lineage-annotated reaction $side_label: `$ex`."))
+        elseif length(term) == 1
+            t0 = term[1]
+            if t0 === :∅ || t0 === :Ø || t0 === 0 || t0 === :nothing
+                continue
+            elseif t0 isa Symbol
+                push!(atoms, LineageAtom(t0, Symbol[]))
+                push!(clean_terms, t0)
+            elseif t0 isa Expr && t0.head === :call && t0.args[1] === :* && length(t0.args) == 3
+                if t0.args[2] isa Integer && t0.args[3] isa Symbol
+                    k = Int(t0.args[2])
+                    k > 0 || throw(ArgumentError("Stoichiometric coefficient must be positive; got `$t0`."))
+                    for _ in 1:k
+                        push!(atoms, LineageAtom(t0.args[3], Symbol[]))
+                    end
+                    push!(clean_terms, t0)
+                elseif t0.args[3] isa Integer && t0.args[2] isa Symbol
+                    k = Int(t0.args[3])
+                    k > 0 || throw(ArgumentError("Stoichiometric coefficient must be positive; got `$t0`."))
+                    for _ in 1:k
+                        push!(atoms, LineageAtom(t0.args[2], Symbol[]))
+                    end
+                    push!(clean_terms, t0)
+                else
+                    throw(ArgumentError("Unsupported reactant/product term `$t0` in lineage-annotated reaction $side_label."))
+                end
+            else
+                throw(ArgumentError("Unsupported reactant/product term `$t0` in lineage-annotated reaction $side_label."))
+            end
+        elseif length(term) == 3 && term[2] === :(:)
+            sp_tok = term[1]
+            tag_tok = term[3]
+            if !(sp_tok isa Symbol)
+                if sp_tok isa Expr && sp_tok.head === :call && sp_tok.args[1] === :*
+                    throw(ArgumentError("Stoichiometric multipliers cannot be combined with lineage tags (got `$sp_tok:$tag_tok`); write explicit repeated terms such as `I:p + I:p` instead of `2I:p`."))
+                else
+                    throw(ArgumentError("Expected a species symbol before `:` in lineage-annotated reaction $side_label; got `$sp_tok:$tag_tok`."))
+                end
+            end
+            if sp_tok in (:∅, :Ø, :nothing)
+                throw(ArgumentError("Cannot attach a lineage tag to empty species `$sp_tok:$tag_tok`."))
+            end
+            tags = _parse_lineage_tag_token(tag_tok)
+            push!(atoms, LineageAtom(sp_tok, tags))
+            push!(clean_terms, sp_tok)
+        else
+            throw(ArgumentError("Malformed lineage-annotated term in $side_label: `$(join(string.(term), " "))`."))
+        end
+    end
+
+    clean_ex = if isempty(clean_terms)
+        :∅
+    elseif length(clean_terms) == 1
+        clean_terms[1]
+    else
+        Expr(:call, :+, clean_terms...)
+    end
+    return (atoms, clean_ex)
+end
+
+function _build_lineage_rule(rx_tag::Symbol, lhs::Vector{LineageAtom}, rhs::Vector{LineageAtom})::LineageRule
+    lhs_tag_to_atom = Dict{Symbol, LineageAtom}()
+    resources = Symbol[]
+    for a in lhs
+        if isempty(a.tags)
+            push!(resources, a.species)
+        elseif length(a.tags) == 1
+            tg = a.tags[1]
+            if haskey(lhs_tag_to_atom, tg)
+                throw(ArgumentError("Duplicate lineage tag `:$tg` on LHS of reaction (each reactant individual must have a unique tag)."))
+            end
+            lhs_tag_to_atom[tg] = a
+        else
+            throw(ArgumentError("Multi-parent tuple tag `$(a.species):($(join(string.(a.tags), ", ")))` is only allowed on the RHS (product side) of a reaction."))
+        end
+    end
+
+    # Validate that every RHS tag is bound on the LHS, and index single-tag RHS occurrences
+    rhs_single_by_tag = Dict{Symbol, Vector{Int}}()
+    for (i, a) in enumerate(rhs)
+        for tg in a.tags
+            haskey(lhs_tag_to_atom, tg) ||
+                throw(ArgumentError("Lineage tag `:$tg` on RHS (`$(a.species)`) is not bound on the LHS of the reaction."))
+        end
+        if length(a.tags) == 1
+            push!(get!(rhs_single_by_tag, a.tags[1], Int[]), i)
+        end
+    end
+
+    # Assign continuations (prefer first same-species RHS match) and removals
+    continuations = Pair{LineageAtom, LineageAtom}[]
+    removals = LineageAtom[]
+    used_rhs_cont = Set{Int}()
+    for a_in in lhs
+        isempty(a_in.tags) && continue
+        tg = a_in.tags[1]
+        idxs = get(rhs_single_by_tag, tg, Int[])
+        if isempty(idxs)
+            push!(removals, a_in)
+        else
+            same_idx = findfirst(k -> rhs[k].species == a_in.species, idxs)
+            cont_i = same_idx === nothing ? idxs[1] : idxs[same_idx]
+            push!(continuations, a_in => rhs[cont_i])
+            push!(used_rhs_cont, cont_i)
+        end
+    end
+
+    # Remaining tagged RHS atoms are newborn offspring (uniparental or biparental/multi-parent)
+    offspring = Pair{Vector{Symbol}, LineageAtom}[]
+    for (i, a_out) in enumerate(rhs)
+        isempty(a_out.tags) && continue
+        if length(a_out.tags) == 1
+            if !(i in used_rhs_cont)
+                push!(offspring, Symbol[a_out.tags[1]] => a_out)
+            end
+        else
+            push!(offspring, copy(a_out.tags) => a_out)
+        end
+    end
+
+    # Unique uniparental donor species (used by SellkeIndividual TransmissionTree)
+    donor_species::Union{Nothing, Symbol} = nothing
+    if !isempty(offspring) && all(o -> length(o.first) == 1, offspring)
+        donors = unique(lhs_tag_to_atom[o.first[1]].species for o in offspring)
+        if length(donors) == 1
+            donor_species = donors[1]
+        end
+    end
+
+    # Classify lineage role
+    role = if any(o -> length(o.first) >= 2, offspring)
+        :biparental_birth
+    elseif !isempty(offspring)
+        isempty(resources) ? :birth : :transmission
+    elseif !isempty(continuations) && isempty(removals)
+        :transition
+    elseif !isempty(removals) && isempty(continuations)
+        :death
+    else
+        :general
+    end
+
+    return LineageRule(rx_tag, lhs, rhs, continuations, offspring, removals, resources, donor_species, role)
+end
+
+function _strip_lineage_reaction(rx_ex)
+    sides = _split_lineage_arrow(rx_ex)
+    sides === nothing &&
+        throw(ArgumentError("ReMASTER `:tag` lineage annotations require a unidirectional forward arrow (`-->`, `→`, `⟶`, `=>`, `⇒`); bidirectional or reverse arrows are not supported: `$rx_ex`."))
+    lhs_ex, rhs_ex, op, kind = sides
+    lhs_atoms, clean_lhs = _parse_lineage_side(lhs_ex; side_label = "LHS")
+    rhs_atoms, clean_rhs = _parse_lineage_side(rhs_ex; side_label = "RHS")
+    # Fail fast if tag binding or multiplicity is invalid
+    _build_lineage_rule(:_validate, lhs_atoms, rhs_atoms)
+    clean_rx_ex = _rebuild_lineage_arrow(clean_lhs, clean_rhs, op, kind)
+    return (clean_rx_ex, lhs_atoms, rhs_atoms)
+end
+
+function _lineage_atom_expr(a::LineageAtom)
+    tags_ex = Expr(:ref, :Symbol, [QuoteNode(t) for t in a.tags]...)
+    return :($(GlobalRef(Sellke, :LineageAtom))($(QuoteNode(a.species)), $tags_ex))
+end
+
+function _lineage_rule_expr(r::LineageRule)
+    lhs_ex = Expr(:ref, GlobalRef(Sellke, :LineageAtom), [_lineage_atom_expr(a) for a in r.lhs]...)
+    rhs_ex = Expr(:ref, GlobalRef(Sellke, :LineageAtom), [_lineage_atom_expr(a) for a in r.rhs]...)
+    cont_ex = Expr(:ref, :(Pair{$(GlobalRef(Sellke, :LineageAtom)), $(GlobalRef(Sellke, :LineageAtom))}),
+                   [:($(_lineage_atom_expr(p.first)) => $(_lineage_atom_expr(p.second))) for p in r.continuations]...)
+    off_ex = Expr(:ref, :(Pair{Vector{Symbol}, $(GlobalRef(Sellke, :LineageAtom))}),
+                  [:($(Expr(:ref, :Symbol, [QuoteNode(t) for t in p.first]...)) => $(_lineage_atom_expr(p.second))) for p in r.offspring]...)
+    rem_ex = Expr(:ref, GlobalRef(Sellke, :LineageAtom), [_lineage_atom_expr(a) for a in r.removals]...)
+    res_ex = Expr(:ref, :Symbol, [QuoteNode(s) for s in r.resources]...)
+    donor_ex = r.donor_species === nothing ? :nothing : QuoteNode(r.donor_species)
+    return :($(GlobalRef(Sellke, :LineageRule))(
+        $(QuoteNode(r.rx_tag)), $lhs_ex, $rhs_ex, $cont_ex, $off_ex, $rem_ex, $res_ex,
+        $donor_ex, $(QuoteNode(r.role))
+    ))
+end
+
+"""
+    parse_lineage_reaction(rx_ex; rx_tag::Symbol = :rx) -> Tuple{Any, LineageRule}
+
+Parse a ReMASTER-style `:tag` lineage-annotated reaction expression (such as
+`:(S + I:1 --> I:1 + I:1)`, `:(S + I:p --> I:p + E:p)`, `:(I:p --> R:p)`,
+`:(X:p --> X:p + X:p)`, or `:(X:p1 + X:p2 --> X:p1 + X:p2 + X:(p1, p2))`),
+returning `(clean_rx_ex, rule::LineageRule)` where `clean_rx_ex` has all `:tag`
+annotations stripped for Catalyst compatibility.
+"""
+function parse_lineage_reaction(rx_ex; rx_tag::Symbol = :rx)
+    clean_rx_ex, lhs_atoms, rhs_atoms = _strip_lineage_reaction(rx_ex)
+    return (clean_rx_ex, _build_lineage_rule(rx_tag, lhs_atoms, rhs_atoms))
+end
+
 function _is_reaction_arrow(ex)::Bool
     return (ex isa Expr && (ex.head === :(-->) || ex.head === :(=>))) ||
            (ex isa Expr && ex.head === :call && ex.args[1] in (:(-->), :⟶, :→, :(=>), :⇒, :(<-->), :⟷, :↔, :(<--), :⟵, :←))
@@ -751,6 +1039,20 @@ function _expand_for_stmts(stmts::Vector{Any})::Vector{Any}
 end
 
 function _collect_species_from_reaction_expr!(sp_set::Set{Symbol}, ex)
+    if _expr_has_lineage_tag(ex)
+        sides = _split_lineage_arrow(ex)
+        if sides !== nothing
+            lhs_atoms, _ = _parse_lineage_side(sides[1]; side_label = "LHS")
+            rhs_atoms, _ = _parse_lineage_side(sides[2]; side_label = "RHS")
+            for a in lhs_atoms
+                push!(sp_set, a.species)
+            end
+            for a in rhs_atoms
+                push!(sp_set, a.species)
+            end
+            return sp_set
+        end
+    end
     if ex isa Symbol
         if !(ex in (:∅, :Ø, :nothing, :+, :*, :(-->), :(=>), :(<-->), :⟶, :→, :⇒, :⟷, :↔, :(<--), :⟵, :←))
             push!(sp_set, ex)
@@ -993,6 +1295,7 @@ function _parse_sellke_block(block_ex::Expr)
     param_ln = LineNumberNode(0, :sellke_dsl)
     rx_spec_exprs = Any[]     # vector of :(tag => spec_obj)
     sp_spec_exprs = Any[]     # vector of :(sp => SpeciesSellkeSpec(...))
+    lineage_rule_exprs = Any[]# vector of :(tag => LineageRule(...))
     flow_mult_exprs = Any[]   # vector of :(tag => mult_fn)
     flow_mult_sp_exprs = Any[]# vector of :(tag => Symbol[...])
     flow_mult_p_exprs = Any[] # vector of :(tag => Symbol[...])
@@ -1373,12 +1676,21 @@ function _parse_sellke_block(block_ex::Expr)
                 if _expr_uses_symbol(d_ex, :t) || _expr_uses_symbol(w_ex, :t)
                     error("@sellke_network: enabling-time-dependent `t` expressions inside `@branch $src_sym` are not yet supported; use standalone `~ Dist(t)` exits.")
                 end
+                b_has_lineage = _expr_has_lineage_tag(rx_ex)
+                b_lhs_atoms = LineageAtom[]
+                b_rhs_atoms = LineageAtom[]
+                if b_has_lineage
+                    rx_ex, b_lhs_atoms, b_rhs_atoms = _strip_lineage_reaction(rx_ex)
+                end
                 s_parsed, dest_parsed = _parse_reaction_arrow(rx_ex)
                 s_parsed === src_sym ||
                     error("@sellke_network: `@branch $src_sym` reaction source `$s_parsed` does not match `$src_sym`.")
 
                 rx_counter = Threads.atomic_add!(_SELLKE_DSL_TAG_COUNTER, 1) + 1
                 tag = Symbol(:sellke_br_, src_sym, :_, rx_counter)
+                if b_has_lineage
+                    push!(lineage_rule_exprs, :($(QuoteNode(tag)) => $(_lineage_rule_expr(_build_lineage_rule(tag, b_lhs_atoms, b_rhs_atoms)))))
+                end
                 push!(b_tags, tag)
                 push!(b_dests, dest_parsed)
                 push!(b_w_exprs, w_ex)
@@ -1456,6 +1768,14 @@ function _parse_sellke_block(block_ex::Expr)
             rx_ex = st.args[2]
             meta_ex = length(st.args) == 3 ? st.args[3] : nothing
 
+            # Strip and validate ReMASTER-style `:tag` parent-child lineage annotations (ADR-010)
+            has_lineage = _expr_has_lineage_tag(rx_ex)
+            lin_lhs_atoms = LineageAtom[]
+            lin_rhs_atoms = LineageAtom[]
+            if has_lineage
+                rx_ex, lin_lhs_atoms, lin_rhs_atoms = _strip_lineage_reaction(rx_ex)
+            end
+
             # Check for [sellke_role = :..., threshold = Dist] in metadata bracket
             role = nothing
             threshold_ex = nothing
@@ -1530,6 +1850,9 @@ function _parse_sellke_block(block_ex::Expr)
                         $(QuoteNode(tag)), $(QuoteNode(src_sym)), $dest_q,
                         $d_fn_ex, $r_pvec, $mr_fn_ex, $(string(dist_ex)), $is_td
                     )))
+                if has_lineage
+                    push!(lineage_rule_exprs, :($(QuoteNode(tag)) => $(_lineage_rule_expr(_build_lineage_rule(tag, lin_lhs_atoms, lin_rhs_atoms)))))
+                end
                 continue
             elseif threshold_ex !== nothing
                 src_sym, dest_sym = _parse_threshold_arrow(rx_ex)
@@ -1565,6 +1888,9 @@ function _parse_sellke_block(block_ex::Expr)
                         $(QuoteNode(tag)), $(QuoteNode(src_sym)), $dest_q,
                         $d_fn_ex, $t_pvec, $(string(threshold_ex))
                     )))
+                if has_lineage
+                    push!(lineage_rule_exprs, :($(QuoteNode(tag)) => $(_lineage_rule_expr(_build_lineage_rule(tag, lin_lhs_atoms, lin_rhs_atoms)))))
+                end
                 continue
             elseif has_flow_dep
                 if (rx_ex isa Expr && rx_ex.head === :(=>)) ||
@@ -1587,12 +1913,25 @@ function _parse_sellke_block(block_ex::Expr)
                 push!(flow_mult_p_exprs, :($(QuoteNode(tag)) => $f_pvec))
                 new_meta = _merge_misc_bracket(meta_ex, tag, role)
                 push!(catalyst_stmts, Expr(:tuple, 1.0, rx_ex, new_meta))
+                if has_lineage
+                    push!(lineage_rule_exprs, :($(QuoteNode(tag)) => $(_lineage_rule_expr(_build_lineage_rule(tag, lin_lhs_atoms, lin_rhs_atoms)))))
+                end
                 continue
             elseif role !== nothing
                 rx_counter = Threads.atomic_add!(_SELLKE_DSL_TAG_COUNTER, 1) + 1
                 tag = Symbol(:sellke_role_rx_, rx_counter)
                 new_meta = _merge_misc_bracket(meta_ex, tag, role)
                 push!(catalyst_stmts, Expr(:tuple, rate_ex, rx_ex, new_meta))
+                if has_lineage
+                    push!(lineage_rule_exprs, :($(QuoteNode(tag)) => $(_lineage_rule_expr(_build_lineage_rule(tag, lin_lhs_atoms, lin_rhs_atoms)))))
+                end
+                continue
+            elseif has_lineage
+                rx_counter = Threads.atomic_add!(_SELLKE_DSL_TAG_COUNTER, 1) + 1
+                tag = Symbol(:sellke_lin_rx_, rx_counter)
+                new_meta = _merge_misc_bracket(meta_ex, tag, nothing)
+                push!(catalyst_stmts, Expr(:tuple, rate_ex, rx_ex, new_meta))
+                push!(lineage_rule_exprs, :($(QuoteNode(tag)) => $(_lineage_rule_expr(_build_lineage_rule(tag, lin_lhs_atoms, lin_rhs_atoms)))))
                 continue
             end
         end
@@ -1654,7 +1993,8 @@ function _parse_sellke_block(block_ex::Expr)
             flow_spec_ex = flow_spec_ex,
             param_bound_exprs = param_bound_exprs,
             description = desc_str,
-            embedded_iv_expr = embedded_iv_expr)
+            embedded_iv_expr = embedded_iv_expr,
+            lineage_rule_exprs = lineage_rule_exprs)
 end
 
 function _emit_sellke_network(cat_call, parsed)
@@ -1670,7 +2010,7 @@ function _emit_sellke_network(cat_call, parsed)
     has_any_meta = !isempty(parsed.rx_spec_exprs) || !isempty(parsed.sp_spec_exprs) ||
                    !isempty(parsed.notes) || parsed.flow_spec_ex !== nothing ||
                    !isempty(parsed.param_bound_exprs) || !isempty(parsed.description) ||
-                   parsed.embedded_iv_expr !== nothing
+                   parsed.embedded_iv_expr !== nothing || !isempty(parsed.lineage_rule_exprs)
     if !has_any_meta
         return wrapped_cat
     end
@@ -1681,13 +2021,14 @@ function _emit_sellke_network(cat_call, parsed)
     bounds_ex = :(Dict{Symbol, Tuple{Float64, Float64}}($(parsed.param_bound_exprs...)))
     desc_ex = parsed.description
     iv_ex = parsed.embedded_iv_expr === nothing ? :nothing : parsed.embedded_iv_expr
+    lin_dict_ex = :(Dict{Symbol, $(GlobalRef(Sellke, :LineageRule))}($(parsed.lineage_rule_exprs...)))
     return quote
         $rn_sym = $wrapped_cat
         $(GlobalRef(Sellke, :set_sellke_metadata))(
             $rn_sym,
             $(GlobalRef(Sellke, :SellkeSystemMetadata))(
                 $rx_dict_ex, $sp_dict_ex, $notes_ex,
-                $flow_ex, $bounds_ex, $desc_ex, $iv_ex
+                $flow_ex, $bounds_ex, $desc_ex, $iv_ex, $lin_dict_ex
             )
         )
     end
@@ -1699,6 +2040,8 @@ end
 Strict superset of `Catalyst.@reaction_network` adding:
 - Non-exponential passage times (`~ Dist`, enabling-time `~ Dist(t)`)
 - Generalized physiological delays (`(rate, ~ Dist), A --> B` or `[threshold = Dist]`)
+- ReMASTER-style `:tag` parent–child lineage annotations (`S + I:1 --> I:1 + I:1`,
+  `S + I:p --> I:p + E:p`, `I:p --> R:p`, `X:p1 + X:p2 --> X:p1 + X:p2 + X:(p1, p2)`)
 - Declarative continuous ODE flows (`@flow f(t) = u0 => rhs`)
 - Compile-time indexed loops with literal bounds (`@for i in 1:3 begin ... end`, `@for g in (:child, :adult) begin ... end`)
 - Explicit branching-then-sojourn (`@branch`)

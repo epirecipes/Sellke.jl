@@ -5436,5 +5436,6 @@ function with_sellke(rn::ReactionSystem;
         existing === nothing ? Dict{Symbol, Tuple{Float64, Float64}}() : copy(existing.param_bounds),
         existing === nothing ? "" : existing.description,
         existing === nothing ? nothing : existing.interventions,
+        existing === nothing ? Dict{Symbol, LineageRule}() : copy(existing.lineage_rules),
     ))
 end

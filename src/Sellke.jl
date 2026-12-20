@@ -52,6 +52,7 @@ include("plotting.jl")
 include("experimental.jl")
 
 export SellkeMetadataKey, SellkeSystemMetadata, FlowSpec,
+       LineageAtom, LineageRule, get_lineage_rules, lineage_rule, parse_lineage_reaction,
        has_sellke_metadata, get_sellke_metadata, set_sellke_metadata, sellke_extend,
        AdapterError, AdaptedReaction, AdaptedSystem, CompiledPropensities,
        adapt_reaction_system, resolve_parameters, resolve_u0, compile_propensities,

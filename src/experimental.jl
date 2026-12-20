@@ -10,6 +10,7 @@ using DataStructures: BinaryMinHeap
 using Roots
 using SciMLBase
 using ..Sellke: AbstractSellkeNoise, SellkeNoise, SplitSellkeNoise,
+                LineageAtom, LineageRule, parse_lineage_reaction, _lineage_rule_expr,
                 LANE_Q_IND, LANE_DWELL,
                 LANE_MARK_BIRTH, LANE_MARK_DEATH_INTRINSIC, LANE_MARK_DEATH_CROWDING,
                 LANE_MARK_MUTATION, LANE_MARK_SEGREGATION, LANE_MARK_MATE,
@@ -33,6 +34,7 @@ export LowRankMixing, lowrank_final_size,
        ramp_hold_optimum, QuadraticRampHazard,
        hazard_integral, hazard_knots, invert_hazard,
        LinearCrowdingRate, ZeroCrowdingRate,
+       MarkedRule, MarkedRuleSet, @marked_rules,
        MarkedPopulationProblem, SupportReport, supports,
        MarkedPopulationSolution
 

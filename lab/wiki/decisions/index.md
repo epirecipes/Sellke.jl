@@ -13,3 +13,4 @@ Numbered design decisions recording the context, options evaluated, final frozen
 - [ADR-007: Continuous-Hazard Inversion via Calendar-Time Reference, `CHV`, Thinning & Quadrature](adr-007-chv-and-pdmp.md)
 - [ADR-008: Multi-Oracle Verification Strategy (Milestone-Aligned Gates, Erlang CTMC & Valid Calibration)](adr-008-verification-strategy.md)
 - [ADR-009: Marked Parent-Linked Population Processes & Integrated Clocks in `Sellke.Experimental` (`SK-01` / `SK-02`)](adr-009-marked-population-events.md)
+- [ADR-010: ReMASTER-Style `:tag` Parent–Child Lineage Syntax in `@sellke_network` and `Sellke.Experimental`](adr-010-remaster-lineage-syntax.md)

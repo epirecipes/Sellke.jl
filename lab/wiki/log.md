@@ -2,6 +2,22 @@
 
 Chronological log of planning, literature synthesis, architecture decisions, and implementation progress for **Sellke.jl** (newest first).
 
+## 2026-12-20 (ADR-010: ReMASTER-Style `:tag` Parent–Child Lineage Syntax in `@sellke_network`, `SellkeIndividual`, and `Sellke.Experimental.@marked_rules`)
+
+- **Logged [`ADR-010`](decisions/adr-010-remaster-lineage-syntax.md)** defining declarative ReMASTER-style `:tag` and `:(p1, p2)` parent–child lineage annotations across both compartmental `@sellke_network` epidemic models and continuous-mark `MarkedPopulationProblem` models in `Sellke.Experimental`.
+- **Metadata & Core Parser (`src/metadata.jl`, `src/dsl.jl`, `src/distributions.jl`, `src/Sellke.jl`):**
+  - Added `LineageAtom` and `LineageRule` (capturing `lhs`, `rhs`, `continuations`, `offspring`, `removals`, `resources`, `donor_species`, and `role`), extended `SellkeSystemMetadata` with an optional 8th field `lineage_rules::Dict{Symbol, LineageRule}` (100% backwards-compatible constructors + `sellke_extend` merging & conflict detection + `with_sellke` preservation), and exported `LineageAtom`, `LineageRule`, `get_lineage_rules`, `lineage_rule`, and `parse_lineage_reaction`.
+  - Implemented an infix token flattener (`_flatten_lineage_side!`) handling Julia's `+` > `:` operator precedence cleanly so both unparenthesized ReMASTER notation (`S + I:1 --> I:1 + I:1`, `S + I:p --> I:p + E:p`, `X:p1 + X:p2 --> X:p1 + X:p2 + X:(p1, p2)`) and parenthesized forms parse identically, while rejecting tagged multipliers (`2I:p`), duplicate LHS tags, undefined RHS tags, LHS multi-parent tags, and bidirectional tagged arrows (`<-->`).
+  - Integrated `:tag` stripping and `LineageRule` recording across all `@sellke_network` reaction forms (plain Catalyst reactions, `~ Dist`, `[threshold = ...]`, `@flow`, `[sellke_role = ...]`, `@branch`, and `@for` loops) without leaking tag symbols into species or parameter lists.
+- **`SellkeIndividual` TransmissionTree Disambiguation (`src/solvers/individual.jl`):**
+  - Wired explicit `LineageRule.donor_species` into `_analyze_donor_linearity`, allowing multi-catalyst infection reactions such as `β, S + I:p + M --> I:p + I:p + M` (where autonomous modifier `M` modulates rate without serving as pathogen donor) to build exact `TransmissionTree`s attributing 100% of secondary infections to `I`, while still enforcing linearity and active autonomous-pool validation on the declared donor.
+- **`Sellke.Experimental.@marked_rules` (`src/marked_events.jl`, `src/experimental.jl`):**
+  - Added and exported `MarkedRule`, `MarkedRuleSet`, `@marked_rules`, and `MarkedPopulationProblem(rules::MarkedRuleSet; ...)` reusing `parse_lineage_reaction` for parent-retaining clonal (`X:p --> X:p + X:p`) and biparental (`X:p1 + X:p2 --> X:p1 + X:p2 + X:(p1, p2)`) birth–death specifications, with automatic scalar rate/hazard/crowding wrapping and strict clonal-vs-biparental `mate_selector` validation.
+- **Verification (100% GREEN):**
+  - Added [`test/test_remaster_lineage.jl`](../../test/test_remaster_lineage.jl) (registered in `test/runtests.jl`): **`259 / 259` PASS** (30.4s).
+  - Core regression batch (`test_dsl.jl`, `test_dsl_v2.jl`, `test_individual.jl`, `test_marked_individual.jl`): **`4,056 / 4,056` PASS**.
+  - Clean `docs/make.jl` build (`exit 0`, zero docstring/`@ref` warnings).
+
 ## 2026-12-20 (ADR-009 & SK-01/SK-02: Marked Parent-Linked Population Processes & Integrated Clocks in `Sellke.Experimental`)
 
 - **Logged [`ADR-009`](decisions/adr-009-marked-population-events.md)** locking the placement of `MarkedPopulationProblem` and its dual solvers inside `Sellke.Experimental` (keeping the compartmental `SellkeProblem` core untouched while sharing `SellkeNoise` and integrated-clock machinery for `QuantitativeGenetics.jl` and future marked epidemic models).

@@ -49,6 +49,67 @@ FlowSpec(var_names::Vector{Symbol}, u0_fns::Vector{Any}, rhs_fns::Vector{Any},
              rx_multipliers, rx_mult_species, Dict{Symbol, Vector{Symbol}}())
 
 """
+    LineageAtom
+
+A single reactant or product atom parsed from ReMASTER-style `:tag` lineage notation,
+such as `I:1`, `I:p`, `X:(p1, p2)`, or an untagged species `S`.
+"""
+struct LineageAtom
+    species::Symbol
+    tags::Vector{Symbol}
+end
+
+Base.:(==)(a::LineageAtom, b::LineageAtom) = a.species == b.species && a.tags == b.tags
+
+"""
+    LineageRule
+
+Declarative parent–child lineage specification parsed from a ReMASTER-style tagged
+reaction (ADR-010), e.g. `S + I:1 --> I:1 + I:1`, `S + I:p --> I:p + E:p`, `I:p --> R:p`,
+`X:p --> X:p + X:p`, or `X:p1 + X:p2 --> X:p1 + X:p2 + X:(p1, p2)`.
+
+Fields:
+- `rx_tag::Symbol`: Reaction identifier linking to Catalyst reaction `misc` metadata.
+- `lhs::Vector{LineageAtom}`: Reactant atoms in written order.
+- `rhs::Vector{LineageAtom}`: Product atoms in written order.
+- `continuations::Vector{Pair{LineageAtom, LineageAtom}}`: Persisting parent atoms
+  (`lhs_atom => rhs_atom`), preserving individual identity and active clocks.
+- `offspring::Vector{Pair{Vector{Symbol}, LineageAtom}}`: Newborn individuals created
+  (`parent_tags => child_atom`; 1 parent tag for clonal/epidemic offspring, ≥2 for
+  biparental/multi-parent offspring such as `X:(p1, p2)`).
+- `removals::Vector{LineageAtom}`: Tagged LHS individuals absent from RHS (e.g. `X:p --> 0`).
+- `resources::Vector{Symbol}`: Untagged LHS species consumed as non-lineage resources.
+- `donor_species::Union{Nothing, Symbol}`: Unique uniparental donor species when all
+  offspring share a single parent species (used by `SellkeIndividual` to guide
+  `TransmissionTree` donor attribution).
+- `role::Symbol`: Classified lineage role (`:transmission`, `:birth`, `:biparental_birth`,
+  `:transition`, `:death`, or `:general`).
+"""
+struct LineageRule
+    rx_tag::Symbol
+    lhs::Vector{LineageAtom}
+    rhs::Vector{LineageAtom}
+    continuations::Vector{Pair{LineageAtom, LineageAtom}}
+    offspring::Vector{Pair{Vector{Symbol}, LineageAtom}}
+    removals::Vector{LineageAtom}
+    resources::Vector{Symbol}
+    donor_species::Union{Nothing, Symbol}
+    role::Symbol
+end
+
+function Base.:(==)(a::LineageRule, b::LineageRule)
+    return a.rx_tag == b.rx_tag &&
+           a.lhs == b.lhs &&
+           a.rhs == b.rhs &&
+           a.continuations == b.continuations &&
+           a.offspring == b.offspring &&
+           a.removals == b.removals &&
+           a.resources == b.resources &&
+           a.donor_species == b.donor_species &&
+           a.role == b.role
+end
+
+"""
     SellkeSystemMetadata
 
 Container for optional whole-system Sellke annotations attached via `SellkeMetadataKey`.
@@ -61,10 +122,18 @@ struct SellkeSystemMetadata
     param_bounds::Dict{Symbol, Tuple{Float64, Float64}}
     description::String
     interventions::Any
+    lineage_rules::Dict{Symbol, LineageRule}
 end
 
 SellkeSystemMetadata(rx_specs::Dict{Symbol, Any}, sp_specs::Dict{Symbol, Any}, notes::Vector{String}) =
-    SellkeSystemMetadata(rx_specs, sp_specs, notes, nothing, Dict{Symbol, Tuple{Float64, Float64}}(), "", nothing)
+    SellkeSystemMetadata(rx_specs, sp_specs, notes, nothing, Dict{Symbol, Tuple{Float64, Float64}}(), "", nothing, Dict{Symbol, LineageRule}())
+
+SellkeSystemMetadata(rx_specs::Dict{Symbol, Any}, sp_specs::Dict{Symbol, Any}, notes::Vector{String},
+                     flow_spec::Union{Nothing, FlowSpec},
+                     param_bounds::Dict{Symbol, Tuple{Float64, Float64}},
+                     description::String,
+                     interventions::Any) =
+    SellkeSystemMetadata(rx_specs, sp_specs, notes, flow_spec, param_bounds, description, interventions, Dict{Symbol, LineageRule}())
 
 SellkeSystemMetadata(; reaction_specs = Dict{Symbol, Any}(),
                        species_specs = Dict{Symbol, Any}(),
@@ -72,8 +141,9 @@ SellkeSystemMetadata(; reaction_specs = Dict{Symbol, Any}(),
                        flow_spec = nothing,
                        param_bounds = Dict{Symbol, Tuple{Float64, Float64}}(),
                        description::AbstractString = "",
-                       interventions = nothing) =
-    SellkeSystemMetadata(reaction_specs, species_specs, notes, flow_spec, param_bounds, String(description), interventions)
+                       interventions = nothing,
+                       lineage_rules = Dict{Symbol, LineageRule}()) =
+    SellkeSystemMetadata(reaction_specs, species_specs, notes, flow_spec, param_bounds, String(description), interventions, lineage_rules)
 
 has_sellke_metadata(rn::ReactionSystem) =
     ModelingToolkitBase.hasmetadata(rn, SellkeMetadataKey)
@@ -84,6 +154,29 @@ end
 
 function set_sellke_metadata(rn::ReactionSystem, meta::SellkeSystemMetadata)
     ModelingToolkitBase.setmetadata(rn, SellkeMetadataKey, meta)
+end
+
+"""
+    get_lineage_rules(rn::ReactionSystem) -> Dict{Symbol, LineageRule}
+
+Return the dictionary of ReMASTER-style `LineageRule` annotations attached to `rn`
+(keyed by reaction `rx_tag`), or an empty `Dict{Symbol, LineageRule}` if none exist.
+"""
+function get_lineage_rules(rn::ReactionSystem)::Dict{Symbol, LineageRule}
+    meta = get_sellke_metadata(rn)
+    meta === nothing && return Dict{Symbol, LineageRule}()
+    return meta.lineage_rules
+end
+
+"""
+    lineage_rule(rn::ReactionSystem, rx_tag::Symbol) -> Union{Nothing, LineageRule}
+
+Look up the `LineageRule` for reaction tag `rx_tag` on `rn`, or `nothing` if absent.
+"""
+function lineage_rule(rn::ReactionSystem, rx_tag::Symbol)::Union{Nothing, LineageRule}
+    meta = get_sellke_metadata(rn)
+    meta === nothing && return nothing
+    return get(meta.lineage_rules, rx_tag, nothing)
 end
 
 function _sellke_spec_equal(a, b)::Bool
@@ -188,7 +281,14 @@ function sellke_extend(rs1::ReactionSystem, rs2::ReactionSystem)
         else
             m1.interventions !== nothing ? m1.interventions : m2.interventions
         end
+        lrules = copy(m2.lineage_rules)
+        for (k, v) in m1.lineage_rules
+            if haskey(lrules, k) && lrules[k] != v
+                error("Conflicting Sellke lineage rule metadata for key `$k` during sellke_extend.")
+            end
+            lrules[k] = v
+        end
         return set_sellke_metadata(merged_sys,
-            SellkeSystemMetadata(rx_specs, sp_specs, notes, flow_spec, pbounds, desc, ivs))
+            SellkeSystemMetadata(rx_specs, sp_specs, notes, flow_spec, pbounds, desc, ivs, lrules))
     end
 end

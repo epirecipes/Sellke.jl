@@ -1328,6 +1328,9 @@ function _analyze_donor_linearity(report::CompilationReport, groups::Vector{_Dri
         end
     end
 
+    meta = adapted.system_metadata
+    lrules = meta === nothing ? nothing : meta.lineage_rules
+
     rx_donor_sp = Dict{Int, Int}()  # r_idx => donor_sp (0 = external import)
     Base.@lock _SYMBOLICS_LOCK begin
         for grp in groups
@@ -1347,6 +1350,27 @@ function _analyze_donor_linearity(report::CompilationReport, groups::Vector{_Dri
                 (grp.is_infection_group || _is_driven_rx_infection(sc, adapted, r_idx)) || continue
                 h_sub = Symbolics.substitute(sc.per_capita_hazards[r_idx], subs_map)
                 h_chk = _is_symbolically_zero(h_sub) ? sc.per_capita_hazards[r_idx] : h_sub
+
+                # Honor explicit ReMASTER-style `:tag` LineageRule.donor_species when attached (ADR-010)
+                rx_misc = adapted.reactions[r_idx].misc
+                rx_tag = (rx_misc isa NamedTuple && haskey(rx_misc, :sellke_rx)) ? Symbol(rx_misc.sellke_rx) : nothing
+                lr = (lrules !== nothing && rx_tag !== nothing) ? get(lrules, rx_tag, nothing) : nothing
+                if lr !== nothing && lr.donor_species !== nothing
+                    d_sp = findfirst(==(lr.donor_species), adapted.species_names)
+                    if d_sp === nothing || !(d_sp in auto_set)
+                        return (false, rx_donor_sp, "LineageRule declared donor species `$(lr.donor_species)` in reaction `$(adapted.reactions[r_idx].id)` is not an active autonomous species.")
+                    elseif d_sp in shed_species
+                        return (false, rx_donor_sp, "TransmissionTree does not support indirect environmental-shedding donor `$(adapted.species_names[d_sp])` (reaction `$(adapted.reactions[r_idx].id)`).")
+                    end
+                    ok_lin, _ = _linear_factor_in(h_chk, sps[d_sp])
+                    if ok_lin
+                        rx_donor_sp[r_idx] = d_sp
+                        continue
+                    else
+                        return (false, rx_donor_sp, "Reaction `$(adapted.reactions[r_idx].id)` has nonlinear dependence on declared donor species `$(adapted.species_names[d_sp])`.")
+                    end
+                end
+
                 vars = Symbolics.get_variables(h_chk)
                 auto_deps = [si for (si, sp) in enumerate(sps) if (si in auto_set) && any(v -> isequal(v, sp), vars)]
                 driven_donor_deps = [si for (si, sp) in enumerate(sps) if !(si in auto_set) && si != grp.src_sp && any(v -> isequal(v, sp), vars)]
