@@ -78,9 +78,9 @@ using Sellke.Experimental
         @test clean6b == :(X --> ∅)
         @test r6b == r6
 
-        # Mixed untagged stoichiometric multiplier + tagged atom
+        # Mixed untagged stoichiometric multiplier + tagged atom (2S LHS - 1S RHS = 1 net-consumed S)
         clean7, r7 = parse_lineage_reaction(:(2S + I:p --> I:p + I:p + S); rx_tag = :mix)
-        @test r7.resources == [:S, :S]
+        @test r7.resources == [:S]
         @test r7.donor_species == :I
         @test r7.role == :transmission
         @test clean7 == :(2S + I --> I + I + S)

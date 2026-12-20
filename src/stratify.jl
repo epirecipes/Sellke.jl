@@ -36,34 +36,47 @@ function _lift_lineage_rule(lr::LineageRule, new_tag::Symbol, s_label::Symbol,
         ds = lr.donor_species === nothing ? nothing : Symbol(lr.donor_species, :_, s_label)
         return LineageRule(new_tag, lhs, rhs, cont, off, rem, res, ds, lr.role)
     end
-    # Cross-stratum lift: donor atoms (LHS tagged donor + RHS donor continuation) -> donor_label;
-    # recipient resources and newborn offspring -> s_label.
+    # Cross-stratum lift: lift donor-stratum catalyst occurrences (whether tagged or untagged)
+    # on LHS and their matched RHS continuation / retained-catalyst occurrences to donor_label;
+    # recipient resources and newborn offspring lift to s_label (F32, F33).
     donor_tags = Set{Symbol}()
+    n_untagged_donor_lhs = 0
     lhs = LineageAtom[]
     for a in lr.lhs
-        if !isempty(a.tags) && a.species === donor_base
-            push!(donor_tags, a.tags[1])
+        if a.species === donor_base
+            if !isempty(a.tags)
+                push!(donor_tags, a.tags[1])
+            else
+                n_untagged_donor_lhs += 1
+            end
             push!(lhs, _lift_lineage_atom(a, donor_label))
         else
             push!(lhs, _lift_lineage_atom(a, s_label))
         end
     end
-    rem_cont = Dict{LineageAtom, Int}()
-    for p in lr.continuations
-        if !isempty(p.first.tags) && p.first.tags[1] in donor_tags
-            rem_cont[p.second] = get(rem_cont, p.second, 0) + 1
+    # Identify exact RHS indices of donor continuations using the same preference rule as
+    # _build_lineage_rule (prefer first same-species RHS match per donor tag) so matching
+    # never depends on hash lookup.
+    rhs_donor_indices = Set{Int}()
+    for tg in donor_tags
+        idxs = [k for (k, a) in enumerate(lr.rhs) if length(a.tags) == 1 && a.tags[1] === tg]
+        isempty(idxs) && continue
+        same_i = findfirst(k -> lr.rhs[k].species === donor_base, idxs)
+        push!(rhs_donor_indices, same_i === nothing ? idxs[1] : idxs[same_i])
+    end
+    # Also match retained untagged catalyst occurrences on RHS (F33: e.g. `S:s + I --> E:s + I`)
+    rem_untagged_donor = n_untagged_donor_lhs
+    for (k, a) in enumerate(lr.rhs)
+        rem_untagged_donor <= 0 && break
+        if isempty(a.tags) && a.species === donor_base
+            push!(rhs_donor_indices, k)
+            rem_untagged_donor -= 1
         end
     end
-    rhs = LineageAtom[]
-    for a in lr.rhs
-        cnt = get(rem_cont, a, 0)
-        if cnt > 0
-            rem_cont[a] = cnt - 1
-            push!(rhs, _lift_lineage_atom(a, donor_label))
-        else
-            push!(rhs, _lift_lineage_atom(a, s_label))
-        end
-    end
+    rhs = LineageAtom[
+        _lift_lineage_atom(a, (k in rhs_donor_indices) ? donor_label : s_label)
+        for (k, a) in enumerate(lr.rhs)
+    ]
     cont = Pair{LineageAtom, LineageAtom}[]
     for p in lr.continuations
         lbl = (!isempty(p.first.tags) && p.first.tags[1] in donor_tags) ? donor_label : s_label

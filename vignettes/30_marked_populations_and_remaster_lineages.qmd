@@ -14,8 +14,8 @@ Chemical reaction notation such as `S + I --> 2I` or `X --> 2X` specifies stoich
 Inspired by Tim Vaughan's **ReMASTER** syntax for BEAST 2, `Sellke.jl` extends `@sellke_network` (and introduces `@marked_rules` in `Sellke.Experimental`) with native `:tag` and `:(p1, p2)` parent–child annotations (ADR-009 & ADR-010). This vignette walks through both sides of the design:
 
 - **Part 1:** ReMASTER `:tag` lineage rules in `@sellke_network`, multi-catalyst `TransmissionTree` disambiguation in `SellkeIndividual`, and automatic `LineageRule` lifting across `stratify(...)`.
-- **Part 2:** Continuous-mark clonal population processes under a moving quadratic optimum (`QuadraticRampHazard` + `LinearCrowdingRate`), declarative `@marked_rules`, exact parity between `MarkedHeapSolver` ($O(\log N)$) and `MarkedScanSolver` ($O(N)$), and clonal Newick export (`extant_only = false` and ultrametric `extant_only = true`).
-- **Part 3:** Lineage-keyed counterfactual coupling (`LineageKey` + `SplitSellkeNoise`) and biparental pedigree DAGs (`X:p1 + X:p2 --> X:p1 + X:p2 + X:(p1, p2)`).
+- **Part 2:** Continuous-mark clonal population processes under a moving quadratic optimum (`QuadraticRampHazard` + `LinearCrowdingRate`), declarative `@marked_rules`, event-by-event parity between `MarkedHeapSolver` and `MarkedScanSolver`, and clonal Newick export (`extant_only = false` and ultrametric `extant_only = true`).
+- **Part 3:** Lineage-keyed counterfactual coupling (`LineageKey` + `SellkeNoise`) and biparental pedigree DAGs (`X:p1 + X:p2 --> X:p1 + X:p2 + X:(p1, p2)`).
 
 ---
 
@@ -101,11 +101,13 @@ end
 M_mix = [2.0 0.5; 0.5 1.5]
 rn_age = stratify(rn_seir_tag, :age => [:child, :adult]; mixing = M_mix, split_params = [:γ])
 
-println("Lifted transmission LineageRules:")
+println("Lifted transmission LineageRules (LHS -> RHS):")
 for lr in values(get_lineage_rules(rn_age))
     lr.role == :transmission || continue
-    println("  ", lr.resources[1], " + ", lr.donor_species, ":p --> ",
-            lr.continuations[1].second.species, ":p + ", lr.offspring[1].second.species, ":p")
+    lhs_str = join([isempty(a.tags) ? string(a.species) : "$(a.species):$(a.tags[1])" for a in lr.lhs], " + ")
+    rhs_str = join([isempty(a.tags) ? string(a.species) : "$(a.species):$(a.tags[1])" for a in lr.rhs], " + ")
+    @assert lr.continuations[1].second in lr.rhs && lr.offspring[1].second in lr.rhs
+    println("  ", lhs_str, " --> ", rhs_str, "  (donor=", lr.donor_species, ")")
 end
 
 u0_age = [:S_child => 50, :E_child => 0, :I_child => 2, :R_child => 0,
@@ -126,11 +128,13 @@ println("Cross-stratum transmissions recorded: ",
 
 ## 2. Marked Populations with `@marked_rules` & Integrated Clocks (`Sellke.Experimental`)
 
-`Sellke.Experimental.MarkedPopulationProblem` simulates continuous-time populations of individuals carrying arbitrary marks (e.g., continuous phenotypes $z_i \in \mathbb{R}$) with three exact Sellke/Anderson integrated clocks per individual:
+`Sellke.Experimental.MarkedPopulationProblem` simulates continuous-time populations of individuals carrying arbitrary marks (e.g., continuous phenotypes $z_i \in \mathbb{R}$) with three Sellke/Anderson integrated clocks per individual:
 
-1. **Per-individual birth clock** (refreshed after each parent-retaining birth),
-2. **Integrated intrinsic mortality clock** $\int_{t_0}^{t} h(z_i, s)\,\mathrm{d}s$ (solved analytically in $O(1)$ via depressed-cubic inversion for piecewise-linear moving optima in `QuadraticRampHazard`), and
-3. **Shared scalar crowding clock** $C(t) = \int_{t_0}^{t} c(N(s), s)\,\mathrm{d}s$ (so newborns never inherit pre-birth crowding pressure).
+1. **Per-individual birth clock** (piecewise-constant between events, scheduled actions, and optional `hazard_knots_fn` breakpoints; refreshed after each parent-retaining birth),
+2. **Integrated intrinsic mortality clock** $\int_{t_0}^{t} h(z_i, s)\,\mathrm{d}s$ (solved analytically in $O(1)$ per linear segment via depressed-cubic + safeguarded Newton–bisection inversion for piecewise-linear moving optima in `QuadraticRampHazard`, scanning the optimum's knot segments), and
+3. **Shared scalar crowding clock** $C(t) = \int_{t_0}^{t} c(N(s), s)\,\mathrm{d}s$ (piecewise-constant between events/actions, so newborns never inherit pre-birth crowding pressure).
+
+For ordinary separable events with bounded-cost callbacks (`_ConstantBirthRate`, `LinearCrowdingRate`/`ZeroCrowdingRate`, fixed segment count), `MarkedHeapSolver` runs in $O(\log N)$ per heap operation; mate selection, invalidating actions, census snapshots, and periodic compaction carry $O(N)$ costs.
 
 Using `@marked_rules`, we declare a clonal quantitative-genetics birth–death process under a moving stabilizing optimum $\theta(t) = v \min(t, t_{\text{stop}})$:
 
@@ -167,12 +171,19 @@ prob_clonal = MarkedPopulationProblem(
 
 println("Support check (Heap): ", supports(prob_clonal, MarkedHeapSolver()))
 
-# Exact parity between O(log N) MarkedHeapSolver and O(N) reference MarkedScanSolver
+# Verify event-by-event parity between MarkedHeapSolver and reference MarkedScanSolver
 t_grid = 0.0:0.25:15.0
 sol_heap = solve(prob_clonal, MarkedHeapSolver(); saveat = t_grid, save_events = true, save_pedigree = true)
 sol_scan = solve(prob_clonal, MarkedScanSolver(); saveat = t_grid, save_events = true, save_pedigree = true)
 
-println("Exact event count parity (Heap vs Scan): ", sol_heap.n_events, " == ", sol_scan.n_events)
+max_dt_ev = maximum(abs(eh.time - es.time) for (eh, es) in zip(sol_heap.events, sol_scan.events))
+same_seq  = all(zip(sol_heap.events, sol_scan.events)) do (eh, es)
+    eh.kind == es.kind && eh.subject_id == es.subject_id &&
+        eh.parent1_id == es.parent1_id && eh.parent2_id == es.parent2_id
+end
+println("Event count parity (Heap vs Scan)      : ", sol_heap.n_events, " == ", sol_scan.n_events)
+println("Identical event sequence (kind/id/par) : ", same_seq)
+println("Max paired event timestamp difference  : ", max_dt_ev)
 println("Max |N_heap(t) - N_scan(t)|            : ", maximum(abs.(sol_heap.n .- sol_scan.n)))
 
 println("\nTime | N(t) | Mean z(t) | SD z(t) | Optimum θ(t) | Lag θ(t) - mean z")
@@ -192,7 +203,7 @@ end
 
 ### Clonal Pedigree Summary & Ultrametric Newick Export
 
-`pedigree_summary(sol)` and `offspring_counts(sol)` reconstruct the full ancestor–descendant history (including extinct lineages) from `sol.individuals`, `sol.pedigree`, and `sol.events`. For clonal trees, `to_newick(sol)` exports either the complete sampled tree (`extant_only = false`) or a pruned ultrametric phylogeny over extant individuals (`extant_only = true`):
+When `save_pedigree = true` and `save_events = true`, `pedigree_summary(sol)` and `offspring_counts(sol)` reconstruct the full ancestor–descendant history (initial founders, extant individuals, births, introductions, natural deaths, and culls) from `sol.initial_founders`, `sol.individuals`, `sol.pedigree`, and `sol.events`. For clonal trees, `to_newick(sol)` exports either the complete sampled tree (`extant_only = false`) or a pruned ultrametric phylogeny over extant individuals (`extant_only = true`):
 
 ```{julia}
 ps = pedigree_summary(sol_heap)
@@ -200,8 +211,10 @@ println("Pedigree summary: ", ps)
 
 nwk_all = to_newick(sol_heap; prefix = "ind_")
 nwk_ext = to_newick(sol_heap; prefix = "ext_", extant_only = true)
-println("Complete Newick length : ", length(nwk_all), " chars")
-println("Extant-only Newick     : ", length(nwk_ext), " chars (extant tips = ", ps.n_alive, ")")
+n_tips_all = count(==(':'), nwk_all) - count(==(')'), nwk_all) + 1
+n_tips_ext = count(==(':'), nwk_ext) - count(==(')'), nwk_ext) + 1
+println("Complete Newick : ", length(nwk_all), " chars, tips = ", n_tips_all, " (expected ", ps.n_total, ")")
+println("Extant Newick   : ", length(nwk_ext), " chars, tips = ", n_tips_ext, " (expected ", ps.n_alive, ")")
 ```
 
 ---
@@ -210,7 +223,7 @@ println("Extant-only Newick     : ", length(nwk_ext), " chars (extant tips = ", 
 
 ### Lineage-Keyed Counterfactual Coupling
 
-Every individual's random draws are keyed by a deterministic 128-bit `LineageKey` folded via Philox4x64 from its ancestor path and local birth ordinal—never by global event counter. As a result, comparing two environmental shift speeds under the **same `SellkeNoise` tape** pairs matching lineages directly and dramatically reduces Monte Carlo variance:
+Every individual's random draws are keyed by a deterministic 128-bit `LineageKey` folded via Philox4x64 from its ancestor path and local birth ordinal—never by global event counter. Because $\operatorname{Var}(X - Y) = \operatorname{Var}(X) + \operatorname{Var}(Y) - 2\operatorname{Cov}(X, Y)$, sharing lineage keys reduces contrast variance whenever the two arms induce positive covariance between matched trajectories (the magnitude of variance reduction is model- and regime-dependent):
 
 ```{julia}
 function coupled_survival_contrast(rep::Int)
@@ -247,13 +260,14 @@ println("Mean final N (slow ramp v=0.06): ", round(mean(n_slow); digits = 1))
 println("Mean final N (fast ramp v=0.14): ", round(mean(n_fast); digits = 1))
 println("Coupled contrast ΔN            : ", round(mean(diffs); digits = 1),
         " ± ", round(std(diffs) / sqrt(length(diffs)); digits = 2))
-println("Variance reduction vs uncoupled: ",
+println("Sample correlation cor(N1, N2) : ", round(cor(n_slow, n_fast); digits = 3))
+println("Observed variance reduction    : ",
         round((var(n_slow) + var(n_fast)) / max(var(diffs), 1e-12); digits = 2), "×")
 ```
 
 ### Biparental Sexual Pedigree DAGs (`X:p1 + X:p2 --> X:p1 + X:p2 + X:(p1, p2)`)
 
-Declaring a multi-parent product tag `X:(p1, p2)` instructs `MarkedPopulationProblem` to require an explicit `mate_selector` callback (rejecting accidental clonal fallback) and records two-parent `PedigreeEdge`s:
+Declaring a multi-parent product tag `X:(p1, p2)` sets `require_mate = true` on `MarkedPopulationProblem`: it requires a `mate_selector` callback, aborts any birth opportunity when no eligible mate is returned (preventing accidental clonal fallback), verifies the selected mate is alive, and records two-parent `PedigreeEdge`s:
 
 ```{julia}
 sexual_rules = @marked_rules begin
@@ -271,8 +285,8 @@ end
 
 segregation_sd = 0.15
 offspring_sexual(p1, p2, state, t, draws) =
-    0.5 * (p1.mark + (p2 === nothing ? p1.mark : p2.mark)) +
-    segregation_sd * draw_segregation_normal(draws, 1)
+    p2 === nothing ? nothing :
+    0.5 * (p1.mark + p2.mark) + segregation_sd * draw_segregation_normal(draws, 1)
 
 prob_sex = MarkedPopulationProblem(
     sexual_rules;
@@ -304,6 +318,6 @@ end
 
 ## Scope & Guarantees
 
-- **`@sellke_network` `:tag` lineage rules (production core):** Supported on unidirectional forward arrows across plain reactions, `~ Dist`, `[threshold = ...]`, `@flow`, `@branch`, `@for`, `sellke_extend`, `with_sellke`, and `stratify`.
+- **`@sellke_network` `:tag` lineage rules (production core):** Supported on unidirectional forward arrows across plain reactions, `~ Dist`, `[threshold = ...]`, `@flow`, `@branch`, `@for`, `with_sellke`, `stratify`, and `sellke_extend` (on incomplete `@network_component` systems).
 - **`Sellke.Experimental` (`@marked_rules`, `MarkedPopulationProblem`, `MarkedHeapSolver`, `MarkedScanSolver`):** Namespaced under `Sellke.Experimental` while the continuous-mark quantitative-genetics ecosystem matures; certified on `SellkeNoise` and `SplitSellkeNoise` (`supports(prob, alg)` checks solver/clock compatibility before solving).
 - **Prior art:** ReMASTER-style `:tag` parent–child lineage notation follows Vaughan (2024, *Bioinformatics* / BEAST 2 ReMASTER); integrated Sellke/Anderson clocks follow Sellke (1983) and Anderson (2007).

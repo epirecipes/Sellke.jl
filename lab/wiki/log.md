@@ -2,6 +2,24 @@
 
 Chronological log of planning, literature synthesis, architecture decisions, and implementation progress for **Sellke.jl** (newest first).
 
+## 2026-12-20 (Codex + GPT-6.3 Astra Mathematical Audit & Remediation of ADR-009, ADR-010, and Vignette 30)
+
+- **Audit Conducted (`5e70658..023aa37`):** Ran a read-only mathematical and algorithmic audit via Codex CLI (`v0.177.4`) with `gpt-6.3-astra` (`reasoning_effort = high`), archived in [`lab/reviews/code-review-adr009-010-codex-gpt63-astra.md`](../reviews/code-review-adr009-010-codex-gpt63-astra.md) (44 findings `F01`–`F44`, `src/experimental.jl` clean). Independently audited every finding and fixed all confirmed issues across 8 source/vignette files.
+- **Hazard Integrals & Inversion (`src/marked_events.jl`):**
+  - Rewrote `_quad_ramp_seg_integral`, `_quad_ramp_seg_rate`, and `_invert_quad_ramp_seg` with `frexp`/`ldexp`-scaled overflow/underflow-safe arithmetic and target-relative + ULP-bracket safeguarded Newton–bisection (`F01`, `F02`).
+  - Switched `invert_hazard(::QuadraticRampHazard, ...)` to forward cumulative hazard accumulation (`F03`), enforced leftmost-crossing bisection on plateau hazards in generic `invert_hazard` (`F04`), and tightened `_resolve_quad_params`/`QuadraticRampHazard` finiteness and trait validation (`F05`).
+- **Marked-Population Solvers & API (`src/marked_events.jl`, `src/solvers/marked_individual.jl`):**
+  - Honored `hazard_knots_fn` breakpoints (`F06`), passed detached living-population snapshots to custom rate callbacks while keeping $O(1)$ fast paths for `_ConstantBirthRate`/`LinearCrowdingRate`/`ZeroCrowdingRate` (`F07`, `F13`), and enforced consistent `LinearCrowdingRate` overflow checks (`F19`).
+  - Unified `SeparableClock` epoch-reference arithmetic and elapsed-from-`t0` heap keys between `MarkedScanSolver` and `MarkedHeapSolver` (`F09`–`F11`), achieving exact **`0.0`** max paired event timestamp difference across all 1,738 events in Vignette 30.
+  - Added persistent `seen_ids`/`seen_keys` rejection for duplicate introductions (`F12`), exact `C_k` interpolation at `saveat` (`F13`), scheduled-action execution during extinction with `can_introduce` gating (`F14`), deferred tied-action introduction heap pushes (`F15`), post-batch `:post_action` saves (`F16`), elapsed-time scalar `saveat` (`F17`), `deepcopy(prob.environment)` per solve (`F18`), strict `supports` coupling-guarantee matrix & future-born founder rejection (`F20`), strict `_build_marked_ruleset` reaction-shape checks (`F21`), `require_mate` + mate liveness checks (`F22`), per-individual `:cull` events (`F23`), `Int128` lineage paths (`F29`), and `sol.tspan`/`sol.initial_founders` storage (`F24`, `F25`).
+- **Pedigree Reconstruction, Newick & ReMASTER DSL (`src/marked_events.jl`, `src/metadata.jl`, `src/dsl.jl`, `src/stratify.jl`, `src/solvers/individual.jl`, `src/noise.jl`):**
+  - Rewrote `_reconstruct_pedigree_nodes` using `initial_founders`, `:cull` events, authoritative `:birth`/`:introduction` times, and Kahn topological sort with cycle detection (`F23`–`F26`); counted both selfing contributions in `offspring_counts` (`F27`); converted `_emit_extant_clonal_subtree!` to an iterative explicit stack (`F28`).
+  - Fixed `LineageAtom` structural `Base.hash` and cross-stratum `_lift_lineage_rule` catalyst lifting (`F32`, `F33`), untagged LHS/RHS resource cancellation in `parse_lineage_reaction` (`F34`), `QuoteNode` tag unwrapping in `@for` loops (`F35`), `sellke_extend` docstring clarity (`F36`), `SellkeIndividual` `driven_donor_deps` priority + `dst_sym` validation + non-uniparental `LineageRule` rejection (`F37`–`F39`), and `LineageKey` birthday-collision docstring bound (`F30`) plus `MarkedDraws` coupling docs (`F31`).
+- **Vignette 30 & Verification (`vignettes/30_marked_populations_and_remaster_lineages.qmd`, `test/test_adr009_010_audit_regressions.jl`):**
+  - Updated Vignette 30 for `F40`–`F44` (event-by-event Heap==Scan parity showing `0.0` max timestamp diff, complexity qualifications, model-dependent covariance & correlation printout, safe `offspring_sexual`, lifted RHS & Newick tip assertions, and `@network_component` note).
+  - Added [`test/test_adr009_010_audit_regressions.jl`](../../test/test_adr009_010_audit_regressions.jl) covering all counterexamples `F01`–`F39`.
+  - **Verification (100% GREEN):** `test_adr009_010_audit_regressions.jl` + `test_remaster_lineage.jl` + `test_marked_individual.jl`: **`2,849 / 2,849` PASS**; `test_dsl.jl` + `test_dsl_v2.jl` + `test_individual.jl` + `test_noise.jl`: **`2,003 / 2,003` PASS**; `vignettes/verify_vignettes.jl 30`: **`1 / 1` PASS** (`7` cells, `0` errors); `docs/make.jl`: **PASS**.
+
 ## 2026-12-20 (ADR-010 Phase 2 & Vignette 30: Stratification Lineage Lifting, Pedigree Newick/DAG Diagnostics & Marked-Population Vignette)
 
 - **Stratification Lifting of `LineageRule` (`src/stratify.jl`):**

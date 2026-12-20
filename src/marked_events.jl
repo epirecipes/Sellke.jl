@@ -102,7 +102,7 @@ mutable struct IndividualRecord{ID, M}
     mark::M
     birth_count::Int
     alive::Bool
-    const lineage_path::Union{Nothing, Tuple{Int, Vector{Int}}}
+    const lineage_path::Union{Nothing, Tuple{Int128, Vector{Int}}}
 end
 
 function IndividualRecord(id::ID, lineage::LineageKey, mark::M;
@@ -111,12 +111,13 @@ function IndividualRecord(id::ID, lineage::LineageKey, mark::M;
                           birth_time::Real = 0.0,
                           birth_count::Integer = 0,
                           alive::Bool = true,
-                          lineage_path::Union{Nothing, Tuple{Int, Vector{Int}}} = nothing) where {ID, M}
+                          lineage_path = nothing) where {ID, M}
     bt = Float64(birth_time)
     isfinite(bt) || throw(ArgumentError("IndividualRecord birth_time must be finite; got $bt."))
     bc = Int(birth_count)
     bc >= 0 || throw(ArgumentError("IndividualRecord birth_count must be >= 0; got $bc."))
-    return IndividualRecord{ID, M}(id, lineage, parent1, parent2, bt, mark, bc, alive, lineage_path)
+    lp = lineage_path === nothing ? nothing : (Int128(lineage_path[1]), Int[Int(x) for x in lineage_path[2]])
+    return IndividualRecord{ID, M}(id, lineage, parent1, parent2, bt, mark, bc, alive, lp)
 end
 
 """
@@ -128,8 +129,10 @@ identity `founder_lineage_key(idx)`.
 function founder_individual(idx::Integer, mark::M; birth_time::Real = 0.0,
                             track_path::Bool = false) where {M}
     key = founder_lineage_key(idx)
-    lp = track_path ? (Int(idx), Int[]) : nothing
-    return IndividualRecord{LineageKey, M}(key, key, nothing, nothing, Float64(birth_time), mark, 0, true, lp)
+    bt = Float64(birth_time)
+    isfinite(bt) || throw(ArgumentError("founder_individual birth_time must be finite; got $bt."))
+    lp = track_path ? (Int128(UInt64(idx)), Int[]) : nothing
+    return IndividualRecord{LineageKey, M}(key, key, nothing, nothing, bt, mark, 0, true, lp)
 end
 
 """
@@ -137,6 +140,12 @@ end
 
 Keyed noise handle passed to `offspring_mark` and `mate_selector` callbacks so
 user callbacks draw purely from deterministic Philox lanes without global RNG state.
+
+Note: `draw_mutation_normal(d, step)` and `draw_mutation_uniform(d, step)` (and
+analogously `draw_segregation_normal` / `draw_segregation_uniform`) share the same
+`(lane, step)` coordinate via inverse-CDF transform. Callers requiring independent
+occurrence and effect draws must pass distinct `step` values (e.g. `step = 1` for
+occurrence and `step = 2` for effect).
 """
 struct MarkedDraws{NT <: AbstractSellkeNoise}
     noise::NT
@@ -375,23 +384,59 @@ end
     return (vs[idx] + sl * (t - ks[idx]), sl)
 end
 
-# Exact completed-square integral of (b - r) + (z - (θ0 + v*s))^2 / (2w) over [0, u]
+# Overflow/underflow-safe completed-square integral of (b - r) + (z - (θ0 + v*s))^2 / (2w) over [0, u]
+# Uses frexp/ldexp exponent scaling so intermediate squaring never overflows or underflows (F01, F02).
 @inline function _quad_ramp_seg_integral(u::Float64, x::Float64, v::Float64, bm_r::Float64, w::Float64)::Float64
     u <= 0.0 && return 0.0
+    lin = bm_r * u
     vu = v * u
     xm = x - 0.5 * vu
-    return bm_r * u + (u / (2.0 * w)) * (xm * xm + (vu * vu) / 12.0)
+    if xm == 0.0 && vu == 0.0
+        return lin
+    end
+    s = max(abs(xm), abs(vu))
+    if !isfinite(s)
+        return Inf
+    end
+    _, es = frexp(s)
+    xm_n = ldexp(xm, -es)
+    vu_n = ldexp(vu, -es)
+    num = xm_n * xm_n + (vu_n * vu_n) / 12.0
+    mu, eu = frexp(u)
+    mw, ew = frexp(w)
+    # u * (xm^2 + vu^2/12) / (2w) = (mu * num / mw) * 2^(eu + 2*es - (ew + 1))
+    q_term = ldexp((mu * num) / mw, eu + 2 * es - (ew + 1))
+    return lin + q_term
 end
 
-# Exact instantaneous rate at offset u: (b - r) + (x - v*u)^2 / (2w)
+# Overflow/underflow-safe instantaneous rate at offset u: (b - r) + (x - v*u)^2 / (2w) (F02)
 @inline function _quad_ramp_seg_rate(u::Float64, x::Float64, v::Float64, bm_r::Float64, w::Float64)::Float64
     d = x - v * u
-    return bm_r + (d * d) / (2.0 * w)
+    d == 0.0 && return bm_r
+    ad = abs(d)
+    !isfinite(ad) && return Inf
+    md, ed = frexp(ad)
+    mw, ew = frexp(w)
+    return bm_r + ldexp((md * md) / mw, 2 * ed - (ew + 1))
 end
 
-# Exact O(1) depressed-cubic inversion + safeguarded Newton polish for _quad_ramp_seg_integral(u) == target
-@inline function _invert_quad_ramp_seg(L::Float64, x::Float64, v::Float64,
-                                       bm_r::Float64, w::Float64, target::Float64)::Tuple{Bool, Float64}
+# Overflow-safe target / (bm_r + x^2 / (2w)) for constant-optimum segment v == 0
+@inline function _div_target_const_quad_rate(target::Float64, x::Float64, bm_r::Float64, w::Float64)::Float64
+    rate = _quad_ramp_seg_rate(0.0, x, 0.0, bm_r, w)
+    if isfinite(rate)
+        return rate <= 0.0 ? Inf : (target / rate)
+    end
+    # rate overflowed (x^2 / (2w) > floatmax), so bm_r is negligible relative to x^2 / (2w)
+    mt, et = frexp(target)
+    md, ed = frexp(abs(x))
+    mw, ew = frexp(w)
+    return ldexp((mt * mw) / (md * md), et + (ew + 1) - 2 * ed)
+end
+
+# Exact depressed-cubic initial guess + safeguarded target-relative Newton-bisection
+# over [0, L] for _quad_ramp_seg_integral(u) == target (F01, F02).
+function _invert_quad_ramp_seg(L::Float64, x::Float64, v::Float64,
+                               bm_r::Float64, w::Float64, target::Float64)::Tuple{Bool, Float64}
     target <= 0.0 && return (true, 0.0)
     L <= 0.0 && return (false, 0.0)
     H_L = _quad_ramp_seg_integral(L, x, v, bm_r, w)
@@ -401,46 +446,91 @@ end
         return (true, L)
     end
     if v == 0.0
-        rate = bm_r + (x * x) / (2.0 * w)
-        rate <= 0.0 && return (false, 0.0)
-        return (true, clamp(target / rate, 0.0, L))
+        u0 = _div_target_const_quad_rate(target, x, bm_r, w)
+        !isfinite(u0) && return (false, 0.0)
+        return (true, clamp(u0, 0.0, L))
     end
-    # Exact depressed cubic: y^3 + c0*y = q where y = v*u - x, y0 = -x, c0 = 6*w*bm_r >= 0
-    c0 = 6.0 * w * bm_r
-    y0 = -x
-    q = y0 * (y0 * y0 + c0) + 6.0 * w * v * target
-    y = if c0 == 0.0
-        cbrt(q)
-    else
-        p = c0 / 3.0
-        h = 0.5 * q
-        # Overflow-safe discriminant sqrt(h^2 + p^3)
-        disc = hypot(h, p * sqrt(p))
-        A = cbrt(h + copysign(disc, h))
-        A == 0.0 ? 0.0 : (A - p / A)
-    end
-    u = clamp((y + x) / v, 0.0, L)
+
     lo = 0.0
     hi = L
-    # Safeguarded Newton-bisection polish to full 53-bit precision
-    tol = 1e-14 * max(1.0, target)
-    for _ in 1:12
-        fu = _quad_ramp_seg_integral(u, x, v, bm_r, w) - target
-        abs(fu) <= tol && break
-        if fu < 0.0
-            lo = u
-        else
-            hi = u
+    u = NaN
+    # Use analytic Cardano cubic guess only when well-scaled and free of (y + x) / v cancellation
+    if abs(v * L) > 1e-5 * max(abs(x), 1e-300) &&
+       1e-80 < w < 1e80 && abs(x) < 1e80 && abs(v) < 1e80 && bm_r < 1e80 && target < 1e80
+        c0 = 6.0 * w * bm_r
+        y0 = -x
+        q = y0 * (y0 * y0 + c0) + 6.0 * w * v * target
+        if isfinite(c0) && isfinite(q)
+            y = if c0 == 0.0
+                cbrt(q)
+            else
+                p = c0 / 3.0
+                h = 0.5 * q
+                disc = hypot(h, p * sqrt(p))
+                A = cbrt(h + copysign(disc, h))
+                A == 0.0 ? 0.0 : (A - p / A)
+            end
+            u_c = (y + x) / v
+            if isfinite(u_c) && lo < u_c < hi
+                u = u_c
+            end
         end
-        (hi - lo) <= 64.0 * eps(max(1.0, hi)) && break
-        dfu = _quad_ramp_seg_rate(u, x, v, bm_r, w)
-        u_new = dfu > 0.0 ? (u - fu / dfu) : (0.5 * (lo + hi))
-        if !(lo < u_new < hi)
-            u_new = 0.5 * (lo + hi)
+    end
+    if !(isfinite(u) && lo < u < hi)
+        # Local linear estimate u ≈ target / rate(0) handles tiny v and tiny w cleanly
+        u_lin = _div_target_const_quad_rate(target, x, bm_r, w)
+        if isfinite(u_lin) && lo < u_lin < hi
+            u = u_lin
+        else
+            u = 0.5 * (lo + hi)
+        end
+    end
+
+    # Safeguarded Newton + geometric/arithmetic bisection with target-relative & ULP stopping (F01)
+    rtol_f = 1e-13 * target
+    for iter in 1:80
+        Hu = _quad_ramp_seg_integral(u, x, v, bm_r, w)
+        if !isfinite(Hu)
+            hi = u
+        else
+            fu = Hu - target
+            abs(fu) <= rtol_f && return (true, clamp(u, 0.0, L))
+            if fu < 0.0
+                lo = u
+            else
+                hi = u
+            end
+        end
+        (nextfloat(lo) >= hi || (hi - lo) <= 4.0 * eps(max(lo, hi))) && break
+
+        u_new = NaN
+        if isfinite(Hu) && (iter % 8 != 0)
+            dfu = _quad_ramp_seg_rate(u, x, v, bm_r, w)
+            if isfinite(dfu) && dfu > 0.0
+                u_new = u - (Hu - target) / dfu
+            end
+        end
+        if !(isfinite(u_new) && lo < u_new < hi)
+            if lo == 0.0 && hi > 1e-100
+                H_hi = _quad_ramp_seg_integral(hi, x, v, bm_r, w)
+                if !isfinite(H_hi) || H_hi > 1e12 * target
+                    u_new = max(nextfloat(0.0), sqrt(hi * max(nextfloat(0.0), floatmin(Float64))))
+                    if !(lo < u_new < hi)
+                        u_new = 0.5 * (lo + hi)
+                    end
+                else
+                    u_new = 0.5 * (lo + hi)
+                end
+            elseif lo > 0.0 && hi / lo > 16.0
+                u_new = sqrt(lo * hi)
+            else
+                u_new = 0.5 * (lo + hi)
+            end
         end
         u = u_new
     end
-    return (true, clamp(u, 0.0, L))
+    u_final = isfinite(u) ? clamp(u, lo, hi) : (0.5 * (lo + hi))
+    return (true, clamp(u_final, 0.0, L))
 end
 
 """
@@ -450,8 +540,8 @@ Exact intrinsic death hazard for the continuous-time clonal quantitative-genetic
 process (Section 5.2 & 8.3):
 `d_i(t) = (b - r) + (z_i - θ(t))^2 / (2w)` with `b >= max(r, 0)` and `w > 0`, where
 `θ(t)` is a [`PiecewiseLinearOptimum`](@ref) (or read from `env` if `optimum === nothing`).
-Uses the exact completed-square segment integral and exact `O(1)` depressed-cubic +
-safeguarded Newton inversion.
+Uses the exact exponent-scaled completed-square segment integral and depressed-cubic +
+safeguarded Newton–bisection inversion.
 """
 struct QuadraticRampHazard{OPT, F} <: AbstractIntrinsicHazard
     b::Float64
@@ -468,6 +558,8 @@ struct QuadraticRampHazard{OPT, F} <: AbstractIntrinsicHazard
         bf >= max(rf, 0.0) ||
             throw(ArgumentError("QuadraticRampHazard requires b >= max(r, 0) for non-negative mortality; got b=$bf, r=$rf."))
         (isfinite(wf) && wf > 0.0) || throw(ArgumentError("QuadraticRampHazard requires finite w > 0; got $wf."))
+        (optimum === nothing || optimum isa PiecewiseLinearOptimum) ||
+            throw(ArgumentError("QuadraticRampHazard requires optimum to be PiecewiseLinearOptimum or nothing; got $(typeof(optimum))."))
         return new{OPT, F}(bf, rf, wf, optimum, trait_of)
     end
 end
@@ -481,15 +573,22 @@ end
     r_e = hasproperty(env, :r) ? Float64(getproperty(env, :r)) : h.r
     w_e = hasproperty(env, :w) ? Float64(getproperty(env, :w)) : h.w
     opt_e = getproperty(env, :optimum)
+    (isfinite(b_e) && b_e >= 0.0) ||
+        throw(DomainError(b_e, "QuadraticRampHazard epoch requires finite b >= 0; got $b_e."))
+    isfinite(r_e) ||
+        throw(DomainError(r_e, "QuadraticRampHazard epoch requires finite r; got $r_e."))
     b_e >= max(r_e, 0.0) ||
         throw(DomainError((b_e, r_e), "QuadraticRampHazard epoch violates b >= max(r, 0): b=$b_e, r=$r_e."))
-    w_e > 0.0 || throw(DomainError(w_e, "QuadraticRampHazard epoch requires w > 0; got $w_e."))
+    (isfinite(w_e) && w_e > 0.0) ||
+        throw(DomainError(w_e, "QuadraticRampHazard epoch requires finite w > 0; got $w_e."))
+    opt_e isa PiecewiseLinearOptimum ||
+        throw(DomainError(opt_e, "QuadraticRampHazard epoch requires optimum::PiecewiseLinearOptimum; got $(typeof(opt_e))."))
     return (b_e, r_e, w_e, opt_e)
 end
 
 @inline function hazard_knots(h::QuadraticRampHazard, env)
     _, _, _, opt = _resolve_quad_params(h, env)
-    return opt isa PiecewiseLinearOptimum ? opt.knots : ()
+    return opt.knots
 end
 
 function hazard_integral(h::QuadraticRampHazard, mark, t0::Float64, t1::Float64, env)::Float64
@@ -497,6 +596,7 @@ function hazard_integral(h::QuadraticRampHazard, mark, t0::Float64, t1::Float64,
     bf, rf, wf, opt = _resolve_quad_params(h, env)
     bm_r = bf - rf
     z = Float64(h.trait_of(mark))
+    isfinite(z) || throw(DomainError(z, "QuadraticRampHazard requires finite trait value z; got $z."))
     ks = opt.knots
     acc = 0.0
     cur = t0
@@ -519,28 +619,36 @@ function invert_hazard(h::QuadraticRampHazard, mark, t0::Float64, t1::Float64,
     bf, rf, wf, opt = _resolve_quad_params(h, env)
     bm_r = bf - rf
     z = Float64(h.trait_of(mark))
+    isfinite(z) || throw(DomainError(z, "QuadraticRampHazard requires finite trait value z; got $z."))
     ks = opt.knots
-    rem = target
-    consumed = 0.0
+    # Accumulate forward consistently with hazard_integral (fixes F03 repeated-subtraction drift)
+    H_acc = 0.0
     cur = t0
     @inbounds for k in ks
         if k > cur && k < t1
             θc, vc = _optimum_segment_value_slope(opt, cur)
-            hit, val = _invert_quad_ramp_seg(k - cur, z - θc, vc, bm_r, wf, rem)
-            if hit
-                return (true, cur + val)
+            L_seg = k - cur
+            H_seg = _quad_ramp_seg_integral(L_seg, z - θc, vc, bm_r, wf)
+            H_next = H_acc + H_seg
+            if H_next >= target
+                rem_seg = max(0.0, target - H_acc)
+                hit, val = _invert_quad_ramp_seg(L_seg, z - θc, vc, bm_r, wf, rem_seg)
+                return (true, hit ? min(k, cur + val) : k)
             end
-            consumed += val
-            rem -= val
+            H_acc = H_next
             cur = k
         end
     end
     θc, vc = _optimum_segment_value_slope(opt, cur)
-    hit, val = _invert_quad_ramp_seg(t1 - cur, z - θc, vc, bm_r, wf, rem)
-    if hit
-        return (true, cur + val)
+    L_last = t1 - cur
+    H_last = _quad_ramp_seg_integral(L_last, z - θc, vc, bm_r, wf)
+    H_tot = H_acc + H_last
+    if H_tot < target
+        return (false, H_tot)
     end
-    return (false, consumed + val)
+    rem_last = max(0.0, target - H_acc)
+    hit, val = _invert_quad_ramp_seg(L_last, z - θc, vc, bm_r, wf, rem_last)
+    return (true, hit ? min(t1, cur + val) : t1)
 end
 
 # Generic fallback for arbitrary user-supplied callable `intrinsic_hazard(mark, t0, t1, env)`
@@ -557,20 +665,42 @@ end
     return val
 end
 
+# Exact leftmost-crossing generalized inverse T = inf{t ∈ [t0, t1] : H(t0, t) >= target} (F04).
 function invert_hazard(h, mark, t0::Float64, t1::Float64, target::Float64, env)::Tuple{Bool, Float64}
     target <= 0.0 && return (true, t0)
     t1 <= t0 && return (false, 0.0)
     H_tot = hazard_integral(h, mark, t0, t1, env)
     if H_tot < target
         return (false, H_tot)
-    elseif H_tot == target
-        return (true, t1)
     end
-    # Safeguarded Brent/bisection root-find on monotone residual H(t0, t) - target
-    f(t) = hazard_integral(h, mark, t0, t, env) - target
-    t_star = Roots.find_zero(f, (t0, t1), Roots.Brent(); xatol = 1e-13, xrtol = 1e-13)
-    return (true, clamp(Float64(t_star), t0, t1))
+    # Strictly maintain H(t0, lo) < target <= H(t0, hi) so flat plateaus return the leftmost crossing
+    lo = t0
+    hi = t1
+    for _ in 1:80
+        (nextfloat(lo) >= hi || (hi - lo) <= 4.0 * eps(max(abs(lo), abs(hi), 1e-300))) && break
+        mid = lo + 0.5 * (hi - lo)
+        (mid <= lo || mid >= hi) && break
+        H_mid = hazard_integral(h, mark, t0, mid, env)
+        if H_mid >= target
+            hi = mid
+        else
+            lo = mid
+        end
+    end
+    return (true, clamp(hi, t0, t1))
 end
+
+# Fast-path constant birth-rate callable used by @marked_rules so MarkedHeapSolver
+# avoids materializing state.individuals while preserving exactness for custom closures (F07)
+struct _ConstantBirthRate
+    rate::Float64
+    function _ConstantBirthRate(rate::Real)
+        rf = Float64(rate)
+        (isfinite(rf) && rf >= 0.0) || throw(ArgumentError("Birth rate must be finite and >= 0; got $rf."))
+        return new(rf)
+    end
+end
+@inline (br::_ConstantBirthRate)(rec, state, t)::Float64 = br.rate
 
 # Crowding rate helpers
 """
@@ -631,6 +761,7 @@ struct MarkedPopulationProblem{ID, M, BR, OM, IH, CR, MS, CF, E, NT <: AbstractS
     coupling_guarantee::Symbol
     clock_structure::CS
     hazard_knots_fn::KF
+    require_mate::Bool
 end
 
 function MarkedPopulationProblem(; initial_individuals::AbstractVector{<:IndividualRecord{ID, M}},
@@ -646,12 +777,16 @@ function MarkedPopulationProblem(; initial_individuals::AbstractVector{<:Individ
                                  noise::AbstractSellkeNoise = SellkeNoise(1, 1),
                                  coupling_guarantee::Symbol = :lineage_keyed,
                                  clock_structure::AbstractMarkedClockStructure = SeparableClock(),
-                                 hazard_knots_fn = nothing) where {ID, M}
+                                 hazard_knots_fn = nothing,
+                                 require_mate::Bool = false) where {ID, M}
     t0, t1 = Float64(tspan[1]), Float64(tspan[2])
     (isfinite(t0) && isfinite(t1) && t1 >= t0) ||
         throw(ArgumentError("MarkedPopulationProblem requires finite tspan with t1 >= t0; got ($t0, $t1)."))
     coupling_guarantee in (:lineage_keyed, :shared_candidates, :common_time_change, :marginal_only) ||
         throw(ArgumentError("Unsupported coupling_guarantee `:$coupling_guarantee`."))
+    if require_mate && mate_selector === nothing
+        throw(ArgumentError("`require_mate = true` requires a non-nothing `mate_selector`."))
+    end
     # Deep-copy founder records so problem remains immutable across solves
     founders = IndividualRecord{ID, M}[
         IndividualRecord{ID, M}(r.id, r.lineage, r.parent1, r.parent2, r.birth_time,
@@ -659,12 +794,15 @@ function MarkedPopulationProblem(; initial_individuals::AbstractVector{<:Individ
                                 r.lineage_path === nothing ? nothing : (r.lineage_path[1], copy(r.lineage_path[2])))
         for r in initial_individuals
     ]
-    # Validate unique IDs and unique LineageKeys
+    # Validate unique IDs, unique LineageKeys, and temporal consistency (F20)
     seen_ids = Set{ID}()
     seen_keys = Set{LineageKey}()
     for r in founders
         r.id in seen_ids && throw(ArgumentError("Duplicate founder id $(r.id) in initial_individuals."))
         r.lineage in seen_keys && throw(ArgumentError("Duplicate founder LineageKey $(r.lineage) in initial_individuals."))
+        if r.alive && r.birth_time > t0
+            throw(ArgumentError("Living founder $(r.id) has birth_time=$(r.birth_time) > tspan[1]=$t0; use a MarkedAction with introduce! for future introductions."))
+        end
         push!(seen_ids, r.id)
         push!(seen_keys, r.lineage)
     end
@@ -674,7 +812,7 @@ function MarkedPopulationProblem(; initial_individuals::AbstractVector{<:Individ
     return MarkedPopulationProblem(
         founders, (t0, t1), birth_rate, offspring_mark, intrinsic_hazard,
         crowding_rate, mate_selector, acts, environment, census_fn, noise,
-        coupling_guarantee, clock_structure, hazard_knots_fn
+        coupling_guarantee, clock_structure, hazard_knots_fn, require_mate
     )
 end
 
@@ -688,6 +826,15 @@ struct SupportReport
     reasons::Vector{String}
 end
 
+# Rank ordering of coupling guarantees for equivalence certification (F20)
+function _coupling_supports_equivalence(guarantee::Symbol, equivalence::Symbol)::Bool
+    equivalence === :marginal && return true
+    equivalence === :counts && return guarantee in (:lineage_keyed, :shared_candidates, :common_time_change)
+    equivalence === :identities && return guarantee in (:lineage_keyed, :shared_candidates)
+    equivalence === :lineage_replay && return guarantee === :lineage_keyed
+    return false
+end
+
 """
     supports(prob::MarkedPopulationProblem, alg::AbstractMarkedSolver,
              equivalence::Symbol = :lineage_replay) -> SupportReport
@@ -695,11 +842,16 @@ end
 Validate counts, identities, noise-tape certification, clock compatibility, and
 equivalence contracts before solving (Section 8.2 / ADR-009).
 """
-function supports(prob::MarkedPopulationProblem, alg::AbstractMarkedSolver,
-                  equivalence::Symbol = :lineage_replay)::SupportReport
+function supports(prob::MarkedPopulationProblem{ID, M}, alg::AbstractMarkedSolver,
+                  equivalence::Symbol = :lineage_replay)::SupportReport where {ID, M}
     reasons = String[]
     if !(equivalence in (:counts, :identities, :lineage_replay, :marginal))
         push!(reasons, "Unknown equivalence contract `:$equivalence`; expected :counts, :identities, :lineage_replay, or :marginal.")
+    elseif !_coupling_supports_equivalence(prob.coupling_guarantee, equivalence)
+        push!(reasons, "Declared coupling_guarantee `:$(prob.coupling_guarantee)` does not certify requested equivalence `:$equivalence`.")
+    end
+    if !(ID === LineageKey || ID <: Integer)
+        push!(reasons, "Unsupported IndividualRecord ID type `$ID`; requires LineageKey or Integer.")
     end
     # Certify ordinary keyed tapes (SellkeNoise & SplitSellkeNoise) initially (ADR-009 / Section 8.2)
     if !(prob.noise isa SellkeNoise || prob.noise isa SplitSellkeNoise)
@@ -710,6 +862,12 @@ function supports(prob::MarkedPopulationProblem, alg::AbstractMarkedSolver,
     end
     if prob.tspan[2] < prob.tspan[1] || !isfinite(prob.tspan[1]) || !isfinite(prob.tspan[2])
         push!(reasons, "Invalid tspan $(prob.tspan); finite t0 <= t1 required.")
+    end
+    for r in prob.initial_individuals
+        if r.alive && r.birth_time > prob.tspan[1]
+            push!(reasons, "Living founder $(r.id) has birth_time=$(r.birth_time) > tspan[1]=$(prob.tspan[1]).")
+            break
+        end
     end
     # Check QuadraticRampHazard epoch validity at initial environment
     if prob.intrinsic_hazard isa QuadraticRampHazard
@@ -738,7 +896,17 @@ struct MarkedPopulationSolution{ID, M, C}
     first_extinction_time::Union{Nothing, Float64}
     n_events::Int
     coupling_guarantee::Symbol
+    tspan::Tuple{Float64, Float64}
+    initial_founders::Vector{IndividualRecord{ID, M}}
 end
+
+MarkedPopulationSolution{ID, M, C}(t, n, census, events, individuals, pedigree,
+                                   retcode, first_ext, n_events, coupling_guarantee) where {ID, M, C} =
+    MarkedPopulationSolution{ID, M, C}(
+        t, n, census, events, individuals, pedigree, retcode, first_ext, n_events, coupling_guarantee,
+        isempty(t) ? (0.0, 0.0) : (t[1], t[end]),
+        IndividualRecord{ID, M}[],
+    )
 
 # ---------------------------------------------------------------------------
 # ReMASTER-Style `@marked_rules` DSL for MarkedPopulationProblem (ADR-010)
@@ -801,19 +969,29 @@ function _build_marked_ruleset(entries::Vector{Tuple{Any, LineageRule, Union{Not
                 throw(ArgumentError("`channel = :$chan` is only valid on death rules (`$sp:p --> ∅`), not birth rule `$(lr.rx_tag)`."))
             birth_rule === nothing ||
                 throw(ArgumentError("@marked_rules supports at most one birth rule; got duplicate birth rule `$(lr.rx_tag)`."))
-            (isempty(lr.removals) && length(lr.offspring) == 1) ||
+            # F21: Validate exact reaction stoichiometry and parent/child shapes (no stray untagged atoms)
+            all(a -> !isempty(a.tags), lr.lhs) && all(a -> !isempty(a.tags), lr.rhs) ||
+                throw(ArgumentError("MarkedPopulationProblem birth rules require every reactant and product atom to carry a lineage tag (e.g. `$sp:p --> $sp:p + $sp:p` or `$sp:p1 + $sp:p2 --> $sp:p1 + $sp:p2 + $sp:(p1, p2)`)."))
+            (isempty(lr.removals) && isempty(lr.resources) && length(lr.offspring) == 1) ||
                 throw(ArgumentError("MarkedPopulationProblem birth rules must retain all parent(s) and produce exactly one offspring (e.g. `$sp:p --> $sp:p + $sp:p` or `$sp:p1 + $sp:p2 --> $sp:p1 + $sp:p2 + $sp:(p1, p2)`)."))
             if lr.role === :biparental_birth
-                length(lr.offspring[1].first) == 2 ||
-                    throw(ArgumentError("Biparental birth rules require exactly 2 parent tags `:(p1, p2)`; got `$(lr.offspring[1].first)`."))
+                (length(lr.lhs) == 2 && length(lr.rhs) == 3 && length(lr.continuations) == 2 &&
+                 length(lr.offspring[1].first) == 2) ||
+                    throw(ArgumentError("Biparental birth rules must have exact form `$sp:p1 + $sp:p2 --> $sp:p1 + $sp:p2 + $sp:(p1, p2)`."))
                 is_biparental = true
+            else
+                (length(lr.lhs) == 1 && length(lr.rhs) == 2 && length(lr.continuations) == 1 &&
+                 length(lr.offspring[1].first) == 1) ||
+                    throw(ArgumentError("Clonal birth rules must have exact form `$sp:p --> $sp:p + $sp:p`."))
             end
             mr = MarkedRule(rate, lr, lr.role)
             birth_rule = mr
             push!(rules, mr)
         elseif lr.role === :death
-            (length(lr.removals) == 1 && isempty(lr.continuations) && isempty(lr.offspring)) ||
-                throw(ArgumentError("MarkedPopulationProblem death rules must remove a single tagged individual (`$sp:p --> ∅`)."))
+            # F21: Validate exact death reaction shape `X:p --> ∅` (no untagged RHS survivors)
+            (length(lr.lhs) == 1 && isempty(lr.rhs) && length(lr.removals) == 1 &&
+             isempty(lr.continuations) && isempty(lr.offspring) && isempty(lr.resources)) ||
+                throw(ArgumentError("MarkedPopulationProblem death rules must have exact form `$sp:p --> ∅` (or `$sp:p --> 0`)."))
             eff_chan = if chan !== nothing
                 chan in (:intrinsic, :crowding) ||
                     throw(ArgumentError("Unsupported death channel `:$chan`; expected `:intrinsic` or `:crowding`."))
@@ -934,18 +1112,10 @@ function MarkedPopulationProblem(rules::MarkedRuleSet;
     end
 
     br_fn = if rules.birth_rule === nothing
-        (_, _, _) -> 0.0
+        _ConstantBirthRate(0.0)
     else
         r_b = rules.birth_rule.rate
-        if r_b isa Real
-            rf_b = Float64(r_b)
-            (isfinite(rf_b) && rf_b >= 0.0) || throw(ArgumentError("Birth rate must be finite and >= 0; got $rf_b."))
-            let b_const = rf_b
-                (_, _, _) -> b_const
-            end
-        else
-            r_b
-        end
+        r_b isa Real ? _ConstantBirthRate(r_b) : r_b
     end
 
     ih_obj = if rules.death_intrinsic_rule === nothing
@@ -983,6 +1153,7 @@ function MarkedPopulationProblem(rules::MarkedRuleSet;
         coupling_guarantee = coupling_guarantee,
         clock_structure = clock_structure,
         hazard_knots_fn = hazard_knots_fn,
+        require_mate = rules.is_biparental,
     )
 end
 
@@ -997,59 +1168,75 @@ mutable struct _PedigreeNode{ID}
     birth_time::Float64
     death_time::Float64
     alive::Bool
+    birth_authoritative::Bool
 end
 
-# Reconstruct the complete node table (extant + extinct ancestors & founders) from
-# sol.individuals (final living), sol.pedigree (all birth edges), and sol.events.
+# Reconstruct the complete node table (initial founders + extant + extinct ancestors & culled individuals)
+# from sol.initial_founders, sol.individuals, sol.pedigree, and sol.events (F23, F24, F25).
 function _reconstruct_pedigree_nodes(sol::MarkedPopulationSolution{ID, M, C}) where {ID, M, C}
-    t0 = isempty(sol.t) ? 0.0 : sol.t[1]
+    t0 = sol.tspan[1]
     nodes = Dict{ID, _PedigreeNode{ID}}()
 
-    # 1. Seed with extant individuals at t_end
-    for r in sol.individuals
-        nodes[r.id] = _PedigreeNode{ID}(r.id, r.parent1, r.parent2, r.birth_time, Inf, r.alive)
+    # 1. Seed with initial founders (authoritative birth_time; alive updated from sol.individuals)
+    for r in sol.initial_founders
+        nodes[r.id] = _PedigreeNode{ID}(r.id, r.parent1, r.parent2, r.birth_time, Inf, false, true)
     end
 
-    # 2. Merge all birth edges from sol.pedigree (recovers dead offspring & dead founders)
+    # 2. Merge extant individuals at t_end (authoritative alive = true and birth_time)
+    for r in sol.individuals
+        nodes[r.id] = _PedigreeNode{ID}(r.id, r.parent1, r.parent2, r.birth_time, Inf, r.alive, true)
+    end
+
+    # 3. Merge all birth edges from sol.pedigree (authoritative child birth_time; inferred founder placeholders)
     if sol.pedigree !== nothing
         for e in sol.pedigree
             if !haskey(nodes, e.child_id)
-                nodes[e.child_id] = _PedigreeNode{ID}(e.child_id, e.parent1_id, e.parent2_id, e.birth_time, Inf, false)
+                nodes[e.child_id] = _PedigreeNode{ID}(e.child_id, e.parent1_id, e.parent2_id, e.birth_time, Inf, false, true)
+            elseif !nodes[e.child_id].birth_authoritative
+                nd = nodes[e.child_id]
+                nd.parent1 = e.parent1_id
+                nd.parent2 = e.parent2_id
+                nd.birth_time = e.birth_time
+                nd.birth_authoritative = true
             end
         end
         for e in sol.pedigree
             if e.parent1_id !== nothing && !haskey(nodes, e.parent1_id)
-                nodes[e.parent1_id] = _PedigreeNode{ID}(e.parent1_id, nothing, nothing, t0, Inf, false)
+                nodes[e.parent1_id] = _PedigreeNode{ID}(e.parent1_id, nothing, nothing, t0, Inf, false, false)
             end
             if e.parent2_id !== nothing && !haskey(nodes, e.parent2_id)
-                nodes[e.parent2_id] = _PedigreeNode{ID}(e.parent2_id, nothing, nothing, t0, Inf, false)
+                nodes[e.parent2_id] = _PedigreeNode{ID}(e.parent2_id, nothing, nothing, t0, Inf, false, false)
             end
         end
     end
 
-    # 3. Merge birth, introduction, and death events from sol.events (recovers exact death times & childless dead founders)
+    # 4. Merge birth, introduction, death, and cull events from sol.events (F23, F24)
     if sol.events !== nothing
         for ev in sol.events
             sid = ev.subject_id
             sid === nothing && continue
             if ev.kind === :birth || ev.kind === :introduction
                 if !haskey(nodes, sid)
-                    nodes[sid] = _PedigreeNode{ID}(sid, ev.parent1_id, ev.parent2_id, ev.time, Inf, false)
+                    nodes[sid] = _PedigreeNode{ID}(sid, ev.parent1_id, ev.parent2_id, ev.time, Inf, false, true)
                 else
                     nd = nodes[sid]
-                    if nd.birth_time > ev.time
+                    # Explicit birth/introduction events are authoritative over inferred placeholders (F24)
+                    if !nd.birth_authoritative
                         nd.birth_time = ev.time
+                        nd.parent1 = ev.parent1_id
+                        nd.parent2 = ev.parent2_id
+                        nd.birth_authoritative = true
                     end
                 end
                 if ev.parent1_id !== nothing && !haskey(nodes, ev.parent1_id)
-                    nodes[ev.parent1_id] = _PedigreeNode{ID}(ev.parent1_id, nothing, nothing, t0, Inf, false)
+                    nodes[ev.parent1_id] = _PedigreeNode{ID}(ev.parent1_id, nothing, nothing, t0, Inf, false, false)
                 end
                 if ev.parent2_id !== nothing && !haskey(nodes, ev.parent2_id)
-                    nodes[ev.parent2_id] = _PedigreeNode{ID}(ev.parent2_id, nothing, nothing, t0, Inf, false)
+                    nodes[ev.parent2_id] = _PedigreeNode{ID}(ev.parent2_id, nothing, nothing, t0, Inf, false, false)
                 end
-            elseif ev.kind === :death_intrinsic || ev.kind === :death_crowding
+            elseif ev.kind === :death_intrinsic || ev.kind === :death_crowding || ev.kind === :cull
                 if !haskey(nodes, sid)
-                    nodes[sid] = _PedigreeNode{ID}(sid, ev.parent1_id, ev.parent2_id, t0, ev.time, false)
+                    nodes[sid] = _PedigreeNode{ID}(sid, ev.parent1_id, ev.parent2_id, t0, ev.time, false, false)
                 else
                     nd = nodes[sid]
                     nd.alive = false
@@ -1058,27 +1245,67 @@ function _reconstruct_pedigree_nodes(sol::MarkedPopulationSolution{ID, M, C}) wh
                     end
                 end
                 if ev.parent1_id !== nothing && !haskey(nodes, ev.parent1_id)
-                    nodes[ev.parent1_id] = _PedigreeNode{ID}(ev.parent1_id, nothing, nothing, t0, Inf, false)
+                    nodes[ev.parent1_id] = _PedigreeNode{ID}(ev.parent1_id, nothing, nothing, t0, Inf, false, false)
                 end
                 if ev.parent2_id !== nothing && !haskey(nodes, ev.parent2_id)
-                    nodes[ev.parent2_id] = _PedigreeNode{ID}(ev.parent2_id, nothing, nothing, t0, Inf, false)
+                    nodes[ev.parent2_id] = _PedigreeNode{ID}(ev.parent2_id, nothing, nothing, t0, Inf, false, false)
                 end
             end
         end
     end
 
-    # Deterministic order by (birth_time, id)
-    ordered = collect(values(nodes))
-    sort!(ordered; by = nd -> (nd.birth_time, nd.id))
+    # Kahn topological sort over the pedigree DAG (tie-breaking by (birth_time, id)) with cycle detection (F26)
+    raw = collect(values(nodes))
+    sort!(raw; by = nd -> (nd.birth_time, nd.id))
+    n = length(raw)
+    n <= 1 && return raw
+
+    id_to_raw = Dict{ID, Int}(nd.id => i for (i, nd) in enumerate(raw))
+    indeg = zeros(Int, n)
+    out_edges = [Int[] for _ in 1:n]
+    for (i, nd) in enumerate(raw)
+        p1i = nd.parent1 === nothing ? 0 : get(id_to_raw, nd.parent1, 0)
+        p2i = nd.parent2 === nothing ? 0 : get(id_to_raw, nd.parent2, 0)
+        if p1i > 0
+            push!(out_edges[p1i], i)
+            indeg[i] += 1
+        end
+        if p2i > 0 && p2i != p1i
+            push!(out_edges[p2i], i)
+            indeg[i] += 1
+        end
+    end
+
+    ready = BinaryMinHeap{Tuple{Float64, ID, Int}}()
+    for i in 1:n
+        if indeg[i] == 0
+            push!(ready, (raw[i].birth_time, raw[i].id, i))
+        end
+    end
+    ordered = Vector{_PedigreeNode{ID}}(undef, 0)
+    sizehint!(ordered, n)
+    while !isempty(ready)
+        _, _, u = pop!(ready)
+        push!(ordered, raw[u])
+        for v in out_edges[u]
+            indeg[v] -= 1
+            if indeg[v] == 0
+                push!(ready, (raw[v].birth_time, raw[v].id, v))
+            end
+        end
+    end
+    length(ordered) == n ||
+        throw(ArgumentError("Pedigree contains a directed cycle and is not a valid DAG."))
     return ordered
 end
 
 """
     offspring_counts(sol::MarkedPopulationSolution{ID}) -> Dict{ID, Int}
 
-Return a dictionary mapping every individual ID reconstructed from `sol` (extant
-`sol.individuals`, `sol.pedigree`, and `sol.events`) to its realized offspring count,
-counting both `parent1` and `parent2` contributions in biparental pedigrees.
+Return a dictionary mapping every individual ID reconstructed from `sol` (initial founders,
+extant `sol.individuals`, `sol.pedigree`, and `sol.events`) to its realized parental-edge
+offspring count (counting both `parent1` and `parent2` gametic contributions, including
+`+2` for selfing `parent1 == parent2`, so `sum(values(counts)) == n_clonal_births + 2 * n_biparental_births`).
 """
 function offspring_counts(sol::MarkedPopulationSolution{ID, M, C})::Dict{ID, Int} where {ID, M, C}
     nodes = _reconstruct_pedigree_nodes(sol)
@@ -1087,7 +1314,7 @@ function offspring_counts(sol::MarkedPopulationSolution{ID, M, C})::Dict{ID, Int
         if nd.parent1 !== nothing && haskey(counts, nd.parent1)
             counts[nd.parent1] += 1
         end
-        if nd.parent2 !== nothing && nd.parent2 != nd.parent1 && haskey(counts, nd.parent2)
+        if nd.parent2 !== nothing && haskey(counts, nd.parent2)
             counts[nd.parent2] += 1
         end
     end
@@ -1098,8 +1325,8 @@ end
     pedigree_summary(sol::MarkedPopulationSolution) -> NamedTuple
 
 Compute structural pedigree summary statistics across both clonal trees and biparental
-pedigree DAGs (reconstructed from `sol.individuals`, `sol.pedigree`, and `sol.events`):
-`n_total`, `n_founders`, `n_alive`, `n_extinct`, `n_clonal_births`,
+pedigree DAGs (reconstructed from `sol.initial_founders`, `sol.individuals`, `sol.pedigree`,
+and `sol.events`): `n_total`, `n_founders`, `n_alive`, `n_extinct`, `n_clonal_births`,
 `n_biparental_births`, `is_biparental`, `max_depth`, and `mean_offspring`.
 """
 function pedigree_summary(sol::MarkedPopulationSolution{ID, M, C}) where {ID, M, C}
@@ -1126,7 +1353,7 @@ function pedigree_summary(sol::MarkedPopulationSolution{ID, M, C}) where {ID, M,
             n_bip += 1
         end
     end
-    # Exact DAG generation depth (nodes are already sorted by birth_time)
+    # Exact DAG generation depth in verified topological order (F26)
     depth = zeros(Int, n_tot)
     max_d = 0
     for (i, nd) in enumerate(nodes)
@@ -1157,9 +1384,9 @@ function pedigree_summary(sol::MarkedPopulationSolution{ID, M, C}) where {ID, M,
     )
 end
 
-# Emit an extant-only clonal subtree rooted at `u` with incoming branch anchored at `t_parent`,
-# collapsing unary extinct internal ancestors so every tip lies exactly at `t_horizon`.
-function _emit_extant_clonal_subtree!(io::IO, u::Int, t_parent::Float64,
+# Iterative O(N) explicit-stack emitter for extant-only clonal subtrees (zero recursion stack overflow, F28).
+# Frame codes: 0 = enter subtree(u, t_parent), 1 = ",", 2 = "):bl", 3 = leaf(u, bl), 4 = "("
+function _emit_extant_clonal_subtree!(io::IO, u0::Int, t_parent0::Float64,
                                       children::Vector{Vector{Int}},
                                       birth_time::Vector{Float64},
                                       is_extant::BitVector,
@@ -1167,52 +1394,70 @@ function _emit_extant_clonal_subtree!(io::IO, u::Int, t_parent::Float64,
                                       t_horizon::Float64,
                                       prefix::String,
                                       digits::Union{Nothing, Int})
-    surv = Int[c for c in children[u] if has_extant[c]]
-    while !is_extant[u] && length(surv) == 1
-        u = surv[1]
-        surv = Int[c for c in children[u] if has_extant[c]]
-    end
-    if isempty(surv)
-        print(io, _escape_newick_label("$(prefix)$(u)"), ":")
-        _write_newick_bl!(io, max(0.0, t_horizon - t_parent), digits)
-        return
-    end
-    n_s = length(surv)
-    t_cur = t_parent
-    if is_extant[u]
-        split_ts = Vector{Float64}(undef, n_s)
-        for k in 1:n_s
-            c = surv[k]
-            tc = max(t_cur, birth_time[c])
-            split_ts[k] = tc
+    stack = Tuple{Int, Int, Float64}[(0, u0, t_parent0)]
+    while !isempty(stack)
+        code, u, val = pop!(stack)
+        if code == 4
             print(io, "(")
-            _emit_extant_clonal_subtree!(io, c, tc, children, birth_time, is_extant, has_extant, t_horizon, prefix, digits)
+        elseif code == 1
             print(io, ",")
-            t_cur = tc
-        end
-        print(io, _escape_newick_label("$(prefix)$(u)"), ":")
-        _write_newick_bl!(io, max(0.0, t_horizon - t_cur), digits)
-        for k in n_s:-1:1
-            t_prev = k == 1 ? t_parent : split_ts[k - 1]
+        elseif code == 2
             print(io, "):")
-            _write_newick_bl!(io, max(0.0, split_ts[k] - t_prev), digits)
-        end
-    else
-        split_ts = Vector{Float64}(undef, n_s - 1)
-        for k in 1:(n_s - 1)
-            c = surv[k]
-            tc = max(t_cur, birth_time[c])
-            split_ts[k] = tc
-            print(io, "(")
-            _emit_extant_clonal_subtree!(io, c, tc, children, birth_time, is_extant, has_extant, t_horizon, prefix, digits)
-            print(io, ",")
-            t_cur = tc
-        end
-        _emit_extant_clonal_subtree!(io, surv[n_s], t_cur, children, birth_time, is_extant, has_extant, t_horizon, prefix, digits)
-        for k in (n_s - 1):-1:1
-            t_prev = k == 1 ? t_parent : split_ts[k - 1]
-            print(io, "):")
-            _write_newick_bl!(io, max(0.0, split_ts[k] - t_prev), digits)
+            _write_newick_bl!(io, max(0.0, val), digits)
+        elseif code == 3
+            print(io, _escape_newick_label("$(prefix)$(u)"), ":")
+            _write_newick_bl!(io, max(0.0, val), digits)
+        else
+            # code == 0: enter subtree(u, t_parent = val)
+            t_parent = val
+            surv = Int[c for c in children[u] if has_extant[c]]
+            while !is_extant[u] && length(surv) == 1
+                u = surv[1]
+                surv = Int[c for c in children[u] if has_extant[c]]
+            end
+            if isempty(surv)
+                print(io, _escape_newick_label("$(prefix)$(u)"), ":")
+                _write_newick_bl!(io, max(0.0, t_horizon - t_parent), digits)
+                continue
+            end
+            n_s = length(surv)
+            if is_extant[u]
+                split_ts = Vector{Float64}(undef, n_s)
+                t_cur = t_parent
+                for k in 1:n_s
+                    t_cur = max(t_cur, birth_time[surv[k]])
+                    split_ts[k] = t_cur
+                end
+                # Push closing "):bl" tags outer-to-inner (LIFO -> emitted inner-to-outer)
+                for k in 1:n_s
+                    t_prev = k == 1 ? t_parent : split_ts[k - 1]
+                    push!(stack, (2, 0, split_ts[k] - t_prev))
+                end
+                push!(stack, (3, u, t_horizon - split_ts[n_s]))
+                for k in n_s:-1:1
+                    push!(stack, (1, 0, 0.0))
+                    push!(stack, (0, surv[k], split_ts[k]))
+                    push!(stack, (4, 0, 0.0))
+                end
+            else
+                # Extinct internal ancestor with n_s >= 2 surviving children
+                split_ts = Vector{Float64}(undef, n_s - 1)
+                t_cur = t_parent
+                for k in 1:(n_s - 1)
+                    t_cur = max(t_cur, birth_time[surv[k]])
+                    split_ts[k] = t_cur
+                end
+                for k in 1:(n_s - 1)
+                    t_prev = k == 1 ? t_parent : split_ts[k - 1]
+                    push!(stack, (2, 0, split_ts[k] - t_prev))
+                end
+                push!(stack, (0, surv[n_s], split_ts[n_s - 1]))
+                for k in (n_s - 1):-1:1
+                    push!(stack, (1, 0, 0.0))
+                    push!(stack, (0, surv[k], split_ts[k]))
+                    push!(stack, (4, 0, 0.0))
+                end
+            end
         end
     end
 end
@@ -1223,16 +1468,17 @@ end
 
 Export a clonal [`MarkedPopulationSolution`](@ref) pedigree as a dated Newick string.
 
-Pass `save_pedigree = true` (and `save_events = true` for exact death tip times) to
-`solve(...)` so extinct ancestors and death times are included.
+Pass `save_pedigree = true` (and `save_events = true` for exact death/cull tip times and
+historical `t_end < sol.tspan[2]` queries) to `solve(...)`.
 
 - When `extant_only = false` (default), includes every reconstructed individual born on
-  or before `t_horizon = something(t_end, sol.t[end])`.
+  or before `t_horizon = something(t_end, sol.tspan[2])`.
 - When `extant_only = true`, prunes extinct lineages and collapses unary extinct internal
   ancestors, yielding a dated ultrametric phylogeny over extant individuals at `t_horizon`.
 - Throws `ArgumentError` on biparental pedigrees (`parent2 !== nothing`), which form a
   pedigree DAG rather than a tree (use [`pedigree_summary`](@ref) or
-  [`offspring_counts`](@ref) instead).
+  [`offspring_counts`](@ref) instead), or on historical `extant_only = true` queries when
+  `save_events = false` and extinct individuals exist.
 """
 function to_newick(sol::MarkedPopulationSolution{ID, M, C};
                    t_end::Union{Nothing, Real} = nothing,
@@ -1246,8 +1492,12 @@ function to_newick(sol::MarkedPopulationSolution{ID, M, C};
             throw(ArgumentError("`to_newick(::MarkedPopulationSolution)` requires a clonal tree (all `parent2 === nothing`); biparental pedigrees form a DAG rather than a tree. Use `pedigree_summary(sol)` or `offspring_counts(sol)` instead."))
         end
     end
-    t_horizon = t_end === nothing ? (isempty(sol.t) ? maximum(nd.birth_time for nd in ordered) : sol.t[end]) : Float64(t_end)
+    t_horizon = t_end === nothing ? sol.tspan[2] : Float64(t_end)
     isfinite(t_horizon) || throw(ArgumentError("`to_newick` requires finite `t_end`; got $t_end."))
+    # F25: Reject historical extant_only queries when removal times were not recorded
+    if extant_only && t_horizon < sol.tspan[2] && sol.events === nothing && any(nd -> !nd.alive, ordered)
+        throw(ArgumentError("Historical `to_newick(..., t_end = $t_horizon, extant_only = true)` for t_end < tspan[2] = $(sol.tspan[2]) requires `save_events = true` so individual death/cull times are known."))
+    end
 
     n = length(ordered)
     id_to_idx = Dict{ID, Int}()
@@ -1314,7 +1564,7 @@ function to_newick(sol::MarkedPopulationSolution{ID, M, C};
         return String(take!(io))
     end
 
-    # Extant-only ultrametric tree: bottom-up propagation of `has_extant`
+    # Extant-only ultrametric tree: reverse topological propagation of `has_extant` (F26)
     has_extant = copy(is_extant)
     for i in n:-1:1
         included[i] || continue

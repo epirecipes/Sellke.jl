@@ -439,7 +439,9 @@ function _flatten_lineage_side!(tokens::Vector{Any}, ex)
 end
 
 function _parse_lineage_tag_token(tok)::Vector{Symbol}
-    if tok isa Symbol
+    if tok isa QuoteNode && tok.value isa Symbol
+        return Symbol[tok.value]
+    elseif tok isa Symbol
         return Symbol[tok]
     elseif tok isa Integer
         return Symbol[Symbol(tok)]
@@ -448,7 +450,9 @@ function _parse_lineage_tag_token(tok)::Vector{Symbol}
             throw(ArgumentError("Empty lineage tag tuple `()` is not allowed."))
         tags = Symbol[]
         for a in tok.args
-            if a isa Symbol
+            if a isa QuoteNode && a.value isa Symbol
+                push!(tags, a.value)
+            elseif a isa Symbol
                 push!(tags, a)
             elseif a isa Integer
                 push!(tags, Symbol(a))
@@ -545,10 +549,10 @@ end
 
 function _build_lineage_rule(rx_tag::Symbol, lhs::Vector{LineageAtom}, rhs::Vector{LineageAtom})::LineageRule
     lhs_tag_to_atom = Dict{Symbol, LineageAtom}()
-    resources = Symbol[]
+    untagged_lhs = Symbol[]
     for a in lhs
         if isempty(a.tags)
-            push!(resources, a.species)
+            push!(untagged_lhs, a.species)
         elseif length(a.tags) == 1
             tg = a.tags[1]
             if haskey(lhs_tag_to_atom, tg)
@@ -557,6 +561,24 @@ function _build_lineage_rule(rx_tag::Symbol, lhs::Vector{LineageAtom}, rhs::Vect
             lhs_tag_to_atom[tg] = a
         else
             throw(ArgumentError("Multi-parent tuple tag `$(a.species):($(join(string.(a.tags), ", ")))` is only allowed on the RHS (product side) of a reaction."))
+        end
+    end
+
+    # Cancel matched untagged LHS/RHS multiplicities so unconsumed catalysts (e.g. M in
+    # `S + I:p + M --> I:p + I:p + M`) are excluded from net-consumed `resources` (F34).
+    untagged_rhs_counts = Dict{Symbol, Int}()
+    for a in rhs
+        if isempty(a.tags)
+            untagged_rhs_counts[a.species] = get(untagged_rhs_counts, a.species, 0) + 1
+        end
+    end
+    resources = Symbol[]
+    for sp in untagged_lhs
+        cnt = get(untagged_rhs_counts, sp, 0)
+        if cnt > 0
+            untagged_rhs_counts[sp] = cnt - 1
+        else
+            push!(resources, sp)
         end
     end
 

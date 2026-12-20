@@ -60,6 +60,7 @@ struct LineageAtom
 end
 
 Base.:(==)(a::LineageAtom, b::LineageAtom) = a.species == b.species && a.tags == b.tags
+Base.hash(a::LineageAtom, h::UInt) = hash(a.tags, hash(a.species, hash(:LineageAtom, h)))
 
 """
     LineageRule
@@ -230,8 +231,10 @@ end
 """
     sellke_extend(rs1::ReactionSystem, rs2::ReactionSystem)
 
-Extends `rs2` with `rs1` via `ModelingToolkitBase.extend` and merges any system-level
-`SellkeSystemMetadata` from both systems (detecting conflicting keys as hard errors).
+Extends incomplete `ReactionSystem` components (e.g. built with `Catalyst.@network_component`)
+via `ModelingToolkitBase.extend` and merges any system-level `SellkeSystemMetadata` from both
+systems (detecting conflicting keys as hard errors). Complete systems returned directly by
+`@sellke_network` / `@reaction_network` cannot be passed to `ModelingToolkitBase.extend`.
 """
 function sellke_extend(rs1::ReactionSystem, rs2::ReactionSystem)
     merged_sys = ModelingToolkitBase.extend(rs1, rs2)

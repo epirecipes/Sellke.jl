@@ -1351,11 +1351,30 @@ function _analyze_donor_linearity(report::CompilationReport, groups::Vector{_Dri
                 h_sub = Symbolics.substitute(sc.per_capita_hazards[r_idx], subs_map)
                 h_chk = _is_symbolically_zero(h_sub) ? sc.per_capita_hazards[r_idx] : h_sub
 
-                # Honor explicit ReMASTER-style `:tag` LineageRule.donor_species when attached (ADR-010)
+                vars = Symbolics.get_variables(h_chk)
+                auto_deps = [si for (si, sp) in enumerate(sps) if (si in auto_set) && any(v -> isequal(v, sp), vars)]
+                driven_donor_deps = [si for (si, sp) in enumerate(sps) if !(si in auto_set) && si != grp.src_sp && any(v -> isequal(v, sp), vars)]
+
+                # Honor explicit ReMASTER-style `:tag` LineageRule when attached (ADR-010, F37-F39)
                 rx_misc = adapted.reactions[r_idx].misc
                 rx_tag = (rx_misc isa NamedTuple && haskey(rx_misc, :sellke_rx)) ? Symbol(rx_misc.sellke_rx) : nothing
                 lr = (lrules !== nothing && rx_tag !== nothing) ? get(lrules, rx_tag, nothing) : nothing
-                if lr !== nothing && lr.donor_species !== nothing
+                if lr !== nothing
+                    # F37: Reject non-autonomous driven species in hazard even when a donor tag is present
+                    if !isempty(driven_donor_deps)
+                        d_nms = [adapted.species_names[si] for si in driven_donor_deps]
+                        return (false, rx_donor_sp, "TransmissionTree does not support driven infectious donor species $d_nms in reaction `$(adapted.reactions[r_idx].id)`.")
+                    end
+                    # F39: Never silently fall through to single-donor heuristic on biparental/non-uniparental rules
+                    if lr.donor_species === nothing
+                        return (false, rx_donor_sp, "TransmissionTree requires a uniparental donor on infection reaction `$(adapted.reactions[r_idx].id)`; got LineageRule role `:$(lr.role)`.")
+                    end
+                    # F38: Verify the declared offspring species matches the net infection destination
+                    dst_r = sc.reaction_dests[r_idx]
+                    dst_sym = dst_r === nothing ? nothing : adapted.species_names[dst_r]
+                    if dst_sym === nothing || length(lr.offspring) != 1 || lr.offspring[1].second.species !== dst_sym
+                        return (false, rx_donor_sp, "LineageRule offspring on reaction `$(adapted.reactions[r_idx].id)` does not match net infection destination `$(dst_sym)`.")
+                    end
                     d_sp = findfirst(==(lr.donor_species), adapted.species_names)
                     if d_sp === nothing || !(d_sp in auto_set)
                         return (false, rx_donor_sp, "LineageRule declared donor species `$(lr.donor_species)` in reaction `$(adapted.reactions[r_idx].id)` is not an active autonomous species.")
@@ -1371,9 +1390,6 @@ function _analyze_donor_linearity(report::CompilationReport, groups::Vector{_Dri
                     end
                 end
 
-                vars = Symbolics.get_variables(h_chk)
-                auto_deps = [si for (si, sp) in enumerate(sps) if (si in auto_set) && any(v -> isequal(v, sp), vars)]
-                driven_donor_deps = [si for (si, sp) in enumerate(sps) if !(si in auto_set) && si != grp.src_sp && any(v -> isequal(v, sp), vars)]
                 if !isempty(driven_donor_deps)
                     d_nms = [adapted.species_names[si] for si in driven_donor_deps]
                     return (false, rx_donor_sp, "TransmissionTree does not support driven infectious donor species $d_nms in reaction `$(adapted.reactions[r_idx].id)`.")
