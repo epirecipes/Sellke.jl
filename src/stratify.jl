@@ -13,6 +13,76 @@ function _make_strat_species(nm::Symbol, t_iv)
     return Catalyst.tospecies(Symbolics.variable(nm; T = Symbolics.FnType{Tuple, Real, Nothing})(t_iv))
 end
 
+function _lift_lineage_atom(a::LineageAtom, lbl::Symbol)::LineageAtom
+    return LineageAtom(Symbol(a.species, :_, lbl), copy(a.tags))
+end
+
+function _lift_lineage_rule(lr::LineageRule, new_tag::Symbol, s_label::Symbol,
+                            donor_label::Union{Nothing, Symbol} = nothing,
+                            donor_base::Union{Nothing, Symbol} = nothing)::LineageRule
+    if donor_label === nothing || donor_base === nothing || donor_label === s_label
+        lhs = LineageAtom[_lift_lineage_atom(a, s_label) for a in lr.lhs]
+        rhs = LineageAtom[_lift_lineage_atom(a, s_label) for a in lr.rhs]
+        cont = Pair{LineageAtom, LineageAtom}[
+            _lift_lineage_atom(p.first, s_label) => _lift_lineage_atom(p.second, s_label)
+            for p in lr.continuations
+        ]
+        off = Pair{Vector{Symbol}, LineageAtom}[
+            copy(p.first) => _lift_lineage_atom(p.second, s_label)
+            for p in lr.offspring
+        ]
+        rem = LineageAtom[_lift_lineage_atom(a, s_label) for a in lr.removals]
+        res = Symbol[Symbol(sp, :_, s_label) for sp in lr.resources]
+        ds = lr.donor_species === nothing ? nothing : Symbol(lr.donor_species, :_, s_label)
+        return LineageRule(new_tag, lhs, rhs, cont, off, rem, res, ds, lr.role)
+    end
+    # Cross-stratum lift: donor atoms (LHS tagged donor + RHS donor continuation) -> donor_label;
+    # recipient resources and newborn offspring -> s_label.
+    donor_tags = Set{Symbol}()
+    lhs = LineageAtom[]
+    for a in lr.lhs
+        if !isempty(a.tags) && a.species === donor_base
+            push!(donor_tags, a.tags[1])
+            push!(lhs, _lift_lineage_atom(a, donor_label))
+        else
+            push!(lhs, _lift_lineage_atom(a, s_label))
+        end
+    end
+    rem_cont = Dict{LineageAtom, Int}()
+    for p in lr.continuations
+        if !isempty(p.first.tags) && p.first.tags[1] in donor_tags
+            rem_cont[p.second] = get(rem_cont, p.second, 0) + 1
+        end
+    end
+    rhs = LineageAtom[]
+    for a in lr.rhs
+        cnt = get(rem_cont, a, 0)
+        if cnt > 0
+            rem_cont[a] = cnt - 1
+            push!(rhs, _lift_lineage_atom(a, donor_label))
+        else
+            push!(rhs, _lift_lineage_atom(a, s_label))
+        end
+    end
+    cont = Pair{LineageAtom, LineageAtom}[]
+    for p in lr.continuations
+        lbl = (!isempty(p.first.tags) && p.first.tags[1] in donor_tags) ? donor_label : s_label
+        push!(cont, _lift_lineage_atom(p.first, lbl) => _lift_lineage_atom(p.second, lbl))
+    end
+    off = Pair{Vector{Symbol}, LineageAtom}[
+        copy(p.first) => _lift_lineage_atom(p.second, s_label)
+        for p in lr.offspring
+    ]
+    rem = LineageAtom[
+        _lift_lineage_atom(a, (!isempty(a.tags) && a.tags[1] in donor_tags) ? donor_label : s_label)
+        for a in lr.removals
+    ]
+    res = Symbol[Symbol(sp, :_, s_label) for sp in lr.resources]
+    ds = lr.donor_species === nothing ? nothing :
+         (lr.donor_species === donor_base ? Symbol(lr.donor_species, :_, donor_label) : Symbol(lr.donor_species, :_, s_label))
+    return LineageRule(new_tag, lhs, rhs, cont, off, rem, res, ds, lr.role)
+end
+
 function _make_strat_param(nm::Symbol)
     v = Symbolics.variable(nm)
     if isdefined(Catalyst, :toparam)
@@ -303,6 +373,7 @@ function _stratify_impl(rn, adapted, axis_name, labels, K, mixing, split_params,
     # 3. Expand reactions and build tag mapping for SellkeSystemMetadata
     new_rxs = Catalyst.Reaction[]
     old_to_new_tags = Dict{Tuple{Symbol, Int}, Symbol}()  # (old_tag, stratum_idx) => new_tag
+    new_lineage_rules = Dict{Symbol, LineageRule}()
     tag_counter = Ref(0)
     function _fresh_strat_tag(old_tag::Symbol, s::Int)
         tag_counter[] += 1
@@ -311,17 +382,23 @@ function _stratify_impl(rn, adapted, axis_name, labels, K, mixing, split_params,
         return nt
     end
 
-    function _clone_misc(old_misc, s::Int)
+    function _clone_misc(old_misc, s::Int; donor_s::Int = 0, donor_base::Union{Nothing, Symbol} = nothing)
         old_misc === nothing && return nothing
         if old_misc isa NamedTuple && haskey(old_misc, :sellke_rx) && old_misc.sellke_rx isa Symbol
-            nt = _fresh_strat_tag(old_misc.sellke_rx, s)
+            old_tag = old_misc.sellke_rx
+            nt = _fresh_strat_tag(old_tag, s)
+            if meta !== nothing && haskey(meta.lineage_rules, old_tag)
+                d_lbl = donor_s > 0 ? labels[donor_s] : nothing
+                new_lineage_rules[nt] = _lift_lineage_rule(meta.lineage_rules[old_tag], nt, labels[s], d_lbl, donor_base)
+            end
             return merge(old_misc, (sellke_rx = nt,))
         end
         return old_misc
     end
 
     orig_cat_rxs = Catalyst.reactions(isempty(ModelingToolkitBase.get_systems(rn)) ? rn : Catalyst.flatten(rn))
-    function _clone_rx_meta(r_idx::Int, old_misc, s::Int, sd::Dict{Any, Any})
+    function _clone_rx_meta(r_idx::Int, old_misc, s::Int, sd::Dict{Any, Any};
+                            donor_s::Int = 0, donor_base::Union{Nothing, Symbol} = nothing)
         out = Pair{Symbol, Any}[]
         om = orig_cat_rxs[r_idx].metadata
         if !isempty(om)
@@ -335,7 +412,7 @@ function _stratify_impl(rn, adapted, axis_name, labels, K, mixing, split_params,
                 push!(out, k => v)
             end
         end
-        rmeta = _clone_misc(old_misc, s)
+        rmeta = _clone_misc(old_misc, s; donor_s = donor_s, donor_base = donor_base)
         rmeta !== nothing && push!(out, :misc => rmeta)
         return out
     end
@@ -457,7 +534,7 @@ function _stratify_impl(rn, adapted, axis_name, labels, K, mixing, split_params,
                 r_prods = prod_ord
                 r_prod_s = Int[prod_acc[sp_v] for sp_v in prod_ord]
 
-                meta_vec = _clone_rx_meta(r_idx, rx.misc, s, sd)
+                meta_vec = _clone_rx_meta(r_idx, rx.misc, s, sd; donor_s = i, donor_base = adapted.species_names[cat_idx])
                 kw = isempty(meta_vec) ? NamedTuple() : (metadata = meta_vec,)
                 push!(new_rxs, Catalyst.Reaction(r_rate, r_subs, r_prods, r_sub_s, r_prod_s; kw...))
             end
@@ -477,7 +554,7 @@ function _stratify_impl(rn, adapted, axis_name, labels, K, mixing, split_params,
                 r_prods = isempty(pos_net) ? nothing : Any[sp_mat[pi, s] for (pi, _) in pos_net]
                 r_prod_s = isempty(pos_net) ? nothing : Int[dn for (_, dn) in pos_net]
 
-                meta_vec = _clone_rx_meta(r_idx, rx.misc, s, sd)
+                meta_vec = _clone_rx_meta(r_idx, rx.misc, s, sd; donor_s = i, donor_base = adapted.species_names[donor_idx])
                 kw = isempty(meta_vec) ? (only_use_rate = rx.only_use_rate,) :
                      (only_use_rate = rx.only_use_rate, metadata = meta_vec)
                 push!(new_rxs, Catalyst.Reaction(r_rate, r_subs, r_prods, r_sub_s, r_prod_s; kw...))
@@ -613,7 +690,8 @@ function _stratify_impl(rn, adapted, axis_name, labels, K, mixing, split_params,
             meta.interventions
         end
         new_meta = SellkeSystemMetadata(new_rx_specs, new_sp_specs, new_notes,
-                                        nothing, new_bounds, new_desc, new_ivs)
+                                        nothing, new_bounds, new_desc, new_ivs,
+                                        new_lineage_rules)
     end
 
     # 5. Lift @observables (substituting each base species -> total across strata) and defaults

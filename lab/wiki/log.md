@@ -2,6 +2,21 @@
 
 Chronological log of planning, literature synthesis, architecture decisions, and implementation progress for **Sellke.jl** (newest first).
 
+## 2026-12-20 (ADR-010 Phase 2 & Vignette 30: Stratification Lineage Lifting, Pedigree Newick/DAG Diagnostics & Marked-Population Vignette)
+
+- **Stratification Lifting of `LineageRule` (`src/stratify.jl`):**
+  - Added `_lift_lineage_atom` / `_lift_lineage_rule` and wired them into `stratify(...)` so every lifted single-stratum reaction preserves its `sellke_rx`-paired `LineageRule` and every cross-stratum `(recipient s, donor i)` transmission reaction receives an exact lifted `LineageRule` attributing continuation and `donor_species` to stratum `i` and newborn offspring/resources to stratum `s`.
+- **Pedigree Diagnostics & Clonal Newick Export (`src/marked_events.jl`, `src/experimental.jl`):**
+  - Audited `MarkedPopulationSolution` (catching that `sol.individuals` stores final living individuals while extinct ancestors/founders live in `sol.pedigree` and `sol.events`) and implemented `_reconstruct_pedigree_nodes` to recover the complete ancestor–descendant graph.
+  - Added and exported `offspring_counts(sol)`, `pedigree_summary(sol)` (supporting both clonal trees and biparental pedigree DAGs with exact topological `max_depth`), and extended `Sellke.to_newick(::MarkedPopulationSolution; extant_only = false)` supporting both complete sampled phylogenies and unary-collapsed ultrametric extant-only phylogenies while rejecting biparental DAGs with `ArgumentError`.
+- **Vignette 30 & Docs (`vignettes/30_marked_populations_and_remaster_lineages.qmd`, `vignettes/index.qmd`, `docs/src/vignettes.md`):**
+  - Authored and registered Vignette 30 demonstrating ReMASTER `:tag` rules in `@sellke_network`, multi-catalyst `TransmissionTree` disambiguation, `stratify` lineage lifting, `@marked_rules` + `MarkedPopulationProblem` (`MarkedHeapSolver` vs. `MarkedScanSolver`, `QuadraticRampHazard`), lineage-keyed counterfactual coupling, clonal ultrametric Newick export, and biparental pedigree DAG diagnostics.
+- **Verification (100% GREEN):**
+  - `test_remaster_lineage.jl`: **`452 / 452` PASS** (including cross-stratum `stratify` lifting, `TransmissionTree`, Newick root-to-tip ultrametricity parser checks, and biparental DAG checks).
+  - `test_dsl_v2.jl` + `test_marked_individual.jl`: **`2,418 / 2,418` PASS**.
+  - `vignettes/verify_vignettes.jl 30`: **`1 / 1` PASS** (`7` cells, `0` errors, `38.9s`).
+  - `docs/make.jl`: **PASS** (`exit 0`, zero docstring/`@ref` warnings).
+
 ## 2026-12-20 (ADR-010: ReMASTER-Style `:tag` Parent–Child Lineage Syntax in `@sellke_network`, `SellkeIndividual`, and `Sellke.Experimental.@marked_rules`)
 
 - **Logged [`ADR-010`](decisions/adr-010-remaster-lineage-syntax.md)** defining declarative ReMASTER-style `:tag` and `:(p1, p2)` parent–child lineage annotations across both compartmental `@sellke_network` epidemic models and continuous-mark `MarkedPopulationProblem` models in `Sellke.Experimental`.

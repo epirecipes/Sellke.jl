@@ -1,6 +1,6 @@
 # Vignettes
 
-The vignettes are 29 executable Quarto documents (Julia engine) in the `vignettes/` directory of the repository, organized into eight parts. They are rendered by the Documentation workflow and bundled into this site; the links below open the rendered HTML pages. To render them locally:
+The vignettes are 30 executable Quarto documents (Julia engine) in the `vignettes/` directory of the repository, organized into eight parts. They are rendered by the Documentation workflow and bundled into this site; the links below open the rendered HTML pages. To render them locally:
 
 ```sh
 cd vignettes
@@ -92,6 +92,7 @@ End-to-end continuous-time operational outbreak modeling combining non-Markovian
 | # | Vignette | Core Capabilities Covered |
 |--:|---|---|
 | 29 | [State-Triggered & Mass Asymptomatic Testing Control in Structured Settings](vignettes/29_mass_asymptomatic_testing_and_control.html) *(Builds on: 4, 6–7, 12, 21)* | Non-Markovian presymptomatic/asymptomatic facility outbreaks (`@branch`), scheduled vs. state-triggered mass testing & isolation (`@interventions`), frequency vs. sensitivity vs. turnaround delay, `MultiLayer` nested cell-and-wing cohorting, imperfect `PrevalenceSurvey` screening |
+| 30 | [Marked Population Processes & ReMASTER-Style Lineage Syntax](vignettes/30_marked_populations_and_remaster_lineages.html) *(Builds on: 4, 6, 24)* | ReMASTER-style `:tag` & `:(p1, p2)` parent–child lineage rules in `@sellke_network` and `Sellke.Experimental.@marked_rules`, multi-catalyst `TransmissionTree` disambiguation, `stratify` lineage lifting, `MarkedPopulationProblem` (`MarkedHeapSolver` vs. `MarkedScanSolver`, `QuadraticRampHazard`), lineage-keyed coupling (`LineageKey`), clonal ultrametric `to_newick` & biparental `pedigree_summary` |
 
 
 ## Scope & Feature Maturity
@@ -103,7 +104,7 @@ End-to-end continuous-time operational outbreak modeling combining non-Markovian
 | Continuous waning (`SellkeWaning`), low-rank mixing (`LowRankContact`, `build_epn`), Volterra FLLN/FCLT | 9, 13, 18 | Validated individual-based solvers and mean-field/Gaussian scaling limits on their documented model classes (acyclic DAGs for FCLT; finite-step `dt`/`dt_max` numerical discretization) |
 | Coupling, Sobol' GSA, expectation gradients, cavity, rare-event IS | 14, 19–23 | Unbiased score (autonomous Markov), auxiliary-path, cavity, and RB-IS estimators plus `O(h²)`-biased coupled FD and non-Markov FD score on supported model families; see each vignette for scope guards |
 | Non-centered, centered & ASIS Sellke MCMC / SMC | 25, 26, 28 | Research-grade inference workflows; `centered_da_mcmc` & `asis_sellke_mcmc` target single-driven-class closed Markovian models (`SellkeOrderStat`), while `ncp_elliptical_slice`, `ncp_smc` & `discrete_episode_mcmc` target closed homogeneous models mapped onto threshold, dwell & branch lanes (with strict runtime lane enforcement) |
-| `Sellke.Experimental` (`LowRankMixing`, `DSASpec`) | 13, 24 | Prototype / mean-field research modules (clearly namespaced under `Sellke.Experimental`) |
+| `Sellke.Experimental` (`LowRankMixing`, `DSASpec`, `MarkedPopulationProblem`, `@marked_rules`) | 13, 24, 30 | Prototype, mean-field, and continuous-mark population modules (clearly namespaced under `Sellke.Experimental`) |
 
 ## Which Engine or Method Should I Use?
 

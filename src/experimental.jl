@@ -9,8 +9,10 @@ using Distributions
 using DataStructures: BinaryMinHeap
 using Roots
 using SciMLBase
+import ..Sellke: to_newick
 using ..Sellke: AbstractSellkeNoise, SellkeNoise, SplitSellkeNoise,
                 LineageAtom, LineageRule, parse_lineage_reaction, _lineage_rule_expr,
+                _escape_newick_label, _write_newick_bl!, _write_newick_host!,
                 LANE_Q_IND, LANE_DWELL,
                 LANE_MARK_BIRTH, LANE_MARK_DEATH_INTRINSIC, LANE_MARK_DEATH_CROWDING,
                 LANE_MARK_MUTATION, LANE_MARK_SEGREGATION, LANE_MARK_MATE,
@@ -36,7 +38,8 @@ export LowRankMixing, lowrank_final_size,
        LinearCrowdingRate, ZeroCrowdingRate,
        MarkedRule, MarkedRuleSet, @marked_rules,
        MarkedPopulationProblem, SupportReport, supports,
-       MarkedPopulationSolution
+       MarkedPopulationSolution,
+       to_newick, offspring_counts, pedigree_summary
 
 # ---------------------------------------------------------------------------
 # 1. Low-Rank Separable Geometric Clocks (w_i' * H(t) >= Q_i in R^R)

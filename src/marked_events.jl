@@ -985,3 +985,419 @@ function MarkedPopulationProblem(rules::MarkedRuleSet;
         hazard_knots_fn = hazard_knots_fn,
     )
 end
+
+# ---------------------------------------------------------------------------
+# Pedigree Diagnostics & Clonal Newick Export (ADR-010 Phase 2)
+# ---------------------------------------------------------------------------
+
+mutable struct _PedigreeNode{ID}
+    id::ID
+    parent1::Union{Nothing, ID}
+    parent2::Union{Nothing, ID}
+    birth_time::Float64
+    death_time::Float64
+    alive::Bool
+end
+
+# Reconstruct the complete node table (extant + extinct ancestors & founders) from
+# sol.individuals (final living), sol.pedigree (all birth edges), and sol.events.
+function _reconstruct_pedigree_nodes(sol::MarkedPopulationSolution{ID, M, C}) where {ID, M, C}
+    t0 = isempty(sol.t) ? 0.0 : sol.t[1]
+    nodes = Dict{ID, _PedigreeNode{ID}}()
+
+    # 1. Seed with extant individuals at t_end
+    for r in sol.individuals
+        nodes[r.id] = _PedigreeNode{ID}(r.id, r.parent1, r.parent2, r.birth_time, Inf, r.alive)
+    end
+
+    # 2. Merge all birth edges from sol.pedigree (recovers dead offspring & dead founders)
+    if sol.pedigree !== nothing
+        for e in sol.pedigree
+            if !haskey(nodes, e.child_id)
+                nodes[e.child_id] = _PedigreeNode{ID}(e.child_id, e.parent1_id, e.parent2_id, e.birth_time, Inf, false)
+            end
+        end
+        for e in sol.pedigree
+            if e.parent1_id !== nothing && !haskey(nodes, e.parent1_id)
+                nodes[e.parent1_id] = _PedigreeNode{ID}(e.parent1_id, nothing, nothing, t0, Inf, false)
+            end
+            if e.parent2_id !== nothing && !haskey(nodes, e.parent2_id)
+                nodes[e.parent2_id] = _PedigreeNode{ID}(e.parent2_id, nothing, nothing, t0, Inf, false)
+            end
+        end
+    end
+
+    # 3. Merge birth, introduction, and death events from sol.events (recovers exact death times & childless dead founders)
+    if sol.events !== nothing
+        for ev in sol.events
+            sid = ev.subject_id
+            sid === nothing && continue
+            if ev.kind === :birth || ev.kind === :introduction
+                if !haskey(nodes, sid)
+                    nodes[sid] = _PedigreeNode{ID}(sid, ev.parent1_id, ev.parent2_id, ev.time, Inf, false)
+                else
+                    nd = nodes[sid]
+                    if nd.birth_time > ev.time
+                        nd.birth_time = ev.time
+                    end
+                end
+                if ev.parent1_id !== nothing && !haskey(nodes, ev.parent1_id)
+                    nodes[ev.parent1_id] = _PedigreeNode{ID}(ev.parent1_id, nothing, nothing, t0, Inf, false)
+                end
+                if ev.parent2_id !== nothing && !haskey(nodes, ev.parent2_id)
+                    nodes[ev.parent2_id] = _PedigreeNode{ID}(ev.parent2_id, nothing, nothing, t0, Inf, false)
+                end
+            elseif ev.kind === :death_intrinsic || ev.kind === :death_crowding
+                if !haskey(nodes, sid)
+                    nodes[sid] = _PedigreeNode{ID}(sid, ev.parent1_id, ev.parent2_id, t0, ev.time, false)
+                else
+                    nd = nodes[sid]
+                    nd.alive = false
+                    if ev.time < nd.death_time
+                        nd.death_time = ev.time
+                    end
+                end
+                if ev.parent1_id !== nothing && !haskey(nodes, ev.parent1_id)
+                    nodes[ev.parent1_id] = _PedigreeNode{ID}(ev.parent1_id, nothing, nothing, t0, Inf, false)
+                end
+                if ev.parent2_id !== nothing && !haskey(nodes, ev.parent2_id)
+                    nodes[ev.parent2_id] = _PedigreeNode{ID}(ev.parent2_id, nothing, nothing, t0, Inf, false)
+                end
+            end
+        end
+    end
+
+    # Deterministic order by (birth_time, id)
+    ordered = collect(values(nodes))
+    sort!(ordered; by = nd -> (nd.birth_time, nd.id))
+    return ordered
+end
+
+"""
+    offspring_counts(sol::MarkedPopulationSolution{ID}) -> Dict{ID, Int}
+
+Return a dictionary mapping every individual ID reconstructed from `sol` (extant
+`sol.individuals`, `sol.pedigree`, and `sol.events`) to its realized offspring count,
+counting both `parent1` and `parent2` contributions in biparental pedigrees.
+"""
+function offspring_counts(sol::MarkedPopulationSolution{ID, M, C})::Dict{ID, Int} where {ID, M, C}
+    nodes = _reconstruct_pedigree_nodes(sol)
+    counts = Dict{ID, Int}(nd.id => 0 for nd in nodes)
+    for nd in nodes
+        if nd.parent1 !== nothing && haskey(counts, nd.parent1)
+            counts[nd.parent1] += 1
+        end
+        if nd.parent2 !== nothing && nd.parent2 != nd.parent1 && haskey(counts, nd.parent2)
+            counts[nd.parent2] += 1
+        end
+    end
+    return counts
+end
+
+"""
+    pedigree_summary(sol::MarkedPopulationSolution) -> NamedTuple
+
+Compute structural pedigree summary statistics across both clonal trees and biparental
+pedigree DAGs (reconstructed from `sol.individuals`, `sol.pedigree`, and `sol.events`):
+`n_total`, `n_founders`, `n_alive`, `n_extinct`, `n_clonal_births`,
+`n_biparental_births`, `is_biparental`, `max_depth`, and `mean_offspring`.
+"""
+function pedigree_summary(sol::MarkedPopulationSolution{ID, M, C}) where {ID, M, C}
+    nodes = _reconstruct_pedigree_nodes(sol)
+    n_tot = length(nodes)
+    n_tot == 0 && return (
+        n_total = 0, n_founders = 0, n_alive = 0, n_extinct = 0,
+        n_clonal_births = 0, n_biparental_births = 0, is_biparental = false,
+        max_depth = 0, mean_offspring = 0.0,
+    )
+    n_founders = 0
+    n_alive = 0
+    n_clonal = 0
+    n_bip = 0
+    id_to_idx = Dict{ID, Int}()
+    for (i, nd) in enumerate(nodes)
+        id_to_idx[nd.id] = i
+        nd.alive && (n_alive += 1)
+        if nd.parent1 === nothing && nd.parent2 === nothing
+            n_founders += 1
+        elseif nd.parent2 === nothing
+            n_clonal += 1
+        else
+            n_bip += 1
+        end
+    end
+    # Exact DAG generation depth (nodes are already sorted by birth_time)
+    depth = zeros(Int, n_tot)
+    max_d = 0
+    for (i, nd) in enumerate(nodes)
+        d = 0
+        if nd.parent1 !== nothing
+            p1i = get(id_to_idx, nd.parent1, 0)
+            p1i > 0 && (d = max(d, depth[p1i] + 1))
+        end
+        if nd.parent2 !== nothing
+            p2i = get(id_to_idx, nd.parent2, 0)
+            p2i > 0 && (d = max(d, depth[p2i] + 1))
+        end
+        depth[i] = d
+        d > max_d && (max_d = d)
+    end
+    oc = offspring_counts(sol)
+    mean_off = sum(values(oc)) / n_tot
+    return (
+        n_total = n_tot,
+        n_founders = n_founders,
+        n_alive = n_alive,
+        n_extinct = n_tot - n_alive,
+        n_clonal_births = n_clonal,
+        n_biparental_births = n_bip,
+        is_biparental = n_bip > 0,
+        max_depth = max_d,
+        mean_offspring = mean_off,
+    )
+end
+
+# Emit an extant-only clonal subtree rooted at `u` with incoming branch anchored at `t_parent`,
+# collapsing unary extinct internal ancestors so every tip lies exactly at `t_horizon`.
+function _emit_extant_clonal_subtree!(io::IO, u::Int, t_parent::Float64,
+                                      children::Vector{Vector{Int}},
+                                      birth_time::Vector{Float64},
+                                      is_extant::BitVector,
+                                      has_extant::BitVector,
+                                      t_horizon::Float64,
+                                      prefix::String,
+                                      digits::Union{Nothing, Int})
+    surv = Int[c for c in children[u] if has_extant[c]]
+    while !is_extant[u] && length(surv) == 1
+        u = surv[1]
+        surv = Int[c for c in children[u] if has_extant[c]]
+    end
+    if isempty(surv)
+        print(io, _escape_newick_label("$(prefix)$(u)"), ":")
+        _write_newick_bl!(io, max(0.0, t_horizon - t_parent), digits)
+        return
+    end
+    n_s = length(surv)
+    t_cur = t_parent
+    if is_extant[u]
+        split_ts = Vector{Float64}(undef, n_s)
+        for k in 1:n_s
+            c = surv[k]
+            tc = max(t_cur, birth_time[c])
+            split_ts[k] = tc
+            print(io, "(")
+            _emit_extant_clonal_subtree!(io, c, tc, children, birth_time, is_extant, has_extant, t_horizon, prefix, digits)
+            print(io, ",")
+            t_cur = tc
+        end
+        print(io, _escape_newick_label("$(prefix)$(u)"), ":")
+        _write_newick_bl!(io, max(0.0, t_horizon - t_cur), digits)
+        for k in n_s:-1:1
+            t_prev = k == 1 ? t_parent : split_ts[k - 1]
+            print(io, "):")
+            _write_newick_bl!(io, max(0.0, split_ts[k] - t_prev), digits)
+        end
+    else
+        split_ts = Vector{Float64}(undef, n_s - 1)
+        for k in 1:(n_s - 1)
+            c = surv[k]
+            tc = max(t_cur, birth_time[c])
+            split_ts[k] = tc
+            print(io, "(")
+            _emit_extant_clonal_subtree!(io, c, tc, children, birth_time, is_extant, has_extant, t_horizon, prefix, digits)
+            print(io, ",")
+            t_cur = tc
+        end
+        _emit_extant_clonal_subtree!(io, surv[n_s], t_cur, children, birth_time, is_extant, has_extant, t_horizon, prefix, digits)
+        for k in (n_s - 1):-1:1
+            t_prev = k == 1 ? t_parent : split_ts[k - 1]
+            print(io, "):")
+            _write_newick_bl!(io, max(0.0, split_ts[k] - t_prev), digits)
+        end
+    end
+end
+
+"""
+    to_newick(sol::MarkedPopulationSolution; t_end = nothing, prefix = "ind_",
+              digits = nothing, extant_only = false) -> String
+
+Export a clonal [`MarkedPopulationSolution`](@ref) pedigree as a dated Newick string.
+
+Pass `save_pedigree = true` (and `save_events = true` for exact death tip times) to
+`solve(...)` so extinct ancestors and death times are included.
+
+- When `extant_only = false` (default), includes every reconstructed individual born on
+  or before `t_horizon = something(t_end, sol.t[end])`.
+- When `extant_only = true`, prunes extinct lineages and collapses unary extinct internal
+  ancestors, yielding a dated ultrametric phylogeny over extant individuals at `t_horizon`.
+- Throws `ArgumentError` on biparental pedigrees (`parent2 !== nothing`), which form a
+  pedigree DAG rather than a tree (use [`pedigree_summary`](@ref) or
+  [`offspring_counts`](@ref) instead).
+"""
+function to_newick(sol::MarkedPopulationSolution{ID, M, C};
+                   t_end::Union{Nothing, Real} = nothing,
+                   prefix::String = "ind_",
+                   digits::Union{Nothing, Int} = nothing,
+                   extant_only::Bool = false)::String where {ID, M, C}
+    ordered = _reconstruct_pedigree_nodes(sol)
+    isempty(ordered) && return "();"
+    for nd in ordered
+        if nd.parent2 !== nothing
+            throw(ArgumentError("`to_newick(::MarkedPopulationSolution)` requires a clonal tree (all `parent2 === nothing`); biparental pedigrees form a DAG rather than a tree. Use `pedigree_summary(sol)` or `offspring_counts(sol)` instead."))
+        end
+    end
+    t_horizon = t_end === nothing ? (isempty(sol.t) ? maximum(nd.birth_time for nd in ordered) : sol.t[end]) : Float64(t_end)
+    isfinite(t_horizon) || throw(ArgumentError("`to_newick` requires finite `t_end`; got $t_end."))
+
+    n = length(ordered)
+    id_to_idx = Dict{ID, Int}()
+    birth_time = Vector{Float64}(undef, n)
+    tip_time = Vector{Float64}(undef, n)
+    is_extant = falses(n)
+    for (i, nd) in enumerate(ordered)
+        id_to_idx[nd.id] = i
+        birth_time[i] = nd.birth_time
+        if isfinite(nd.death_time)
+            tip_time[i] = min(nd.death_time, t_horizon)
+            is_extant[i] = (nd.birth_time <= t_horizon) && (nd.death_time > t_horizon)
+        else
+            tip_time[i] = t_horizon
+            is_extant[i] = nd.alive && (nd.birth_time <= t_horizon)
+        end
+    end
+
+    included = Bool[birth_time[i] <= t_horizon for i in 1:n]
+    children = [Int[] for _ in 1:n]
+    roots = Int[]
+    for (i, nd) in enumerate(ordered)
+        included[i] || continue
+        p = nd.parent1 === nothing ? 0 : get(id_to_idx, nd.parent1, 0)
+        if p == 0 || !included[p]
+            push!(roots, i)
+        else
+            push!(children[p], i)
+        end
+    end
+    isempty(roots) && return "();"
+    for i in 1:n
+        sort!(children[i], by = ch -> (birth_time[ch], ordered[ch].id))
+    end
+
+    if !extant_only
+        io = IOBuffer()
+        if length(roots) == 1
+            r = roots[1]
+            t_r = birth_time[r]
+            rcs = children[r]
+            if isempty(rcs)
+                print(io, "(", _escape_newick_label("$(prefix)$(r)"), ":")
+                _write_newick_bl!(io, max(0.0, tip_time[r] - t_r), digits)
+                print(io, ");")
+            else
+                c0 = rcs[1]
+                tc0 = max(t_r, birth_time[c0])
+                print(io, "(")
+                _write_newick_host!(io, c0, tc0, 1, children, birth_time, tip_time, prefix, digits)
+                print(io, ",")
+                _write_newick_host!(io, r, tc0, 2, children, birth_time, tip_time, prefix, digits)
+                print(io, ");")
+            end
+        else
+            t_root = minimum(birth_time[r] for r in roots)
+            print(io, "(")
+            for (k, r) in enumerate(roots)
+                k > 1 && print(io, ",")
+                _write_newick_host!(io, r, t_root, 1, children, birth_time, tip_time, prefix, digits)
+            end
+            print(io, ");")
+        end
+        return String(take!(io))
+    end
+
+    # Extant-only ultrametric tree: bottom-up propagation of `has_extant`
+    has_extant = copy(is_extant)
+    for i in n:-1:1
+        included[i] || continue
+        if has_extant[i]
+            p = ordered[i].parent1 === nothing ? 0 : get(id_to_idx, ordered[i].parent1, 0)
+            if p > 0 && included[p]
+                has_extant[p] = true
+            end
+        end
+    end
+    surv_roots = Int[r for r in roots if has_extant[r]]
+    isempty(surv_roots) && return "();"
+
+    io = IOBuffer()
+    if length(surv_roots) == 1
+        r = surv_roots[1]
+        surv = Int[c for c in children[r] if has_extant[c]]
+        while !is_extant[r] && length(surv) == 1
+            r = surv[1]
+            surv = Int[c for c in children[r] if has_extant[c]]
+        end
+        if isempty(surv)
+            print(io, "(", _escape_newick_label("$(prefix)$(r)"), ":")
+            _write_newick_bl!(io, max(0.0, t_horizon - birth_time[r]), digits)
+            print(io, ");")
+        else
+            t_mrca = max(birth_time[r], birth_time[surv[1]])
+            if is_extant[r]
+                print(io, "(")
+                _emit_extant_clonal_subtree!(io, surv[1], t_mrca, children, birth_time, is_extant, has_extant, t_horizon, prefix, digits)
+                print(io, ",")
+                t_cur = t_mrca
+                rem_s = surv[2:end]
+                split_ts = Vector{Float64}(undef, length(rem_s))
+                for (k, c) in enumerate(rem_s)
+                    tc = max(t_cur, birth_time[c])
+                    split_ts[k] = tc
+                    print(io, "(")
+                    _emit_extant_clonal_subtree!(io, c, tc, children, birth_time, is_extant, has_extant, t_horizon, prefix, digits)
+                    print(io, ",")
+                    t_cur = tc
+                end
+                print(io, _escape_newick_label("$(prefix)$(r)"), ":")
+                _write_newick_bl!(io, max(0.0, t_horizon - t_cur), digits)
+                for k in length(rem_s):-1:1
+                    t_prev = k == 1 ? t_mrca : split_ts[k - 1]
+                    print(io, "):")
+                    _write_newick_bl!(io, max(0.0, split_ts[k] - t_prev), digits)
+                end
+                print(io, ");")
+            else
+                n_s = length(surv)
+                print(io, "(")
+                _emit_extant_clonal_subtree!(io, surv[1], t_mrca, children, birth_time, is_extant, has_extant, t_horizon, prefix, digits)
+                print(io, ",")
+                t_cur = t_mrca
+                split_ts = Vector{Float64}(undef, max(0, n_s - 2))
+                for k in 2:(n_s - 1)
+                    c = surv[k]
+                    tc = max(t_cur, birth_time[c])
+                    split_ts[k - 1] = tc
+                    print(io, "(")
+                    _emit_extant_clonal_subtree!(io, c, tc, children, birth_time, is_extant, has_extant, t_horizon, prefix, digits)
+                    print(io, ",")
+                    t_cur = tc
+                end
+                _emit_extant_clonal_subtree!(io, surv[n_s], t_cur, children, birth_time, is_extant, has_extant, t_horizon, prefix, digits)
+                for k in (n_s - 2):-1:1
+                    t_prev = k == 1 ? t_mrca : split_ts[k - 1]
+                    print(io, "):")
+                    _write_newick_bl!(io, max(0.0, split_ts[k] - t_prev), digits)
+                end
+                print(io, ");")
+            end
+        end
+    else
+        t_root = minimum(birth_time[r] for r in surv_roots)
+        print(io, "(")
+        for (k, r) in enumerate(surv_roots)
+            k > 1 && print(io, ",")
+            _emit_extant_clonal_subtree!(io, r, t_root, children, birth_time, is_extant, has_extant, t_horizon, prefix, digits)
+        end
+        print(io, ");")
+    end
+    return String(take!(io))
+end

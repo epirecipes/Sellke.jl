@@ -418,4 +418,216 @@ using Sellke.Experimental
             end
         end
     end
+
+    @testset "5. Stratification lifting of LineageRule (ADR-010 Phase 2)" begin
+        rn_base = @sellke_network begin
+            β, S + I:p --> I:p + E:p
+            ~ Gamma(3.0, 0.5), E:p --> I:p
+            γ, I:p --> R:p
+        end
+        M = [2.0 0.5; 0.5 1.5]
+        rn_age = stratify(rn_base, :age => [:child, :adult]; mixing = M, split_params = [:γ])
+        lrs = get_lineage_rules(rn_age)
+        # 4 cross-stratum transmission rules (2x2) + 2 E->I transitions + 2 I->R transitions = 8
+        @test length(lrs) == 8
+
+        trans_rules = [lr for lr in values(lrs) if lr.role == :transmission]
+        @test length(trans_rules) == 4
+        # Check exact (recipient_resource, donor_species, offspring_species) quadruples
+        triples = Set((lr.resources[1], lr.donor_species, lr.offspring[1].second.species) for lr in trans_rules)
+        @test triples == Set([
+            (:S_child, :I_child, :E_child),
+            (:S_child, :I_adult, :E_child),
+            (:S_adult, :I_child, :E_adult),
+            (:S_adult, :I_adult, :E_adult),
+        ])
+        # Verify continuations match donor stratum on cross-stratum rules
+        for lr in trans_rules
+            @test length(lr.continuations) == 1
+            @test lr.continuations[1].first.species == lr.donor_species
+            @test lr.continuations[1].second.species == lr.donor_species
+        end
+
+        # Verify lifted E->I PassageSpec shares its sellke_rx tag with its lifted LineageRule
+        meta_age = get_sellke_metadata(rn_age)
+        ps_tags = [k for (k, v) in meta_age.reaction_specs if v isa PassageSpec]
+        @test length(ps_tags) == 2
+        for t_ps in ps_tags
+            @test haskey(lrs, t_ps)
+            @test lrs[t_ps].role == :transition
+        end
+
+        # Simulate stratified network with SellkeIndividual + save_transmission_tree = true
+        u0_age = [:S_child => 40, :E_child => 0, :I_child => 2, :R_child => 0,
+                  :S_adult => 40, :E_adult => 0, :I_adult => 2, :R_adult => 0]
+        p_age = [:β => 0.015, :γ_child => 0.35, :γ_adult => 0.25]
+        sol_age = solve(
+            SellkeProblem(rn_age, u0_age, (0.0, 20.0), p_age; noise = SellkeNoise(314, 1)),
+            SellkeIndividual(); save_transmission_tree = true
+        )
+        @test sol_age.retcode == SciMLBase.ReturnCode.Success
+        @test sol_age.transmission_tree !== nothing
+        @test count(>(0), sol_age.transmission_tree.infector) > 0
+        @test all(d -> d in (:I_child, :I_adult),
+                  sol_age.transmission_tree.donor_compartment[sol_age.transmission_tree.infector .> 0])
+    end
+
+    @testset "6. MarkedPopulationSolution pedigree_summary, offspring_counts & to_newick" begin
+        # Minimal Newick root-to-tip distance helper to verify valid syntax & ultrametricity
+        function _newick_root_to_tip_distances(nwk::String)
+            endswith(nwk, ";") || error("Missing trailing semicolon")
+            s = nwk[1:end-1]
+            pos = Ref(1)
+            tips = Tuple{String, Float64}[]
+            function parse_node(depth_bl::Float64)
+                if pos[] <= length(s) && s[pos[]] == '('
+                    pos[] += 1
+                    sub_tips_start = length(tips) + 1
+                    parse_node(0.0)
+                    while pos[] <= length(s) && s[pos[]] == ','
+                        pos[] += 1
+                        parse_node(0.0)
+                    end
+                    s[pos[]] == ')' || error("Unbalanced parentheses at $(pos[])")
+                    pos[] += 1
+                    # optional internal label + branch length
+                    bl = 0.0
+                    while pos[] <= length(s) && !(s[pos[]] in (',', ')', ':'))
+                        pos[] += 1
+                    end
+                    if pos[] <= length(s) && s[pos[]] == ':'
+                        pos[] += 1
+                        bstart = pos[]
+                        while pos[] <= length(s) && !(s[pos[]] in (',', ')'))
+                            pos[] += 1
+                        end
+                        bl = parse(Float64, s[bstart:(pos[] - 1)])
+                        @test bl >= 0.0
+                    end
+                    for k in sub_tips_start:length(tips)
+                        tips[k] = (tips[k][1], tips[k][2] + bl + depth_bl)
+                    end
+                else
+                    lstart = pos[]
+                    while pos[] <= length(s) && !(s[pos[]] in (',', ')', ':'))
+                        pos[] += 1
+                    end
+                    lbl = s[lstart:(pos[] - 1)]
+                    bl = 0.0
+                    if pos[] <= length(s) && s[pos[]] == ':'
+                        pos[] += 1
+                        bstart = pos[]
+                        while pos[] <= length(s) && !(s[pos[]] in (',', ')'))
+                            pos[] += 1
+                        end
+                        bl = parse(Float64, s[bstart:(pos[] - 1)])
+                        @test bl >= 0.0
+                    end
+                    push!(tips, (lbl, bl + depth_bl))
+                end
+            end
+            parse_node(0.0)
+            @test pos[] == length(s) + 1
+            return tips
+        end
+
+        # 6a. Clonal tree (single founder + multiple founders, with births & deaths)
+        clonal_rules = @marked_rules begin
+            0.8, X:p --> X:p + X:p
+            ConstantHazard(0.35), X:p --> ∅
+            LinearCrowdingRate(40.0), X:p --> ∅
+        end
+        off_c(p1, p2, state, t, draws) = p1.mark + 0.05 * draw_mutation_normal(draws, 1)
+
+        # Single founder clonal tree
+        prob_1f = MarkedPopulationProblem(
+            clonal_rules;
+            initial_individuals = [founder_individual(1, 0.0)],
+            tspan = (0.0, 5.0),
+            offspring_mark = off_c,
+            noise = SellkeNoise(901, 1),
+        )
+        sol_1f = solve(prob_1f, MarkedHeapSolver(); save_events = true, save_pedigree = true)
+        ps_1f = pedigree_summary(sol_1f)
+        @test ps_1f.n_founders == 1
+        @test !ps_1f.is_biparental
+        @test ps_1f.n_biparental_births == 0
+        @test ps_1f.n_clonal_births == length(sol_1f.pedigree)
+        @test ps_1f.n_alive == length(sol_1f.individuals)
+        @test ps_1f.n_total == ps_1f.n_alive + ps_1f.n_extinct
+        @test ps_1f.max_depth >= 1
+        oc_1f = offspring_counts(sol_1f)
+        @test sum(values(oc_1f)) == ps_1f.n_clonal_births
+
+        nwk_full = to_newick(sol_1f; prefix = "c_")
+        tips_full = _newick_root_to_tip_distances(nwk_full)
+        @test length(tips_full) == ps_1f.n_total
+        @test all(t -> startswith(t[1], "c_"), tips_full)
+
+        if ps_1f.n_alive >= 2
+            nwk_ext = to_newick(sol_1f; prefix = "e_", extant_only = true)
+            tips_ext = _newick_root_to_tip_distances(nwk_ext)
+            @test length(tips_ext) == ps_1f.n_alive
+            # Ultrametricity: all extant tips equidistant from MRCA!
+            d0 = tips_ext[1][2]
+            @test all(t -> isapprox(t[2], d0; atol = 1e-9), tips_ext)
+        end
+
+        # Multi-founder clonal forest (tests extinct founders + multi-root ultrametricity)
+        prob_mf = MarkedPopulationProblem(
+            clonal_rules;
+            initial_individuals = [founder_individual(i, 0.1 * i) for i in 1:6],
+            tspan = (0.0, 4.0),
+            offspring_mark = off_c,
+            noise = SellkeNoise(902, 1),
+        )
+        sol_mf = solve(prob_mf, MarkedHeapSolver(); save_events = true, save_pedigree = true)
+        ps_mf = pedigree_summary(sol_mf)
+        @test ps_mf.n_founders == 6
+        @test ps_mf.n_total >= 6 + length(sol_mf.pedigree) - 0
+        @test ps_mf.n_alive == length(sol_mf.individuals)
+        nwk_mf_full = to_newick(sol_mf)
+        tips_mf_full = _newick_root_to_tip_distances(nwk_mf_full)
+        @test length(tips_mf_full) == ps_mf.n_total
+        nwk_mf_ext = to_newick(sol_mf; extant_only = true)
+        tips_mf_ext = _newick_root_to_tip_distances(nwk_mf_ext)
+        @test length(tips_mf_ext) == ps_mf.n_alive
+        # Multi-root extant tree anchored at t_root = 0.0 -> all extant tips at distance 4.0!
+        @test all(t -> isapprox(t[2], 4.0; atol = 1e-9), tips_mf_ext)
+
+        # 6b. Biparental pedigree DAG: pedigree_summary & offspring_counts succeed; to_newick rejects
+        bip_rules = @marked_rules begin
+            0.7, X:p1 + X:p2 --> X:p1 + X:p2 + X:(p1, p2)
+            ConstantHazard(0.2), X:p --> ∅
+            LinearCrowdingRate(50.0), X:p --> ∅
+        end
+        mate_fn = function (p1, candidates, state, t, draws)
+            elig = [r for r in candidates if r.id != p1.id]
+            isempty(elig) && return nothing
+            u = draw_mate_uniform(draws, 1)
+            return elig[clamp(floor(Int, u * length(elig)) + 1, 1, length(elig))]
+        end
+        off_b(p1, p2, state, t, draws) =
+            0.5 * (p1.mark + (p2 === nothing ? p1.mark : p2.mark)) +
+            0.1 * draw_segregation_normal(draws, 1)
+        prob_bip = MarkedPopulationProblem(
+            bip_rules;
+            initial_individuals = [founder_individual(i, 0.1 * i) for i in 1:6],
+            tspan = (0.0, 4.0),
+            offspring_mark = off_b,
+            mate_selector = mate_fn,
+            noise = SellkeNoise(903, 1),
+        )
+        sol_bip = solve(prob_bip, MarkedHeapSolver(); save_events = true, save_pedigree = true)
+        ps_bip = pedigree_summary(sol_bip)
+        @test ps_bip.is_biparental
+        @test ps_bip.n_founders == 6
+        @test ps_bip.n_biparental_births == length(sol_bip.pedigree)
+        @test ps_bip.n_biparental_births > 0
+        @test ps_bip.max_depth >= 1
+        oc_bip = offspring_counts(sol_bip)
+        # Each outcrossing biparental child contributes +1 to parent1 and +1 to parent2
+        @test sum(values(oc_bip)) == 2 * ps_bip.n_biparental_births
+        @test_throws ArgumentError to_newick(sol_bip)
+    end
 end
