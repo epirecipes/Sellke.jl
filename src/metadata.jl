@@ -292,46 +292,53 @@ function sellke_extend(rs1::ReactionSystem, rs2::ReactionSystem)
     m1 = get_sellke_metadata(rs1)
     m2 = get_sellke_metadata(rs2)
 
-    # W28: Detect structurally merged Catalyst reactions carrying conflicting or dropped LineageRules
+    # W28 / X13: Group ALL reactions by structural signature (both within and across components)
+    # so duplicate same-signature reactions inside one component never silently overwrite earlier rules.
+    surviving_tags_by_sig = Dict{Any, Set{Symbol}}()
     surviving_tags = Set{Symbol}()
     for rx in Catalyst.reactions(merged_sys)
+        sig = _rx_structural_sig(rx)
         tg = _rx_sellke_tag(rx)
-        tg !== nothing && push!(surviving_tags, tg)
+        if tg !== nothing
+            push!(surviving_tags, tg)
+            push!(get!(surviving_tags_by_sig, sig, Set{Symbol}()), tg)
+        end
     end
-    sig_to_lr1 = Dict{Any, Tuple{Symbol, LineageRule}}()
-    if m1 !== nothing && !isempty(m1.lineage_rules)
-        for rx in Catalyst.reactions(rs1)
+
+    sig_rules = Dict{Any, Vector{Tuple{Symbol, LineageRule}}}()
+    for (rs_i, mi) in ((rs1, m1), (rs2, m2))
+        (mi === nothing || isempty(mi.lineage_rules)) && continue
+        for rx in Catalyst.reactions(rs_i)
             tg = _rx_sellke_tag(rx)
-            if tg !== nothing && haskey(m1.lineage_rules, tg)
-                sig_to_lr1[_rx_structural_sig(rx)] = (tg, m1.lineage_rules[tg])
+            if tg !== nothing && haskey(mi.lineage_rules, tg)
+                push!(get!(sig_rules, _rx_structural_sig(rx), Tuple{Symbol, LineageRule}[]),
+                      (tg, mi.lineage_rules[tg]))
             end
         end
     end
-    sig_to_lr2 = Dict{Any, Tuple{Symbol, LineageRule}}()
-    if m2 !== nothing && !isempty(m2.lineage_rules)
-        for rx in Catalyst.reactions(rs2)
-            tg = _rx_sellke_tag(rx)
-            if tg !== nothing && haskey(m2.lineage_rules, tg)
-                sig_to_lr2[_rx_structural_sig(rx)] = (tg, m2.lineage_rules[tg])
-            end
-        end
-    end
+
     dropped_dup_tags = Set{Symbol}()
-    for (sig, (tg1, lr1)) in sig_to_lr1
-        if haskey(sig_to_lr2, sig)
-            tg2, lr2 = sig_to_lr2[sig]
-            if !_lineage_rule_semantics_equal(lr1, lr2)
-                throw(ArgumentError("Conflicting LineageRule metadata on structurally identical reaction merged during sellke_extend: `$(lr1.rx_tag)` (role `:$(lr1.role)`) vs `$(lr2.rx_tag)` (role `:$(lr2.role)`)."))
+    for (sig, entries) in sig_rules
+        tg0, lr0 = entries[1]
+        for idx in 2:length(entries)
+            tgk, lrk = entries[idx]
+            if !_lineage_rule_semantics_equal(lr0, lrk)
+                throw(ArgumentError("Conflicting LineageRule metadata on structurally identical reaction merged during sellke_extend: `$(lr0.rx_tag)` (role `:$(lr0.role)`) vs `$(lrk.rx_tag)` (role `:$(lrk.role)`)."))
             end
-            !(tg1 in surviving_tags) && push!(dropped_dup_tags, tg1)
-            !(tg2 in surviving_tags) && push!(dropped_dup_tags, tg2)
-        elseif !(tg1 in surviving_tags)
-            throw(ArgumentError("LineageRule `$(lr1.rx_tag)` from first component lost its reaction linkage when merged with an untagged structurally identical reaction during sellke_extend."))
         end
-    end
-    for (sig, (tg2, lr2)) in sig_to_lr2
-        if !haskey(sig_to_lr1, sig) && !(tg2 in surviving_tags)
-            throw(ArgumentError("LineageRule `$(lr2.rx_tag)` from second component lost its reaction linkage when merged with an untagged structurally identical reaction during sellke_extend."))
+        surv_for_sig = get(surviving_tags_by_sig, sig, nothing)
+        has_linked_survivor = false
+        if surv_for_sig !== nothing
+            for (tgk, _) in entries
+                if tgk in surv_for_sig
+                    has_linked_survivor = true
+                else
+                    push!(dropped_dup_tags, tgk)
+                end
+            end
+        end
+        if !has_linked_survivor
+            throw(ArgumentError("LineageRule `$(lr0.rx_tag)` lost its reaction linkage when merged with a structurally identical reaction during sellke_extend."))
         end
     end
 
