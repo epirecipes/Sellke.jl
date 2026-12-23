@@ -1480,6 +1480,137 @@ end
     return hi + lo
 end
 
+# Exact Rational{BigInt} piecewise quadratic integral over [ta_rat, tb_rat] (Y12, A01, A02)
+function _quad_integral_exact_rat(opt::PiecewiseLinearOptimum, z::Float64,
+                                  bf::Float64, rf::Float64, wf::Float64,
+                                  ta_rat::Rational{BigInt}, tb_rat::Rational{BigInt})::Rational{BigInt}
+    tb_rat <= ta_rat && return Rational{BigInt}(0)
+    z_r = Rational{BigInt}(z)
+    a_r = Rational{BigInt}(bf) - Rational{BigInt}(rf)
+    w_r = Rational{BigInt}(wf)
+    ks = opt.knots
+    nk = length(ks)
+    # Locate starting segment using exact Rational comparison against knots
+    seg_r = 0
+    if ta_rat >= Rational{BigInt}(ks[1])
+        if ta_rat >= Rational{BigInt}(ks[nk])
+            seg_r = nk
+        else
+            lo_s = 1
+            hi_s = nk
+            while lo_s + 1 < hi_s
+                mid_s = (lo_s + hi_s) >>> 1
+                if ta_rat >= Rational{BigInt}(ks[mid_s])
+                    lo_s = mid_s
+                else
+                    hi_s = mid_s
+                end
+            end
+            seg_r = lo_s
+        end
+    end
+    cur_r = ta_rat
+    acc_r = Rational{BigInt}(0)
+    while cur_r < tb_rat
+        nxt_r = seg_r < nk ? min(tb_rat, Rational{BigInt}(ks[seg_r + 1])) : tb_rat
+        u_r = nxt_r - cur_r
+        if u_r > 0
+            if seg_r <= 0
+                v_r = Rational{BigInt}(opt.left_slope)
+                x_r = (z_r - (Rational{BigInt}(opt.values[1]) + Rational{BigInt}(opt.value_lo[1]))) -
+                      v_r * (cur_r - Rational{BigInt}(ks[1]))
+            elseif seg_r >= nk
+                v_r = Rational{BigInt}(opt.right_slope)
+                x_r = (z_r - (Rational{BigInt}(opt.values[nk]) + Rational{BigInt}(opt.value_lo[nk]))) -
+                      v_r * (cur_r - Rational{BigInt}(ks[nk]))
+            else
+                es = opt.exact_slopes[seg_r]
+                ka_r = Rational{BigInt}(ks[seg_r])
+                va_r = Rational{BigInt}(opt.values[seg_r]) + Rational{BigInt}(opt.value_lo[seg_r])
+                if es !== nothing
+                    v_r = Rational{BigInt}(es)
+                else
+                    kb_r = Rational{BigInt}(ks[seg_r + 1])
+                    vb_r = Rational{BigInt}(opt.values[seg_r + 1]) + Rational{BigInt}(opt.value_lo[seg_r + 1])
+                    v_r = (vb_r - va_r) // (kb_r - ka_r)
+                end
+                x_r = (z_r - va_r) - v_r * (cur_r - ka_r)
+            end
+            vu_r = v_r * u_r
+            xm_r = x_r - vu_r // 2
+            acc_r += a_r * u_r + (u_r * (12 * xm_r * xm_r + vu_r * vu_r)) // (24 * w_r)
+        end
+        cur_r = nxt_r
+        seg_r += 1
+    end
+    return acc_r
+end
+
+# A02: Zero-allocation 106-bit double-double Newton refinement for single-segment moving QuadraticRampHazard
+@inline function _refine_quad_seg_dd(opt::PiecewiseLinearOptimum, ta::Float64, z::Float64,
+                                     bf::Float64, rf::Float64, wf::Float64,
+                                     u0::Float64, d_hi::Float64, target_hi::Float64)::Tuple{Bool, Float64, Float64}
+    (u0 <= 0.0 || !isfinite(u0) || u0 > d_hi) && return (false, 0.0, 0.0)
+    ks = opt.knots
+    nk = length(ks)
+    seg = ta < ks[1] ? 0 : (ta >= ks[nk] ? nk : clamp(searchsortedlast(ks, ta), 1, nk - 1))
+    v_f = 0.0
+    k_ref = 0.0
+    val_ref = 0.0
+    if seg <= 0
+        v_f = opt.left_slope
+        k_ref = ks[1]
+        val_ref = opt.values[1]
+    elseif seg >= nk
+        v_f = opt.right_slope
+        k_ref = ks[nk]
+        val_ref = opt.values[nk]
+    else
+        es = opt.exact_slopes[seg]
+        es === nothing && return (false, 0.0, 0.0)
+        v_f = es
+        k_ref = ks[seg]
+        val_ref = opt.values[seg]
+    end
+    dt_hi, dt_lo = _dd_sub(ta, 0.0, k_ref, 0.0)
+    vdt_hi, vdt_lo = _dd_mul(v_f, 0.0, dt_hi, dt_lo)
+    θ_hi, θ_lo = _dd_add(val_ref, 0.0, vdt_hi, vdt_lo)
+    x_hi, x_lo = _dd_sub(z, 0.0, θ_hi, θ_lo)
+    a_hi, a_lo = _dd_twosum(bf, -rf)
+    w24 = 24.0 * wf
+    (!isfinite(w24) || w24 <= 0.0 || fma(24.0, wf, -w24) != 0.0) && return (false, 0.0, 0.0)
+    u_hi, u_lo = u0, 0.0
+    for iter in 1:2
+        vu_hi, vu_lo = _dd_mul(v_f, 0.0, u_hi, u_lo)
+        xm_hi, xm_lo = _dd_sub(x_hi, x_lo, 0.5 * vu_hi, 0.5 * vu_lo)
+        xm2_hi, xm2_lo = _dd_mul(xm_hi, xm_lo, xm_hi, xm_lo)
+        t1_hi, t1_lo = _dd_mul(12.0, 0.0, xm2_hi, xm2_lo)
+        t2_hi, t2_lo = _dd_mul(vu_hi, vu_lo, vu_hi, vu_lo)
+        p_hi, p_lo = _dd_add(t1_hi, t1_lo, t2_hi, t2_lo)
+        up_hi, up_lo = _dd_mul(u_hi, u_lo, p_hi, p_lo)
+        q_hi, q_lo = _dd_div_f64(up_hi, up_lo, w24)
+        au_hi, au_lo = _dd_mul(a_hi, a_lo, u_hi, u_lo)
+        H_hi, H_lo = _dd_add(au_hi, au_lo, q_hi, q_lo)
+        (!isfinite(H_hi) || !isfinite(H_lo)) && return (false, 0.0, 0.0)
+        res_hi, res_lo = _dd_sub(H_hi, H_lo, target_hi, 0.0)
+        du_hi, du_lo = _dd_sub(x_hi, x_lo, vu_hi, vu_lo)
+        dH = (a_hi + a_lo) + (du_hi * du_hi) / (2.0 * wf)
+        (!isfinite(dH) || dH <= 0.0) && return (false, 0.0, 0.0)
+        step = (res_hi + res_lo) / dH
+        !isfinite(step) && return (false, 0.0, 0.0)
+        if iter == 1 && abs(step) > 8.0 * eps(u0)
+            return (false, 0.0, 0.0)
+        elseif iter == 2 && abs(step) > 64.0 * eps(eps(u0))
+            return (false, 0.0, 0.0)
+        end
+        u_hi, u_lo = _dd_sub(u_hi, u_lo, step, 0.0)
+    end
+    if u_hi < 0.0 || _dd_gt(u_hi, u_lo, d_hi, 0.0)
+        return (false, 0.0, 0.0)
+    end
+    return (true, u_hi, u_lo)
+end
+
 function _invert_hazard_rel_dd2(h::QuadraticRampHazard, mark, t0::Float64,
                                 τa_hi::Float64, τa_lo::Float64,
                                 τb_hi::Float64, τb_lo::Float64,
@@ -1493,7 +1624,7 @@ function _invert_hazard_rel_dd2(h::QuadraticRampHazard, mark, t0::Float64,
     z = _safe_quad_trait(h.trait_of, mark)
     ta = t_base_bf === nothing ? _dd_abs_f64(t0, τa_hi, τa_lo) : Float64(t_base_bf + BigFloat(τa_hi) + BigFloat(τa_lo))
     tb = t_base_bf === nothing ? _dd_abs_f64(t0, τb_hi, τb_lo) : Float64(t_base_bf + BigFloat(τb_hi) + BigFloat(τb_lo))
-    # Y02 / Z01 / Z02: Fast single-segment RELATIVE path preserving 106-bit parity with ConstantHazard
+    # Y02 / Z01 / Z02 / A02: Fast single-segment RELATIVE path preserving full 106-bit accuracy
     if t_base_bf === nothing && !isinf(target_hi) &&
        max(abs(t0), abs(ta), abs(tb)) <= 1e4 * max(d_hi, 1e-300) &&
        τa_lo == 0.0 && τb_lo == 0.0 && tb > ta && (tb - ta) == d_hi && !opt.has_value_lo &&
@@ -1522,13 +1653,16 @@ function _invert_hazard_rel_dd2(h::QuadraticRampHazard, mark, t0::Float64,
                     if hit_s
                         dH_u = _quad_ramp_seg_rate_ef(_ef(u_rel), x_ef, vc_ef, a_ef, w_ef)
                         if !_ef_lt(_ef_mul(_ef(1e4), _ef_mul(dH_u, _ef(u_rel))), target_ef)
-                            h_hi, h_lo = _dd_add(τa_hi, τa_lo, u_rel, 0.0)
-                            if _dd_gt(h_hi, h_lo, τb_hi, τb_lo)
-                                return (true, τb_hi, τb_lo)
-                            elseif _dd_lt(h_hi, h_lo, τa_hi, τa_lo)
-                                return (true, τa_hi, τa_lo)
+                            ok_ref, u_hi, u_lo = _refine_quad_seg_dd(opt, ta, z, bf, rf, wf, u_rel, d_hi, target_hi)
+                            if ok_ref
+                                h_hi, h_lo = _dd_add(τa_hi, τa_lo, u_hi, u_lo)
+                                if _dd_gt(h_hi, h_lo, τb_hi, τb_lo)
+                                    return (true, τb_hi, τb_lo)
+                                elseif _dd_lt(h_hi, h_lo, τa_hi, τa_lo)
+                                    return (true, τa_hi, τa_lo)
+                                end
+                                return (true, h_hi, h_lo)
                             end
-                            return (true, h_hi, h_lo)
                         end
                     end
                 end
@@ -1572,48 +1706,8 @@ function _invert_hazard_rel_dd2(h::QuadraticRampHazard, mark, t0::Float64,
                 tb_rat = t_check_bf == tb_bf ?
                          (Rational{BigInt}(_canon_time(t0)) + Rational{BigInt}(τb_hi) + Rational{BigInt}(τb_lo)) :
                          Rational{BigInt}(t_check_f64)
-                # Compute exact rational integral over [ta_rat, tb_rat]
-                z_r = Rational{BigInt}(z)
-                a_r = Rational{BigInt}(bf) - Rational{BigInt}(rf)
-                w_r = Rational{BigInt}(wf)
                 tr = Rational{BigInt}(target_hi) + Rational{BigInt}(target_lo)
-                # Evaluate exact rational piecewise integral
-                cur_r = ta_rat
-                acc_r = Rational{BigInt}(0)
-                seg_r = _optimum_start_seg_bf(ks, ta_bf)
-                while cur_r < tb_rat
-                    nxt_r = seg_r < nk ? min(tb_rat, Rational{BigInt}(ks[seg_r + 1])) : tb_rat
-                    u_r = nxt_r - cur_r
-                    if u_r > 0
-                        if seg_r <= 0
-                            v_r = Rational{BigInt}(opt.left_slope)
-                            x_r = (z_r - (Rational{BigInt}(opt.values[1]) + Rational{BigInt}(opt.value_lo[1]))) -
-                                  v_r * (cur_r - Rational{BigInt}(ks[1]))
-                        elseif seg_r >= nk
-                            v_r = Rational{BigInt}(opt.right_slope)
-                            x_r = (z_r - (Rational{BigInt}(opt.values[nk]) + Rational{BigInt}(opt.value_lo[nk]))) -
-                                  v_r * (cur_r - Rational{BigInt}(ks[nk]))
-                        else
-                            es = opt.exact_slopes[seg_r]
-                            ka_r = Rational{BigInt}(ks[seg_r])
-                            va_r = Rational{BigInt}(opt.values[seg_r]) + Rational{BigInt}(opt.value_lo[seg_r])
-                            if es !== nothing
-                                v_r = Rational{BigInt}(es)
-                            else
-                                kb_r = Rational{BigInt}(ks[seg_r + 1])
-                                vb_r = Rational{BigInt}(opt.values[seg_r + 1]) + Rational{BigInt}(opt.value_lo[seg_r + 1])
-                                v_r = (vb_r - va_r) // (kb_r - ka_r)
-                            end
-                            x_r = (z_r - va_r) - v_r * (cur_r - ka_r)
-                        end
-                        vu_r = v_r * u_r
-                        xm_r = x_r - vu_r // 2
-                        acc_r += a_r * u_r + (u_r * (12 * xm_r * xm_r + vu_r * vu_r)) // (24 * w_r)
-                    end
-                    cur_r = nxt_r
-                    seg_r += 1
-                end
-                return acc_r >= tr
+                return _quad_integral_exact_rat(opt, z, bf, rf, wf, ta_rat, tb_rat) >= tr
             end
             return approx_H >= target_bf
         end
@@ -1681,7 +1775,7 @@ function _invert_hazard_rel_dd2(h::QuadraticRampHazard, mark, t0::Float64,
                 else
                     lo_u = u
                 end
-                tol_u = ldexp(max(hi_u, ldexp(BigFloat(1), -1074)), -120)
+                tol_u = ldexp(max(hi_u, ldexp(BigFloat(1), -1074)), -140)
                 (hi_u - lo_u <= tol_u) && break
                 u_next = BigFloat(NaN)
                 if lo_u == 0 && Hu > 16 * rem_bf
@@ -1749,15 +1843,21 @@ end
     return val
 end
 
+# A06: Deeply detach a MarkedPopulationState so observational callbacks cannot contaminate sibling probes
+@inline function _detach_state(st::MarkedPopulationState{ID, M, E}) where {ID, M, E}
+    inds = IndividualRecord{ID, M}[_detach_record(r) for r in st.individuals]
+    return MarkedPopulationState{ID, M, E}(inds, st.n_alive, st.t, st.crowding_clock, _detach_val(st.environment))
+end
+
 # Exact leftmost-crossing generalized inverse T = inf{t ∈ [t0, t1] : H(t0, t) >= target}
-# via ordered-UInt64 IEEE-754 bit-bisection (guaranteed exact leftmost Float64 in <= 64 steps, V06, V07).
+# via ordered-UInt64 IEEE-754 bit-bisection (guaranteed exact leftmost Float64 in <= 64 steps, V06, V07, A06).
 function invert_hazard(h, mark, t0::Float64, t1::Float64, target::Float64, env)::Tuple{Bool, Float64}
     _validate_hazard_interval(t0, t1)
     _validate_hazard_target(target)
     t0c, t1c = _canon_time(t0), _canon_time(t1)
     target <= 0.0 && return (true, t0c)
     t1c <= t0c && return (false, 0.0)
-    H_tot = hazard_integral(h, mark, t0c, t1c, env)
+    H_tot = hazard_integral(h, _detach_val(mark), t0c, t1c, _detach_val(env))
     if isinf(target) || H_tot < target
         return (false, H_tot)
     end
@@ -1766,7 +1866,7 @@ function invert_hazard(h, mark, t0::Float64, t1::Float64, target::Float64, env):
     while lo_k + UInt64(1) < hi_k
         mid_k = lo_k + ((hi_k - lo_k) >> 1)
         mid = _ordered_u64_to_f64(mid_k)
-        H_mid = hazard_integral(h, mark, t0c, mid, env)
+        H_mid = hazard_integral(h, _detach_val(mark), t0c, mid, _detach_val(env))
         if H_mid >= target
             hi_k = mid_k
         else
@@ -1882,7 +1982,8 @@ function invert_birth_hazard(bh, rec, state::MarkedPopulationState,
     t0c, t1c = _canon_time(t0), _canon_time(t1)
     target <= 0.0 && return (true, t0c)
     t1c <= t0c && return (false, 0.0)
-    H_tot = birth_hazard_integral(bh, rec, state, t0c, t1c)
+    rec0 = rec isa IndividualRecord ? _detach_record(rec) : _detach_val(rec)
+    H_tot = birth_hazard_integral(bh, rec0, _detach_state(state), t0c, t1c)
     if isinf(target) || H_tot < target
         return (false, H_tot)
     end
@@ -1891,7 +1992,8 @@ function invert_birth_hazard(bh, rec, state::MarkedPopulationState,
     while lo_k + UInt64(1) < hi_k
         mid_k = lo_k + ((hi_k - lo_k) >> 1)
         mid = _ordered_u64_to_f64(mid_k)
-        H_mid = birth_hazard_integral(bh, rec, state, t0c, mid)
+        recm = rec isa IndividualRecord ? _detach_record(rec) : _detach_val(rec)
+        H_mid = birth_hazard_integral(bh, recm, _detach_state(state), t0c, mid)
         if H_mid >= target
             hi_k = mid_k
         else
@@ -1913,10 +2015,11 @@ end
                                                 τb_hi::Float64, τb_lo::Float64,
                                                 t_base_bf::Union{Nothing, BigFloat} = nothing)::Tuple{Float64, Float64}
     _dd_le(τb_hi, τb_lo, τa_hi, τa_lo) && return (0.0, 0.0)
-    rec_d = rec isa IndividualRecord ? _detach_record(rec) : rec
+    rec_d = rec isa IndividualRecord ? _detach_record(rec) : _detach_val(rec)
+    st_d = state === nothing ? nothing : _detach_state(state)
     ta = t_base_bf === nothing ? _dd_abs_f64(t0, τa_hi, τa_lo) : _canon_time(Float64(t_base_bf + BigFloat(τa_hi) + BigFloat(τa_lo)))
     tb = t_base_bf === nothing ? _dd_abs_f64(t0, τb_hi, τb_lo) : _canon_time(Float64(t_base_bf + BigFloat(τb_hi) + BigFloat(τb_lo)))
-    return (birth_hazard_integral(bh, rec_d, state, ta, tb), 0.0)
+    return (birth_hazard_integral(bh, rec_d, st_d, ta, tb), 0.0)
 end
 
 @inline function _invert_birth_hazard_rel_dd2(bh::AbstractIntrinsicHazard, rec, state::Union{Nothing, MarkedPopulationState},
@@ -1999,7 +2102,7 @@ function invert_crowding_hazard(ci, state::MarkedPopulationState,
     t0c, t1c = _canon_time(t0), _canon_time(t1)
     target <= 0.0 && return (true, t0c)
     t1c <= t0c && return (false, 0.0)
-    H_tot = crowding_hazard_integral(ci, state, t0c, t1c)
+    H_tot = crowding_hazard_integral(ci, _detach_state(state), t0c, t1c)
     if isinf(target) || H_tot < target
         return (false, H_tot)
     end
@@ -2008,7 +2111,7 @@ function invert_crowding_hazard(ci, state::MarkedPopulationState,
     while lo_k + UInt64(1) < hi_k
         mid_k = lo_k + ((hi_k - lo_k) >> 1)
         mid = _ordered_u64_to_f64(mid_k)
-        H_mid = crowding_hazard_integral(ci, state, t0c, mid)
+        H_mid = crowding_hazard_integral(ci, _detach_state(state), t0c, mid)
         if H_mid >= target
             hi_k = mid_k
         else
@@ -2030,9 +2133,10 @@ end
                                                    τb_hi::Float64, τb_lo::Float64,
                                                    t_base_bf::Union{Nothing, BigFloat} = nothing)::Tuple{Float64, Float64}
     _dd_le(τb_hi, τb_lo, τa_hi, τa_lo) && return (0.0, 0.0)
+    st_d = state === nothing ? nothing : _detach_state(state)
     ta = t_base_bf === nothing ? _dd_abs_f64(t0, τa_hi, τa_lo) : _canon_time(Float64(t_base_bf + BigFloat(τa_hi) + BigFloat(τa_lo)))
     tb = t_base_bf === nothing ? _dd_abs_f64(t0, τb_hi, τb_lo) : _canon_time(Float64(t_base_bf + BigFloat(τb_hi) + BigFloat(τb_lo)))
-    return (crowding_hazard_integral(ci, state, ta, tb), 0.0)
+    return (crowding_hazard_integral(ci, st_d, ta, tb), 0.0)
 end
 
 @inline function _invert_crowding_hazard_rel_dd2(ci::AbstractIntrinsicHazard, state::Union{Nothing, MarkedPopulationState},
@@ -2483,6 +2587,7 @@ struct MarkedPopulationSolution{ID, M, C}
     lifecycle_dd::Union{Nothing, Vector{Tuple{Symbol, ID, _ExactTS}}}
     t_reached_dd::_ExactTS
     has_biparental::Bool
+    has_unrecorded_removals::Bool
 end
 
 MarkedPopulationSolution{ID, M, C}(t, n, census, events, individuals, pedigree,
@@ -2497,6 +2602,7 @@ MarkedPopulationSolution{ID, M, C}(t, n, census, events, individuals, pedigree,
         nothing,
         _ExactTS(isempty(t) ? 0.0 : Float64(t[end])),
         false,
+        false,
     )
 
 MarkedPopulationSolution{ID, M, C}(t, n, census, events, individuals, pedigree,
@@ -2504,10 +2610,10 @@ MarkedPopulationSolution{ID, M, C}(t, n, census, events, individuals, pedigree,
                                    tspan, initial_founders) where {ID, M, C} =
     MarkedPopulationSolution{ID, M, C}(
         t, n, census, events, individuals, pedigree, retcode, first_ext, n_events, coupling_guarantee,
-        tspan, initial_founders, tspan[2], nothing, true, nothing, _ExactTS(Float64(tspan[2])), false,
+        tspan, initial_founders, tspan[2], nothing, true, nothing, _ExactTS(Float64(tspan[2])), false, false,
     )
 
-# Z14: Backwards-compatible 16-argument & 17-argument constructors
+# Z14 / A10: Backwards-compatible 16-, 17-, and 18-argument constructors (parameterized + type-inferred outer forms)
 function MarkedPopulationSolution{ID, M, C}(t, n, census, events, individuals, pedigree,
                                             retcode, first_ext, n_events, coupling_guarantee,
                                             tspan, initial_founders, t_reached, lifecycle,
@@ -2526,7 +2632,7 @@ function MarkedPopulationSolution{ID, M, C}(t, n, census, events, individuals, p
     return MarkedPopulationSolution{ID, M, C}(
         t, n, census, events, individuals, pedigree, retcode, first_ext, n_events, coupling_guarantee,
         tspan, initial_founders, t_reached, lifecycle, t_reached_complete,
-        ldd, _ExactTS(Float64(t_reached)), false,
+        ldd, _ExactTS(Float64(t_reached)), false, false,
     )
 end
 
@@ -2537,7 +2643,18 @@ MarkedPopulationSolution{ID, M, C}(t, n, census, events, individuals, pedigree,
     MarkedPopulationSolution{ID, M, C}(
         t, n, census, events, individuals, pedigree, retcode, first_ext, n_events, coupling_guarantee,
         tspan, initial_founders, t_reached, lifecycle, t_reached_complete,
-        lifecycle_dd, t_reached_dd, false,
+        lifecycle_dd, t_reached_dd, false, false,
+    )
+
+MarkedPopulationSolution{ID, M, C}(t, n, census, events, individuals, pedigree,
+                                   retcode, first_ext, n_events, coupling_guarantee,
+                                   tspan, initial_founders, t_reached, lifecycle,
+                                   t_reached_complete, lifecycle_dd, t_reached_dd,
+                                   has_biparental) where {ID, M, C} =
+    MarkedPopulationSolution{ID, M, C}(
+        t, n, census, events, individuals, pedigree, retcode, first_ext, n_events, coupling_guarantee,
+        tspan, initial_founders, t_reached, lifecycle, t_reached_complete,
+        lifecycle_dd, t_reached_dd, has_biparental, false,
     )
 
 MarkedPopulationSolution{ID, M, C}(t, n, census, events, individuals, pedigree,
@@ -2545,7 +2662,7 @@ MarkedPopulationSolution{ID, M, C}(t, n, census, events, individuals, pedigree,
                                    tspan, initial_founders, t_reached, lifecycle) where {ID, M, C} =
     MarkedPopulationSolution{ID, M, C}(
         t, n, census, events, individuals, pedigree, retcode, first_ext, n_events, coupling_guarantee,
-        tspan, initial_founders, t_reached, lifecycle, true, nothing, _ExactTS(Float64(t_reached)),
+        tspan, initial_founders, t_reached, lifecycle, true, nothing, _ExactTS(Float64(t_reached)), false, false,
     )
 
 MarkedPopulationSolution{ID, M, C}(t, n, census, events, individuals, pedigree,
@@ -2553,7 +2670,72 @@ MarkedPopulationSolution{ID, M, C}(t, n, census, events, individuals, pedigree,
                                    tspan, initial_founders, t_reached, lifecycle, t_reached_complete) where {ID, M, C} =
     MarkedPopulationSolution{ID, M, C}(
         t, n, census, events, individuals, pedigree, retcode, first_ext, n_events, coupling_guarantee,
-        tspan, initial_founders, t_reached, lifecycle, t_reached_complete, nothing, _ExactTS(Float64(t_reached)),
+        tspan, initial_founders, t_reached, lifecycle, t_reached_complete, nothing, _ExactTS(Float64(t_reached)), false, false,
+    )
+
+# A10: Type-inferred outer constructors forwarding to all historical arities (10, 12, 14, 15, 16, 17, 18)
+MarkedPopulationSolution(t::Vector{Float64}, n::Vector{Int}, census::Vector{C},
+                         events, individuals::Vector{IndividualRecord{ID, M}}, pedigree,
+                         retcode, first_ext, n_events, coupling_guarantee) where {ID, M, C} =
+    MarkedPopulationSolution{ID, M, C}(
+        t, n, census, events, individuals, pedigree, retcode, first_ext, n_events, coupling_guarantee,
+    )
+
+MarkedPopulationSolution(t::Vector{Float64}, n::Vector{Int}, census::Vector{C},
+                         events, individuals::Vector{IndividualRecord{ID, M}}, pedigree,
+                         retcode, first_ext, n_events, coupling_guarantee,
+                         tspan, initial_founders) where {ID, M, C} =
+    MarkedPopulationSolution{ID, M, C}(
+        t, n, census, events, individuals, pedigree, retcode, first_ext, n_events, coupling_guarantee,
+        tspan, initial_founders,
+    )
+
+MarkedPopulationSolution(t::Vector{Float64}, n::Vector{Int}, census::Vector{C},
+                         events, individuals::Vector{IndividualRecord{ID, M}}, pedigree,
+                         retcode, first_ext, n_events, coupling_guarantee,
+                         tspan, initial_founders, t_reached, lifecycle) where {ID, M, C} =
+    MarkedPopulationSolution{ID, M, C}(
+        t, n, census, events, individuals, pedigree, retcode, first_ext, n_events, coupling_guarantee,
+        tspan, initial_founders, t_reached, lifecycle,
+    )
+
+MarkedPopulationSolution(t::Vector{Float64}, n::Vector{Int}, census::Vector{C},
+                         events, individuals::Vector{IndividualRecord{ID, M}}, pedigree,
+                         retcode, first_ext, n_events, coupling_guarantee,
+                         tspan, initial_founders, t_reached, lifecycle, t_reached_complete) where {ID, M, C} =
+    MarkedPopulationSolution{ID, M, C}(
+        t, n, census, events, individuals, pedigree, retcode, first_ext, n_events, coupling_guarantee,
+        tspan, initial_founders, t_reached, lifecycle, t_reached_complete,
+    )
+
+MarkedPopulationSolution(t::Vector{Float64}, n::Vector{Int}, census::Vector{C},
+                         events, individuals::Vector{IndividualRecord{ID, M}}, pedigree,
+                         retcode, first_ext, n_events, coupling_guarantee,
+                         tspan, initial_founders, t_reached, lifecycle,
+                         t_reached_complete, lifecycle_dd) where {ID, M, C} =
+    MarkedPopulationSolution{ID, M, C}(
+        t, n, census, events, individuals, pedigree, retcode, first_ext, n_events, coupling_guarantee,
+        tspan, initial_founders, t_reached, lifecycle, t_reached_complete, lifecycle_dd,
+    )
+
+MarkedPopulationSolution(t::Vector{Float64}, n::Vector{Int}, census::Vector{C},
+                         events, individuals::Vector{IndividualRecord{ID, M}}, pedigree,
+                         retcode, first_ext, n_events, coupling_guarantee,
+                         tspan, initial_founders, t_reached, lifecycle,
+                         t_reached_complete, lifecycle_dd, t_reached_dd) where {ID, M, C} =
+    MarkedPopulationSolution{ID, M, C}(
+        t, n, census, events, individuals, pedigree, retcode, first_ext, n_events, coupling_guarantee,
+        tspan, initial_founders, t_reached, lifecycle, t_reached_complete, lifecycle_dd, t_reached_dd,
+    )
+
+MarkedPopulationSolution(t::Vector{Float64}, n::Vector{Int}, census::Vector{C},
+                         events, individuals::Vector{IndividualRecord{ID, M}}, pedigree,
+                         retcode, first_ext, n_events, coupling_guarantee,
+                         tspan, initial_founders, t_reached, lifecycle,
+                         t_reached_complete, lifecycle_dd, t_reached_dd, has_biparental) where {ID, M, C} =
+    MarkedPopulationSolution{ID, M, C}(
+        t, n, census, events, individuals, pedigree, retcode, first_ext, n_events, coupling_guarantee,
+        tspan, initial_founders, t_reached, lifecycle, t_reached_complete, lifecycle_dd, t_reached_dd, has_biparental,
     )
 
 # ---------------------------------------------------------------------------
@@ -2982,7 +3164,12 @@ function _reconstruct_pedigree_nodes(sol::MarkedPopulationSolution{ID, M, C}) wh
         p1i = 0
         if nd.parent1 !== nothing
             p1i = get(id_to_raw, nd.parent1, 0)
-            p1i > 0 || throw(ArgumentError("Pedigree references missing parent ID $(nd.parent1) for individual $(nd.id)."))
+            if p1i == 0
+                if sol.pedigree === nothing && sol.events === nothing
+                    throw(ArgumentError("Pedigree references missing parent ID $(nd.parent1) for individual $(nd.id) (pass `save_pedigree = true` or `save_events = true` to retain extinct intermediate ancestors)."))
+                end
+                throw(ArgumentError("Pedigree references missing parent ID $(nd.parent1) for individual $(nd.id)."))
+            end
             p1_nd = raw[p1i]
             if nd.birth_time < p1_nd.birth_time
                 throw(ArgumentError("Pedigree chronology violation: individual $(nd.id) born at $(nd.birth_time) before parent $(p1_nd.id) born at $(p1_nd.birth_time)."))
@@ -3255,12 +3442,17 @@ to `solve(...)` to support death/cull tip times and historical `t_end < sol.t_re
 - Defaults to the exact completed simulation coordinate (`sol.t_reached_dd`), rejecting queries
   past `sol.t_reached_dd` or at an incomplete `MaxIters` simultaneous batch.
 - When `extant_only = false` (default), includes every reconstructed individual born on
-  or before `t_horizon`.
+  or before `t_horizon`; requires `save_pedigree = true` or `save_events = true` whenever
+  any individual died or was culled so extinct lineages and removal dates are never omitted
+  or fabricated.
 - When `extant_only = true`, prunes extinct lineages and collapses unary extinct internal
-  ancestors, yielding a dated ultrametric phylogeny over extant individuals at `t_horizon`.
+  ancestors, yielding a dated ultrametric phylogeny over extant individuals at `t_horizon`
+  (requires `save_pedigree = true` or `save_events = true` whenever surviving individuals
+  descend from extinct non-founder ancestors).
 - Throws `ArgumentError` on biparental pedigrees (`parent2 !== nothing`), missing authoritative
-  origins or unknown initial death dates, queries beyond `sol.t_reached_dd`, or historical
-  queries when neither `save_pedigree` nor `save_events` was enabled.
+  origins or unknown initial death dates, unrecorded removals on complete export, missing
+  extinct intermediate ancestors, queries beyond `sol.t_reached_dd`, or historical queries
+  when neither `save_pedigree` nor `save_events` was enabled.
 """
 function to_newick(sol::MarkedPopulationSolution{ID, M, C};
                    t_end::Union{Nothing, Real} = nothing,
@@ -3284,6 +3476,10 @@ function to_newick(sol::MarkedPopulationSolution{ID, M, C};
     end
     if cmp_hor < 0 && sol.events === nothing && sol.lifecycle === nothing
         throw(ArgumentError("Historical `to_newick(..., t_end = $t_end)` for t_end < t_reached = $(sol.t_reached) requires `save_pedigree = true` or `save_events = true` so individual introduction and removal times are recorded."))
+    end
+    # A08: Reject complete export when any removal occurred without saved pedigree/event history
+    if !extant_only && sol.has_unrecorded_removals && sol.events === nothing && sol.lifecycle === nothing
+        throw(ArgumentError("Cannot export complete dated phylogeny: removals occurred without `save_pedigree = true` or `save_events = true`; pass `save_pedigree = true` or `save_events = true`, or use `extant_only = true`."))
     end
     # Z09: Guard biparental history even when biparental offspring died without save_pedigree/save_events
     if sol.has_biparental

@@ -258,11 +258,77 @@ function _rx_sellke_tag(rx)::Union{Nothing, Symbol}
 end
 
 function _canon_sig_val(x)
-    u = ModelingToolkitBase.unwrap(x)
+    u = Symbolics.unwrap(x)
+    !Symbolics.iscall(u) && (u = Symbolics.value(u))
     if u isa Real && isfinite(u)
         return (:num, Rational{BigInt}(u))
+    elseif Symbolics.iscall(u)
+        op = Symbolics.operation(u)
+        args = Any[_canon_sig_val(a) for a in Symbolics.arguments(u)]
+        if op === (+)
+            num_sum = Rational{BigInt}(0)
+            rest = Any[]
+            for a in args
+                if a isa Tuple{Symbol, Rational{BigInt}} && a[1] === :num
+                    num_sum += a[2]
+                else
+                    push!(rest, a)
+                end
+            end
+            num_sum != 0 && push!(rest, (:num, num_sum))
+            isempty(rest) && return (:num, Rational{BigInt}(0))
+            length(rest) == 1 && return rest[1]
+            sort!(rest; by = string)
+            return (:call, "+", Tuple(rest))
+        elseif op === (*)
+            num_prod = Rational{BigInt}(1)
+            rest = Any[]
+            for a in args
+                if a isa Tuple{Symbol, Rational{BigInt}} && a[1] === :num
+                    num_prod *= a[2]
+                else
+                    push!(rest, a)
+                end
+            end
+            num_prod == 0 && return (:num, Rational{BigInt}(0))
+            num_prod != 1 && push!(rest, (:num, num_prod))
+            isempty(rest) && return (:num, Rational{BigInt}(1))
+            length(rest) == 1 && return rest[1]
+            sort!(rest; by = string)
+            return (:call, "*", Tuple(rest))
+        elseif op === (/) && length(args) == 2 && args[2] isa Tuple{Symbol, Rational{BigInt}} && args[2][1] === :num && args[2][2] != 0
+            inv_q = inv(args[2][2])
+            if args[1] isa Tuple{Symbol, Rational{BigInt}} && args[1][1] === :num
+                return (:num, args[1][2] * inv_q)
+            end
+            inv_q == 1 && return args[1]
+            margs = if args[1] isa Tuple{Symbol, String, Tuple} && args[1][1] === :call && args[1][2] == "*"
+                Any[args[1][3]..., (:num, inv_q)]
+            else
+                Any[(:num, inv_q), args[1]]
+            end
+            # Combine any numeric factors inside margs
+            num_prod = Rational{BigInt}(1)
+            rest = Any[]
+            for a in margs
+                if a isa Tuple{Symbol, Rational{BigInt}} && a[1] === :num
+                    num_prod *= a[2]
+                else
+                    push!(rest, a)
+                end
+            end
+            num_prod == 0 && return (:num, Rational{BigInt}(0))
+            num_prod != 1 && push!(rest, (:num, num_prod))
+            isempty(rest) && return (:num, Rational{BigInt}(1))
+            length(rest) == 1 && return rest[1]
+            sort!(rest; by = string)
+            return (:call, "*", Tuple(rest))
+        elseif op === (^) && length(args) == 2 && args[2] == (:num, Rational{BigInt}(1))
+            return args[1]
+        end
+        return (:call, string(op), Tuple(args))
     end
-    return (:expr, string(u))
+    return (:sym, string(u))
 end
 
 function _rx_structural_sig(rx)
@@ -296,10 +362,10 @@ Extends incomplete `ReactionSystem` components (built with [`@sellke_component`]
 `Catalyst.@network_component`) via `ModelingToolkitBase.extend` and merges any system-level
 `SellkeSystemMetadata` from both systems (detecting conflicting keys, conflicting
 `LineageRule` annotations, or mixed tagged/untagged structurally identical reactions —
-including numerically equivalent rates and stoichiometries such as `1` vs `1.0` —
-symmetrically in both argument orders as hard errors). Components built with
-[`@sellke_component`](@ref) retain 1-to-1 reaction-level `sellke_rx` linkage for
-non-conflicting surviving reactions through `complete(sellke_extend(c1, c2))`,
+including numerically equivalent rates, symbolic rate coefficients, and stoichiometries such
+as `1` vs `1.0` or `2β` vs `2.0β` — symmetrically in both argument orders as hard errors).
+Components built with [`@sellke_component`](@ref) retain 1-to-1 reaction-level `sellke_rx`
+linkage for non-conflicting surviving reactions through `complete(sellke_extend(c1, c2))`,
 `adapt_reaction_system`, `stratify`, and `SellkeIndividual`. Complete systems returned
 directly by `@sellke_network` / `@reaction_network` cannot be passed to
 `ModelingToolkitBase.extend`.

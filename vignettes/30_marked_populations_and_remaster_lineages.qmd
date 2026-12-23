@@ -220,7 +220,7 @@ end
 
 ### Clonal Pedigree Summary & Ultrametric Newick Export
 
-When `save_pedigree = true` and `save_events = true`, `pedigree_summary(sol)` and `offspring_counts(sol)` reconstruct the full ancestor–descendant history (initial founders, extant individuals, births, introductions, natural deaths, and culls) from `sol.initial_founders`, `sol.individuals`, `sol.pedigree`, and `sol.events`. For clonal trees, `to_newick(sol)` exports either a pruned ultrametric phylogeny over extant individuals (`extant_only = true`, using compensated birth timestamps preserved for final living individuals) or the complete dated sampled tree (`extant_only = false`, which requires `save_pedigree = true` or `save_events = true` whenever dead lineages exist so mortality dates are never fabricated):
+When `save_pedigree = true` and `save_events = true`, `pedigree_summary(sol)` and `offspring_counts(sol)` reconstruct the full ancestor–descendant history (initial founders, extant individuals, births, introductions, natural deaths, and culls) from `sol.initial_founders`, `sol.individuals`, `sol.pedigree`, and `sol.events`. For clonal trees, `to_newick(sol)` exports either a pruned ultrametric phylogeny over extant individuals (`extant_only = true`, using compensated birth timestamps preserved for final living individuals; requires `save_pedigree = true` or `save_events = true` whenever surviving individuals descend from extinct non-founder ancestors) or the complete dated sampled tree (`extant_only = false`, which requires `save_pedigree = true` or `save_events = true` whenever any individual died or was culled so extinct descendants and removal dates are never omitted or fabricated):
 
 ```{julia}
 ps = pedigree_summary(sol_heap)

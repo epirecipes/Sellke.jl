@@ -700,6 +700,132 @@ end
     end
 end
 
+# A01 / A02: Exact mathematical tie certification for competing clocks within ~1e-24 (zero overhead outside exact/near ties)
+struct _ExactClockSpec
+    kind::Symbol  # :const, :quad, :other
+    τ_rat::Rational{BigInt}
+    t0_rat::Rational{BigInt}
+    τa_rat::Rational{BigInt}
+    E_rat::Rational{BigInt}
+    opt::Union{Nothing, PiecewiseLinearOptimum}
+    z::Float64
+    bf::Float64
+    rf::Float64
+    wf::Float64
+    hi::Float64
+    lo::Float64
+end
+
+@inline function _rat_to_dd(r::Rational{BigInt})::Tuple{Float64, Float64}
+    return setprecision(BigFloat, 256) do
+        v = BigFloat(r)
+        hi = Float64(v)
+        lo = Float64(v - BigFloat(hi))
+        _dd_twosum(hi, lo)
+    end
+end
+
+@noinline function _make_exact_clock_spec(prob::MarkedPopulationProblem,
+                                          rank::Int, sl::Int,
+                                          mark, n_alive::Int, env,
+                                          t_orig::Float64,
+                                          τa_hi::Float64, τa_lo::Float64,
+                                          E_hi::Float64, E_lo::Float64,
+                                          rate_f::Float64,
+                                          c_hi::Float64, c_lo::Float64)::_ExactClockSpec
+    t0_r = Rational{BigInt}(_canon_time(t_orig))
+    τa_r = Rational{BigInt}(τa_hi) + Rational{BigInt}(τa_lo)
+    E_r = Rational{BigInt}(E_hi) + Rational{BigInt}(E_lo)
+    zero_r = Rational{BigInt}(0)
+    if E_r <= zero_r
+        return _ExactClockSpec(:const, τa_r, t0_r, τa_r, zero_r, nothing, 0.0, 0.0, 0.0, 1.0, c_hi, c_lo)
+    end
+    h = if rank == 1
+        prob.intrinsic_hazard
+    elseif rank == 2
+        prob.crowding_integral
+    else
+        prob.birth_hazard
+    end
+    if h === nothing
+        if rate_f > 0.0 && isfinite(rate_f)
+            τ_r = τa_r + E_r // Rational{BigInt}(rate_f)
+            return _ExactClockSpec(:const, τ_r, t0_r, τa_r, E_r, nothing, 0.0, 0.0, 0.0, 1.0, c_hi, c_lo)
+        end
+        return _ExactClockSpec(:other, zero_r, t0_r, τa_r, E_r, nothing, 0.0, 0.0, 0.0, 1.0, c_hi, c_lo)
+    elseif h isa ConstantHazard
+        if h.rate > 0.0 && isfinite(h.rate)
+            τ_r = τa_r + E_r // Rational{BigInt}(h.rate)
+            return _ExactClockSpec(:const, τ_r, t0_r, τa_r, E_r, nothing, 0.0, 0.0, 0.0, 1.0, c_hi, c_lo)
+        end
+        return _ExactClockSpec(:other, zero_r, t0_r, τa_r, E_r, nothing, 0.0, 0.0, 0.0, 1.0, c_hi, c_lo)
+    elseif h isa QuadraticRampHazard
+        bf, rf, wf, opt = _resolve_quad_params(h, env)
+        z = _safe_quad_trait(h.trait_of, rank == 2 ? n_alive : mark)
+        return _ExactClockSpec(:quad, zero_r, t0_r, τa_r, E_r, opt, z, bf, rf, wf, c_hi, c_lo)
+    else
+        return _ExactClockSpec(:other, zero_r, t0_r, τa_r, E_r, nothing, 0.0, 0.0, 0.0, 1.0, c_hi, c_lo)
+    end
+end
+
+@noinline function _quad_root_bf512(s::_ExactClockSpec)::BigFloat
+    return setprecision(BigFloat, 512) do
+        opt = s.opt::PiecewiseLinearOptimum
+        t0_bf = BigFloat(s.t0_rat)
+        ta_bf = t0_bf + BigFloat(s.τa_rat)
+        # Bracket cleanly around (s.hi + s.lo)
+        t_est = t0_bf + BigFloat(s.hi) + BigFloat(s.lo)
+        z_bf = BigFloat(s.z)
+        a_bf = BigFloat(s.bf) - BigFloat(s.rf)
+        w_bf = BigFloat(s.wf)
+        target_bf = BigFloat(s.E_rat)
+        rad = ldexp(max(BigFloat(1), abs(t_est - ta_bf)), -60)
+        lo_t = max(ta_bf, t_est - rad)
+        hi_t = max(lo_t, t_est + rad)
+        while _quad_ramp_interval_bf(opt, z_bf, a_bf, w_bf, ta_bf, hi_t) < target_bf
+            hi_t += rad
+            rad *= 2
+        end
+        while lo_t > ta_bf && _quad_ramp_interval_bf(opt, z_bf, a_bf, w_bf, ta_bf, lo_t) >= target_bf
+            lo_t = max(ta_bf, lo_t - rad)
+            rad *= 2
+        end
+        for _ in 1:460
+            mid_t = (lo_t + hi_t) / 2
+            if _quad_ramp_interval_bf(opt, z_bf, a_bf, w_bf, ta_bf, mid_t) >= target_bf
+                hi_t = mid_t
+            else
+                lo_t = mid_t
+            end
+            (hi_t - lo_t <= ldexp(max(BigFloat(1), abs(hi_t - t0_bf)), -450)) && break
+        end
+        return hi_t - t0_bf
+    end
+end
+
+@noinline function _exact_clock_cmp(a::_ExactClockSpec, b::_ExactClockSpec)::Int
+    if a.kind === :const && b.kind === :const
+        return cmp(a.τ_rat, b.τ_rat)
+    elseif a.kind === :const && b.kind === :quad
+        a.τ_rat < b.τa_rat && return -1
+        H_b = _quad_integral_exact_rat(b.opt::PiecewiseLinearOptimum, b.z, b.bf, b.rf, b.wf,
+                                       b.t0_rat + b.τa_rat, b.t0_rat + a.τ_rat)
+        H_b > b.E_rat && return 1
+        H_b == b.E_rat && return 0
+        return -1
+    elseif a.kind === :quad && b.kind === :const
+        return -_exact_clock_cmp(b, a)
+    elseif a.kind === :quad && b.kind === :quad
+        τa_bf = _quad_root_bf512(a)
+        τb_bf = _quad_root_bf512(b)
+        tol = ldexp(max(BigFloat(1), abs(τa_bf), abs(τb_bf)), -400)
+        abs(τa_bf - τb_bf) <= tol && return 0
+        return τa_bf < τb_bf ? -1 : 1
+    else
+        return _dd_cmp(a.hi, a.lo, b.hi, b.lo)
+    end
+end
+
 # ---------------------------------------------------------------------------
 # Reference Linear-Scan Solver: MarkedScanSolver (SK-01 + SK-02 Oracle)
 # ---------------------------------------------------------------------------
@@ -772,6 +898,7 @@ function _solve_marked_scan(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
     seen_keys = Set{LineageKey}()
     next_id_ref = _init_id_counter(ID, founders)
     has_biparental = false
+    any_removal = false
     for r in founders
         _register_identity!(seen_ids, seen_keys, r.id, r.lineage, "Initial founder", t0)
         r.parent2 !== nothing && (has_biparental = true)
@@ -1063,6 +1190,7 @@ function _solve_marked_scan(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
                         alive_mask[best_slot] = false
                         gens[best_slot] += 1
                         n_alive -= 1
+                        any_removal = true
                         push!(free_slots, best_slot)
                         if n_alive == 0 && first_ext === nothing
                             first_ext = t_now
@@ -1410,22 +1538,110 @@ function _solve_marked_scan(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
                 break
             end
 
-            # Capture frozen simultaneous batch for is_stoch (X12)
+            # Capture frozen simultaneous batch for is_stoch (X12, A01, A02)
             best_slot = 0
             best_rank = 99
             if is_stoch
-                cap_hi, cap_lo = if alg.tie_tol == 0.0
-                    (τ_min_hi, τ_min_lo)
-                else
-                    ch, cl = _dd_add(τ_min_hi, τ_min_lo, alg.tie_tol, 0.0)
-                    _dd_gt(ch, cl, τh_hi, τh_lo) ? (τh_hi, τh_lo) : (ch, cl)
+                ε_tie = 1e-24 * abs(τ_min_hi)
+                pr_hi, pr_lo = _dd_add(τ_min_hi, τ_min_lo, ε_tie, 0.0)
+                if _dd_gt(pr_hi, pr_lo, τh_hi, τh_lo)
+                    pr_hi, pr_lo = τh_hi, τh_lo
                 end
-                empty!(batch_queue)
-                @inbounds for k in eachindex(cand_hi)
-                    if _dd_le(cand_hi[k], cand_lo[k], cap_hi, cap_lo)
+                n_near = 0
+                if t_sub_bf === nothing && ε_tie > 0.0
+                    @inbounds for k in eachindex(cand_hi)
+                        _dd_le(cand_hi[k], cand_lo[k], pr_hi, pr_lo) && (n_near += 1)
+                    end
+                end
+                if n_near > 1 && t_sub_bf === nothing
+                    near_ks = Int[]
+                    near_specs = _ExactClockSpec[]
+                    sizehint!(near_ks, n_near); sizehint!(near_specs, n_near)
+                    @inbounds for k in eachindex(cand_hi)
+                        _dd_le(cand_hi[k], cand_lo[k], pr_hi, pr_lo) || continue
                         sl = cand_slot[k]
                         rk = cand_rank[k]
-                        push!(batch_queue, _BatchMember(cand_lin[k], rk, sl, gens[sl], rk == 3 ? slots[sl].birth_count : 0))
+                        sp = if rk == 1
+                            if is_sep || is_gen_intr_ref
+                                _make_exact_clock_spec(prob, 1, sl, slots[sl].mark, n_alive, env, t_orig,
+                                                       τ_ref_intr_hi[sl], τ_ref_intr_lo[sl], E_intr_hi[sl], E_intr_lo[sl],
+                                                       0.0, cand_hi[k], cand_lo[k])
+                            else
+                                ri_hi, ri_lo = _dd_sub(E_intr_hi[sl], E_intr_lo[sl], H_intr_hi[sl], H_intr_lo[sl])
+                                _make_exact_clock_spec(prob, 1, sl, slots[sl].mark, n_alive, env, t_orig,
+                                                       τ_hi, τ_lo, ri_hi, ri_lo, 0.0, cand_hi[k], cand_lo[k])
+                            end
+                        elseif rk == 2
+                            rc_hi, rc_lo = _dd_sub(T_crowd_hi[sl], T_crowd_lo[sl], C_rel_hi, C_rel_lo)
+                            _make_exact_clock_spec(prob, 2, sl, slots[sl].mark, n_alive, env, t_orig,
+                                                   τ_c_base_hi, τ_c_base_lo, rc_hi, rc_lo, c_rate, cand_hi[k], cand_lo[k])
+                        else
+                            if is_sep || is_gen_birth_ref || is_gen_birth_rate_seg
+                                _make_exact_clock_spec(prob, 3, sl, slots[sl].mark, n_alive, env, t_orig,
+                                                       τ_ref_birth_hi[sl], τ_ref_birth_lo[sl], E_birth_hi[sl], E_birth_lo[sl],
+                                                       b_cached[sl], cand_hi[k], cand_lo[k])
+                            else
+                                rb_hi, rb_lo = _dd_sub(E_birth_hi[sl], E_birth_lo[sl], H_birth_hi[sl], H_birth_lo[sl])
+                                _make_exact_clock_spec(prob, 3, sl, slots[sl].mark, n_alive, env, t_orig,
+                                                       τ_hi, τ_lo, rb_hi, rb_lo, 0.0, cand_hi[k], cand_lo[k])
+                            end
+                        end
+                        push!(near_ks, k)
+                        push!(near_specs, sp)
+                    end
+                    best_ni = 1
+                    for j in 2:length(near_specs)
+                        if _exact_clock_cmp(near_specs[j], near_specs[best_ni]) < 0
+                            best_ni = j
+                        end
+                    end
+                    best_sp = near_specs[best_ni]
+                    if best_sp.kind === :const
+                        bh, bl = _rat_to_dd(best_sp.τ_rat)
+                        τ_min_hi, τ_min_lo = _dd_lt(bh, bl, τ_hi, τ_lo) ? (τ_hi, τ_lo) :
+                                             (_dd_gt(bh, bl, τh_hi, τh_lo) ? (τh_hi, τh_lo) : (bh, bl))
+                    else
+                        τ_min_hi, τ_min_lo = best_sp.hi, best_sp.lo
+                    end
+                    empty!(batch_queue)
+                    if alg.tie_tol == 0.0
+                        for j in eachindex(near_ks)
+                            if j == best_ni || _exact_clock_cmp(near_specs[j], best_sp) == 0
+                                k = near_ks[j]
+                                sl = cand_slot[k]
+                                rk = cand_rank[k]
+                                push!(batch_queue, _BatchMember(cand_lin[k], rk, sl, gens[sl], rk == 3 ? slots[sl].birth_count : 0))
+                            end
+                        end
+                    else
+                        ch, cl = _dd_add(τ_min_hi, τ_min_lo, alg.tie_tol, 0.0)
+                        cap_hi, cap_lo = _dd_gt(ch, cl, τh_hi, τh_lo) ? (τh_hi, τh_lo) : (ch, cl)
+                        tie_set = Set{Int}()
+                        for j in eachindex(near_ks)
+                            (j == best_ni || _exact_clock_cmp(near_specs[j], best_sp) == 0) && push!(tie_set, near_ks[j])
+                        end
+                        @inbounds for k in eachindex(cand_hi)
+                            if (k in tie_set) || _dd_le(cand_hi[k], cand_lo[k], cap_hi, cap_lo)
+                                sl = cand_slot[k]
+                                rk = cand_rank[k]
+                                push!(batch_queue, _BatchMember(cand_lin[k], rk, sl, gens[sl], rk == 3 ? slots[sl].birth_count : 0))
+                            end
+                        end
+                    end
+                else
+                    cap_hi, cap_lo = if alg.tie_tol == 0.0
+                        (τ_min_hi, τ_min_lo)
+                    else
+                        ch, cl = _dd_add(τ_min_hi, τ_min_lo, alg.tie_tol, 0.0)
+                        _dd_gt(ch, cl, τh_hi, τh_lo) ? (τh_hi, τh_lo) : (ch, cl)
+                    end
+                    empty!(batch_queue)
+                    @inbounds for k in eachindex(cand_hi)
+                        if _dd_le(cand_hi[k], cand_lo[k], cap_hi, cap_lo)
+                            sl = cand_slot[k]
+                            rk = cand_rank[k]
+                            push!(batch_queue, _BatchMember(cand_lin[k], rk, sl, gens[sl], rk == 3 ? slots[sl].birth_count : 0))
+                        end
                     end
                 end
                 sort!(batch_queue)
@@ -1560,7 +1776,7 @@ function _solve_marked_scan(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
             end
 
             if is_action
-                old_env = env
+                old_env = _detach_val(env)
                 n_alive_pre_act = n_alive
                 c_rate_pre_act = c_seg_rate
                 coincident_knot = clocks_initialized && _has_user_knot_at_rel_dd(prob.hazard_knots_fn, old_env, t_orig, τ_hi, τ_lo, t_sub_bf)
@@ -1601,7 +1817,6 @@ function _solve_marked_scan(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
                 maybe_rebase_epoch!(t_act_batch)
 
                 pending_intro_slots = Tuple{Int, Int}[]
-                any_cull_or_intro = false
                 while act_idx < j_end
                     act = acts[act_idx]
                     id_occ = get(action_id_counts, act.id, 0) + 1
@@ -1613,29 +1828,25 @@ function _solve_marked_scan(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
                     if !isempty(ctx._added_marks) && !act.can_introduce
                         throw(ArgumentError("MarkedAction `$(act.id)` called `introduce!` but was constructed with `can_introduce = false`."))
                     end
-                    if (!isempty(ctx._cull_preds) || !isempty(ctx._added_marks)) && _dd_gt(τ_hi, τ_lo, τ_c_base_hi, τ_c_base_lo)
-                        commit_crowding!(τ_hi, τ_lo, c_rate_pre_act, nothing, n_alive_pre_act, old_env)
-                    end
                     if !isempty(ctx._cull_preds)
                         alive_ids = Int[i for i in eachindex(slots) if alive_mask[i]]
                         sort!(alive_ids; by = i -> slots[i].lineage)
                         for i in alive_ids
                             rec = slots[i]
-                            rec_snap = _detach_record(rec)
                             culled = false
                             for pred in ctx._cull_preds
-                                if pred(rec_snap)
+                                if pred(_detach_record(rec))
                                     culled = true
                                     break
                                 end
                             end
                             if culled
-                                any_cull_or_intro = true
                                 n_before_cull = n_alive
                                 rec.alive = false
                                 alive_mask[i] = false
                                 gens[i] += 1
                                 n_alive -= 1
+                                any_removal = true
                                 push!(free_slots, i)
                                 if events_out !== nothing
                                     push!(events_out, EventRecord{ID, M}(t_now, :cull, rec.id, rec.parent1, rec.parent2,
@@ -1650,32 +1861,37 @@ function _solve_marked_scan(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
                             end
                         end
                     end
-                    if n_alive == 0
-                        C_rel_hi, C_rel_lo = 0.0, 0.0
-                    end
-                    for (intro_ord, (mk, fid)) in enumerate(ctx._added_marks)
-                        any_cull_or_intro = true
-                        ck = fid === nothing ? _action_intro_lineage_key(act.id, id_occ, intro_ord) : founder_lineage_key(fid)
-                        cid = _make_child_id(ID, ck, next_id_ref)
-                        _register_identity!(seen_ids, seen_keys, cid, ck, "Action `$(act.id)`", t_now)
-                        lp = track_lineage_paths ? (fid === nothing ? (-Int128(act_idx), Int[intro_ord]) : (Int128(fid), Int[])) : nothing
-                        rec_new = IndividualRecord{ID, M}(cid, ck, nothing, nothing, t_now, deepcopy(mk), 0, true, lp)
-                        eb = draw_exp(noise, LANE_MARK_BIRTH, ck, 1)
-                        ei = draw_exp(noise, LANE_MARK_DEATH_INTRINSIC, ck, 1)
-                        tc_hi, tc_lo = _dd_add(C_rel_hi, C_rel_lo, draw_exp(noise, LANE_MARK_DEATH_CROWDING, ck, 1), 0.0)
-                        bts_n = _cur_exact_ts(t_orig, t_sub_bf, τ_hi, τ_lo)
-                        idx_new = add_individual_slot!(rec_new, τ_hi, τ_lo, eb, ei, tc_hi, tc_lo, bts_n)
-                        push!(pending_intro_slots, (idx_new, gens[idx_new]))
-                        n_alive += 1
-                        if events_out !== nothing
-                            push!(events_out, EventRecord{ID, M}(t_now, :introduction, cid, nothing, nothing,
-                                                                 intro_ord, n_alive - 1, n_alive, act.id, deepcopy(mk)))
+                    if !isempty(ctx._added_marks)
+                        C_rel_now_hi, C_rel_now_lo = if _dd_gt(τ_hi, τ_lo, τ_c_base_hi, τ_c_base_lo)
+                            dC_in_hi, dC_in_lo = _crowding_step_delta_dd(prob, nothing, n_alive_pre_act, old_env, c_rate_pre_act,
+                                                                         t_orig, τ_c_base_hi, τ_c_base_lo, τ_hi, τ_lo, t_sub_bf)
+                            _dd_add(C_rel_hi, C_rel_lo, dC_in_hi, dC_in_lo)
+                        else
+                            n_alive == 0 ? (0.0, 0.0) : (C_rel_hi, C_rel_lo)
                         end
-                        if lifecycle_out !== nothing
-                            push!(lifecycle_out, (:introduction, cid, nothing, nothing, t_now))
-                        end
-                        if lifecycle_dd_out !== nothing
-                            push!(lifecycle_dd_out, (:introduction, cid, bts_n))
+                        for (intro_ord, (mk, fid)) in enumerate(ctx._added_marks)
+                            ck = fid === nothing ? _action_intro_lineage_key(act.id, id_occ, intro_ord) : founder_lineage_key(fid)
+                            cid = _make_child_id(ID, ck, next_id_ref)
+                            _register_identity!(seen_ids, seen_keys, cid, ck, "Action `$(act.id)`", t_now)
+                            lp = track_lineage_paths ? (fid === nothing ? (-Int128(act_idx), Int[intro_ord]) : (Int128(fid), Int[])) : nothing
+                            rec_new = IndividualRecord{ID, M}(cid, ck, nothing, nothing, t_now, deepcopy(mk), 0, true, lp)
+                            eb = draw_exp(noise, LANE_MARK_BIRTH, ck, 1)
+                            ei = draw_exp(noise, LANE_MARK_DEATH_INTRINSIC, ck, 1)
+                            tc_hi, tc_lo = _dd_add(C_rel_now_hi, C_rel_now_lo, draw_exp(noise, LANE_MARK_DEATH_CROWDING, ck, 1), 0.0)
+                            bts_n = _cur_exact_ts(t_orig, t_sub_bf, τ_hi, τ_lo)
+                            idx_new = add_individual_slot!(rec_new, τ_hi, τ_lo, eb, ei, tc_hi, tc_lo, bts_n)
+                            push!(pending_intro_slots, (idx_new, gens[idx_new]))
+                            n_alive += 1
+                            if events_out !== nothing
+                                push!(events_out, EventRecord{ID, M}(t_now, :introduction, cid, nothing, nothing,
+                                                                     intro_ord, n_alive - 1, n_alive, act.id, deepcopy(mk)))
+                            end
+                            if lifecycle_out !== nothing
+                                push!(lifecycle_out, (:introduction, cid, nothing, nothing, t_now))
+                            end
+                            if lifecycle_dd_out !== nothing
+                                push!(lifecycle_dd_out, (:introduction, cid, bts_n))
+                            end
                         end
                     end
                     if events_out !== nothing
@@ -1696,26 +1912,36 @@ function _solve_marked_scan(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
                     _validate_runtime_custom_callable_knots(prob, t_now, t1, env)
                 end
 
-                # Z03: Commit crowding across action only if terminal or crowding regime actually changed
+                # Z03 / A03 / A04 / A05: Commit crowding across action only if terminal, extinct, or effective crowding regime changed
                 if _dd_gt(τ_hi, τ_lo, τ_c_base_hi, τ_c_base_lo)
-                    must_commit_c = !has_future_duration || any_cull_or_intro ||
-                                    (prob.crowding_integral isa QuadraticRampHazard && !_quad_params_equal(prob.crowding_integral, old_env, env))
+                    c_changed_n = (n_alive != n_alive_pre_act) &&
+                                  !(prob.crowding_rate isa ZeroCrowdingRate && prob.crowding_integral === nothing) &&
+                                  !(prob.crowding_integral isa ConstantHazard)
+                    c_changed_q = (prob.crowding_integral isa QuadraticRampHazard) &&
+                                  (!clocks_initialized || !_quad_params_equal(prob.crowding_integral, old_env, env))
+                    must_commit_c = !has_future_duration || n_alive == 0 || c_changed_n || c_changed_q
                     if must_commit_c
                         commit_crowding!(τ_hi, τ_lo, c_rate_pre_act, nothing, n_alive_pre_act, old_env)
+                        n_alive == 0 && (C_rel_hi = 0.0; C_rel_lo = 0.0)
                     end
+                elseif n_alive == 0
+                    C_rel_hi = 0.0; C_rel_lo = 0.0
                 end
 
-                # Z01 / Z03: Reconcile deferred pre-action residuals only when resolved hazard actually changed
+                # Z01 / Z03 / A04 / A05: Reconcile deferred pre-action residuals only when active epoch existed and hazard changed (or terminal GeneralClock)
                 intro_slot_set = isempty(pending_intro_slots) ? nothing : Set{Int}(s for (s, _) in pending_intro_slots)
-                same_q_b = (prob.birth_hazard isa QuadraticRampHazard) && has_future_duration &&
+                same_q_b = clocks_initialized && (prob.birth_hazard isa QuadraticRampHazard) && has_future_duration &&
                            _quad_params_equal(prob.birth_hazard, old_env, env)
-                same_q_i = (prob.intrinsic_hazard isa QuadraticRampHazard) && has_future_duration &&
+                same_q_i = clocks_initialized && (prob.intrinsic_hazard isa QuadraticRampHazard) && has_future_duration &&
                            _quad_params_equal(prob.intrinsic_hazard, old_env, env)
                 inv_births_eff = inv_births && !same_q_b
                 inv_intr_eff = inv_intr && !same_q_i
 
-                if ((is_sep && clocks_initialized) || is_gen_birth_ref) && inv_births_eff && !custom_bh_pre &&
-                   (prob.birth_hazard !== nothing || !has_future_duration)
+                reconcile_gen_b = is_gen_birth_ref && clocks_initialized && (inv_births_eff || !has_future_duration)
+                reconcile_gen_i = is_gen_intr_ref && clocks_initialized && (inv_intr_eff || !has_future_duration)
+
+                if (((is_sep && clocks_initialized && inv_births_eff && !custom_bh_pre) || reconcile_gen_b) &&
+                    (prob.birth_hazard !== nothing || !has_future_duration))
                     @inbounds for i in eachindex(slots)
                         alive_mask[i] || continue
                         (intro_slot_set !== nothing && (i in intro_slot_set)) && continue
@@ -1728,7 +1954,7 @@ function _solve_marked_scan(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
                         τ_ref_birth_hi[i] = τ_hi; τ_ref_birth_lo[i] = τ_lo
                     end
                 end
-                if ((is_sep && clocks_initialized) || is_gen_intr_ref) && inv_intr_eff
+                if (is_sep && clocks_initialized && inv_intr_eff) || reconcile_gen_i
                     @inbounds for i in eachindex(slots)
                         alive_mask[i] || continue
                         (intro_slot_set !== nothing && (i in intro_slot_set)) && continue
@@ -1880,6 +2106,7 @@ function _solve_marked_scan(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
                 alive_mask[best_slot] = false
                 gens[best_slot] += 1
                 n_alive -= 1
+                any_removal = true
                 push!(free_slots, best_slot)
                 if n_alive == 0 && first_ext === nothing
                     first_ext = t_now
@@ -2009,6 +2236,7 @@ function _solve_marked_scan(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
         retcode, first_ext, n_events, prob.coupling_guarantee, prob.tspan,
         initial_founders_snap, t_reached, lifecycle_out, t_reached_complete,
         lifecycle_dd_final, t_reached_dd, has_biparental,
+        any_removal && events_out === nothing && lifecycle_out === nothing,
     )
 end
 
@@ -2111,6 +2339,7 @@ function _solve_marked_heap(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
     seen_keys = Set{LineageKey}()
     next_id_ref = _init_id_counter(ID, founders)
     has_biparental = false
+    any_removal = false
     for r in founders
         _register_identity!(seen_ids, seen_keys, r.id, r.lineage, "Initial founder", t0)
         r.parent2 !== nothing && (has_biparental = true)
@@ -2530,6 +2759,7 @@ function _solve_marked_heap(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
                         alive_mask[best_slot] = false
                         gens[best_slot] += 1
                         n_alive -= 1
+                        any_removal = true
                         push!(free_slots, best_slot)
                         if n_alive == 0 && first_ext === nothing
                             first_ext = t_now
@@ -2782,7 +3012,7 @@ function _solve_marked_heap(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
                 break
             end
 
-            # X12 / X25 / Y05: Pop all candidates in [τ_min, cap] once into frozen batch_queue; clear captured flags
+            # X12 / X25 / Y05 / A01 / A02: Pop all candidates in [τ_min, max(cap, probe)] once into frozen batch_queue
             best_slot = 0
             best_rank = 99
             if is_stoch
@@ -2792,10 +3022,18 @@ function _solve_marked_heap(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
                     ch, cl = _dd_add(τ_min_hi, τ_min_lo, alg.tie_tol, 0.0)
                     _dd_gt(ch, cl, τh_hi, τh_lo) ? (τh_hi, τh_lo) : (ch, cl)
                 end
-                _pop_valid_within_cap_dd!(pop_intr, intr_heap, alive_mask, gens, slots, cap_hi, cap_lo)
-                _pop_valid_within_cap_dd!(pop_birth, birth_heap, alive_mask, gens, slots, cap_hi, cap_lo)
+                ε_tie = t_sub_bf === nothing ? (1e-24 * abs(τ_min_hi)) : 0.0
+                pr_hi, pr_lo = ε_tie > 0.0 ? _dd_add(τ_min_hi, τ_min_lo, ε_tie, 0.0) : (τ_min_hi, τ_min_lo)
+                if _dd_gt(pr_hi, pr_lo, τh_hi, τh_lo)
+                    pr_hi, pr_lo = τh_hi, τh_lo
+                end
+                pop_hi, pop_lo = (t_sub_bf === nothing && ε_tie > 0.0 && _dd_gt(pr_hi, pr_lo, cap_hi, cap_lo)) ?
+                                 (pr_hi, pr_lo) : (cap_hi, cap_lo)
+                _pop_valid_within_cap_dd!(pop_intr, intr_heap, alive_mask, gens, slots, pop_hi, pop_lo)
+                _pop_valid_within_cap_dd!(pop_birth, birth_heap, alive_mask, gens, slots, pop_hi, pop_lo)
                 empty!(pop_crowd)
-                if e_crowd !== nothing && _dd_le(τc_hi, τc_lo, cap_hi, cap_lo)
+                pop_crowd_t = Tuple{Float64, Float64}[]
+                if e_crowd !== nothing && _dd_le(τc_hi, τc_lo, pop_hi, pop_lo)
                     while !isempty(crowd_heap)
                         ec = first(crowd_heap)
                         if !(alive_mask[ec.slot] && gens[ec.slot] == ec.gen)
@@ -2808,21 +3046,126 @@ function _solve_marked_heap(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
                         )
                         hit_ck || break
                         ck_hi, ck_lo = _dd_lt(dck_hi, dck_lo, τ_hi, τ_lo) ? (τ_hi, τ_lo) : (dck_hi, dck_lo)
-                        _dd_gt(ck_hi, ck_lo, cap_hi, cap_lo) && break
+                        _dd_gt(ck_hi, ck_lo, pop_hi, pop_lo) && break
                         push!(pop_crowd, pop!(crowd_heap))
+                        push!(pop_crowd_t, (ck_hi, ck_lo))
                     end
                 end
-                empty!(batch_queue)
+                n_near_h = 0
                 for e in pop_intr
-                    intr_hit[e.slot] = false; τ_intr_dl_hi[e.slot] = Inf; τ_intr_dl_lo[e.slot] = 0.0
-                    push!(batch_queue, _BatchMember(e.lineage, 1, e.slot, e.gen, 0))
-                end
-                for e in pop_crowd
-                    push!(batch_queue, _BatchMember(e.lineage, 2, e.slot, e.gen, 0))
+                    _dd_le(e.key_hi, e.key_lo, pr_hi, pr_lo) && (n_near_h += 1)
                 end
                 for e in pop_birth
-                    birth_hit[e.slot] = false; τ_birth_dl_hi[e.slot] = Inf; τ_birth_dl_lo[e.slot] = 0.0
-                    push!(batch_queue, _BatchMember(e.lineage, 3, e.slot, e.gen, slots[e.slot].birth_count))
+                    _dd_le(e.key_hi, e.key_lo, pr_hi, pr_lo) && (n_near_h += 1)
+                end
+                for (ck_hi, ck_lo) in pop_crowd_t
+                    _dd_le(ck_hi, ck_lo, pr_hi, pr_lo) && (n_near_h += 1)
+                end
+                empty!(batch_queue)
+                if n_near_h > 1 && t_sub_bf === nothing
+                    near_specs = _ExactClockSpec[]
+                    near_meta = Tuple{Int, Int}[] # (rank, index in pop_*)
+                    sizehint!(near_specs, n_near_h); sizehint!(near_meta, n_near_h)
+                    for (idx_e, e) in enumerate(pop_intr)
+                        _dd_le(e.key_hi, e.key_lo, pr_hi, pr_lo) || continue
+                        sl = e.slot
+                        push!(near_specs, _make_exact_clock_spec(prob, 1, sl, slots[sl].mark, n_alive, env, t_orig,
+                                                                 τ_ref_intr_hi[sl], τ_ref_intr_lo[sl],
+                                                                 E_intr_ref_hi[sl], E_intr_ref_lo[sl],
+                                                                 0.0, e.key_hi, e.key_lo))
+                        push!(near_meta, (1, idx_e))
+                    end
+                    for (idx_e, e) in enumerate(pop_crowd)
+                        ck_hi, ck_lo = pop_crowd_t[idx_e]
+                        _dd_le(ck_hi, ck_lo, pr_hi, pr_lo) || continue
+                        sl = e.slot
+                        rc_hi, rc_lo = _dd_sub(T_crowd_hi[sl], T_crowd_lo[sl], C_rel_hi, C_rel_lo)
+                        push!(near_specs, _make_exact_clock_spec(prob, 2, sl, slots[sl].mark, n_alive, env, t_orig,
+                                                                 τ_c_base_hi, τ_c_base_lo, rc_hi, rc_lo,
+                                                                 c_rate, ck_hi, ck_lo))
+                        push!(near_meta, (2, idx_e))
+                    end
+                    for (idx_e, e) in enumerate(pop_birth)
+                        _dd_le(e.key_hi, e.key_lo, pr_hi, pr_lo) || continue
+                        sl = e.slot
+                        push!(near_specs, _make_exact_clock_spec(prob, 3, sl, slots[sl].mark, n_alive, env, t_orig,
+                                                                 τ_ref_birth_hi[sl], τ_ref_birth_lo[sl],
+                                                                 E_birth_ref_hi[sl], E_birth_ref_lo[sl],
+                                                                 b_rate_slot[sl], e.key_hi, e.key_lo))
+                        push!(near_meta, (3, idx_e))
+                    end
+                    best_ni = 1
+                    for j in 2:length(near_specs)
+                        if _exact_clock_cmp(near_specs[j], near_specs[best_ni]) < 0
+                            best_ni = j
+                        end
+                    end
+                    best_sp = near_specs[best_ni]
+                    if best_sp.kind === :const
+                        bh, bl = _rat_to_dd(best_sp.τ_rat)
+                        τ_min_hi, τ_min_lo = _dd_lt(bh, bl, τ_hi, τ_lo) ? (τ_hi, τ_lo) :
+                                             (_dd_gt(bh, bl, τh_hi, τh_lo) ? (τh_hi, τh_lo) : (bh, bl))
+                    else
+                        τ_min_hi, τ_min_lo = best_sp.hi, best_sp.lo
+                    end
+                    if alg.tie_tol > 0.0
+                        ch, cl = _dd_add(τ_min_hi, τ_min_lo, alg.tie_tol, 0.0)
+                        cap_hi, cap_lo = _dd_gt(ch, cl, τh_hi, τh_lo) ? (τh_hi, τh_lo) : (ch, cl)
+                    end
+                    tie_intr = falses(length(pop_intr))
+                    tie_crowd = falses(length(pop_crowd))
+                    tie_birth = falses(length(pop_birth))
+                    for j in eachindex(near_specs)
+                        if j == best_ni || _exact_clock_cmp(near_specs[j], best_sp) == 0
+                            rk, idx_e = near_meta[j]
+                            if rk == 1
+                                tie_intr[idx_e] = true
+                            elseif rk == 2
+                                tie_crowd[idx_e] = true
+                            else
+                                tie_birth[idx_e] = true
+                            end
+                        end
+                    end
+                    for (idx_e, e) in enumerate(pop_intr)
+                        keep = alg.tie_tol == 0.0 ? tie_intr[idx_e] : (tie_intr[idx_e] || _dd_le(e.key_hi, e.key_lo, cap_hi, cap_lo))
+                        if keep
+                            intr_hit[e.slot] = false; τ_intr_dl_hi[e.slot] = Inf; τ_intr_dl_lo[e.slot] = 0.0
+                            push!(batch_queue, _BatchMember(e.lineage, 1, e.slot, e.gen, 0))
+                        else
+                            push!(intr_heap, e)
+                        end
+                    end
+                    for (idx_e, e) in enumerate(pop_crowd)
+                        ck_hi, ck_lo = pop_crowd_t[idx_e]
+                        keep = alg.tie_tol == 0.0 ? tie_crowd[idx_e] : (tie_crowd[idx_e] || _dd_le(ck_hi, ck_lo, cap_hi, cap_lo))
+                        if keep
+                            push!(batch_queue, _BatchMember(e.lineage, 2, e.slot, e.gen, 0))
+                        else
+                            push!(crowd_heap, e)
+                        end
+                    end
+                    for (idx_e, e) in enumerate(pop_birth)
+                        keep = alg.tie_tol == 0.0 ? tie_birth[idx_e] : (tie_birth[idx_e] || _dd_le(e.key_hi, e.key_lo, cap_hi, cap_lo))
+                        if keep
+                            birth_hit[e.slot] = false; τ_birth_dl_hi[e.slot] = Inf; τ_birth_dl_lo[e.slot] = 0.0
+                            push!(batch_queue, _BatchMember(e.lineage, 3, e.slot, e.gen, slots[e.slot].birth_count))
+                        else
+                            push!(birth_heap, e)
+                        end
+                    end
+                else
+                    for e in pop_intr
+                        intr_hit[e.slot] = false; τ_intr_dl_hi[e.slot] = Inf; τ_intr_dl_lo[e.slot] = 0.0
+                        push!(batch_queue, _BatchMember(e.lineage, 1, e.slot, e.gen, 0))
+                    end
+                    for e in pop_crowd
+                        push!(batch_queue, _BatchMember(e.lineage, 2, e.slot, e.gen, 0))
+                    end
+                    for e in pop_birth
+                        birth_hit[e.slot] = false; τ_birth_dl_hi[e.slot] = Inf; τ_birth_dl_lo[e.slot] = 0.0
+                        push!(batch_queue, _BatchMember(e.lineage, 3, e.slot, e.gen, slots[e.slot].birth_count))
+                    end
                 end
                 sort!(batch_queue)
                 bm1 = batch_queue[1]
@@ -2961,7 +3304,7 @@ function _solve_marked_heap(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
             end
 
             if is_action
-                old_env = env
+                old_env = _detach_val(env)
                 n_alive_pre_act = n_alive
                 c_rate_pre_act = c_seg_rate
                 coincident_knot = clocks_initialized && _has_user_knot_at_rel_dd(prob.hazard_knots_fn, old_env, t_orig, τ_hi, τ_lo, t_sub_bf)
@@ -3001,7 +3344,6 @@ function _solve_marked_heap(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
                 did_rebase_a = maybe_rebase_epoch!(t_act_batch; rebuild_births = !inv_births, rebuild_intr = !inv_intr)
 
                 pending_intro_slots = Tuple{Int, Int}[]
-                any_cull_or_intro = false
                 while act_idx < j_end
                     act = acts[act_idx]
                     id_occ = get(action_id_counts, act.id, 0) + 1
@@ -3013,29 +3355,25 @@ function _solve_marked_heap(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
                     if !isempty(ctx._added_marks) && !act.can_introduce
                         throw(ArgumentError("MarkedAction `$(act.id)` called `introduce!` but was constructed with `can_introduce = false`."))
                     end
-                    if (!isempty(ctx._cull_preds) || !isempty(ctx._added_marks)) && _dd_gt(τ_hi, τ_lo, τ_c_base_hi, τ_c_base_lo)
-                        commit_crowding!(τ_hi, τ_lo, c_rate_pre_act, nothing, n_alive_pre_act, old_env)
-                    end
                     if !isempty(ctx._cull_preds)
                         alive_ids = Int[i for i in eachindex(slots) if alive_mask[i]]
                         sort!(alive_ids; by = i -> slots[i].lineage)
                         for i in alive_ids
                             rec = slots[i]
-                            rec_snap = _detach_record(rec)
                             culled = false
                             for pred in ctx._cull_preds
-                                if pred(rec_snap)
+                                if pred(_detach_record(rec))
                                     culled = true
                                     break
                                 end
                             end
                             if culled
-                                any_cull_or_intro = true
                                 n_before_cull = n_alive
                                 rec.alive = false
                                 alive_mask[i] = false
                                 gens[i] += 1
                                 n_alive -= 1
+                                any_removal = true
                                 push!(free_slots, i)
                                 if events_out !== nothing
                                     push!(events_out, EventRecord{ID, M}(t_now, :cull, rec.id, rec.parent1, rec.parent2,
@@ -3050,32 +3388,37 @@ function _solve_marked_heap(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
                             end
                         end
                     end
-                    if n_alive == 0
-                        C_rel_hi, C_rel_lo = 0.0, 0.0
-                    end
-                    for (intro_ord, (mk, fid)) in enumerate(ctx._added_marks)
-                        any_cull_or_intro = true
-                        ck = fid === nothing ? _action_intro_lineage_key(act.id, id_occ, intro_ord) : founder_lineage_key(fid)
-                        cid = _make_child_id(ID, ck, next_id_ref)
-                        _register_identity!(seen_ids, seen_keys, cid, ck, "Action `$(act.id)`", t_now)
-                        lp = track_lineage_paths ? (fid === nothing ? (-Int128(act_idx), Int[intro_ord]) : (Int128(fid), Int[])) : nothing
-                        rec_new = IndividualRecord{ID, M}(cid, ck, nothing, nothing, t_now, deepcopy(mk), 0, true, lp)
-                        eb = draw_exp(noise, LANE_MARK_BIRTH, ck, 1)
-                        ei = draw_exp(noise, LANE_MARK_DEATH_INTRINSIC, ck, 1)
-                        tc_hi, tc_lo = _dd_add(C_rel_hi, C_rel_lo, draw_exp(noise, LANE_MARK_DEATH_CROWDING, ck, 1), 0.0)
-                        bts_n = _cur_exact_ts(t_orig, t_sub_bf, τ_hi, τ_lo)
-                        idx_new = allocate_slot_only!(rec_new, τ_hi, τ_lo, eb, ei, tc_hi, tc_lo, bts_n)
-                        push!(pending_intro_slots, (idx_new, gens[idx_new]))
-                        n_alive += 1
-                        if events_out !== nothing
-                            push!(events_out, EventRecord{ID, M}(t_now, :introduction, cid, nothing, nothing,
-                                                                 intro_ord, n_alive - 1, n_alive, act.id, deepcopy(mk)))
+                    if !isempty(ctx._added_marks)
+                        C_rel_now_hi, C_rel_now_lo = if _dd_gt(τ_hi, τ_lo, τ_c_base_hi, τ_c_base_lo)
+                            dC_in_hi, dC_in_lo = _crowding_step_delta_dd(prob, nothing, n_alive_pre_act, old_env, c_rate_pre_act,
+                                                                         t_orig, τ_c_base_hi, τ_c_base_lo, τ_hi, τ_lo, t_sub_bf)
+                            _dd_add(C_rel_hi, C_rel_lo, dC_in_hi, dC_in_lo)
+                        else
+                            n_alive == 0 ? (0.0, 0.0) : (C_rel_hi, C_rel_lo)
                         end
-                        if lifecycle_out !== nothing
-                            push!(lifecycle_out, (:introduction, cid, nothing, nothing, t_now))
-                        end
-                        if lifecycle_dd_out !== nothing
-                            push!(lifecycle_dd_out, (:introduction, cid, bts_n))
+                        for (intro_ord, (mk, fid)) in enumerate(ctx._added_marks)
+                            ck = fid === nothing ? _action_intro_lineage_key(act.id, id_occ, intro_ord) : founder_lineage_key(fid)
+                            cid = _make_child_id(ID, ck, next_id_ref)
+                            _register_identity!(seen_ids, seen_keys, cid, ck, "Action `$(act.id)`", t_now)
+                            lp = track_lineage_paths ? (fid === nothing ? (-Int128(act_idx), Int[intro_ord]) : (Int128(fid), Int[])) : nothing
+                            rec_new = IndividualRecord{ID, M}(cid, ck, nothing, nothing, t_now, deepcopy(mk), 0, true, lp)
+                            eb = draw_exp(noise, LANE_MARK_BIRTH, ck, 1)
+                            ei = draw_exp(noise, LANE_MARK_DEATH_INTRINSIC, ck, 1)
+                            tc_hi, tc_lo = _dd_add(C_rel_now_hi, C_rel_now_lo, draw_exp(noise, LANE_MARK_DEATH_CROWDING, ck, 1), 0.0)
+                            bts_n = _cur_exact_ts(t_orig, t_sub_bf, τ_hi, τ_lo)
+                            idx_new = allocate_slot_only!(rec_new, τ_hi, τ_lo, eb, ei, tc_hi, tc_lo, bts_n)
+                            push!(pending_intro_slots, (idx_new, gens[idx_new]))
+                            n_alive += 1
+                            if events_out !== nothing
+                                push!(events_out, EventRecord{ID, M}(t_now, :introduction, cid, nothing, nothing,
+                                                                     intro_ord, n_alive - 1, n_alive, act.id, deepcopy(mk)))
+                            end
+                            if lifecycle_out !== nothing
+                                push!(lifecycle_out, (:introduction, cid, nothing, nothing, t_now))
+                            end
+                            if lifecycle_dd_out !== nothing
+                                push!(lifecycle_dd_out, (:introduction, cid, bts_n))
+                            end
                         end
                     end
                     if events_out !== nothing
@@ -3096,20 +3439,27 @@ function _solve_marked_heap(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
                     _validate_runtime_custom_callable_knots(prob, t_now, t1, env)
                 end
 
-                # Z03: Commit crowding across action only if terminal or crowding regime actually changed
+                # Z03 / A03 / A04 / A05: Commit crowding across action only if terminal, extinct, or effective crowding regime changed
                 if _dd_gt(τ_hi, τ_lo, τ_c_base_hi, τ_c_base_lo)
-                    must_commit_c = !has_future_duration || any_cull_or_intro ||
-                                    (prob.crowding_integral isa QuadraticRampHazard && !_quad_params_equal(prob.crowding_integral, old_env, env))
+                    c_changed_n = (n_alive != n_alive_pre_act) &&
+                                  !(prob.crowding_rate isa ZeroCrowdingRate && prob.crowding_integral === nothing) &&
+                                  !(prob.crowding_integral isa ConstantHazard)
+                    c_changed_q = (prob.crowding_integral isa QuadraticRampHazard) &&
+                                  (!clocks_initialized || !_quad_params_equal(prob.crowding_integral, old_env, env))
+                    must_commit_c = !has_future_duration || n_alive == 0 || c_changed_n || c_changed_q
                     if must_commit_c
                         commit_crowding!(τ_hi, τ_lo, c_rate_pre_act, nothing, n_alive_pre_act, old_env)
+                        n_alive == 0 && (C_rel_hi = 0.0; C_rel_lo = 0.0)
                     end
+                elseif n_alive == 0
+                    C_rel_hi = 0.0; C_rel_lo = 0.0
                 end
 
-                # Z01 / Z03: Reconcile deferred pre-action residuals only when resolved hazard actually changed
+                # Z01 / Z03 / A04 / A05: Reconcile deferred pre-action residuals only when active epoch existed and hazard changed
                 intro_slot_set = isempty(pending_intro_slots) ? nothing : Set{Int}(s for (s, _) in pending_intro_slots)
-                same_q_b = (prob.birth_hazard isa QuadraticRampHazard) && has_future_duration &&
+                same_q_b = clocks_initialized && (prob.birth_hazard isa QuadraticRampHazard) && has_future_duration &&
                            _quad_params_equal(prob.birth_hazard, old_env, env)
-                same_q_i = (prob.intrinsic_hazard isa QuadraticRampHazard) && has_future_duration &&
+                same_q_i = clocks_initialized && (prob.intrinsic_hazard isa QuadraticRampHazard) && has_future_duration &&
                            _quad_params_equal(prob.intrinsic_hazard, old_env, env)
                 inv_births_eff = inv_births && !same_q_b
                 inv_intr_eff = inv_intr && !same_q_i
@@ -3328,6 +3678,7 @@ function _solve_marked_heap(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
                 alive_mask[best_slot] = false
                 gens[best_slot] += 1
                 n_alive -= 1
+                any_removal = true
                 push!(free_slots, best_slot)
                 if n_alive == 0 && first_ext === nothing
                     first_ext = t_now
@@ -3445,6 +3796,7 @@ function _solve_marked_heap(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
         retcode, first_ext, n_events, prob.coupling_guarantee, prob.tspan,
         initial_founders_snap, t_reached, lifecycle_out, t_reached_complete,
         lifecycle_dd_final, t_reached_dd, has_biparental,
+        any_removal && events_out === nothing && lifecycle_out === nothing,
     )
 end
 

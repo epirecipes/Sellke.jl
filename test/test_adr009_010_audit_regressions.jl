@@ -1695,3 +1695,255 @@ struct _Z11UserHazard <: Sellke.Experimental.AbstractIntrinsicHazard end
     @test s_z14_re.n == s_z14.n && s_z14_re.t_reached == s_z14.t_reached
     @test s_z14_re.has_biparental == false
 end
+
+mutable struct _A04Env
+    b::Float64
+    optimum::PiecewiseLinearOptimum
+end
+
+@testset "Pass 6 Verification Audit Regressions (A01-A10)" begin
+    noise_a = SellkeNoise(1, 1)
+    Fa(i) = IndividualRecord(i, founder_lineage_key(i), 0.0)
+    Ea(l, i = 1) = draw_exp(noise_a, l, founder_lineage_key(i), 1)
+    Ba(i) = Ea(LANE_MARK_BIRTH, i)
+    Da(i) = Ea(LANE_MARK_DEATH_INTRINSIC, i)
+    Ca = Ea(LANE_MARK_DEATH_CROWDING)
+    Qa(b = 0.0; kw...) = QuadraticRampHazard(; b = b, r = 0.0, w = 1.0, optimum = ramp_hold_optimum(), kw...)
+    Pa(; kw...) = MarkedPopulationProblem(;
+        initial_individuals = [Fa(1)],
+        tspan = (0.0, 1.0),
+        offspring_mark = (args...) -> 0.0,
+        noise = noise_a,
+        clock_structure = SeparableClock(),
+        kw...,
+    )
+    Sa, Ha = MarkedScanSolver(), MarkedHeapSolver()
+    ev_kinds(p, a = Sa) = [(e.kind, e.time) for e in solve(p, a; save_events = true).events]
+
+    # A01: Equivalent constant quadratic hazards preserve exact tie order after introduction (all engines & variants)
+    b10a, d10a = Ba(10), Da(10)
+    @test fma(5.0, b10a, -5 * b10a) == 0.0
+    @test fma(5.0, d10a, -5 * d10a) == 0.0
+    act_a01 = MarkedAction(0.1, c -> begin
+        cull!(c, r -> true)
+        introduce!(c, 10 * b10a; founder_id = 10)
+    end; can_introduce = true)
+    for h in (Qa(w = 10 * b10a), Qa(10 * b10a; r = 5 * b10a, trait_of = x -> 0.0), ConstantHazard(5 * b10a))
+        for cs in (SeparableClock(), GeneralClock())
+            algs = cs isa SeparableClock ? (Sa, Ha) : (Sa,)
+            p = Pa(tspan = (0.0, 0.31), actions = [act_a01], birth_hazard = h,
+                   intrinsic_hazard = ConstantHazard(5 * d10a), clock_structure = cs)
+            for a in algs
+                evs = [e.kind for e in solve(p, a; save_events = true).events]
+                @test evs == [:cull, :introduction, :action, :death_intrinsic]
+            end
+        end
+    end
+
+    # A02: Moving quadratic ramp preserves exact 1/3 simultaneous tie with ConstantHazard across all engines & redundant knot
+    b22a, d22a = Ba(22), Da(22)
+    @test fma(9.0, b22a, -9 * b22a) == 0.0
+    @test fma(3.0, d22a, -3 * d22a) == 0.0
+    for ks in ((), (nextfloat(1 / 3),))
+        for cs in (SeparableClock(), GeneralClock())
+            algs = cs isa SeparableClock ? (MarkedScanSolver(max_events = 2), MarkedHeapSolver(max_events = 2)) :
+                                           (MarkedScanSolver(max_events = 2),)
+            p = Pa(
+                initial_individuals = [Fa(22)],
+                birth_hazard = Qa(w = b22a / 2, optimum = ramp_hold_optimum(speed = 9 * b22a)),
+                intrinsic_hazard = ConstantHazard(3 * d22a),
+                hazard_knots_fn = isempty(ks) ? nothing : (e -> ks),
+                clock_structure = cs,
+            )
+            for a in algs
+                @test [e.kind for e in solve(p, a; save_events = true).events] == [:death_intrinsic]
+            end
+        end
+    end
+
+    # A03: No-effect cull and intro+immediate-cull preserve exact crowding exhaustion (with & without terminal knot)
+    act_noop_cull = [MarkedAction(0.01, c -> cull!(c, r -> false))]
+    act_intro_cull = [
+        MarkedAction(0.01, c -> introduce!(c, 0.0; founder_id = 99); can_introduce = true),
+        MarkedAction(0.01, c -> cull!(c, r -> r.lineage == founder_lineage_key(99))),
+    ]
+    for acts in (act_noop_cull, act_intro_cull)
+        for ks in ((), (1.0,))
+            for mod_kw in (
+                (crowding_integral = ConstantHazard(Ca),),
+                (crowding_rate = (s, t) -> Ca,),
+                (crowding_integral = Qa(Ca; trait_of = x -> 0.0),),
+            )
+                for cs in (SeparableClock(), GeneralClock())
+                    algs = cs isa SeparableClock ? (Sa, Ha) : (Sa,)
+                    p = Pa(; mod_kw..., actions = acts, hazard_knots_fn = e -> ks, clock_structure = cs)
+                    for a in algs
+                        @test solve(p, a).n_events == 1
+                    end
+                end
+            end
+        end
+    end
+
+    # A04: In-place mutable environment mutation inside MarkedAction never aliases old_env
+    t_exp_a04 = 0.5 + Da(1) / 4.0
+    for cs in (SeparableClock(), GeneralClock())
+        algs = cs isa SeparableClock ? (Sa, Ha) : (Sa,)
+        for a in algs
+            p = Pa(
+                clock_structure = cs,
+                intrinsic_hazard = Qa(optimum = nothing),
+                environment = _A04Env(0.0, ramp_hold_optimum()),
+                actions = [MarkedAction(0.5, c -> (c.environment.b = 4.0))],
+            )
+            evs = ev_kinds(p, a)
+            @test length(evs) == 2 && evs[1] == (:action, 0.5) && evs[2][1] === :death_intrinsic
+            @test isapprox(evs[2][2], t_exp_a04; rtol = 1e-14, atol = 1e-15)
+        end
+    end
+    # In-place mutation zeroing hazard right at exhaustion preserves exact death in all engines (both intrinsic & crowding)
+    for cs in (SeparableClock(), GeneralClock())
+        algs = cs isa SeparableClock ? (Sa, Ha) : (Sa,)
+        for a in algs
+            p_i = Pa(
+                clock_structure = cs,
+                intrinsic_hazard = Qa(optimum = nothing),
+                environment = _A04Env(2 * Da(1), ramp_hold_optimum()),
+                actions = [MarkedAction(0.5, c -> (c.environment.b = 0.0))],
+            )
+            @test ev_kinds(p_i, a) == [(:action, 0.5), (:death_intrinsic, 0.5)]
+            p_c = Pa(
+                clock_structure = cs,
+                crowding_integral = Qa(optimum = nothing, trait_of = x -> 0.0),
+                environment = _A04Env(2 * Ca, ramp_hold_optimum()),
+                actions = [MarkedAction(0.5, c -> (c.environment.b = 0.0))],
+            )
+            @test ev_kinds(p_c, a) == [(:action, 0.5), (:death_crowding, 0.5)]
+        end
+    end
+
+    # A05: Quadratic t0 initialization from env=nothing and terminal clearing to env=nothing with invalidates=:none
+    env_a05 = (optimum = ramp_hold_optimum(),)
+    for (t_act, e0, e_new, inv) in ((0.0, nothing, env_a05, :all), (1.0, env_a05, nothing, :none))
+        for cs in (SeparableClock(), GeneralClock())
+            algs = cs isa SeparableClock ? (Sa, Ha) : (Sa,)
+            p = Pa(
+                clock_structure = cs,
+                intrinsic_hazard = Qa(optimum = nothing),
+                environment = e0,
+                actions = [MarkedAction(t_act, c -> set_environment!(c, e_new); invalidates = inv)],
+            )
+            for a in algs
+                @test supports(p, a).supported
+                @test solve(p, a).n == [1, 1]
+            end
+        end
+    end
+
+    # A06: Per-probe snapshot/mark isolation across founders, census, and bisection probes
+    ci_mut(s, x, y) = (v = s.environment[1]; s.environment[1] = 4.0; v * (y - x))
+    for cs in (SeparableClock(), GeneralClock())
+        algs = cs isa SeparableClock ? (Sa, Ha) : (Sa,)
+        p = Pa(initial_individuals = Fa.([1, 2]), environment = [0.0],
+               crowding_integral = ci_mut, census_fn = s -> s.crowding_clock, clock_structure = cs)
+        for a in algs
+            s = solve(p, a; save_events = true)
+            @test isempty(s.events)
+            @test s.census == [0.0, 0.0]
+        end
+    end
+    # Repeated bisection probe isolation on mutating intrinsic_hazard callback
+    ih_mut(m, a, b, e) = (v = m[1]; m[1] = 4.0; v * (b - a))
+    p_a06_ih = MarkedPopulationProblem(
+        initial_individuals = [IndividualRecord(1, founder_lineage_key(1), [2 * Da(1)])],
+        tspan = (0.0, 1.0),
+        intrinsic_hazard = ih_mut,
+        offspring_mark = (args...) -> [0.0],
+        clock_structure = SeparableClock(),
+        noise = noise_a,
+    )
+    for a in (Sa, Ha)
+        evs = ev_kinds(p_a06_ih, a)
+        @test length(evs) == 1 && evs[1][1] === :death_intrinsic
+        @test isapprox(evs[1][2], 0.5; rtol = 1e-14, atol = 1e-15)
+    end
+
+    # A07: Multiple cull! predicates in one action receive independent detached records
+    for cs in (SeparableClock(), GeneralClock())
+        algs = cs isa SeparableClock ? (Sa, Ha) : (Sa,)
+        p = MarkedPopulationProblem(
+            initial_individuals = [IndividualRecord(1, founder_lineage_key(1), (x = [1],))],
+            tspan = (0.0, 1.0),
+            offspring_mark = (args...) -> (x = [0],),
+            actions = [MarkedAction(0.5, c -> begin
+                cull!(c, r -> (r.mark.x[1] = 9; false))
+                cull!(c, r -> r.mark.x[1] == 9)
+            end)],
+            clock_structure = cs,
+            noise = noise_a,
+        )
+        for a in algs
+            evs = ev_kinds(p, a)
+            @test evs == [(:action, 0.5)]
+            @test solve(p, a).individuals[1].mark == (x = [1],)
+        end
+    end
+
+    # A08: Reject complete export when unsaved child was removed; reject extant export with clear message on missing extinct ancestor
+    p_a08a = Pa(
+        birth_rate = ConstantBirthRate(2 * Ba(1)),
+        actions = [MarkedAction(0.75, c -> cull!(c, r -> r.parent1 !== nothing))],
+    )
+    for a in (Sa, Ha)
+        s_plain = solve(p_a08a, a)
+        s_ped = solve(p_a08a, a; save_pedigree = true)
+        @test s_plain.has_unrecorded_removals == true
+        @test_throws ArgumentError to_newick(s_plain; extant_only = false)
+        @test to_newick(s_plain; extant_only = true) == "(ind_1:1.0);"
+        @test to_newick(s_ped; extant_only = false) == "(ind_2:0.25,ind_1:0.5);"
+    end
+    p_a08b = Pa(
+        birth_rate = (r, s, t) -> r.mark < 2 ? 4 * draw_exp(noise_a, LANE_MARK_BIRTH, r.lineage, 1) : 0.0,
+        offspring_mark = (r, args...) -> r.mark + 1,
+        actions = [MarkedAction(0.51, c -> cull!(c, r -> r.mark == 1))],
+    )
+    for a in (MarkedScanSolver(max_events = 2), MarkedHeapSolver(max_events = 2))
+        s_nohist = solve(p_a08b, a)
+        s_hist = solve(p_a08b, a; save_pedigree = true)
+        @test_throws ArgumentError to_newick(s_nohist; extant_only = true)
+        @test to_newick(s_hist; extant_only = true) == "(ind_3:0.26,ind_1:0.26);"
+    end
+
+    # A09: Numeric equivalence inside symbolic rates (2β vs 2.0β, β+1 vs β+1.0, β^2 vs β^2.0, β+0.5 vs β+1//2)
+    sym_pairs = (
+        (@sellke_component(begin 2β, S + I:p --> I:p + E:p end),
+         Catalyst.@network_component(begin 2.0β, S + I --> I + E end)),
+        (@sellke_component(begin β + 1, S + I:p --> I:p + E:p end),
+         Catalyst.@network_component(begin β + 1.0, S + I --> I + E end)),
+        (@sellke_component(begin β^2, S + I:p --> I:p + E:p end),
+         Catalyst.@network_component(begin β^2.0, S + I --> I + E end)),
+        (@sellke_component(begin β + 0.5, S + I:p --> I:p + E:p end),
+         Catalyst.@network_component(begin β + (1//2), S + I --> I + E end)),
+    )
+    for (ct, cp) in sym_pairs
+        @test_throws ArgumentError sellke_extend(ct, cp)
+        @test_throws ArgumentError sellke_extend(cp, ct)
+    end
+    # Identically annotated symbolic equivalent reactions deduplicate cleanly in BOTH orders
+    c_a09_t1 = @sellke_component begin 2β, S + I:p --> I:p + E:p end
+    c_a09_t2 = @sellke_component begin 2.0β, S + I:p --> I:p + E:p end
+    for m_eq in (complete(sellke_extend(c_a09_t1, c_a09_t2)), complete(sellke_extend(c_a09_t2, c_a09_t1)))
+        @test length(Catalyst.reactions(m_eq)) == 1
+        @test length(get_lineage_rules(m_eq)) == 1
+    end
+
+    # A10: Type-inferred outer constructors MarkedPopulationSolution(args...) work for 16-, 17-, and 18-arg arities
+    s_a10 = solve(Pa())
+    for n_args in (16, 17, 18)
+        args_n = ntuple(i -> i == 16 ? nothing : getfield(s_a10, i), n_args)
+        @test applicable(typeof(s_a10), args_n...)
+        @test applicable(MarkedPopulationSolution, args_n...)
+        s_re = MarkedPopulationSolution(args_n...)
+        @test s_re isa typeof(s_a10) && s_re.n == s_a10.n && s_re.t_reached == s_a10.t_reached
+    end
+end
