@@ -539,19 +539,24 @@ using Sellke.Experimental
         @test !supports(prob_x20, MarkedScanSolver()).supported
         @test !supports(prob_x20, MarkedHeapSolver()).supported
 
-        # Restored X24 independent coverage: 130-founder compaction, default GeneralClock solver, detached historical env
+        # Y21: Genuine heap compaction trigger (186 founders populate birth_heap & intr_heap; 185 die rapidly so length(birth_heap) > max(128, 4*n_alive))
         prob_comp = MarkedPopulationProblem(
-            initial_individuals = [founder_individual(i, 0.0) for i in 1:130],
+            initial_individuals = [founder_individual(i, i == 186 ? 0.0 : 100.0) for i in 1:186],
             tspan = (0.0, 1.0),
-            birth_rate = ConstantBirthRate(0.0),
-            offspring_mark = (p, q, s, t, d) -> 0.0,
-            crowding_rate = LinearCrowdingRate(10.0),
+            birth_rate = (r, s, t) -> draw_exp(noise1, LANE_MARK_BIRTH, r.lineage, 1) * (r.mark == 0.0 ? 2.0 : 1.0),
+            offspring_mark = (p, q, s, t, d) -> nothing,
+            intrinsic_hazard = (z, a, b, e) -> z * (b - a),
             noise = noise1,
+            clock_structure = SeparableClock(),
         )
         sc_s = solve(prob_comp, MarkedScanSolver(); save_events = true)
         sc_h = solve(prob_comp, MarkedHeapSolver(); save_events = true)
-        @test sc_s.n_events == sc_h.n_events && sc_s.n[end] == sc_h.n[end]
+        # Independent oracle: founders 1..185 die at E_i/100 < 0.064 < 1.0 (0 births); founder 186 has 1st birth at 0.5 and 2nd > 2.25
+        @test sc_s.n_events == 186 && sc_h.n_events == 186
+        @test sc_s.n[end] == 1 && sc_h.n[end] == 1
+        @test sc_s.individuals[1].birth_count == 1 && sc_h.individuals[1].birth_count == 1
         @test [e.time for e in sc_s.events] == [e.time for e in sc_h.events]
+        @test [e.kind for e in sc_s.events] == [e.kind for e in sc_h.events]
 
         prob_def_gc = MarkedPopulationProblem(
             initial_individuals = [founder_individual(1, 0.0)],
@@ -976,7 +981,7 @@ using Sellke.Experimental
         @test sx22.n == [0, 0]
         @test_throws ArgumentError to_newick(sx22)
 
-        # Restored F28 + X24: Deep 25,000-node extant clonal chain succeeds without StackOverflowError AND contains all 25,000 exact tips
+        # Restored F28 + Y21: Deep 25,000-node extant clonal chain succeeds without StackOverflowError AND matches exact 25,000-tip multiset
         N_deep = 25_000
         deep_inds = Vector{IndividualRecord{Int, Float64}}(undef, N_deep)
         k_cur = founder_lineage_key(1)
@@ -990,9 +995,9 @@ using Sellke.Experimental
             SciMLBase.ReturnCode.Success, nothing, N_deep - 1, :lineage_keyed, (0.0, 2.0), [deep_inds[1]],
         )
         nwk_deep = to_newick(sol_deep; extant_only = true)
-        deep_labels = Set(m.captures[1] for m in eachmatch(r"(ind_\d+):", nwk_deep))
+        deep_label_vec = [m.captures[1] for m in eachmatch(r"(ind_\d+):", nwk_deep)]
         @test endswith(nwk_deep, ";") && count(==('('), nwk_deep) == count(==(')'), nwk_deep)
-        @test length(deep_labels) == N_deep && ("ind_1" in deep_labels) && ("ind_$(N_deep)" in deep_labels)
+        @test length(deep_label_vec) == N_deep && Set(deep_label_vec) == Set("ind_$j" for j in 1:N_deep)
     end
 
     @testset "F32–F39, V30–V33, V38, W28–W31 & X13: Composition, stratify & TransmissionTree guards" begin
@@ -1097,5 +1102,344 @@ using Sellke.Experimental
         lr_ad = first(lr for lr in lrs_sf if lr.donor_species == :I_adult)
         @test lr_ch.resources == [:S_child] && lr_ch.offspring[1].first == [:child] && lr_ch.offspring[1].second == LineageAtom(:I_child, [:child])
         @test lr_ad.resources == [:S_adult] && lr_ad.offspring[1].first == [:adult] && lr_ad.offspring[1].second == LineageAtom(:I_adult, [:adult])
+    end
+
+    @testset "Pass 4 Audit Regressions (Y01–Y20)" begin
+        noise_y = SellkeNoise(1, 1)
+        B_y(i = 1, j = 1) = draw_exp(noise_y, LANE_MARK_BIRTH, founder_lineage_key(i), j)
+        D_y = draw_exp(noise_y, LANE_MARK_DEATH_INTRINSIC, founder_lineage_key(1), 1)
+        C_y = draw_exp(noise_y, LANE_MARK_DEATH_CROWDING, founder_lineage_key(1), 1)
+        Q_y(opt = ramp_hold_optimum(), b = 0.0, w = 1.0) = QuadraticRampHazard(b = b, r = 0.0, w = w, optimum = opt)
+
+        # Y01: Scalar saveat with sub-ULP dt terminates immediately via BigInt jump without Int overflow
+        @test Sellke.Experimental._resolve_saveat(1e-20, 1e16, 1e16 + 2.0) == [1e16, 1e16 + 2.0]
+        @test Sellke.Experimental._resolve_saveat(1e-20, 1e16, 1e16 + 6.0) == [1e16, 1e16 + 2.0, 1e16 + 4.0, 1e16 + 6.0]
+
+        # Y02: Relative fast path preserves sub-ULP event ordering on ordinary span (1.0, 3.0)
+        p_y02 = MarkedPopulationProblem(
+            initial_individuals = [founder_individual(1, 0.0)],
+            tspan = (1.0, 3.0),
+            birth_hazard = Q_y(ramp_hold_optimum(), 1e60),
+            intrinsic_hazard = ConstantHazard(1e50),
+            offspring_mark = (args...) -> 0.0,
+            clock_structure = SeparableClock(),
+            noise = noise_y,
+        )
+        s_y02_s = solve(p_y02, MarkedScanSolver(max_events = 1); save_events = true)
+        s_y02_h = solve(p_y02, MarkedHeapSolver(max_events = 1); save_events = true)
+        @test s_y02_s.events[1].kind === :birth && s_y02_h.events[1].kind === :birth
+
+        # Y03: Extreme cubic slope (speed=1e150) converges accurately in relative inversion (birth u_b ~ 1.64e-100 < death u_d ~ 1.60e-50)
+        o_y03 = ramp_hold_optimum(initial = 1.0, speed = 1e150, t0 = 1e16)
+        p_y03 = MarkedPopulationProblem(
+            initial_individuals = [founder_individual(1, 0.0)],
+            tspan = (1e16, 1e16 + 2.0),
+            birth_hazard = Q_y(o_y03),
+            intrinsic_hazard = ConstantHazard(1e50),
+            offspring_mark = (args...) -> 0.0,
+            clock_structure = SeparableClock(),
+            noise = noise_y,
+        )
+        s_y03_s = solve(p_y03, MarkedScanSolver(max_events = 1); save_events = true)
+        s_y03_h = solve(p_y03, MarkedHeapSolver(max_events = 1); save_events = true)
+        @test s_y03_s.events[1].kind === :birth && s_y03_h.events[1].kind === :birth
+
+        # Y04: Positive newborn waits below 106-bit dd resolution trigger local BigFloat sub-rebase and preserve birth-before-death
+        p_y04 = MarkedPopulationProblem(
+            initial_individuals = [founder_individual(1, 0.0)],
+            tspan = (0.0, 1.0),
+            birth_rate = (p, s, t) -> p.mark == 0.0 ? 1.1 : 1e60,
+            offspring_mark = (args...) -> 1.0,
+            intrinsic_hazard = QuadraticRampHazard(b = 0.0, r = 0.0, w = 1.0, optimum = ramp_hold_optimum(), trait_of = x -> x * 1e25),
+            clock_structure = SeparableClock(),
+            noise = noise_y,
+        )
+        s_y04_s = solve(p_y04, MarkedScanSolver(max_events = 2); save_events = true)
+        s_y04_h = solve(p_y04, MarkedHeapSolver(max_events = 2); save_events = true)
+        @test [e.kind for e in s_y04_s.events] == [:birth, :birth]
+        @test [e.kind for e in s_y04_h.events] == [:birth, :birth]
+        # Same for GeneralClock!
+        p_y04_g = MarkedPopulationProblem(
+            initial_individuals = [founder_individual(1, 0.0)],
+            tspan = (0.0, 1.0),
+            birth_rate = (p, s, t) -> p.mark == 0.0 ? 1.1 : 1e60,
+            offspring_mark = (args...) -> 1.0,
+            intrinsic_hazard = QuadraticRampHazard(b = 0.0, r = 0.0, w = 1.0, optimum = ramp_hold_optimum(), trait_of = x -> x * 1e25),
+            clock_structure = GeneralClock(),
+            noise = noise_y,
+        )
+        s_y04_g = solve(p_y04_g, MarkedScanSolver(max_events = 2); save_events = true)
+        @test [e.kind for e in s_y04_g.events] == [:birth, :birth]
+
+        # Y05: Heap compaction during frozen tie batch never resurrects captured birth opportunity
+        p_y05 = MarkedPopulationProblem(
+            initial_individuals = [founder_individual(i, i == 186 ? 0.0 : 100.0) for i in 1:186],
+            tspan = (0.0, 1.0),
+            birth_rate = (r, s, t) -> B_y(Int(r.lineage.lo)) * (r.mark == 0.0 ? 2.0 : 1.0),
+            offspring_mark = (args...) -> nothing,
+            intrinsic_hazard = (z, a, b, e) -> z * (b - a),
+            clock_structure = SeparableClock(),
+            noise = noise_y,
+        )
+        s_y05_s = solve(p_y05, MarkedScanSolver(tie_tol = 0.6))
+        s_y05_h = solve(p_y05, MarkedHeapSolver(tie_tol = 0.6))
+        @test s_y05_s.n_events == 186 && s_y05_h.n_events == 186
+        @test s_y05_s.individuals[1].birth_count == 1 && s_y05_h.individuals[1].birth_count == 1
+
+        # Y06: Terminal action at t=1.0 preserves tied birth deadline in BOTH Scan and Heap
+        p_y06a = MarkedPopulationProblem(
+            initial_individuals = [founder_individual(1, 0.0)],
+            tspan = (0.0, 1.0),
+            birth_hazard = Q_y(ramp_hold_optimum(), B_y()),
+            offspring_mark = (args...) -> 0.0,
+            actions = [MarkedAction(1.0, c -> nothing)],
+            clock_structure = SeparableClock(),
+            noise = noise_y,
+        )
+        s_y06a_s = solve(p_y06a, MarkedScanSolver(); save_events = true, census_timing = :post_action)
+        s_y06a_h = solve(p_y06a, MarkedHeapSolver(); save_events = true, census_timing = :post_action)
+        @test [e.kind for e in s_y06a_s.events] == [:action, :birth]
+        @test [e.kind for e in s_y06a_h.events] == [:action, :birth]
+        @test s_y06a_s.n == [1, 2] && s_y06a_h.n == [1, 2]
+
+        p_y06b = MarkedPopulationProblem(
+            initial_individuals = [founder_individual(1, 0.0)],
+            tspan = (0.0, 1.0),
+            birth_rate = (r, s, t) -> B_y(),
+            offspring_mark = (args...) -> 0.0,
+            actions = [MarkedAction(1.0, c -> nothing)],
+            clock_structure = SeparableClock(),
+            noise = noise_y,
+        )
+        s_y06b_s = solve(p_y06b, MarkedScanSolver(); save_events = true, census_timing = :post_action)
+        s_y06b_h = solve(p_y06b, MarkedHeapSolver(); save_events = true, census_timing = :post_action)
+        @test [e.kind for e in s_y06b_s.events] == [:action, :birth]
+        @test [e.kind for e in s_y06b_h.events] == [:action, :birth]
+
+        # Y07: Integrated residuals across redundant knots match exact knot-free results
+        p_y07a = MarkedPopulationProblem(
+            initial_individuals = [founder_individual(1, 0.0)],
+            tspan = (0.0, 1.0),
+            birth_hazard = Q_y(ramp_hold_optimum(), B_y()),
+            offspring_mark = (args...) -> nothing,
+            hazard_knots_fn = e -> (0.01,),
+            clock_structure = SeparableClock(),
+            noise = noise_y,
+        )
+        @test solve(p_y07a, MarkedScanSolver()).n_events == 1
+        @test solve(p_y07a, MarkedHeapSolver()).n_events == 1
+
+        p_y07b = MarkedPopulationProblem(
+            initial_individuals = [founder_individual(1, 0.0)],
+            tspan = (0.0, 1.0),
+            crowding_integral = ConstantHazard(C_y),
+            offspring_mark = (args...) -> nothing,
+            hazard_knots_fn = e -> (0.01,),
+            clock_structure = SeparableClock(),
+            noise = noise_y,
+        )
+        @test solve(p_y07b, MarkedScanSolver()).n_events == 1
+        @test solve(p_y07b, MarkedHeapSolver()).n_events == 1
+
+        p_y07c = MarkedPopulationProblem(
+            initial_individuals = [founder_individual(1, 0.0)],
+            tspan = (0.0, C_y / 1.1),
+            crowding_integral = ConstantHazard(1.1),
+            offspring_mark = (args...) -> nothing,
+            hazard_knots_fn = e -> (0.01,),
+            clock_structure = SeparableClock(),
+            noise = noise_y,
+        )
+        @test solve(p_y07c, MarkedScanSolver()).n_events == 0
+        @test solve(p_y07c, MarkedHeapSolver()).n_events == 0
+
+        p_y07d = MarkedPopulationProblem(
+            initial_individuals = [founder_individual(1, 0.0)],
+            tspan = (0.0, 1.0),
+            intrinsic_hazard = ConstantHazard(D_y),
+            offspring_mark = (args...) -> nothing,
+            hazard_knots_fn = e -> (0.09,),
+            clock_structure = GeneralClock(),
+            noise = noise_y,
+        )
+        @test solve(p_y07d, MarkedScanSolver()).n_events == 1
+
+        # Y08: User hazard knots included in supports() AND runtime validation for raw absolute-time callables
+        p_y08 = MarkedPopulationProblem(
+            initial_individuals = [founder_individual(2, 0.0)],
+            tspan = (0.0, 1e16 + 2.0),
+            birth_hazard = (p, s, a, b) -> max(0.0, b - max(a, 1e16)),
+            offspring_mark = (args...) -> nothing,
+            hazard_knots_fn = e -> (1e16,),
+            clock_structure = SeparableClock(),
+            noise = noise_y,
+        )
+        @test !supports(p_y08, MarkedScanSolver()).supported
+        @test !supports(p_y08, MarkedHeapSolver()).supported
+        # Also runtime-rejected when a t0 action introduces the ill-resolved user knot dynamically
+        p_y08_dyn = MarkedPopulationProblem(
+            initial_individuals = [founder_individual(2, 0.0)],
+            tspan = (0.0, 1e16 + 2.0),
+            birth_hazard = (p, s, a, b) -> max(0.0, b - max(a, 1e16)),
+            offspring_mark = (args...) -> nothing,
+            environment = false,
+            hazard_knots_fn = e -> e ? (1e16,) : (),
+            actions = [MarkedAction(0.0, c -> set_environment!(c, true))],
+            clock_structure = SeparableClock(),
+            noise = noise_y,
+        )
+        @test_throws ArgumentError solve(p_y08_dyn, MarkedScanSolver())
+        @test_throws ArgumentError solve(p_y08_dyn, MarkedHeapSolver())
+
+        # Y09: Direct trait-relative displacement preserves exact integral & stationary crossing
+        h_y09a = Q_y(ramp_hold_optimum(initial = 1.0, speed = 2.0^-54), 0.0, 2.0^-109)
+        @test hazard_integral(h_y09a, 1.0, 1.0, 4.0, nothing) == 21.0
+        @test invert_hazard(h_y09a, 1.0, 1.0, 4.0, 21.0, nothing) == (true, 4.0)
+        h_y09b = Q_y(ramp_hold_optimum(initial = 1.0, speed = eps(1.0)), 0.0, eps(1.0)^2 / 2)
+        @test invert_hazard(h_y09b, nextfloat(1.0, 3), 1.5, 3.0, 1.125, nothing) == (true, 3.0)
+
+        # Y10: Adaptive precision prevents cancellation from inventing a crossing at 1e100 scale
+        h_y10 = Q_y(ramp_hold_optimum(initial = -1e100, t0 = -1e100, speed = 1.0))
+        hit_y10, val_y10 = invert_hazard(h_y10, 1.5, 1.0, 2.0, 0.1, nothing)
+        @test !hit_y10 && isapprox(val_y10, 1 / 24; rtol = 1e-14)
+
+        # Y11: Exact rational hold decomposition preserves unit displacement atop 1e100
+        o_y11 = ramp_hold_optimum(initial = 1e100, speed = 1.0, stop = 1.0)
+        @test o_y11.has_value_lo && o_y11.value_lo == [0.0, 1.0]
+        @test hazard_integral(Q_y(o_y11), 1e100, 1.0, 2.0, nothing) == 0.5
+        @test invert_hazard(Q_y(o_y11), 1e100, 1.0, 2.0, 0.5, nothing) == (true, 2.0)
+
+        # Y12: Symmetric exact rational boundary check rejects insufficient exposure b=B/2, r=1e-100 on relative path
+        h_y12 = QuadraticRampHazard(b = B_y() / 2, r = 1e-100, w = 1.0, optimum = ramp_hold_optimum())
+        p_y12 = MarkedPopulationProblem(
+            initial_individuals = [founder_individual(1, 0.0)],
+            tspan = (1e16, 1e16 + 2.0),
+            birth_hazard = h_y12,
+            offspring_mark = (args...) -> nothing,
+            clock_structure = SeparableClock(),
+            noise = noise_y,
+        )
+        @test solve(p_y12, MarkedScanSolver()).n_events == 0
+        @test solve(p_y12, MarkedHeapSolver()).n_events == 0
+
+        # Y13: Compensated removal timestamp overrides rounded Float64 removal in to_newick
+        p_y13 = MarkedPopulationProblem(
+            initial_individuals = [founder_individual(1, 0.0; birth_time = 1e16)],
+            tspan = (1e16, 1e16 + 2.0),
+            intrinsic_hazard = ConstantHazard(4.0),
+            offspring_mark = (args...) -> nothing,
+            clock_structure = SeparableClock(),
+            noise = noise_y,
+        )
+        for alg in (MarkedScanSolver(), MarkedHeapSolver())
+            s_y13 = solve(p_y13, alg; save_pedigree = true, census_timing = :post_action)
+            @test s_y13.n == [1, 0]
+            @test to_newick(s_y13; t_end = 1e16, extant_only = true) == "(ind_1:0.0);"
+            nwk_full = to_newick(s_y13)
+            m_bl = match(r"ind_1:([^):;]+)", nwk_full)
+            @test m_bl !== nothing && isapprox(parse(Float64, m_bl.captures[1]), D_y / 4.0; rtol = 1e-12)
+        end
+
+        # Y14: Epoch-origin-preserving _ExactTS distinguishes post-introduction sub-ULP births and exact lifetimes
+        a_y14 = MarkedAction(1.0, c -> introduce!(c, 0.0; founder_id = 1); can_introduce = true)
+        p_y14a = MarkedPopulationProblem(
+            initial_individuals = IndividualRecord{LineageKey, Float64}[],
+            tspan = (-1e16, nextfloat(1.0)),
+            birth_rate = ConstantBirthRate(1e16),
+            offspring_mark = (args...) -> 0.0,
+            actions = [a_y14],
+            clock_structure = SeparableClock(),
+            noise = noise_y,
+        )
+        for alg in (MarkedScanSolver(), MarkedHeapSolver())
+            s_y14a = solve(p_y14a, alg; saveat = [1.0, nextfloat(1.0)], save_pedigree = true, census_timing = :post_action)
+            @test s_y14a.n[1] == 1 && s_y14a.n[2] > 1
+            @test to_newick(s_y14a; t_end = 1.0, extant_only = true) == "(ind_1:0.0);"
+        end
+        p_y14b = MarkedPopulationProblem(
+            initial_individuals = IndividualRecord{LineageKey, Float64}[],
+            tspan = (-1e16, 2.0),
+            birth_rate = ConstantBirthRate(0.0),
+            offspring_mark = (args...) -> 0.0,
+            actions = [a_y14],
+            clock_structure = SeparableClock(),
+            noise = noise_y,
+        )
+        for alg in (MarkedScanSolver(), MarkedHeapSolver())
+            s_y14b = solve(p_y14b, alg; save_pedigree = true)
+            @test to_newick(s_y14b) == "(ind_1:1.0);"
+        end
+
+        # Y15: Default to_newick preserves completed birth at truncated MaxIters horizon on shifted scale
+        p_y15 = MarkedPopulationProblem(
+            initial_individuals = [founder_individual(1, 0.0; birth_time = 1e16)],
+            tspan = (1e16, 1e16 + 2.0),
+            birth_rate = ConstantBirthRate(1.0),
+            offspring_mark = (args...) -> 0.0,
+            clock_structure = SeparableClock(),
+            noise = noise_y,
+        )
+        for alg in (MarkedScanSolver(max_events = 1), MarkedHeapSolver(max_events = 1))
+            s_y15 = solve(p_y15, alg; save_pedigree = true)
+            @test length(s_y15.individuals) == 2 && s_y15.t_reached_complete
+            nwk_y15 = to_newick(s_y15; extant_only = true)
+            @test occursin("ind_1:", nwk_y15) && occursin("ind_2:", nwk_y15)
+        end
+
+        # Y16: Terminal user hazard knot never invokes future birth_rate callback
+        p_y16 = MarkedPopulationProblem(
+            initial_individuals = [founder_individual(1, 0.0)],
+            tspan = (0.0, 1.0),
+            birth_rate = (r, s, t) -> t == 1.0 ? error("terminal") : 0.0,
+            offspring_mark = (args...) -> nothing,
+            hazard_knots_fn = e -> (1.0,),
+            clock_structure = SeparableClock(),
+            noise = noise_y,
+        )
+        @test solve(p_y16, MarkedScanSolver()).n == [1, 1]
+        @test solve(p_y16, MarkedHeapSolver()).n == [1, 1]
+
+        # Y17: QuadraticRampHazard trait_of receives detached mark and cannot mutate authoritative mark
+        p_y17 = MarkedPopulationProblem(
+            initial_individuals = [founder_individual(1, [0.0])],
+            tspan = (0.0, 1.0),
+            birth_hazard = QuadraticRampHazard(b = 0.0, r = 0.0, w = 1.0, optimum = ramp_hold_optimum(), trait_of = x -> (x[1] = 7.0; 0.0)),
+            offspring_mark = (args...) -> nothing,
+            clock_structure = SeparableClock(),
+            noise = noise_y,
+        )
+        @test solve(p_y17, MarkedScanSolver()).individuals[1].mark == [0.0]
+        @test solve(p_y17, MarkedHeapSolver()).individuals[1].mark == [0.0]
+
+        # Y18: Duplicate lineage rules pruned on composition with metadata-free Catalyst component in BOTH orders
+        c_y18_dup = @sellke_component begin
+            β, S + I:p --> I:p + E:p
+            β, S + I:p --> I:p + E:p
+        end
+        c_y18_plain = Catalyst.@network_component begin
+            γ, I --> R
+        end
+        for m_y18 in (complete(sellke_extend(c_y18_dup, c_y18_plain)), complete(sellke_extend(c_y18_plain, c_y18_dup)))
+            lrs_y18 = get_lineage_rules(m_y18)
+            tags_y18 = Set(filter(!isnothing, [Sellke._rx_sellke_tag(r) for r in Catalyst.reactions(m_y18)]))
+            @test length(lrs_y18) == 1 && keys(lrs_y18) == tags_y18
+        end
+
+        # Y19: Tagged/untagged duplicate composition rejected symmetrically in BOTH argument orders
+        c_y19_tag = @sellke_component begin
+            β, S + I:p --> I:p + E:p
+        end
+        c_y19_untag = @sellke_component begin
+            β, S + I --> I + E
+        end
+        @test_throws ArgumentError sellke_extend(c_y19_tag, c_y19_untag)
+        @test_throws ArgumentError sellke_extend(c_y19_untag, c_y19_tag)
+
+        # Y20: Metadata-free Catalyst composition with fractional stoichiometry succeeds cleanly
+        c_y20_frac = Catalyst.@network_component begin
+            k0, 0.5Xx --> Yy
+        end
+        m_y20 = sellke_extend(c_y20_frac, c_y18_plain)
+        @test length(Catalyst.reactions(m_y20)) == 2
     end
 end

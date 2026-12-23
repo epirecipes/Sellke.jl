@@ -2096,11 +2096,12 @@ Construct an incomplete composable `Catalyst.ReactionSystem` component (wrapping
 `Catalyst.@network_component`) with full `@sellke_network` DSL features, reaction-level
 `sellke_rx` linkage, and `SellkeSystemMetadata` (including ReMASTER `:tag` `LineageRule`s).
 
-Compose two components with `complete(sellke_extend(c1, c2))` while retaining all
-reaction-level metadata for non-conflicting reactions through `adapt_reaction_system`,
-`stratify`, and `SellkeIndividual` (conflicting `LineageRule` annotations on structurally
-identical reactions within or across components merged by `ModelingToolkitBase.extend` are
-rejected as `ArgumentError`).
+Compose two components with `complete(sellke_extend(c1, c2))` while retaining 1-to-1
+reaction-level metadata for non-conflicting surviving reactions through `adapt_reaction_system`,
+`stratify`, and `SellkeIndividual` (conflicting `LineageRule` annotations or mixed
+tagged/untagged structurally identical reactions within or across components merged by
+`ModelingToolkitBase.extend` are rejected symmetrically in both argument orders as
+`ArgumentError`, and deduplicated identical rules prune dropped duplicate tags).
 """
 macro sellke_component(ex)
     parsed = _parse_sellke_block(ex)
