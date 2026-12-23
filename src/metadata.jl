@@ -257,10 +257,18 @@ function _rx_sellke_tag(rx)::Union{Nothing, Symbol}
     return nothing
 end
 
+function _canon_sig_val(x)
+    u = ModelingToolkitBase.unwrap(x)
+    if u isa Real && isfinite(u)
+        return (:num, Rational{BigInt}(u))
+    end
+    return (:expr, string(u))
+end
+
 function _rx_structural_sig(rx)
-    subs = sort!(Tuple{String, String}[(string(s), st isa Integer ? string(Int(st)) : string(st)) for (s, st) in zip(rx.substrates, rx.substoich)])
-    prods = sort!(Tuple{String, String}[(string(p), st isa Integer ? string(Int(st)) : string(st)) for (p, st) in zip(rx.products, rx.prodstoich)])
-    return (string(rx.rate), subs, prods, rx.only_use_rate)
+    subs = sort!(Tuple{String, Any}[(string(s), _canon_sig_val(st)) for (s, st) in zip(rx.substrates, rx.substoich)]; by = first)
+    prods = sort!(Tuple{String, Any}[(string(p), _canon_sig_val(st)) for (p, st) in zip(rx.products, rx.prodstoich)]; by = first)
+    return (_canon_sig_val(rx.rate), subs, prods, rx.only_use_rate)
 end
 
 function _filter_metadata_lineage_rules(m::SellkeSystemMetadata, dropped_dup_tags::Set{Symbol})::SellkeSystemMetadata
@@ -287,7 +295,8 @@ end
 Extends incomplete `ReactionSystem` components (built with [`@sellke_component`](@ref) or
 `Catalyst.@network_component`) via `ModelingToolkitBase.extend` and merges any system-level
 `SellkeSystemMetadata` from both systems (detecting conflicting keys, conflicting
-`LineageRule` annotations, or mixed tagged/untagged structurally identical reactions
+`LineageRule` annotations, or mixed tagged/untagged structurally identical reactions —
+including numerically equivalent rates and stoichiometries such as `1` vs `1.0` —
 symmetrically in both argument orders as hard errors). Components built with
 [`@sellke_component`](@ref) retain 1-to-1 reaction-level `sellke_rx` linkage for
 non-conflicting surviving reactions through `complete(sellke_extend(c1, c2))`,

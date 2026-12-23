@@ -16,10 +16,11 @@ Trait describing how event intensities depend on population state in a
 - [`SeparableClock`](@ref): per-parent birth rate depends only on `(parent.mark, env)`
   between actions, intrinsic death hazard depends only on `(mark, t, env)`, and
   crowding hazard is a shared scalar rate `c(N, t, env)`. Supports the min-heap
-  [`MarkedHeapSolver`](@ref) (`O(log N)` per heap operation between actions/snapshots)
-  as well as [`MarkedScanSolver`](@ref).
-- [`GeneralClock`](@ref): arbitrary state-dependent birth/crowding/mate rates.
-  Solved by the reference [`MarkedScanSolver`](@ref).
+  [`MarkedHeapSolver`](@ref) (`O(log H)` per heap operation on stored heap size `H`,
+  between actions/snapshots/compaction) as well as [`MarkedScanSolver`](@ref).
+- [`GeneralClock`](@ref): arbitrary state-dependent birth/crowding/mate rates (also the
+  automatic default whenever `hazard_knots_fn !== nothing`). Solved by the reference
+  [`MarkedScanSolver`](@ref).
 """
 abstract type AbstractMarkedClockStructure end
 
@@ -35,7 +36,8 @@ struct SeparableClock <: AbstractMarkedClockStructure end
     GeneralClock()
 
 Clock trait for arbitrary state-dependent rates; uses the transparent
-[`MarkedScanSolver`](@ref) reference engine (`O(S_alloc)` per event across allocated slots).
+[`MarkedScanSolver`](@ref) reference engine (`O(S_alloc)` slot traversal per selection step,
+plus hazard evaluations, `O(K_u)` user-knot enumeration, and any tie-batch sorting).
 """
 struct GeneralClock <: AbstractMarkedClockStructure end
 
@@ -49,7 +51,8 @@ abstract type AbstractMarkedSolver end
 """
     MarkedScanSolver(; max_events = 10_000_000, tie_tol = 0.0)
 
-Transparent linear-scan reference solver (`O(S_alloc)` per event across allocated slots)
+Transparent linear-scan reference solver (`O(S_alloc)` slot traversal per selection step,
+plus per-slot hazard evaluations, `O(K_u)` user-knot enumeration, and any tie-batch sorting)
 for [`MarkedPopulationProblem`](@ref). Supports both [`SeparableClock`](@ref) and
 [`GeneralClock`](@ref) and serves as the reference oracle for [`MarkedHeapSolver`](@ref).
 """
@@ -70,12 +73,14 @@ end
 
 Min-heap solver with versioned lazy invalidation and scalar shared crowding clock `C(t)`
 for [`SeparableClock`](@ref) problems (ADR-009 / SK-02). Individual heap operations cost
-`O(log N)` and periodic bottom-up heap compaction costs `O(S_alloc + N)` over allocated
-slot capacity `S_alloc`. Callbacks requiring a population snapshot (`offspring_mark`,
+`O(log H)` in stored heap size `H` (which can exceed living `N` after culls/events until
+deferred compaction); periodic bottom-up heap compaction costs `O(S_alloc + N)` over
+allocated slot capacity `S_alloc`. Callbacks requiring a population snapshot (`offspring_mark`,
 `mate_selector`, custom state-dependent callbacks, or census saves) scan allocated slots
 in `O(S_alloc)` plus mark-copy cost. Simultaneous tie batches of size `B` require
-`O(B log N)` queue operations (excluding stale-entry cleanup, compaction, and any
-`O(B S_alloc)` callback snapshots).
+`O(B log H)` queue operations (excluding stale-entry cleanup, deferred compaction, `O(K_u)`
+user-knot enumeration when `hazard_knots_fn !== nothing`, and any `O(B S_alloc)` callback
+snapshots).
 """
 struct MarkedHeapSolver <: AbstractMarkedSolver
     max_events::Int
@@ -810,9 +815,22 @@ function _quad_needed_bf_bits(opt::PiecewiseLinearOptimum, z::Float64,
     return gap <= 120 ? 256 : min(4096, 256 + 2 * gap)
 end
 
-# Y17: Safe trait extraction that never exposes mutable live marks to user `trait_of` callables
+# Z05 / Z06: Safe detachment that deep-copies any non-isbits container (e.g. NamedTuple holding mutable Vectors)
+@inline _detach_val(x) = isbits(x) ? x : deepcopy(x)
+
+# Z03: Structural equality for PiecewiseLinearOptimum so unchanged actions never split QuadraticRampHazard clocks
+function Base.:(==)(a::PiecewiseLinearOptimum, b::PiecewiseLinearOptimum)::Bool
+    return a.knots == b.knots &&
+           a.values == b.values &&
+           a.value_lo == b.value_lo &&
+           a.left_slope == b.left_slope &&
+           a.right_slope == b.right_slope &&
+           a.exact_slopes == b.exact_slopes
+end
+
+# Y17 / Z05: Safe trait extraction that never exposes mutable live marks (even inside immutable containers)
 @inline function _safe_quad_trait(trait_of, mark)::Float64
-    mk = isimmutable(mark) ? mark : deepcopy(mark)
+    mk = _detach_val(mark)
     z = Float64(trait_of(mk))
     isfinite(z) || throw(DomainError(z, "QuadraticRampHazard requires finite trait value z; got $z."))
     return z
@@ -1215,6 +1233,19 @@ end
     return (b_e, r_e, w_e, opt_e)
 end
 
+# Z03: Check whether a QuadraticRampHazard has identical resolved parameters across two environments
+@inline function _quad_params_equal(h::QuadraticRampHazard, env_old, env_new)::Bool
+    h.optimum !== nothing && return true
+    p_old = _resolve_quad_params(h, env_old)
+    p_new = _resolve_quad_params(h, env_new)
+    return p_old[1] == p_new[1] && p_old[2] == p_new[2] && p_old[3] == p_new[3] && p_old[4] == p_new[4]
+end
+
+# Z11: Explicit compensated relative-time capability trait (never blindly exempt custom user subtypes)
+@inline _supports_rel_dd(::Any)::Bool = false
+@inline _supports_rel_dd(::ConstantHazard)::Bool = true
+@inline _supports_rel_dd(::QuadraticRampHazard)::Bool = true
+
 @inline function hazard_knots(h::QuadraticRampHazard, env)
     _, _, _, opt = _resolve_quad_params(h, env)
     return opt.knots
@@ -1462,38 +1493,31 @@ function _invert_hazard_rel_dd2(h::QuadraticRampHazard, mark, t0::Float64,
     z = _safe_quad_trait(h.trait_of, mark)
     ta = t_base_bf === nothing ? _dd_abs_f64(t0, τa_hi, τa_lo) : Float64(t_base_bf + BigFloat(τa_hi) + BigFloat(τa_lo))
     tb = t_base_bf === nothing ? _dd_abs_f64(t0, τb_hi, τb_lo) : Float64(t_base_bf + BigFloat(τb_hi) + BigFloat(τb_lo))
-    # Y02: Fast single-segment RELATIVE path (never rounds through absolute t0 + u!)
-    if t_base_bf === nothing && !isinf(target_hi) && target_lo == 0.0 &&
+    # Y02 / Z01 / Z02: Fast single-segment RELATIVE path preserving 106-bit parity with ConstantHazard
+    if t_base_bf === nothing && !isinf(target_hi) &&
        max(abs(t0), abs(ta), abs(tb)) <= 1e4 * max(d_hi, 1e-300) &&
        τa_lo == 0.0 && τb_lo == 0.0 && tb > ta && (tb - ta) == d_hi && !opt.has_value_lo &&
        isempty(_active_opt_breaks(opt, ta, tb))
         x_ef, vc_ef, unc_x = _optimum_segment_xv_ef(opt, ta, z)
         if !unc_x
-            a_ef = _ef_sub(_ef(bf), _ef(rf))
-            w_ef = _ef(wf)
-            target_ef = _ef(target_hi)
-            H_end_ef = _quad_ramp_seg_integral_ef(_ef(d_hi), x_ef, vc_ef, a_ef, w_ef)
-            diff_end = _ef_to_f64(_ef_sub(H_end_ef, target_ef))
-            if abs(diff_end) > 1e-11 * target_hi
-                if _ef_lt(H_end_ef, target_ef)
-                    return (false, _ef_to_f64(H_end_ef), 0.0)
+            if vc_ef.m == 0.0
+                # Z02: Pure constant QuadraticRampHazard delegates directly to exact 106-bit ConstantHazard;
+                # non-zero (x != 0 || rf != 0) constant segments fall through to exact BigFloat division below.
+                if x_ef.m == 0.0 && rf == 0.0
+                    return _invert_hazard_rel_dd2(ConstantHazard(bf), mark, t0,
+                                                  τa_hi, τa_lo, τb_hi, τb_lo,
+                                                  target_hi, target_lo, env, t_base_bf)
                 end
-                if vc_ef.m == 0.0
-                    # Constant hazard on segment: exact relative offset u without absolute Float64 loss!
-                    rate_ef = _quad_ramp_seg_rate_ef(_EF(0.0, 0), x_ef, vc_ef, a_ef, w_ef)
-                    if rate_ef.m > 0.0
-                        u_rel = _ef_to_f64(_ef_div(target_ef, rate_ef))
-                        if isfinite(u_rel) && u_rel > 0.0 && u_rel <= d_hi
-                            h_hi, h_lo = _dd_add(τa_hi, τa_lo, u_rel, 0.0)
-                            if _dd_gt(h_hi, h_lo, τb_hi, τb_lo)
-                                return (true, τb_hi, τb_lo)
-                            elseif _dd_lt(h_hi, h_lo, τa_hi, τa_lo)
-                                return (true, τa_hi, τa_lo)
-                            end
-                            return (true, h_hi, h_lo)
-                        end
+            elseif target_lo == 0.0
+                a_ef = _ef_sub(_ef(bf), _ef(rf))
+                w_ef = _ef(wf)
+                target_ef = _ef(target_hi)
+                H_end_ef = _quad_ramp_seg_integral_ef(_ef(d_hi), x_ef, vc_ef, a_ef, w_ef)
+                diff_end = _ef_to_f64(_ef_sub(H_end_ef, target_ef))
+                if abs(diff_end) > 1e-11 * target_hi
+                    if _ef_lt(H_end_ef, target_ef)
+                        return (false, _ef_to_f64(H_end_ef), 0.0)
                     end
-                else
                     hit_s, u_rel = _invert_quad_ramp_seg_ef(d_hi, x_ef, vc_ef, a_ef, w_ef, target_ef)
                     if hit_s
                         dH_u = _quad_ramp_seg_rate_ef(_ef(u_rel), x_ef, vc_ef, a_ef, w_ef)
@@ -1752,7 +1776,7 @@ function invert_hazard(h, mark, t0::Float64, t1::Float64, target::Float64, env):
     return (true, clamp(_ordered_u64_to_f64(hi_k), t0c, t1c))
 end
 
-# Relative-offset fallback for arbitrary user callables (X05, Y07)
+# Relative-offset fallback for arbitrary user callables (X05, Y07, Z05, Z06)
 @inline function _hazard_integral_rel_dd2(h, mark, t0::Float64,
                                           τa_hi::Float64, τa_lo::Float64,
                                           τb_hi::Float64, τb_lo::Float64, env,
@@ -1760,8 +1784,9 @@ end
     _dd_le(τb_hi, τb_lo, τa_hi, τa_lo) && return (0.0, 0.0)
     ta = t_base_bf === nothing ? _dd_abs_f64(t0, τa_hi, τa_lo) : _canon_time(Float64(t_base_bf + BigFloat(τa_hi) + BigFloat(τa_lo)))
     tb = t_base_bf === nothing ? _dd_abs_f64(t0, τb_hi, τb_lo) : _canon_time(Float64(t_base_bf + BigFloat(τb_hi) + BigFloat(τb_lo)))
-    mk = isimmutable(mark) ? mark : deepcopy(mark)
-    return (hazard_integral(h, mk, ta, tb, env), 0.0)
+    mk = _detach_val(mark)
+    env_d = _detach_val(env)
+    return (hazard_integral(h, mk, ta, tb, env_d), 0.0)
 end
 
 @inline function _hazard_integral_rel_dd(h, mark, t0::Float64,
@@ -1781,8 +1806,9 @@ end
     _dd_le(τb_hi, τb_lo, τa_hi, τa_lo) && return (false, 0.0, 0.0)
     ta = t_base_bf === nothing ? _dd_abs_f64(t0, τa_hi, τa_lo) : _canon_time(Float64(t_base_bf + BigFloat(τa_hi) + BigFloat(τa_lo)))
     tb = t_base_bf === nothing ? _dd_abs_f64(t0, τb_hi, τb_lo) : _canon_time(Float64(t_base_bf + BigFloat(τb_hi) + BigFloat(τb_lo)))
-    mk = isimmutable(mark) ? mark : deepcopy(mark)
-    hit, val = invert_hazard(h, mk, ta, tb, target_hi + target_lo, env)
+    mk = _detach_val(mark)
+    env_d = _detach_val(env)
+    hit, val = invert_hazard(h, mk, ta, tb, target_hi + target_lo, env_d)
     hit || return (false, val, 0.0)
     r_hi, r_lo = if t_base_bf === nothing
         _dd_sub(val, 0.0, _canon_time(t0), 0.0)
@@ -2266,56 +2292,62 @@ function supports(prob::MarkedPopulationProblem{ID, M}, alg::AbstractMarkedSolve
     if prob.tspan[2] < prob.tspan[1] || !isfinite(prob.tspan[1]) || !isfinite(prob.tspan[2]) || !isfinite(prob.tspan[2] - prob.tspan[1])
         push!(reasons, "Invalid tspan $(prob.tspan); finite t0 <= t1 with representable finite t1 - t0 required.")
     end
+    # Z13: Revalidate founder ID & lineage uniqueness even if initial_individuals was mutated post-construction
+    seen_f_ids = Set{ID}()
+    seen_f_keys = Set{LineageKey}()
     for r in prob.initial_individuals
         if r.alive && r.birth_time > prob.tspan[1]
             push!(reasons, "Living founder $(r.id) has birth_time=$(r.birth_time) > tspan[1]=$(prob.tspan[1]).")
             break
         end
+        if r.id in seen_f_ids
+            push!(reasons, "Duplicate founder individual ID $(r.id) in initial_individuals.")
+            break
+        end
+        if r.lineage in seen_f_keys
+            push!(reasons, "Duplicate founder LineageKey $(r.lineage) in initial_individuals.")
+            break
+        end
+        push!(seen_f_ids, r.id)
+        push!(seen_f_keys, r.lineage)
     end
-    # W17: Validate QuadraticRampHazard across all three managed integrated-hazard channels unless t0 action initializes env
+    # W17 / Z06: Validate QuadraticRampHazard across all three channels on detached environment
     has_t0_action = any(a -> a.time == prob.tspan[1], prob.actions)
     if !has_t0_action && prob.tspan[2] > prob.tspan[1]
+        env_check = _detach_val(prob.environment)
         for (ch_name, ch_obj) in (("intrinsic_hazard", prob.intrinsic_hazard),
                                   ("birth_hazard", prob.birth_hazard),
                                   ("crowding_integral", prob.crowding_integral))
             if ch_obj isa QuadraticRampHazard
                 try
-                    _resolve_quad_params(ch_obj, prob.environment)
+                    _resolve_quad_params(ch_obj, env_check)
                 catch e
                     push!(reasons, "Invalid QuadraticRampHazard in `$ch_name` at initial environment: $(sprint(showerror, e))")
                 end
             end
         end
     end
-    # W06 / X04 / Y08: Reject absolute-time user integrated callables on spans, action sub-intervals, OR initial user-knot sub-intervals
+    # W06 / X04 / Y08 / Z06 / Z11 / Z12: Reject non-compensated absolute-time callables on sub-ULP static action
+    # partitions OR active initial-epoch user-knot sub-intervals (never checking knots past the first action boundary!)
     if prob.tspan[2] > prob.tspan[1]
-        has_custom_int = any(ch -> ch !== nothing && !(ch isa AbstractIntrinsicHazard),
+        has_custom_int = any(ch -> ch !== nothing && !_supports_rel_dd(ch),
                              (prob.intrinsic_hazard, prob.birth_hazard, prob.crowding_integral))
         if has_custom_int
-            sub_pts = Float64[prob.tspan[1]]
+            t0_s, t1_s = prob.tspan[1], prob.tspan[2]
+            act_pts = Float64[t0_s]
+            t_epoch_end = t1_s
             for a in prob.actions
-                if prob.tspan[1] < a.time < prob.tspan[2]
-                    push!(sub_pts, a.time)
+                if t0_s < a.time < t1_s
+                    push!(act_pts, a.time)
+                    a.time < t_epoch_end && (t_epoch_end = a.time)
                 end
             end
-            if !has_t0_action && prob.hazard_knots_fn !== nothing
-                try
-                    for k in prob.hazard_knots_fn(prob.environment)
-                        kf = _canon_time(Float64(k))
-                        if isfinite(kf) && prob.tspan[1] < kf < prob.tspan[2]
-                            push!(sub_pts, kf)
-                        end
-                    end
-                catch
-                    # Environment-dependent knots validated when initialized
-                end
-            end
-            push!(sub_pts, prob.tspan[2])
-            sort!(sub_pts)
-            unique!(sub_pts)
+            push!(act_pts, t1_s)
+            sort!(act_pts); unique!(act_pts)
+
             bad_interval = nothing
-            for idx_s in 1:(length(sub_pts) - 1)
-                sa, sb = sub_pts[idx_s], sub_pts[idx_s + 1]
+            for idx_s in 1:(length(act_pts) - 1)
+                sa, sb = act_pts[idx_s], act_pts[idx_s + 1]
                 span_s = sb - sa
                 max_abs_s = max(abs(sa), abs(sb))
                 if span_s > 0.0 && eps(max_abs_s) > 1e-6 * span_s
@@ -2323,12 +2355,36 @@ function supports(prob::MarkedPopulationProblem{ID, M}, alg::AbstractMarkedSolve
                     break
                 end
             end
+            if bad_interval === nothing && !has_t0_action && prob.hazard_knots_fn !== nothing
+                epoch_pts = Float64[t0_s]
+                try
+                    for k in prob.hazard_knots_fn(_detach_val(prob.environment))
+                        kf = _canon_time(Float64(k))
+                        if isfinite(kf) && t0_s < kf < t_epoch_end
+                            push!(epoch_pts, kf)
+                        end
+                    end
+                catch
+                    # Environment-dependent knots validated when initialized
+                end
+                push!(epoch_pts, t_epoch_end)
+                sort!(epoch_pts); unique!(epoch_pts)
+                for idx_s in 1:(length(epoch_pts) - 1)
+                    sa, sb = epoch_pts[idx_s], epoch_pts[idx_s + 1]
+                    span_s = sb - sa
+                    max_abs_s = max(abs(sa), abs(sb))
+                    if span_s > 0.0 && eps(max_abs_s) > 1e-6 * span_s
+                        bad_interval = (sa, sb, span_s, eps(max_abs_s))
+                        break
+                    end
+                end
+            end
             if bad_interval !== nothing
                 sa, sb, span_s, eps_s = bad_interval
                 for (ch_name, ch_obj) in (("intrinsic_hazard", prob.intrinsic_hazard),
                                           ("birth_hazard", prob.birth_hazard),
                                           ("crowding_integral", prob.crowding_integral))
-                    if ch_obj !== nothing && !(ch_obj isa AbstractIntrinsicHazard)
+                    if ch_obj !== nothing && !_supports_rel_dd(ch_obj)
                         push!(reasons, "Custom absolute-time callable `$ch_name` cannot resolve sub-ULP event times on interval ($sa, $sb) (eps=$eps_s vs span=$span_s); use ConstantHazard/QuadraticRampHazard or shift tspan.")
                     end
                 end
@@ -2426,6 +2482,7 @@ struct MarkedPopulationSolution{ID, M, C}
     t_reached_complete::Bool
     lifecycle_dd::Union{Nothing, Vector{Tuple{Symbol, ID, _ExactTS}}}
     t_reached_dd::_ExactTS
+    has_biparental::Bool
 end
 
 MarkedPopulationSolution{ID, M, C}(t, n, census, events, individuals, pedigree,
@@ -2439,6 +2496,7 @@ MarkedPopulationSolution{ID, M, C}(t, n, census, events, individuals, pedigree,
         true,
         nothing,
         _ExactTS(isempty(t) ? 0.0 : Float64(t[end])),
+        false,
     )
 
 MarkedPopulationSolution{ID, M, C}(t, n, census, events, individuals, pedigree,
@@ -2446,7 +2504,40 @@ MarkedPopulationSolution{ID, M, C}(t, n, census, events, individuals, pedigree,
                                    tspan, initial_founders) where {ID, M, C} =
     MarkedPopulationSolution{ID, M, C}(
         t, n, census, events, individuals, pedigree, retcode, first_ext, n_events, coupling_guarantee,
-        tspan, initial_founders, tspan[2], nothing, true, nothing, _ExactTS(Float64(tspan[2])),
+        tspan, initial_founders, tspan[2], nothing, true, nothing, _ExactTS(Float64(tspan[2])), false,
+    )
+
+# Z14: Backwards-compatible 16-argument & 17-argument constructors
+function MarkedPopulationSolution{ID, M, C}(t, n, census, events, individuals, pedigree,
+                                            retcode, first_ext, n_events, coupling_guarantee,
+                                            tspan, initial_founders, t_reached, lifecycle,
+                                            t_reached_complete, lifecycle_dd) where {ID, M, C}
+    ldd = if lifecycle_dd === nothing
+        nothing
+    elseif lifecycle_dd isa Vector{Tuple{Symbol, ID, _ExactTS}}
+        lifecycle_dd
+    else
+        t0c = _canon_time(Float64(tspan[1]))
+        Tuple{Symbol, ID, _ExactTS}[
+            (entry[1], entry[2], length(entry) == 3 ? entry[3] : _ExactTS(t0c, Float64(entry[3]), Float64(entry[4])))
+            for entry in lifecycle_dd
+        ]
+    end
+    return MarkedPopulationSolution{ID, M, C}(
+        t, n, census, events, individuals, pedigree, retcode, first_ext, n_events, coupling_guarantee,
+        tspan, initial_founders, t_reached, lifecycle, t_reached_complete,
+        ldd, _ExactTS(Float64(t_reached)), false,
+    )
+end
+
+MarkedPopulationSolution{ID, M, C}(t, n, census, events, individuals, pedigree,
+                                   retcode, first_ext, n_events, coupling_guarantee,
+                                   tspan, initial_founders, t_reached, lifecycle,
+                                   t_reached_complete, lifecycle_dd, t_reached_dd) where {ID, M, C} =
+    MarkedPopulationSolution{ID, M, C}(
+        t, n, census, events, individuals, pedigree, retcode, first_ext, n_events, coupling_guarantee,
+        tspan, initial_founders, t_reached, lifecycle, t_reached_complete,
+        lifecycle_dd, t_reached_dd, false,
     )
 
 MarkedPopulationSolution{ID, M, C}(t, n, census, events, individuals, pedigree,
@@ -2977,7 +3068,7 @@ function pedigree_summary(sol::MarkedPopulationSolution{ID, M, C}) where {ID, M,
     n_tot = length(nodes)
     n_tot == 0 && return (
         n_total = 0, n_founders = 0, n_alive = 0, n_extinct = 0,
-        n_clonal_births = 0, n_biparental_births = 0, is_biparental = false,
+        n_clonal_births = 0, n_biparental_births = 0, is_biparental = sol.has_biparental,
         max_depth = 0, mean_offspring = 0.0,
     )
     n_founders = 0
@@ -3021,7 +3112,7 @@ function pedigree_summary(sol::MarkedPopulationSolution{ID, M, C}) where {ID, M,
         n_extinct = n_tot - n_alive,
         n_clonal_births = n_clonal,
         n_biparental_births = n_bip,
-        is_biparental = n_bip > 0,
+        is_biparental = sol.has_biparental || (n_bip > 0),
         max_depth = max_d,
         mean_offspring = mean_off,
     )
@@ -3194,6 +3285,10 @@ function to_newick(sol::MarkedPopulationSolution{ID, M, C};
     if cmp_hor < 0 && sol.events === nothing && sol.lifecycle === nothing
         throw(ArgumentError("Historical `to_newick(..., t_end = $t_end)` for t_end < t_reached = $(sol.t_reached) requires `save_pedigree = true` or `save_events = true` so individual introduction and removal times are recorded."))
     end
+    # Z09: Guard biparental history even when biparental offspring died without save_pedigree/save_events
+    if sol.has_biparental
+        throw(ArgumentError("`to_newick(::MarkedPopulationSolution)` requires a clonal tree (all `parent2 === nothing`); biparental pedigrees form a DAG rather than a tree. Use `pedigree_summary(sol)` or `offspring_counts(sol)` instead."))
+    end
     ordered = _reconstruct_pedigree_nodes(sol)
     isempty(ordered) && return "();"
     for nd in ordered
@@ -3205,6 +3300,9 @@ function to_newick(sol::MarkedPopulationSolution{ID, M, C};
         end
         if nd.initially_dead && !_ts_isfinite(nd.death_ts)
             throw(ArgumentError("Cannot export dated phylogeny: initially dead individual $(nd.id) (alive = false at t0 = $(sol.tspan[1])) has no recorded death time."))
+        end
+        if !extant_only && !nd.alive && !_ts_isfinite(nd.death_ts)
+            throw(ArgumentError("Cannot export complete dated phylogeny: extinct individual $(nd.id) has no recorded removal time; pass `save_pedigree = true` or `save_events = true`, or use `extant_only = true`."))
         end
     end
 

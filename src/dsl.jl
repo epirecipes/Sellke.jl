@@ -2099,7 +2099,8 @@ Construct an incomplete composable `Catalyst.ReactionSystem` component (wrapping
 Compose two components with `complete(sellke_extend(c1, c2))` while retaining 1-to-1
 reaction-level metadata for non-conflicting surviving reactions through `adapt_reaction_system`,
 `stratify`, and `SellkeIndividual` (conflicting `LineageRule` annotations or mixed
-tagged/untagged structurally identical reactions within or across components merged by
+tagged/untagged structurally identical reactions — including numerically equivalent rates and
+stoichiometries such as `1` vs `1.0` — within or across components merged by
 `ModelingToolkitBase.extend` are rejected symmetrically in both argument orders as
 `ArgumentError`, and deduplicated identical rules prune dropped duplicate tags).
 """

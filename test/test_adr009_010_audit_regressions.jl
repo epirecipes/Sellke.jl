@@ -1171,20 +1171,30 @@ using Sellke.Experimental
         s_y04_g = solve(p_y04_g, MarkedScanSolver(max_events = 2); save_events = true)
         @test [e.kind for e in s_y04_g.events] == [:birth, :birth]
 
-        # Y05: Heap compaction during frozen tie batch never resurrects captured birth opportunity
-        p_y05 = MarkedPopulationProblem(
-            initial_individuals = [founder_individual(i, i == 186 ? 0.0 : 100.0) for i in 1:186],
-            tspan = (0.0, 1.0),
-            birth_rate = (r, s, t) -> B_y(Int(r.lineage.lo)) * (r.mark == 0.0 ? 2.0 : 1.0),
-            offspring_mark = (args...) -> nothing,
-            intrinsic_hazard = (z, a, b, e) -> z * (b - a),
-            clock_structure = SeparableClock(),
-            noise = noise_y,
-        )
-        s_y05_s = solve(p_y05, MarkedScanSolver(tie_tol = 0.6))
-        s_y05_h = solve(p_y05, MarkedHeapSolver(tie_tol = 0.6))
-        @test s_y05_s.n_events == 186 && s_y05_h.n_events == 186
-        @test s_y05_s.individuals[1].birth_count == 1 && s_y05_h.individuals[1].birth_count == 1
+        # Y05 / Z15: Heap compaction during frozen tie batch never resurrects captured birth opportunity,
+        # AND verify frozen batch truly captured all 185 deaths + 1 rejected birth at t_min_expected in canonical order
+        t_min_y05 = minimum(draw_exp(noise_y, LANE_MARK_DEATH_INTRINSIC, founder_lineage_key(i), 1) / 100.0 for i in 1:185)
+        for alg_y05 in (MarkedScanSolver(tie_tol = 0.6), MarkedHeapSolver(tie_tol = 0.6))
+            cb_times = Float64[]
+            p_y05 = MarkedPopulationProblem(
+                initial_individuals = [founder_individual(i, i == 186 ? 0.0 : 100.0) for i in 1:186],
+                tspan = (0.0, 1.0),
+                birth_rate = (r, s, t) -> B_y(Int(r.lineage.lo)) * (r.mark == 0.0 ? 2.0 : 1.0),
+                offspring_mark = (p1, p2, st, t, dr) -> (push!(cb_times, t); nothing),
+                intrinsic_hazard = (z, a, b, e) -> z * (b - a),
+                clock_structure = SeparableClock(),
+                noise = noise_y,
+            )
+            s_y05 = solve(p_y05, alg_y05; save_events = true)
+            @test s_y05.n_events == 186
+            @test s_y05.individuals[1].birth_count == 1
+            @test length(s_y05.events) == 185
+            @test all(e -> e.kind === :death_intrinsic, s_y05.events)
+            @test [e.subject_id for e in s_y05.events] == [founder_lineage_key(i) for i in 1:185]
+            @test all(e -> isapprox(e.time, t_min_y05; rtol = 1e-14, atol = 1e-15), s_y05.events)
+            @test length(unique(e.time for e in s_y05.events)) == 1
+            @test length(cb_times) == 1 && isapprox(cb_times[1], t_min_y05; rtol = 1e-14, atol = 1e-15)
+        end
 
         # Y06: Terminal action at t=1.0 preserves tied birth deadline in BOTH Scan and Heap
         p_y06a = MarkedPopulationProblem(
@@ -1442,4 +1452,246 @@ using Sellke.Experimental
         m_y20 = sellke_extend(c_y20_frac, c_y18_plain)
         @test length(Catalyst.reactions(m_y20)) == 2
     end
+end
+
+struct _Z11UserHazard <: Sellke.Experimental.AbstractIntrinsicHazard end
+(h::_Z11UserHazard)(m, a, b, e) = b - a
+
+@testset "Pass 5 Verification Audit Regressions (Z01-Z14)" begin
+    noise_z = SellkeNoise(1, 1)
+    Ez(lane, i = 1, j = 1) = draw_exp(noise_z, lane, founder_lineage_key(i), j)
+    Bz = Ez(LANE_MARK_BIRTH)
+    Dz = Ez(LANE_MARK_DEATH_INTRINSIC)
+    Cz = Ez(LANE_MARK_DEATH_CROWDING)
+    Qz(b) = QuadraticRampHazard(b = b, r = 0.0, w = 1.0, optimum = ramp_hold_optimum())
+    Pz(; m = 0.0, kw...) = MarkedPopulationProblem(;
+        initial_individuals = [IndividualRecord(1, founder_lineage_key(1), m)],
+        tspan = (0.0, 1.0),
+        offspring_mark = (args...) -> 0.0,
+        noise = noise_z,
+        kw...,
+    )
+    both_z = (MarkedScanSolver(), MarkedHeapSolver())
+
+    # Z01: Scan/Heap exact parity at environment-changing action where birth threshold is exactly exhausted
+    z01_val = 4 * Ez(LANE_MARK_BIRTH, 25)
+    p_z01 = Pz(
+        initial_individuals = [founder_individual(25, z01_val)],
+        birth_hazard = QuadraticRampHazard(b = 0.0, r = 0.0, w = z01_val),
+        environment = (optimum = ramp_hold_optimum(),),
+        offspring_mark = (args...) -> z01_val,
+        actions = [MarkedAction(0.5, c -> set_environment!(c, (optimum = ramp_hold_optimum(initial = z01_val),)))],
+    )
+    for tol in (0.0, 0.01)
+        for alg in (MarkedScanSolver(tie_tol = tol), MarkedHeapSolver(tie_tol = tol))
+            s = solve(p_z01, alg; save_events = true, saveat = 0.5, census_timing = :post_action)
+            @test s.n == [1, 2, 2]
+            @test [(e.kind, e.time) for e in s.events] == [(:action, 0.5), (:birth, 0.5)]
+        end
+    end
+
+    # Z02: Equivalent QuadraticRampHazard and ConstantHazard preserve exact simultaneous tie order & historical extancy
+    b10 = Ez(LANE_MARK_BIRTH, 10)
+    d10 = Ez(LANE_MARK_DEATH_INTRINSIC, 10)
+    @test fma(3.0, b10, -3 * b10) == 0.0
+    @test fma(3.0, d10, -3 * d10) == 0.0
+    for h in (Qz(3 * b10), ConstantHazard(3 * b10)), alg in both_z
+        p_z02 = Pz(
+            initial_individuals = [founder_individual(10, 0.0)],
+            birth_hazard = h,
+            intrinsic_hazard = ConstantHazard(3 * d10),
+        )
+        s = solve(p_z02, alg; save_events = true)
+        @test [e.kind for e in s.events] == [:death_intrinsic]
+    end
+    for h in (Qz(5.0), ConstantHazard(5.0)), alg in both_z
+        s = solve(Pz(intrinsic_hazard = h), alg; save_pedigree = true, saveat = [Dz / 5], census_timing = :post_action)
+        @test s.n == [1]
+        @test to_newick(s; t_end = Dz / 5, extant_only = true) == "(ind_1:$(Dz / 5));"
+    end
+
+    # Z03: Redundant knots & no-op actions preserve exact endpoint events for callbacks and built-ins
+    for ks in ((), (0.17,), (0.01,))
+        for cs in (SeparableClock(), GeneralClock())
+            algs = cs isa SeparableClock ? both_z : (MarkedScanSolver(),)
+            p_b = Pz(birth_rate = (r, s, t) -> Bz, hazard_knots_fn = e -> ks, clock_structure = cs)
+            p_c = Pz(crowding_rate = (s, t) -> Cz, hazard_knots_fn = e -> ks, clock_structure = cs)
+            for alg in algs
+                @test solve(p_b, alg).n_events == 1
+                @test solve(p_c, alg).n_events == 1
+            end
+        end
+    end
+    for acts in (MarkedAction[], [MarkedAction(0.01, c -> nothing)], [MarkedAction(0.01, c -> nothing; invalidates = :none)])
+        for cs in (SeparableClock(), GeneralClock())
+            algs = cs isa SeparableClock ? both_z : (MarkedScanSolver(),)
+            p_qi = Pz(intrinsic_hazard = Qz(Dz), actions = acts, clock_structure = cs)
+            p_ci = Pz(crowding_integral = ConstantHazard(Cz), actions = acts, clock_structure = cs)
+            for alg in algs
+                @test solve(p_qi, alg).n_events == 1
+                @test solve(p_ci, alg).n_events == 1
+            end
+        end
+    end
+
+    # Z04: GeneralClock never crashes on state === nothing at terminal knots or terminal actions
+    for mode in (:plain, :knot, :action)
+        p_z04 = Pz(
+            birth_hazard = QuadraticRampHazard(b = 0.0, r = 0.0, w = 1.0),
+            environment = (optimum = ramp_hold_optimum(),),
+            hazard_knots_fn = e -> mode === :knot ? (1.0,) : (),
+            actions = mode === :action ? [MarkedAction(1.0, c -> nothing; invalidates = :none)] : MarkedAction[],
+        )
+        @test solve(p_z04).n == [1, 1]
+    end
+
+    # Z05: Immutable mark containers holding mutable arrays cannot mutate authoritative marks
+    h_z05_q = QuadraticRampHazard(b = 0.0, r = 0.0, w = 1.0, optimum = ramp_hold_optimum(),
+                                  trait_of = m -> (m.x[1] = 7.0; 0.0))
+    for alg in both_z
+        p1 = Pz(m = (x = [1.0],), intrinsic_hazard = h_z05_q, offspring_mark = (args...) -> (x = [0.0],))
+        @test solve(p1, alg).individuals[1].mark == (x = [1.0],)
+        p2 = Pz(m = (x = [1.0],), intrinsic_hazard = (m, a, b, e) -> (m.x[1] = 7.0; 0.0),
+                offspring_mark = (args...) -> (x = [0.0],), clock_structure = SeparableClock())
+        @test solve(p2, alg).individuals[1].mark == (x = [1.0],)
+    end
+
+    # Z06: Observational callbacks & supports() cannot mutate authoritative environment
+    p_z06a = Pz(environment = [1], intrinsic_hazard = (m, a, b, e) -> (e[1] = 9; 0.0),
+                census_fn = s -> s.environment[1])
+    @test solve(p_z06a).census == [1, 1]
+    @test p_z06a.environment == [1]
+
+    p_z06b = Pz(environment = [1], intrinsic_hazard = (m, a, b, e) -> 0.0,
+                hazard_knots_fn = e -> (e[1] += 1; ()))
+    @test supports(p_z06b, MarkedScanSolver()).supported
+    @test p_z06b.environment == [1]
+
+    # Z07: Independent callbacks receive isolated detached snapshots (no cross-callback mutation leakage)
+    for cs in (GeneralClock(), SeparableClock())
+        algs = cs isa SeparableClock ? both_z : (MarkedScanSolver(),)
+        p_z07 = Pz(
+            environment = [0.0],
+            crowding_rate = (s, t) -> (s.environment[1] = 1.0; 0.0),
+            birth_rate = (r, s, t) -> s.environment[1],
+            clock_structure = cs,
+        )
+        for alg in algs
+            @test solve(p_z07, alg).n == [1, 1]
+        end
+    end
+    # Multi-founder birth_rate callback isolation in SeparableClock initialization
+    p_z07_mf = MarkedPopulationProblem(
+        initial_individuals = [founder_individual(1, 0.0), founder_individual(2, 0.0)],
+        tspan = (0.0, 1.0),
+        environment = [0.0],
+        birth_rate = (r, s, t) -> begin
+            v = s.environment[1]
+            s.environment[1] = 5.0
+            v
+        end,
+        offspring_mark = (args...) -> 0.0,
+        clock_structure = SeparableClock(),
+        noise = noise_z,
+    )
+    for alg in both_z
+        @test solve(p_z07_mf, alg).n == [2, 2]
+    end
+
+    # Z08: Default extant Newick preserves completed living child even without save_pedigree / save_events
+    p_z08 = Pz(birth_rate = ConstantBirthRate(5.0))
+    for alg in (MarkedScanSolver(max_events = 1), MarkedHeapSolver(max_events = 1))
+        s_plain = solve(p_z08, alg)
+        s_ped = solve(p_z08, alg; save_pedigree = true)
+        @test s_plain.retcode == SciMLBase.ReturnCode.MaxIters && s_plain.t_reached_complete
+        @test length(s_plain.individuals) == 2
+        @test to_newick(s_plain; extant_only = true) == to_newick(s_ped; extant_only = true) == "(ind_2:0.0,ind_1:0.0);"
+    end
+
+    # Z09: Never fabricate removal date for dead lineages without history; always enforce biparental guard
+    p_z09a = Pz(actions = [MarkedAction(0.25, c -> cull!(c, r -> true))])
+    for alg in both_z
+        s_nohist = solve(p_z09a, alg)
+        s_hist = solve(p_z09a, alg; save_pedigree = true)
+        @test_throws ArgumentError to_newick(s_nohist; extant_only = false)
+        @test to_newick(s_nohist; extant_only = true) == "();"
+        @test to_newick(s_hist; extant_only = false) == "(ind_1:0.25);"
+    end
+    p_z09b = Pz(
+        birth_rate = ConstantBirthRate(2 * Bz),
+        mate_selector = (p, l, s, t, d) -> p,
+        require_mate = true,
+        actions = [MarkedAction(0.75, c -> cull!(c, r -> r.parent2 !== nothing))],
+    )
+    for alg in both_z
+        s_bp = solve(p_z09b, alg)
+        @test s_bp.n_events == 1
+        @test pedigree_summary(s_bp).is_biparental == true
+        @test_throws ArgumentError to_newick(s_bp)
+        @test_throws ArgumentError to_newick(s_bp; extant_only = true)
+    end
+
+    # Z10: Numerically equivalent Catalyst stoichiometries/rates rejected symmetrically in BOTH argument orders
+    c_z10_tag1 = @sellke_component begin
+        β, S + I:p --> I:p + E:p
+    end
+    c_z10_plain1 = Catalyst.@network_component begin
+        β, 1.0S + I --> I + E
+    end
+    @test_throws ArgumentError sellke_extend(c_z10_tag1, c_z10_plain1)
+    @test_throws ArgumentError sellke_extend(c_z10_plain1, c_z10_tag1)
+
+    c_z10_tag2 = @sellke_component begin
+        1, S + I:p --> I:p + E:p
+    end
+    c_z10_plain2 = Catalyst.@network_component begin
+        1.0, S + I --> I + E
+    end
+    @test_throws ArgumentError sellke_extend(c_z10_tag2, c_z10_plain2)
+    @test_throws ArgumentError sellke_extend(c_z10_plain2, c_z10_tag2)
+
+    # Z11: Custom AbstractIntrinsicHazard subtypes without compensated relative-time capability obey resolution guard
+    for h in (_Z11UserHazard(), (m, a, b, e) -> b - a)
+        p_z11 = Pz(tspan = (500000.0, 500003.0), intrinsic_hazard = h,
+                   hazard_knots_fn = e -> (500000.5, 500000.50001))
+        @test !supports(p_z11, MarkedScanSolver()).supported
+    end
+
+    # Z12: Future inactive environment knots beyond next action do NOT cause false rejection
+    p_z12a = Pz(
+        tspan = (500000.0, 500003.0),
+        intrinsic_hazard = (m, a, b, e) -> 0.0,
+        environment = true,
+        hazard_knots_fn = e -> e ? (500002.0, 500002.00001) : (),
+        actions = [MarkedAction(500001.0, c -> set_environment!(c, false))],
+    )
+    @test supports(p_z12a, MarkedScanSolver()).supported
+    @test solve(p_z12a).n == [1, 1]
+
+    p_z12b = Pz(
+        tspan = (500000.0, 500003.0),
+        intrinsic_hazard = (m, a, b, e) -> 0.0,
+        environment = false,
+        hazard_knots_fn = e -> e ? (500002.0, 500002.00001) : (),
+        actions = [
+            MarkedAction(500000.0, c -> set_environment!(c, true)),
+            MarkedAction(500001.0, c -> set_environment!(c, false)),
+        ],
+    )
+    @test supports(p_z12b, MarkedScanSolver()).supported
+    @test solve(p_z12b).n == [1, 1]
+
+    # Z13: supports() and solve() revalidate founder identity & lineage uniqueness even after mutation
+    p_z13 = Pz()
+    push!(p_z13.initial_individuals, deepcopy(p_z13.initial_individuals[1]))
+    @test !supports(p_z13, MarkedHeapSolver()).supported
+    @test !supports(p_z13, MarkedScanSolver()).supported
+    @test_throws ArgumentError solve(p_z13)
+
+    # Z14: 16-argument MarkedPopulationSolution positional constructor compatibility
+    s_z14 = solve(Pz())
+    old16 = ntuple(i -> getfield(s_z14, i), 16)
+    s_z14_re = typeof(s_z14)(old16...)
+    @test s_z14_re.n == s_z14.n && s_z14_re.t_reached == s_z14.t_reached
+    @test s_z14_re.has_biparental == false
 end

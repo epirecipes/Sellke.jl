@@ -34,7 +34,7 @@ makedocs(;
         edit_link = "main",
         canonical = "https://epirecip.es/Sellke.jl",
         assets = String[],
-        size_threshold = 400 * 1024,
+        size_threshold = 600 * 1024,
         size_threshold_warn = 200 * 1024,
     ),
     pages = [
