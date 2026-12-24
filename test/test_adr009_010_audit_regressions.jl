@@ -1947,3 +1947,219 @@ end
         @test s_re isa typeof(s_a10) && s_re.n == s_a10.n && s_re.t_reached == s_a10.t_reached
     end
 end
+
+@testset "Pass 7 Verification Audit Regressions (B01-B07)" begin
+    noise_b = SellkeNoise(1, 1)
+    Fb(i) = IndividualRecord(i, founder_lineage_key(i), 0.0)
+    Eb(l, i = 1) = draw_exp(noise_b, l, founder_lineage_key(i), 1)
+    Bb(i) = Eb(LANE_MARK_BIRTH, i)
+    Db(i) = Eb(LANE_MARK_DEATH_INTRINSIC, i)
+    Cb(i) = Eb(LANE_MARK_DEATH_CROWDING, i)
+    Qb(b = 0.0; kw...) = QuadraticRampHazard(; b = b, r = 0.0, w = 1.0, optimum = ramp_hold_optimum(), kw...)
+    Pb(i = 1; kw...) = MarkedPopulationProblem(;
+        initial_individuals = [Fb(i)],
+        tspan = (0.0, 1.0),
+        offspring_mark = (args...) -> 0.0,
+        noise = noise_b,
+        clock_structure = SeparableClock(),
+        kw...,
+    )
+    swap_b(t, i) = MarkedAction(t, c -> begin
+        cull!(c, r -> true)
+        introduce!(c, 0.0; founder_id = i)
+    end; can_introduce = true)
+    configs_b = (
+        (SeparableClock(), MarkedScanSolver),
+        (SeparableClock(), MarkedHeapSolver),
+        (GeneralClock(), MarkedScanSolver),
+    )
+
+    # B01: Replacement individuals initialize crowding thresholds relative to actual current C_rel (never 0 while C_rel != 0)
+    for (cs, Alg) in configs_b
+        s1 = solve(Pb(actions = [swap_b(1.0, 2)], crowding_integral = ConstantHazard(1.0), clock_structure = cs),
+                   Alg(max_events = 2); save_events = true)
+        @test [(e.kind, e.time) for e in s1.events] == [(:cull, 1.0), (:introduction, 1.0), (:action, 1.0)]
+        @test s1.n[end] == 1
+
+        s2 = solve(Pb(actions = [swap_b(0.5, 2)], crowding_integral = (s, x, y) -> y - x, clock_structure = cs),
+                   Alg(max_events = 2); save_events = true)
+        @test [e.kind for e in s2.events] == [:cull, :introduction, :action, :death_crowding]
+        @test isapprox(s2.events[end].time, 0.5 + Cb(2); rtol = 1e-14, atol = 1e-15)
+
+        # Consecutive same-time cull! then introduce! actions
+        acts_split = [
+            MarkedAction(0.5, c -> cull!(c, r -> true)),
+            MarkedAction(0.5, c -> introduce!(c, 0.0; founder_id = 2); can_introduce = true),
+        ]
+        for ci in (ConstantHazard(1.0), (s, x, y) -> y - x)
+            s3 = solve(Pb(actions = acts_split, crowding_integral = ci, clock_structure = cs),
+                       Alg(max_events = 2); save_events = true)
+            @test [e.kind for e in s3.events] == [:cull, :action, :introduction, :action, :death_crowding]
+            @test isapprox(s3.events[end].time, 0.5 + Cb(2); rtol = 1e-14, atol = 1e-15)
+        end
+
+        # Separated extinction at 0.25 then re-introduction at 0.5
+        acts_sep = [
+            MarkedAction(0.25, c -> cull!(c, r -> true)),
+            MarkedAction(0.5, c -> introduce!(c, 0.0; founder_id = 2); can_introduce = true),
+        ]
+        s4 = solve(Pb(actions = acts_sep, crowding_integral = ConstantHazard(1.0), clock_structure = cs),
+                   Alg(max_events = 2); save_events = true)
+        @test [e.kind for e in s4.events] == [:cull, :action, :introduction, :action, :death_crowding]
+        @test isapprox(s4.events[end].time, 0.5 + Cb(2); rtol = 1e-14, atol = 1e-15)
+    end
+
+    # B02: Persistent introduction preserves exact crowding exhaustion (both invariant and genuinely changing rates)
+    act_b02 = MarkedAction(0.01, c -> introduce!(c, 0.0; founder_id = 6); can_introduce = true)
+    for ks in ((), (1.0,))
+        for mod_kw in (
+            (crowding_integral = ConstantHazard(Cb(1)),),
+            (crowding_rate = (s, t) -> Cb(1),),
+            (crowding_integral = Qb(Cb(1); trait_of = x -> 0.0),),
+        )
+            for (cs, Alg) in configs_b
+                p = Pb(; mod_kw..., actions = [act_b02], hazard_knots_fn = e -> ks, clock_structure = cs)
+                s = solve(p, Alg(max_events = 2); save_events = true)
+                @test s.n_events == 1
+                @test s.events[end].kind === :death_crowding && s.events[end].time == 1.0
+            end
+        end
+    end
+    # Genuinely changing crowding rate at 0.0625 (2*C(1) -> C(1)) still hits exact terminal t1 = 0.9375
+    act_b02_bin = MarkedAction(0.0625, c -> introduce!(c, 0.0; founder_id = 6); can_introduce = true)
+    for (cs, Alg) in configs_b
+        p = Pb(tspan = (0.0, 0.9375), actions = [act_b02_bin],
+               crowding_rate = (s, t) -> s.n_alive == 1 ? 2 * Cb(1) : Cb(1), clock_structure = cs)
+        s = solve(p, Alg(max_events = 2); save_events = true)
+        @test s.n_events == 1
+        @test s.events[end].kind === :death_crowding && s.events[end].time == 0.9375
+    end
+
+    # B03: Exact near-tie certification preserves rational exposure history across introductions and proportional rate changes
+    for tol in (0.0, 1e-10)
+        for (cs, Alg) in configs_b
+            p = Pb(actions = [swap_b(0.01, 8)], birth_hazard = ConstantHazard(2 * Bb(8)),
+                   crowding_integral = ConstantHazard(2 * Cb(8)), clock_structure = cs)
+            s = solve(p, Alg(max_events = 2, tie_tol = tol); save_events = true)
+            @test [e.kind for e in s.events] == [:cull, :introduction, :action, :death_crowding]
+            @test isapprox(s.events[end].time, 0.51; rtol = 1e-14, atol = 1e-15)
+        end
+    end
+    for mode in (:mutate, :replace), (t_act_b03, t1_b03, t_exp_b03) in ((0.01, 1.0, 0.99), (0.0625, 0.9375, 0.9375))
+        for (cs, Alg) in configs_b
+            act_r = mode === :mutate ?
+                MarkedAction(t_act_b03, c -> (c.environment.b = Db(1))) :
+                MarkedAction(t_act_b03, c -> set_environment!(c, _A04Env(Db(1), ramp_hold_optimum())))
+            p = Pb(
+                tspan = (0.0, t1_b03),
+                environment = _A04Env(2 * Db(1), ramp_hold_optimum()),
+                intrinsic_hazard = Qb(optimum = nothing),
+                birth_rate = (r, s, t) -> s.environment.b == 2 * Db(1) ? 2 * Bb(1) : Bb(1),
+                actions = [act_r],
+                clock_structure = cs,
+            )
+            s = solve(p, Alg(max_events = 2); save_events = true)
+            @test [(e.kind, e.time) for e in s.events] == [(:action, t_act_b03), (:death_intrinsic, t_exp_b03)]
+        end
+    end
+
+    # B04: Stationary moving-ramp crossings preserve biological and deterministic action precedence (plus non-stationary action precedence)
+    b22_b = Bb(22)
+    @test fma(3.0, b22_b, -3 * b22_b) == 0.0
+    @test fma(6.0, b22_b, -6 * b22_b) == 0.0
+    @test fma(12.0, b22_b, -12 * b22_b) == 0.0
+    h_stat_b04 = Qb(w = 3 * b22_b, trait_of = x -> 6 * b22_b, optimum = ramp_hold_optimum(speed = 12 * b22_b))
+    for (cs, Alg) in configs_b
+        p_tie = Pb(22; birth_hazard = h_stat_b04, intrinsic_hazard = Qb(2 * Db(22)), clock_structure = cs)
+        s_tie = solve(p_tie, Alg(max_events = 2); save_events = true)
+        @test [(e.kind, e.time) for e in s_tie.events] == [(:death_intrinsic, 0.5)]
+
+        for tol in (0.0, 1e-10)
+            p_act = Pb(22; birth_hazard = h_stat_b04, actions = [MarkedAction(0.5, c -> cull!(c, r -> true))], clock_structure = cs)
+            s_act = solve(p_act, Alg(max_events = 2, tie_tol = tol); save_events = true)
+            @test [(e.kind, e.time) for e in s_act.events] == [(:cull, 0.5), (:action, 0.5)]
+
+            # Non-stationary moving ramp crossing at exact 1/3 vs simultaneous cull action
+            h_ns = Qb(w = b22_b / 2, optimum = ramp_hold_optimum(speed = 9 * b22_b))
+            p_ns = Pb(22; birth_hazard = h_ns, actions = [MarkedAction(1 / 3, c -> cull!(c, r -> true))], clock_structure = cs)
+            s_ns = solve(p_ns, Alg(max_events = 2, tie_tol = tol); save_events = true)
+            @test [e.kind for e in s_ns.events] == [:cull, :action]
+        end
+    end
+
+    # B05: Canonically equivalent symbolic rates (β/2 vs 0.5β, β/2+1 vs 0.5β+1.0, -(β/2) vs -0.5β) deduplicate to 1 reaction + 1 rule
+    eq_pairs_b05 = (
+        (@sellke_component(begin β / 2, S + I:p --> I:p + E:p end),
+         @sellke_component(begin 0.5β, S + I:p --> I:p + E:p end)),
+        (@sellke_component(begin β / 2 + 1, S + I:p --> I:p + E:p end),
+         @sellke_component(begin 0.5β + 1.0, S + I:p --> I:p + E:p end)),
+        (@sellke_component(begin -(β / 2), S + I:p --> I:p + E:p end),
+         @sellke_component(begin -0.5β, S + I:p --> I:p + E:p end)),
+    )
+    for (cx, cy) in eq_pairs_b05
+        for (u, v) in ((cx, cy), (cy, cx))
+            m = complete(sellke_extend(u, v))
+            rxs_m = Catalyst.reactions(m)
+            lrs_m = get_lineage_rules(m)
+            @test length(rxs_m) == 1
+            @test length(lrs_m) == 1
+            surv_tag = Catalyst.getmisc(rxs_m[1]).sellke_rx
+            @test haskey(lrs_m, surv_tag)
+        end
+    end
+    c_b05_conflict = @sellke_component begin 0.5β, S:p + I --> I:p + E end
+    c_b05_untagged = Catalyst.@network_component begin 0.5β, S + I --> I + E end
+    @test_throws ArgumentError sellke_extend(eq_pairs_b05[1][1], c_b05_conflict)
+    @test_throws ArgumentError sellke_extend(c_b05_conflict, eq_pairs_b05[1][1])
+    @test_throws ArgumentError sellke_extend(eq_pairs_b05[1][1], c_b05_untagged)
+    @test_throws ArgumentError sellke_extend(c_b05_untagged, eq_pairs_b05[1][1])
+
+    # B06: Legacy < 19-arg MarkedPopulationSolution constructors conservatively guard complete export when no history was saved
+    p_b06a = Pb(actions = [
+        MarkedAction(0.25, c -> introduce!(c, 0.0; founder_id = 2); can_introduce = true),
+        MarkedAction(0.75, c -> cull!(c, r -> r.id == 2)),
+    ])
+    s_b06a = solve(p_b06a; saveat = [0.0, 0.5, 1.0])
+    s_b06a_hist = solve(p_b06a; save_pedigree = true)
+    p_b06b = Pb(birth_rate = ConstantBirthRate(2 * Bb(1)),
+                actions = [MarkedAction(0.75, c -> cull!(c, r -> r.parent1 !== nothing))])
+    s_b06b = solve(p_b06b)
+    for s_nohist in (s_b06a, s_b06b)
+        @test s_nohist.has_unrecorded_removals == true
+        for n_args in (16, 17, 18)
+            args_n = ntuple(i -> getfield(s_nohist, i), n_args)
+            for r in (MarkedPopulationSolution(args_n...), typeof(s_nohist)(args_n...))
+                @test r.has_unrecorded_removals == true
+                @test_throws ArgumentError to_newick(r; extant_only = false)
+            end
+        end
+    end
+    for n_args in (16, 17, 18)
+        args_h = ntuple(i -> getfield(s_b06a_hist, i), n_args)
+        r_h = MarkedPopulationSolution(args_h...)
+        @test r_h.has_unrecorded_removals == false
+        @test to_newick(r_h; extant_only = false) == "(ind_1:1.0,ind_2:0.75);"
+    end
+
+    # B07: Extinct introduced founder requires saved history for extant_only Newick and reports initial_founders requirement
+    p_b07 = Pb(
+        birth_rate = (r, s, t) -> r.mark == 1.0 ? 4 * Bb(2) : 0.0,
+        actions = [
+            MarkedAction(0.25, c -> introduce!(c, 1.0; founder_id = 2); can_introduce = true),
+            MarkedAction(0.51, c -> cull!(c, r -> r.mark == 1.0)),
+        ],
+    )
+    s_b07_nohist = solve(p_b07; save_events = false)
+    s_b07_ev = solve(p_b07; save_events = true)
+    s_b07_ped = solve(p_b07; save_pedigree = true)
+    @test to_newick(s_b07_ev; extant_only = true) == "(ind_1:1.0,ind_3:1.0);"
+    @test to_newick(s_b07_ped; extant_only = true) == "(ind_1:1.0,ind_3:1.0);"
+    err_b07 = try
+        to_newick(s_b07_nohist; extant_only = true)
+        nothing
+    catch ex
+        ex
+    end
+    @test err_b07 isa ArgumentError
+    @test occursin("initial_founders", sprint(showerror, err_b07))
+end

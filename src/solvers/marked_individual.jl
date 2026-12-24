@@ -700,7 +700,136 @@ end
     end
 end
 
-# A01 / A02: Exact mathematical tie certification for competing clocks within ~1e-24 (zero overhead outside exact/near ties)
+# B03: Exact Rational{BigInt} helpers for crowding/birth/intrinsic boundary exposure & residuals (zero cost on normal stochastic steps)
+@inline function _rat_size_ok(r::Rational{BigInt})::Bool
+    return ndigits(denominator(r); base = 2) <= 256 && ndigits(numerator(r); base = 2) <= 512
+end
+
+@inline function _f64_rat_safe(x::Float64)::Bool
+    return x == 0.0 || (isfinite(x) && 1e-15 <= abs(x) <= 1e12)
+end
+
+@noinline function _crowding_delta_rat(prob::MarkedPopulationProblem,
+                                       n_al::Int, env_c, c_r::Float64,
+                                       t_orig::Float64,
+                                       τa_hi::Float64, τa_lo::Float64,
+                                       τb_hi::Float64, τb_lo::Float64)::Union{Nothing, Rational{BigInt}}
+    _dd_le(τb_hi, τb_lo, τa_hi, τa_lo) && return Rational{BigInt}(0)
+    if prob.crowding_integral === nothing
+        (c_r == 0.0) && return Rational{BigInt}(0)
+        (_f64_rat_safe(c_r) && _f64_rat_safe(t_orig) && _f64_rat_safe(τa_hi) && _f64_rat_safe(τb_hi)) || return nothing
+        dt_r = (Rational{BigInt}(τb_hi) + Rational{BigInt}(τb_lo)) - (Rational{BigInt}(τa_hi) + Rational{BigInt}(τa_lo))
+        dt_r <= 0 && return Rational{BigInt}(0)
+        res = Rational{BigInt}(c_r) * dt_r
+        return _rat_size_ok(res) ? res : nothing
+    elseif prob.crowding_integral isa ConstantHazard
+        r = prob.crowding_integral.rate
+        (r == 0.0) && return Rational{BigInt}(0)
+        (_f64_rat_safe(r) && _f64_rat_safe(t_orig) && _f64_rat_safe(τa_hi) && _f64_rat_safe(τb_hi)) || return nothing
+        dt_r = (Rational{BigInt}(τb_hi) + Rational{BigInt}(τb_lo)) - (Rational{BigInt}(τa_hi) + Rational{BigInt}(τa_lo))
+        dt_r <= 0 && return Rational{BigInt}(0)
+        res = Rational{BigInt}(r) * dt_r
+        return _rat_size_ok(res) ? res : nothing
+    elseif prob.crowding_integral isa QuadraticRampHazard
+        (_f64_rat_safe(t_orig) && _f64_rat_safe(τa_hi) && _f64_rat_safe(τb_hi)) || return nothing
+        t0_r = Rational{BigInt}(_canon_time(t_orig))
+        τa_r = Rational{BigInt}(τa_hi) + Rational{BigInt}(τa_lo)
+        τb_r = Rational{BigInt}(τb_hi) + Rational{BigInt}(τb_lo)
+        τb_r <= τa_r && return Rational{BigInt}(0)
+        bf, rf, wf, opt = _resolve_quad_params(prob.crowding_integral, env_c)
+        z = _safe_quad_trait(prob.crowding_integral.trait_of, n_al)
+        res = _quad_integral_exact_rat(opt, z, bf, rf, wf, t0_r + τa_r, t0_r + τb_r)
+        return _rat_size_ok(res) ? res : nothing
+    else
+        return nothing
+    end
+end
+
+@noinline function _advance_birth_residual_rat(prob::MarkedPopulationProblem,
+                                             mark, env, t_orig::Float64,
+                                             τa_hi::Float64, τa_lo::Float64,
+                                             τb_hi::Float64, τb_lo::Float64,
+                                             E_hi::Float64, E_lo::Float64,
+                                             E_rat::Union{Nothing, Rational{BigInt}},
+                                             bi_old::Float64,
+                                             was_due::Bool)::Union{Nothing, Rational{BigInt}}
+    was_due && return Rational{BigInt}(0)
+    (_f64_rat_safe(E_hi) && _f64_rat_safe(t_orig) && _f64_rat_safe(τa_hi) && _f64_rat_safe(τb_hi)) || return nothing
+    E_cur = E_rat === nothing ? (Rational{BigInt}(E_hi) + Rational{BigInt}(E_lo)) : E_rat
+    E_cur <= 0 && return Rational{BigInt}(0)
+    _dd_le(τb_hi, τb_lo, τa_hi, τa_lo) && return (_rat_size_ok(E_cur) ? E_cur : nothing)
+    t0_r = Rational{BigInt}(_canon_time(t_orig))
+    τa_r = Rational{BigInt}(τa_hi) + Rational{BigInt}(τa_lo)
+    τb_r = Rational{BigInt}(τb_hi) + Rational{BigInt}(τb_lo)
+    dt_r = τb_r - τa_r
+    dt_r <= 0 && return (_rat_size_ok(E_cur) ? E_cur : nothing)
+    Δ_r = if prob.birth_hazard === nothing
+        if bi_old <= 0.0
+            Rational{BigInt}(0)
+        elseif _f64_rat_safe(bi_old)
+            Rational{BigInt}(bi_old) * dt_r
+        else
+            return nothing
+        end
+    elseif prob.birth_hazard isa ConstantHazard
+        r = prob.birth_hazard.rate
+        if r <= 0.0
+            Rational{BigInt}(0)
+        elseif _f64_rat_safe(r)
+            Rational{BigInt}(r) * dt_r
+        else
+            return nothing
+        end
+    elseif prob.birth_hazard isa QuadraticRampHazard
+        bf, rf, wf, opt = _resolve_quad_params(prob.birth_hazard, env)
+        z = _safe_quad_trait(prob.birth_hazard.trait_of, mark)
+        _quad_integral_exact_rat(opt, z, bf, rf, wf, t0_r + τa_r, t0_r + τb_r)
+    else
+        return nothing
+    end
+    rem_r = E_cur - Δ_r
+    rem_r <= 0 && return Rational{BigInt}(0)
+    return _rat_size_ok(rem_r) ? rem_r : nothing
+end
+
+@noinline function _advance_intr_residual_rat(h, mark, env, t_orig::Float64,
+                                            τa_hi::Float64, τa_lo::Float64,
+                                            τb_hi::Float64, τb_lo::Float64,
+                                            E_hi::Float64, E_lo::Float64,
+                                            E_rat::Union{Nothing, Rational{BigInt}},
+                                            was_due::Bool)::Union{Nothing, Rational{BigInt}}
+    was_due && return Rational{BigInt}(0)
+    (_f64_rat_safe(E_hi) && _f64_rat_safe(t_orig) && _f64_rat_safe(τa_hi) && _f64_rat_safe(τb_hi)) || return nothing
+    E_cur = E_rat === nothing ? (Rational{BigInt}(E_hi) + Rational{BigInt}(E_lo)) : E_rat
+    E_cur <= 0 && return Rational{BigInt}(0)
+    _dd_le(τb_hi, τb_lo, τa_hi, τa_lo) && return (_rat_size_ok(E_cur) ? E_cur : nothing)
+    t0_r = Rational{BigInt}(_canon_time(t_orig))
+    τa_r = Rational{BigInt}(τa_hi) + Rational{BigInt}(τa_lo)
+    τb_r = Rational{BigInt}(τb_hi) + Rational{BigInt}(τb_lo)
+    dt_r = τb_r - τa_r
+    dt_r <= 0 && return (_rat_size_ok(E_cur) ? E_cur : nothing)
+    Δ_r = if h isa ConstantHazard
+        r = h.rate
+        if r <= 0.0
+            Rational{BigInt}(0)
+        elseif _f64_rat_safe(r)
+            Rational{BigInt}(r) * dt_r
+        else
+            return nothing
+        end
+    elseif h isa QuadraticRampHazard
+        bf, rf, wf, opt = _resolve_quad_params(h, env)
+        z = _safe_quad_trait(h.trait_of, mark)
+        _quad_integral_exact_rat(opt, z, bf, rf, wf, t0_r + τa_r, t0_r + τb_r)
+    else
+        return nothing
+    end
+    rem_r = E_cur - Δ_r
+    rem_r <= 0 && return Rational{BigInt}(0)
+    return _rat_size_ok(rem_r) ? rem_r : nothing
+end
+
+# A01 / A02 / B03 / B04: Exact mathematical tie certification for competing clocks within ~1e-24 (zero overhead outside exact/near ties)
 struct _ExactClockSpec
     kind::Symbol  # :const, :quad, :other
     τ_rat::Rational{BigInt}
@@ -717,6 +846,7 @@ struct _ExactClockSpec
 end
 
 @inline function _rat_to_dd(r::Rational{BigInt})::Tuple{Float64, Float64}
+    r == 0 && return (0.0, 0.0)
     return setprecision(BigFloat, 256) do
         v = BigFloat(r)
         hi = Float64(v)
@@ -732,10 +862,11 @@ end
                                           τa_hi::Float64, τa_lo::Float64,
                                           E_hi::Float64, E_lo::Float64,
                                           rate_f::Float64,
-                                          c_hi::Float64, c_lo::Float64)::_ExactClockSpec
+                                          c_hi::Float64, c_lo::Float64,
+                                          E_exact_r::Union{Nothing, Rational{BigInt}} = nothing)::_ExactClockSpec
     t0_r = Rational{BigInt}(_canon_time(t_orig))
     τa_r = Rational{BigInt}(τa_hi) + Rational{BigInt}(τa_lo)
-    E_r = Rational{BigInt}(E_hi) + Rational{BigInt}(E_lo)
+    E_r = E_exact_r === nothing ? (Rational{BigInt}(E_hi) + Rational{BigInt}(E_lo)) : E_exact_r
     zero_r = Rational{BigInt}(0)
     if E_r <= zero_r
         return _ExactClockSpec(:const, τa_r, t0_r, τa_r, zero_r, nothing, 0.0, 0.0, 0.0, 1.0, c_hi, c_lo)
@@ -762,6 +893,60 @@ end
     elseif h isa QuadraticRampHazard
         bf, rf, wf, opt = _resolve_quad_params(h, env)
         z = _safe_quad_trait(h.trait_of, rank == 2 ? n_alive : mark)
+        # B04: Constant-rate QuadraticRampHazard segment OR stationary inflection root -> exact :const Rational{BigInt} root!
+        ta_r = t0_r + τa_r
+        tc_r = t0_r + Rational{BigInt}(c_hi) + Rational{BigInt}(c_lo)
+        ks = opt.knots
+        nk = length(ks)
+        find_seg = tr -> tr < Rational{BigInt}(ks[1]) ? 0 : (tr >= Rational{BigInt}(ks[nk]) ? nk : begin
+            lo_s = 1; hi_s = nk
+            while lo_s + 1 < hi_s
+                mid_s = (lo_s + hi_s) >>> 1
+                if tr >= Rational{BigInt}(ks[mid_s])
+                    lo_s = mid_s
+                else
+                    hi_s = mid_s
+                end
+            end
+            lo_s
+        end)
+        seg = find_seg(ta_r)
+        seg_end_r = seg < nk ? Rational{BigInt}(ks[seg + 1]) : nothing
+        if seg_end_r === nothing || tc_r <= seg_end_r
+            v_r = if seg <= 0
+                Rational{BigInt}(opt.left_slope)
+            elseif seg >= nk
+                Rational{BigInt}(opt.right_slope)
+            else
+                es = opt.exact_slopes[seg]
+                es !== nothing ? Rational{BigInt}(es) :
+                    ((Rational{BigInt}(opt.values[seg + 1]) + Rational{BigInt}(opt.value_lo[seg + 1])) -
+                     (Rational{BigInt}(opt.values[seg]) + Rational{BigInt}(opt.value_lo[seg]))) //
+                    (Rational{BigInt}(ks[seg + 1]) - Rational{BigInt}(ks[seg]))
+            end
+            if v_r == 0
+                val_r = seg <= 0 ? (Rational{BigInt}(opt.values[1]) + Rational{BigInt}(opt.value_lo[1])) :
+                        (seg >= nk ? (Rational{BigInt}(opt.values[nk]) + Rational{BigInt}(opt.value_lo[nk])) :
+                         (Rational{BigInt}(opt.values[seg]) + Rational{BigInt}(opt.value_lo[seg])))
+                x_r = Rational{BigInt}(z) - val_r
+                rate_r = (Rational{BigInt}(bf) - Rational{BigInt}(rf)) + (x_r * x_r) // (2 * Rational{BigInt}(wf))
+                if rate_r > 0
+                    τ_r = τa_r + E_r // rate_r
+                    return _ExactClockSpec(:const, τ_r, t0_r, τa_r, E_r, nothing, 0.0, 0.0, 0.0, 1.0, c_hi, c_lo)
+                end
+            end
+        end
+        if bf == rf
+            # B04: Stationary inflection root on the crossing segment (even after earlier segments) -> exact :const Rational{BigInt} root!
+            seg_c = find_seg(tc_r)
+            seg_c_end_r = seg_c < nk ? Rational{BigInt}(ks[seg_c + 1]) : nothing
+            t_stat_r = _quad_seg_stationary_rat(opt, seg_c, z)
+            if t_stat_r !== nothing && t_stat_r > ta_r && (seg_c_end_r === nothing || t_stat_r <= seg_c_end_r)
+                if _quad_integral_exact_rat(opt, z, bf, rf, wf, ta_r, t_stat_r) == E_r
+                    return _ExactClockSpec(:const, t_stat_r - t0_r, t0_r, τa_r, E_r, nothing, 0.0, 0.0, 0.0, 1.0, c_hi, c_lo)
+                end
+            end
+        end
         return _ExactClockSpec(:quad, zero_r, t0_r, τa_r, E_r, opt, z, bf, rf, wf, c_hi, c_lo)
     else
         return _ExactClockSpec(:other, zero_r, t0_r, τa_r, E_r, nothing, 0.0, 0.0, 0.0, 1.0, c_hi, c_lo)
@@ -826,6 +1011,218 @@ end
     end
 end
 
+@noinline function _exact_clock_cmp_boundary(sp::_ExactClockSpec, τ_bnd_hi::Float64, τ_bnd_lo::Float64)::Int
+    τ_bnd_r = Rational{BigInt}(τ_bnd_hi) + Rational{BigInt}(τ_bnd_lo)
+    bnd = _ExactClockSpec(:const, τ_bnd_r, sp.t0_rat, τ_bnd_r, Rational{BigInt}(0),
+                          nothing, 0.0, 0.0, 0.0, 1.0, τ_bnd_hi, τ_bnd_lo)
+    return _exact_clock_cmp(sp, bnd)
+end
+
+@noinline function _exact_clock_hits_horizon(prob::MarkedPopulationProblem,
+                                             rank::Int, sl::Int,
+                                             mark, n_alive::Int, env,
+                                             t_orig::Float64,
+                                             τa_hi::Float64, τa_lo::Float64,
+                                             E_hi::Float64, E_lo::Float64,
+                                             rate_f::Float64,
+                                             τh_hi::Float64, τh_lo::Float64,
+                                             E_exact_r::Union{Nothing, Rational{BigInt}})::Bool
+    E_exact_r === nothing && return false
+    sp = _make_exact_clock_spec(prob, rank, sl, mark, n_alive, env, t_orig,
+                                τa_hi, τa_lo, E_hi, E_lo, rate_f, τh_hi, τh_lo, E_exact_r)
+    sp.kind === :other && return false
+    return _exact_clock_cmp_boundary(sp, τh_hi, τh_lo) <= 0
+end
+
+@noinline function _check_intr_horizon_hit(prob::MarkedPopulationProblem, sl::Int, mark, n_alive::Int, env,
+                                           t_orig::Float64, τa_hi::Float64, τa_lo::Float64,
+                                           E_hi::Float64, E_lo::Float64, E_r::Rational{BigInt},
+                                           is_sep::Bool, dl_hit::Bool, dl_hi::Float64,
+                                           τh_hi::Float64, τh_lo::Float64)::Bool
+    near_h = (is_sep && dl_hit && (dl_hi - τh_hi) <= 1e-12 * max(1.0, abs(τh_hi))) ||
+             ((!is_sep || !dl_hit) && begin
+                 Δ_est = _hazard_integral_rel_dd2(prob.intrinsic_hazard, mark, t_orig, τa_hi, τa_lo, τh_hi, τh_lo, env, nothing)[1]
+                 abs(E_hi - Δ_est) <= 1e-12 * max(1.0, abs(E_hi))
+             end)
+    near_h || return false
+    return _exact_clock_hits_horizon(prob, 1, sl, mark, n_alive, env, t_orig, τa_hi, τa_lo, E_hi, E_lo, 0.0, τh_hi, τh_lo, E_r)
+end
+
+@noinline function _check_birth_horizon_hit(prob::MarkedPopulationProblem, sl::Int, mark, n_alive::Int, env,
+                                            t_orig::Float64, τa_hi::Float64, τa_lo::Float64,
+                                            E_hi::Float64, E_lo::Float64, E_r::Rational{BigInt},
+                                            bi::Float64, is_sep::Bool, dl_hit::Bool, dl_hi::Float64,
+                                            τh_hi::Float64, τh_lo::Float64)::Bool
+    near_h = (is_sep && dl_hit && (dl_hi - τh_hi) <= 1e-12 * max(1.0, abs(τh_hi))) ||
+             ((!is_sep || !dl_hit) && begin
+                 Δ_est = if prob.birth_hazard === nothing
+                     bi * (τh_hi - τa_hi)
+                 elseif prob.birth_hazard isa ConstantHazard
+                     prob.birth_hazard.rate * (τh_hi - τa_hi)
+                 elseif prob.birth_hazard isa QuadraticRampHazard
+                     _hazard_integral_rel_dd2(prob.birth_hazard, mark, t_orig, τa_hi, τa_lo, τh_hi, τh_lo, env, nothing)[1]
+                 else
+                     -Inf
+                 end
+                 abs(E_hi - Δ_est) <= 1e-12 * max(1.0, abs(E_hi))
+             end)
+    near_h || return false
+    return _exact_clock_hits_horizon(prob, 3, sl, mark, n_alive, env, t_orig, τa_hi, τa_lo, E_hi, E_lo, bi, τh_hi, τh_lo, E_r)
+end
+
+@noinline function _check_crowd_horizon_hit(prob::MarkedPopulationProblem, sl::Int, mark, n_alive::Int, env,
+                                            c_rate::Float64, t_orig::Float64,
+                                            τc_base_hi::Float64, τc_base_lo::Float64,
+                                            C_rel_hi::Float64, C_rel_lo::Float64, C_rel_r::Rational{BigInt},
+                                            Tc_hi::Float64, Tc_lo::Float64, Tc_r::Union{Nothing, Rational{BigInt}},
+                                            τh_hi::Float64, τh_lo::Float64)::Bool
+    rc_hi, rc_lo = _dd_sub(Tc_hi, Tc_lo, C_rel_hi, C_rel_lo)
+    Δ_est = if prob.crowding_integral === nothing
+        c_rate * (τh_hi - τc_base_hi)
+    elseif prob.crowding_integral isa ConstantHazard
+        prob.crowding_integral.rate * (τh_hi - τc_base_hi)
+    else
+        _crowding_step_delta_dd(prob, nothing, n_alive, env, c_rate, t_orig, τc_base_hi, τc_base_lo, τh_hi, τh_lo, nothing)[1]
+    end
+    abs(rc_hi - Δ_est) <= 1e-12 * max(1.0, abs(rc_hi)) || return false
+    tc_ex = Tc_r === nothing ? (Rational{BigInt}(Tc_hi) + Rational{BigInt}(Tc_lo)) : Tc_r
+    return _exact_clock_hits_horizon(prob, 2, sl, mark, n_alive, env, t_orig,
+                                     τc_base_hi, τc_base_lo, rc_hi, rc_lo, c_rate, τh_hi, τh_lo, tc_ex - C_rel_r)
+end
+
+@noinline function _det_boundary_wins_scan(prob::MarkedPopulationProblem, slots, n_alive::Int, env, t_orig::Float64,
+                                           τ_hi::Float64, τ_lo::Float64, τ_det_hi::Float64, τ_det_lo::Float64,
+                                           cand_hi::Vector{Float64}, cand_lo::Vector{Float64},
+                                           cand_rank::Vector{Int}, cand_slot::Vector{Int},
+                                           is_sep::Bool, is_gen_intr_ref::Bool, is_gen_birth_ref::Bool, is_gen_birth_rate_seg::Bool,
+                                           τ_ref_intr_hi::Vector{Float64}, τ_ref_intr_lo::Vector{Float64},
+                                           E_intr_hi::Vector{Float64}, E_intr_lo::Vector{Float64},
+                                           H_intr_hi::Vector{Float64}, H_intr_lo::Vector{Float64},
+                                           E_intr_rat::Vector{Union{Nothing, Rational{BigInt}}},
+                                           τ_c_base_hi::Float64, τ_c_base_lo::Float64,
+                                           C_rel_hi::Float64, C_rel_lo::Float64, C_rel_rat::Union{Nothing, Rational{BigInt}},
+                                           T_crowd_hi::Vector{Float64}, T_crowd_lo::Vector{Float64},
+                                           T_crowd_rat::Vector{Union{Nothing, Rational{BigInt}}}, c_rate::Float64,
+                                           τ_ref_birth_hi::Vector{Float64}, τ_ref_birth_lo::Vector{Float64},
+                                           E_birth_hi::Vector{Float64}, E_birth_lo::Vector{Float64},
+                                           H_birth_hi::Vector{Float64}, H_birth_lo::Vector{Float64},
+                                           E_birth_rat::Vector{Union{Nothing, Rational{BigInt}}}, b_cached::Vector{Float64})::Bool
+    @inbounds for k in eachindex(cand_hi)
+        _dd_lt(cand_hi[k], cand_lo[k], τ_det_hi, τ_det_lo) || continue
+        sl = cand_slot[k]
+        rk = cand_rank[k]
+        sp_det = if rk == 1
+            if is_sep || is_gen_intr_ref
+                _make_exact_clock_spec(prob, 1, sl, slots[sl].mark, n_alive, env, t_orig,
+                                       τ_ref_intr_hi[sl], τ_ref_intr_lo[sl], E_intr_hi[sl], E_intr_lo[sl],
+                                       0.0, cand_hi[k], cand_lo[k], E_intr_rat[sl])
+            else
+                ri_hi, ri_lo = _dd_sub(E_intr_hi[sl], E_intr_lo[sl], H_intr_hi[sl], H_intr_lo[sl])
+                _make_exact_clock_spec(prob, 1, sl, slots[sl].mark, n_alive, env, t_orig,
+                                       τ_hi, τ_lo, ri_hi, ri_lo, 0.0, cand_hi[k], cand_lo[k])
+            end
+        elseif rk == 2
+            rc_hi, rc_lo = _dd_sub(T_crowd_hi[sl], T_crowd_lo[sl], C_rel_hi, C_rel_lo)
+            rc_ex = if C_rel_rat !== nothing
+                tc_ex = T_crowd_rat[sl] === nothing ? (Rational{BigInt}(T_crowd_hi[sl]) + Rational{BigInt}(T_crowd_lo[sl])) : T_crowd_rat[sl]
+                tc_ex - C_rel_rat
+            else
+                nothing
+            end
+            _make_exact_clock_spec(prob, 2, sl, slots[sl].mark, n_alive, env, t_orig,
+                                   τ_c_base_hi, τ_c_base_lo, rc_hi, rc_lo, c_rate, cand_hi[k], cand_lo[k], rc_ex)
+        else
+            if is_sep || is_gen_birth_ref || is_gen_birth_rate_seg
+                _make_exact_clock_spec(prob, 3, sl, slots[sl].mark, n_alive, env, t_orig,
+                                       τ_ref_birth_hi[sl], τ_ref_birth_lo[sl], E_birth_hi[sl], E_birth_lo[sl],
+                                       b_cached[sl], cand_hi[k], cand_lo[k], E_birth_rat[sl])
+            else
+                rb_hi, rb_lo = _dd_sub(E_birth_hi[sl], E_birth_lo[sl], H_birth_hi[sl], H_birth_lo[sl])
+                _make_exact_clock_spec(prob, 3, sl, slots[sl].mark, n_alive, env, t_orig,
+                                       τ_hi, τ_lo, rb_hi, rb_lo, 0.0, cand_hi[k], cand_lo[k])
+            end
+        end
+        _exact_clock_cmp_boundary(sp_det, τ_det_hi, τ_det_lo) < 0 && return false
+    end
+    return true
+end
+
+@noinline function _det_boundary_wins_heap(prob::MarkedPopulationProblem, slots, alive_mask::BitVector, gens::Vector{Int},
+                                           n_alive::Int, env, t_orig::Float64,
+                                           τ_hi::Float64, τ_lo::Float64, τh_hi::Float64, τh_lo::Float64,
+                                           τ_det_hi::Float64, τ_det_lo::Float64,
+                                           intr_heap, birth_heap, crowd_heap, pop_intr, pop_birth, pop_crowd,
+                                           e_crowd, τc_hi::Float64, τc_lo::Float64, state_crowd,
+                                           τ_ref_intr_hi::Vector{Float64}, τ_ref_intr_lo::Vector{Float64},
+                                           E_intr_ref_hi::Vector{Float64}, E_intr_ref_lo::Vector{Float64},
+                                           E_intr_rat::Vector{Union{Nothing, Rational{BigInt}}},
+                                           τ_c_base_hi::Float64, τ_c_base_lo::Float64,
+                                           C_rel_hi::Float64, C_rel_lo::Float64, C_rel_rat::Union{Nothing, Rational{BigInt}},
+                                           T_crowd_rat::Vector{Union{Nothing, Rational{BigInt}}}, c_rate::Float64,
+                                           τ_ref_birth_hi::Vector{Float64}, τ_ref_birth_lo::Vector{Float64},
+                                           E_birth_ref_hi::Vector{Float64}, E_birth_ref_lo::Vector{Float64},
+                                           E_birth_rat::Vector{Union{Nothing, Rational{BigInt}}}, b_rate_slot::Vector{Float64})::Bool
+    any_strictly_before = false
+    _pop_valid_within_cap_dd!(pop_intr, intr_heap, alive_mask, gens, slots, τ_det_hi, τ_det_lo)
+    _pop_valid_within_cap_dd!(pop_birth, birth_heap, alive_mask, gens, slots, τ_det_hi, τ_det_lo)
+    for e in pop_intr
+        push!(intr_heap, e)
+        if !any_strictly_before && _dd_lt(e.key_hi, e.key_lo, τ_det_hi, τ_det_lo)
+            sl = e.slot
+            sp_det = _make_exact_clock_spec(prob, 1, sl, slots[sl].mark, n_alive, env, t_orig,
+                                            τ_ref_intr_hi[sl], τ_ref_intr_lo[sl], E_intr_ref_hi[sl], E_intr_ref_lo[sl],
+                                            0.0, e.key_hi, e.key_lo, E_intr_rat[sl])
+            _exact_clock_cmp_boundary(sp_det, τ_det_hi, τ_det_lo) < 0 && (any_strictly_before = true)
+        end
+    end
+    for e in pop_birth
+        push!(birth_heap, e)
+        if !any_strictly_before && _dd_lt(e.key_hi, e.key_lo, τ_det_hi, τ_det_lo)
+            sl = e.slot
+            sp_det = _make_exact_clock_spec(prob, 3, sl, slots[sl].mark, n_alive, env, t_orig,
+                                            τ_ref_birth_hi[sl], τ_ref_birth_lo[sl], E_birth_ref_hi[sl], E_birth_ref_lo[sl],
+                                            b_rate_slot[sl], e.key_hi, e.key_lo, E_birth_rat[sl])
+            _exact_clock_cmp_boundary(sp_det, τ_det_hi, τ_det_lo) < 0 && (any_strictly_before = true)
+        end
+    end
+    if !any_strictly_before && e_crowd !== nothing && _dd_lt(τc_hi, τc_lo, τ_det_hi, τ_det_lo)
+        empty!(pop_crowd)
+        while !isempty(crowd_heap)
+            ec = first(crowd_heap)
+            if !(alive_mask[ec.slot] && gens[ec.slot] == ec.gen)
+                pop!(crowd_heap)
+                continue
+            end
+            hit_ck, dck_hi, dck_lo = _crowding_candidate_rel_dd(
+                prob, state_crowd, n_alive, env, c_rate, t_orig, τ_c_base_hi, τ_c_base_lo, τh_hi, τh_lo,
+                C_rel_hi, C_rel_lo, ec.key_hi, ec.key_lo, nothing
+            )
+            hit_ck || break
+            ck_hi, ck_lo = _dd_lt(dck_hi, dck_lo, τ_hi, τ_lo) ? (τ_hi, τ_lo) : (dck_hi, dck_lo)
+            _dd_lt(ck_hi, ck_lo, τ_det_hi, τ_det_lo) || break
+            push!(pop_crowd, pop!(crowd_heap))
+            sl = ec.slot
+            rc_hi, rc_lo = _dd_sub(ec.key_hi, ec.key_lo, C_rel_hi, C_rel_lo)
+            rc_ex = if C_rel_rat !== nothing
+                tc_ex = T_crowd_rat[sl] === nothing ? (Rational{BigInt}(ec.key_hi) + Rational{BigInt}(ec.key_lo)) : T_crowd_rat[sl]
+                tc_ex - C_rel_rat
+            else
+                nothing
+            end
+            sp_det = _make_exact_clock_spec(prob, 2, sl, slots[sl].mark, n_alive, env, t_orig,
+                                            τ_c_base_hi, τ_c_base_lo, rc_hi, rc_lo, c_rate, ck_hi, ck_lo, rc_ex)
+            if _exact_clock_cmp_boundary(sp_det, τ_det_hi, τ_det_lo) < 0
+                any_strictly_before = true
+                break
+            end
+        end
+        for ec in pop_crowd
+            push!(crowd_heap, ec)
+        end
+    end
+    return !any_strictly_before
+end
+
 # ---------------------------------------------------------------------------
 # Reference Linear-Scan Solver: MarkedScanSolver (SK-01 + SK-02 Oracle)
 # ---------------------------------------------------------------------------
@@ -873,6 +1270,8 @@ function _solve_marked_scan(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
     τ_ref_birth_lo = zeros(Float64, n_init)
     E_birth_hi = Vector{Float64}(undef, n_init)
     E_birth_lo = zeros(Float64, n_init)
+    E_birth_rat = Vector{Union{Nothing, Rational{BigInt}}}(undef, n_init)
+    fill!(E_birth_rat, nothing)
     H_birth_hi = zeros(Float64, n_init)
     H_birth_lo = zeros(Float64, n_init)
     b_cached = zeros(Float64, n_init)
@@ -885,6 +1284,8 @@ function _solve_marked_scan(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
     τ_ref_intr_lo = zeros(Float64, n_init)
     E_intr_hi = Vector{Float64}(undef, n_init)
     E_intr_lo = zeros(Float64, n_init)
+    E_intr_rat = Vector{Union{Nothing, Rational{BigInt}}}(undef, n_init)
+    fill!(E_intr_rat, nothing)
     H_intr_hi = zeros(Float64, n_init)
     H_intr_lo = zeros(Float64, n_init)
     intr_hit = falses(n_init)
@@ -893,6 +1294,8 @@ function _solve_marked_scan(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
 
     T_crowd_hi = Vector{Float64}(undef, n_init)
     T_crowd_lo = zeros(Float64, n_init)
+    T_crowd_rat = Vector{Union{Nothing, Rational{BigInt}}}(undef, n_init)
+    fill!(T_crowd_rat, nothing)
 
     seen_ids = Set{ID}()
     seen_keys = Set{LineageKey}()
@@ -907,6 +1310,7 @@ function _solve_marked_scan(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
     n_alive = 0
     C_abs_hi, C_abs_lo = 0.0, 0.0
     C_rel_hi, C_rel_lo = 0.0, 0.0
+    C_rel_rat::Union{Nothing, Rational{BigInt}} = Rational{BigInt}(0)
     τ_c_base_hi, τ_c_base_lo = 0.0, 0.0
     c_seg_active = false
     c_seg_rate = 0.0
@@ -991,6 +1395,7 @@ function _solve_marked_scan(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
         (τ_hi == 0.0 && τ_lo == 0.0) && return nothing
         s_hi, s_lo = τ_hi, τ_lo
         t_sub_bf = _advance_sub_bf(t_orig, t_sub_bf, s_hi, s_lo)
+        C_rel_rat = nothing
         τ_hi, τ_lo = 0.0, 0.0
         T_end_hi, T_end_lo = _f64_rel_dd(t1, t_orig, t_sub_bf)
         τ_c_base_hi, τ_c_base_lo = _dd_sub(τ_c_base_hi, τ_c_base_lo, s_hi, s_lo)
@@ -1039,6 +1444,19 @@ function _solve_marked_scan(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
                                                    τ_c_base_hi, τ_c_base_lo, τ_to_hi, τ_to_lo, t_sub_bf)
             C_abs_hi, C_abs_lo = _dd_add(C_abs_hi, C_abs_lo, dC_hi, dC_lo)
             C_rel_hi, C_rel_lo = _dd_add(C_rel_hi, C_rel_lo, dC_hi, dC_lo)
+            if C_rel_rat !== nothing && t_sub_bf === nothing
+                if dC_hi != 0.0 || dC_lo != 0.0
+                    dC_r = _crowding_delta_rat(prob, n_al, env_c, c_r, t_orig, τ_c_base_hi, τ_c_base_lo, τ_to_hi, τ_to_lo)
+                    if dC_r === nothing
+                        C_rel_rat = nothing
+                    else
+                        C_rel_rat += dC_r
+                        _rat_size_ok(C_rel_rat) || (C_rel_rat = nothing)
+                    end
+                end
+            else
+                C_rel_rat = nothing
+            end
         end
         τ_c_base_hi, τ_c_base_lo = τ_to_hi, τ_to_lo
         return nothing
@@ -1090,7 +1508,8 @@ function _solve_marked_scan(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
                                           τ_now_hi::Float64, τ_now_lo::Float64,
                                           eb::Float64, ei::Float64,
                                           tc_hi::Float64, tc_lo::Float64,
-                                          bts::_ExactTS)::Int
+                                          bts::_ExactTS,
+                                          tc_rat::Union{Nothing, Rational{BigInt}} = nothing)::Int
         if !isempty(free_slots)
             idx = pop!(free_slots)
             slots[idx] = rec
@@ -1098,22 +1517,22 @@ function _solve_marked_scan(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
             gens[idx] += 1
             birth_ts_slot[idx] = bts
             τ_ref_birth_hi[idx] = τ_now_hi; τ_ref_birth_lo[idx] = τ_now_lo
-            E_birth_hi[idx] = eb; E_birth_lo[idx] = 0.0; H_birth_hi[idx] = 0.0; H_birth_lo[idx] = 0.0
+            E_birth_hi[idx] = eb; E_birth_lo[idx] = 0.0; E_birth_rat[idx] = nothing; H_birth_hi[idx] = 0.0; H_birth_lo[idx] = 0.0
             b_cached[idx] = 0.0; b_seg_active[idx] = false; birth_hit[idx] = false; τ_birth_dl_hi[idx] = Inf; τ_birth_dl_lo[idx] = 0.0
             τ_ref_intr_hi[idx] = τ_now_hi; τ_ref_intr_lo[idx] = τ_now_lo
-            E_intr_hi[idx] = ei; E_intr_lo[idx] = 0.0; H_intr_hi[idx] = 0.0; H_intr_lo[idx] = 0.0
+            E_intr_hi[idx] = ei; E_intr_lo[idx] = 0.0; E_intr_rat[idx] = nothing; H_intr_hi[idx] = 0.0; H_intr_lo[idx] = 0.0
             intr_hit[idx] = false; τ_intr_dl_hi[idx] = Inf; τ_intr_dl_lo[idx] = 0.0
-            T_crowd_hi[idx] = tc_hi; T_crowd_lo[idx] = tc_lo
+            T_crowd_hi[idx] = tc_hi; T_crowd_lo[idx] = tc_lo; T_crowd_rat[idx] = tc_rat
             return idx
         else
             push!(slots, rec); push!(alive_mask, true); push!(gens, 1); push!(birth_ts_slot, bts)
             push!(τ_ref_birth_hi, τ_now_hi); push!(τ_ref_birth_lo, τ_now_lo)
-            push!(E_birth_hi, eb); push!(E_birth_lo, 0.0); push!(H_birth_hi, 0.0); push!(H_birth_lo, 0.0)
+            push!(E_birth_hi, eb); push!(E_birth_lo, 0.0); push!(E_birth_rat, nothing); push!(H_birth_hi, 0.0); push!(H_birth_lo, 0.0)
             push!(b_cached, 0.0); push!(b_seg_active, false); push!(birth_hit, false); push!(τ_birth_dl_hi, Inf); push!(τ_birth_dl_lo, 0.0)
             push!(τ_ref_intr_hi, τ_now_hi); push!(τ_ref_intr_lo, τ_now_lo)
-            push!(E_intr_hi, ei); push!(E_intr_lo, 0.0); push!(H_intr_hi, 0.0); push!(H_intr_lo, 0.0)
+            push!(E_intr_hi, ei); push!(E_intr_lo, 0.0); push!(E_intr_rat, nothing); push!(H_intr_hi, 0.0); push!(H_intr_lo, 0.0)
             push!(intr_hit, false); push!(τ_intr_dl_hi, Inf); push!(τ_intr_dl_lo, 0.0)
-            push!(T_crowd_hi, tc_hi); push!(T_crowd_lo, tc_lo)
+            push!(T_crowd_hi, tc_hi); push!(T_crowd_lo, tc_lo); push!(T_crowd_rat, tc_rat)
             return length(slots)
         end
     end
@@ -1121,12 +1540,20 @@ function _solve_marked_scan(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
     @inline function rebase_crowding_clock!()
         if n_alive == 0
             C_rel_hi, C_rel_lo = 0.0, 0.0
+            C_rel_rat = Rational{BigInt}(0)
         elseif C_rel_hi > 1e6
             @inbounds for i in eachindex(slots)
                 alive_mask[i] || continue
                 T_crowd_hi[i], T_crowd_lo[i] = _dd_sub(T_crowd_hi[i], T_crowd_lo[i], C_rel_hi, C_rel_lo)
+                if C_rel_rat !== nothing
+                    tc_cur = T_crowd_rat[i] === nothing ? (Rational{BigInt}(T_crowd_hi[i]) + Rational{BigInt}(T_crowd_lo[i]) + C_rel_rat) : T_crowd_rat[i]
+                    T_crowd_rat[i] = tc_cur - C_rel_rat
+                else
+                    T_crowd_rat[i] = nothing
+                end
             end
             C_rel_hi, C_rel_lo = 0.0, 0.0
+            C_rel_rat !== nothing && (C_rel_rat = Rational{BigInt}(0))
         end
     end
 
@@ -1226,7 +1653,7 @@ function _solve_marked_scan(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
                                      prob.offspring_mark(parent_snap, mate_rec, pre_state, t_now, draws)
                         eb_next = draw_exp(noise, LANE_MARK_BIRTH, rec.lineage, opp + 1)
                         τ_ref_birth_hi[best_slot] = τ_hi; τ_ref_birth_lo[best_slot] = τ_lo
-                        E_birth_hi[best_slot] = eb_next; E_birth_lo[best_slot] = 0.0
+                        E_birth_hi[best_slot] = eb_next; E_birth_lo[best_slot] = 0.0; E_birth_rat[best_slot] = nothing
                         H_birth_hi[best_slot] = 0.0; H_birth_lo[best_slot] = 0.0
                         b_seg_active[best_slot] = false
                         if is_sep
@@ -1256,9 +1683,11 @@ function _solve_marked_scan(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
                             child_rec = IndividualRecord{ID, M}(cid, child_key, rec.id, p2_id, t_now, cm, 0, true, lp)
                             eb_c = draw_exp(noise, LANE_MARK_BIRTH, child_key, 1)
                             ei_c = draw_exp(noise, LANE_MARK_DEATH_INTRINSIC, child_key, 1)
-                            tc_hi, tc_lo = _dd_add(C_rel_hi, C_rel_lo, draw_exp(noise, LANE_MARK_DEATH_CROWDING, child_key, 1), 0.0)
+                            ec_c = draw_exp(noise, LANE_MARK_DEATH_CROWDING, child_key, 1)
+                            tc_hi, tc_lo = _dd_add(C_rel_hi, C_rel_lo, ec_c, 0.0)
+                            tc_r = (C_rel_rat !== nothing && C_rel_rat != 0) ? (C_rel_rat + Rational{BigInt}(ec_c)) : nothing
                             bts_c = _cur_exact_ts(t_orig, t_sub_bf, τ_hi, τ_lo)
-                            idx_c = add_individual_slot!(child_rec, τ_hi, τ_lo, eb_c, ei_c, tc_hi, tc_lo, bts_c)
+                            idx_c = add_individual_slot!(child_rec, τ_hi, τ_lo, eb_c, ei_c, tc_hi, tc_lo, bts_c, tc_r)
                             n_alive += 1
                             if is_sep && _dd_lt(τ_hi, τ_lo, T_end_hi, T_end_lo)
                                 bi_c = if prob.birth_hazard !== nothing
@@ -1319,6 +1748,7 @@ function _solve_marked_scan(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
             if n_alive == 0
                 first_ext === nothing && (first_ext = t_cur)
                 C_rel_hi, C_rel_lo = 0.0, 0.0
+                C_rel_rat = Rational{BigInt}(0)
                 if act_idx > n_acts && _can_short_circuit_extinction(prob)
                     emit_save_up_to!(T_end_hi, T_end_lo, true, 0.0, nothing)
                     τ_hi, τ_lo = T_end_hi, T_end_lo
@@ -1399,6 +1829,14 @@ function _solve_marked_scan(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
                         end
                         (hit_g, dg_hi, dg_lo)
                     end
+                    if !hit_i && has_future_time && t_sub_bf === nothing && E_intr_rat[i] !== nothing &&
+                       (is_sep || is_gen_intr_ref) && _dd_lt(τ_ref_intr_hi[i], τ_ref_intr_lo[i], τh_hi, τh_lo)
+                        if _check_intr_horizon_hit(prob, i, rec.mark, n_alive, env, t_orig,
+                                                   τ_ref_intr_hi[i], τ_ref_intr_lo[i], E_intr_hi[i], E_intr_lo[i],
+                                                   E_intr_rat[i]::Rational{BigInt}, is_sep, intr_hit[i], τ_intr_dl_hi[i], τh_hi, τh_lo)
+                            hit_i = true; τi_hi = τh_hi; τi_lo = τh_lo
+                        end
+                    end
                     if hit_i
                         c_hi, c_lo = _dd_lt(τi_hi, τi_lo, τ_hi, τ_lo) ? (τ_hi, τ_lo) : (τi_hi, τi_lo)
                         if _dd_le(c_hi, c_lo, τh_hi, τh_lo)
@@ -1420,6 +1858,16 @@ function _solve_marked_scan(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
                         if _positive_wait_collapsed(rc_hi, rc_lo, hit_c, τc_hi, τc_lo, τ_hi, τ_lo)
                             need_sub_rebase = true
                             break
+                        end
+                    end
+                    if !hit_c && has_future_time && t_sub_bf === nothing && C_rel_rat !== nothing &&
+                       (T_crowd_rat[i] !== nothing || C_rel_rat != 0) &&
+                       (prob.crowding_integral === nothing || _supports_rel_dd(prob.crowding_integral)) &&
+                       _dd_lt(τ_c_base_hi, τ_c_base_lo, τh_hi, τh_lo)
+                        if _check_crowd_horizon_hit(prob, i, rec.mark, n_alive, env, c_rate, t_orig,
+                                                    τ_c_base_hi, τ_c_base_lo, C_rel_hi, C_rel_lo, C_rel_rat,
+                                                    T_crowd_hi[i], T_crowd_lo[i], T_crowd_rat[i], τh_hi, τh_lo)
+                            hit_c = true; τc_hi = τh_hi; τc_lo = τh_lo
                         end
                     end
                     if hit_c
@@ -1458,6 +1906,15 @@ function _solve_marked_scan(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
                             _validate_nonneg_rate(Float64(prob.birth_rate(_detach_record(rec), st_br, t_cur)), "birth_rate", t_cur)
                         end
                         if b_seg_active[i] && _dd_gt(τ_hi, τ_lo, τ_ref_birth_hi[i], τ_ref_birth_lo[i]) && (!has_future_time || bi != b_cached[i])
+                            if t_sub_bf === nothing
+                                E_birth_rat[i] = _advance_birth_residual_rat(
+                                    prob, rec.mark, env, t_orig,
+                                    τ_ref_birth_hi[i], τ_ref_birth_lo[i], τ_hi, τ_lo,
+                                    E_birth_hi[i], E_birth_lo[i], E_birth_rat[i], b_cached[i], false
+                                )
+                            else
+                                E_birth_rat[i] = nothing
+                            end
                             E_birth_hi[i], E_birth_lo[i] = _advance_birth_residual_dd(
                                 prob, rec, nothing, env, t_orig,
                                 τ_ref_birth_hi[i], τ_ref_birth_lo[i], τ_hi, τ_lo,
@@ -1490,6 +1947,15 @@ function _solve_marked_scan(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
                         end
                         (hit_g, dg_hi, dg_lo)
                     end
+                    if !hit_b && has_future_time && t_sub_bf === nothing && E_birth_rat[i] !== nothing &&
+                       (is_sep || is_gen_birth_ref || is_gen_birth_rate_seg) &&
+                       _dd_lt(τ_ref_birth_hi[i], τ_ref_birth_lo[i], τh_hi, τh_lo)
+                        if _check_birth_horizon_hit(prob, i, rec.mark, n_alive, env, t_orig,
+                                                    τ_ref_birth_hi[i], τ_ref_birth_lo[i], E_birth_hi[i], E_birth_lo[i],
+                                                    E_birth_rat[i]::Rational{BigInt}, b_cached[i], is_sep, birth_hit[i], τ_birth_dl_hi[i], τh_hi, τh_lo)
+                            hit_b = true; τb_hi = τh_hi; τb_lo = τh_lo
+                        end
+                    end
                     if hit_b
                         c_hi, c_lo = _dd_lt(τb_hi, τb_lo, τ_hi, τ_lo) ? (τ_hi, τ_lo) : (τb_hi, τb_lo)
                         if _dd_le(c_hi, c_lo, τh_hi, τh_lo)
@@ -1506,6 +1972,29 @@ function _solve_marked_scan(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
             if need_sub_rebase
                 rebase_sub_bf!()
                 continue
+            end
+
+            # B03 / B04: Exact deterministic boundary (action/knot) precedence against stochastic candidates within ~1e-24
+            if t_sub_bf === nothing && isfinite(τ_min_hi)
+                has_act_bnd = (act_idx <= n_acts) && _dd_le(τ_act_hi, τ_act_lo, T_end_hi, T_end_lo)
+                has_knt_bnd = has_knot && _dd_le(τ_knot_hi, τ_knot_lo, T_end_hi, T_end_lo)
+                if has_act_bnd || has_knt_bnd
+                    τ_det_hi, τ_det_lo = if has_act_bnd && (!has_knt_bnd || _dd_le(τ_act_hi, τ_act_lo, τ_knot_hi, τ_knot_lo))
+                        (τ_act_hi, τ_act_lo)
+                    else
+                        (τ_knot_hi, τ_knot_lo)
+                    end
+                    if _dd_lt(τ_min_hi, τ_min_lo, τ_det_hi, τ_det_lo) &&
+                       (τ_det_hi - τ_min_hi) <= 1e-24 * max(1.0, abs(τ_det_hi)) &&
+                       _det_boundary_wins_scan(prob, slots, n_alive, env, t_orig, τ_hi, τ_lo, τ_det_hi, τ_det_lo,
+                                               cand_hi, cand_lo, cand_rank, cand_slot,
+                                               is_sep, is_gen_intr_ref, is_gen_birth_ref, is_gen_birth_rate_seg,
+                                               τ_ref_intr_hi, τ_ref_intr_lo, E_intr_hi, E_intr_lo, H_intr_hi, H_intr_lo, E_intr_rat,
+                                               τ_c_base_hi, τ_c_base_lo, C_rel_hi, C_rel_lo, C_rel_rat, T_crowd_hi, T_crowd_lo, T_crowd_rat, c_rate,
+                                               τ_ref_birth_hi, τ_ref_birth_lo, E_birth_hi, E_birth_lo, H_birth_hi, H_birth_lo, E_birth_rat, b_cached)
+                        τ_min_hi, τ_min_lo = τ_det_hi, τ_det_lo
+                    end
+                end
             end
 
             is_action = (act_idx <= n_acts) && _dd_le(τ_act_hi, τ_act_lo, T_end_hi, T_end_lo) &&
@@ -1565,7 +2054,7 @@ function _solve_marked_scan(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
                             if is_sep || is_gen_intr_ref
                                 _make_exact_clock_spec(prob, 1, sl, slots[sl].mark, n_alive, env, t_orig,
                                                        τ_ref_intr_hi[sl], τ_ref_intr_lo[sl], E_intr_hi[sl], E_intr_lo[sl],
-                                                       0.0, cand_hi[k], cand_lo[k])
+                                                       0.0, cand_hi[k], cand_lo[k], E_intr_rat[sl])
                             else
                                 ri_hi, ri_lo = _dd_sub(E_intr_hi[sl], E_intr_lo[sl], H_intr_hi[sl], H_intr_lo[sl])
                                 _make_exact_clock_spec(prob, 1, sl, slots[sl].mark, n_alive, env, t_orig,
@@ -1573,13 +2062,19 @@ function _solve_marked_scan(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
                             end
                         elseif rk == 2
                             rc_hi, rc_lo = _dd_sub(T_crowd_hi[sl], T_crowd_lo[sl], C_rel_hi, C_rel_lo)
+                            rc_ex = if C_rel_rat !== nothing
+                                tc_ex = T_crowd_rat[sl] === nothing ? (Rational{BigInt}(T_crowd_hi[sl]) + Rational{BigInt}(T_crowd_lo[sl])) : T_crowd_rat[sl]
+                                tc_ex - C_rel_rat
+                            else
+                                nothing
+                            end
                             _make_exact_clock_spec(prob, 2, sl, slots[sl].mark, n_alive, env, t_orig,
-                                                   τ_c_base_hi, τ_c_base_lo, rc_hi, rc_lo, c_rate, cand_hi[k], cand_lo[k])
+                                                   τ_c_base_hi, τ_c_base_lo, rc_hi, rc_lo, c_rate, cand_hi[k], cand_lo[k], rc_ex)
                         else
                             if is_sep || is_gen_birth_ref || is_gen_birth_rate_seg
                                 _make_exact_clock_spec(prob, 3, sl, slots[sl].mark, n_alive, env, t_orig,
                                                        τ_ref_birth_hi[sl], τ_ref_birth_lo[sl], E_birth_hi[sl], E_birth_lo[sl],
-                                                       b_cached[sl], cand_hi[k], cand_lo[k])
+                                                       b_cached[sl], cand_hi[k], cand_lo[k], E_birth_rat[sl])
                             else
                                 rb_hi, rb_lo = _dd_sub(E_birth_hi[sl], E_birth_lo[sl], H_birth_hi[sl], H_birth_lo[sl])
                                 _make_exact_clock_spec(prob, 3, sl, slots[sl].mark, n_alive, env, t_orig,
@@ -1715,6 +2210,11 @@ function _solve_marked_scan(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
                                     continue
                                 end
                                 was_due_b = birth_hit[i] && _dd_le(τ_birth_dl_hi[i], τ_birth_dl_lo[i], τ_hi, τ_lo)
+                                E_birth_rat[i] = t_sub_bf === nothing ? _advance_birth_residual_rat(
+                                    prob, slots[i].mark, env, t_orig,
+                                    τ_ref_birth_hi[i], τ_ref_birth_lo[i], τ_hi, τ_lo,
+                                    E_birth_hi[i], E_birth_lo[i], E_birth_rat[i], b_cached[i], was_due_b
+                                ) : nothing
                                 E_birth_hi[i], E_birth_lo[i] = _advance_birth_residual_dd(
                                     prob, slots[i], nothing, env, t_orig,
                                     τ_ref_birth_hi[i], τ_ref_birth_lo[i], τ_hi, τ_lo,
@@ -1862,12 +2362,20 @@ function _solve_marked_scan(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
                         end
                     end
                     if !isempty(ctx._added_marks)
-                        C_rel_now_hi, C_rel_now_lo = if _dd_gt(τ_hi, τ_lo, τ_c_base_hi, τ_c_base_lo)
+                        # B01 / B03: Always initialize introduced thresholds relative to ACTUAL current C_rel (never 0 while C_rel != 0)
+                        C_rel_now_hi, C_rel_now_lo, C_rel_now_rat = if _dd_gt(τ_hi, τ_lo, τ_c_base_hi, τ_c_base_lo)
                             dC_in_hi, dC_in_lo = _crowding_step_delta_dd(prob, nothing, n_alive_pre_act, old_env, c_rate_pre_act,
                                                                          t_orig, τ_c_base_hi, τ_c_base_lo, τ_hi, τ_lo, t_sub_bf)
-                            _dd_add(C_rel_hi, C_rel_lo, dC_in_hi, dC_in_lo)
+                            nh, nl = _dd_add(C_rel_hi, C_rel_lo, dC_in_hi, dC_in_lo)
+                            nr = if C_rel_rat !== nothing && t_sub_bf === nothing
+                                dr = _crowding_delta_rat(prob, n_alive_pre_act, old_env, c_rate_pre_act, t_orig, τ_c_base_hi, τ_c_base_lo, τ_hi, τ_lo)
+                                dr === nothing ? nothing : (C_rel_rat + dr)
+                            else
+                                nothing
+                            end
+                            (nh, nl, nr)
                         else
-                            n_alive == 0 ? (0.0, 0.0) : (C_rel_hi, C_rel_lo)
+                            (C_rel_hi, C_rel_lo, C_rel_rat)
                         end
                         for (intro_ord, (mk, fid)) in enumerate(ctx._added_marks)
                             ck = fid === nothing ? _action_intro_lineage_key(act.id, id_occ, intro_ord) : founder_lineage_key(fid)
@@ -1877,9 +2385,11 @@ function _solve_marked_scan(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
                             rec_new = IndividualRecord{ID, M}(cid, ck, nothing, nothing, t_now, deepcopy(mk), 0, true, lp)
                             eb = draw_exp(noise, LANE_MARK_BIRTH, ck, 1)
                             ei = draw_exp(noise, LANE_MARK_DEATH_INTRINSIC, ck, 1)
-                            tc_hi, tc_lo = _dd_add(C_rel_now_hi, C_rel_now_lo, draw_exp(noise, LANE_MARK_DEATH_CROWDING, ck, 1), 0.0)
+                            ec_i = draw_exp(noise, LANE_MARK_DEATH_CROWDING, ck, 1)
+                            tc_hi, tc_lo = _dd_add(C_rel_now_hi, C_rel_now_lo, ec_i, 0.0)
+                            tc_r = (C_rel_now_rat !== nothing && C_rel_now_rat != 0) ? (C_rel_now_rat + Rational{BigInt}(ec_i)) : nothing
                             bts_n = _cur_exact_ts(t_orig, t_sub_bf, τ_hi, τ_lo)
-                            idx_new = add_individual_slot!(rec_new, τ_hi, τ_lo, eb, ei, tc_hi, tc_lo, bts_n)
+                            idx_new = add_individual_slot!(rec_new, τ_hi, τ_lo, eb, ei, tc_hi, tc_lo, bts_n, tc_r)
                             push!(pending_intro_slots, (idx_new, gens[idx_new]))
                             n_alive += 1
                             if events_out !== nothing
@@ -1912,23 +2422,28 @@ function _solve_marked_scan(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
                     _validate_runtime_custom_callable_knots(prob, t_now, t1, env)
                 end
 
-                # Z03 / A03 / A04 / A05: Commit crowding across action only if terminal, extinct, or effective crowding regime changed
+                # Z03 / A03 / A04 / A05 / B02: Commit crowding across action only if terminal, extinct, or effective crowding regime actually changed
                 if _dd_gt(τ_hi, τ_lo, τ_c_base_hi, τ_c_base_lo)
-                    c_changed_n = (n_alive != n_alive_pre_act) &&
-                                  !(prob.crowding_rate isa ZeroCrowdingRate && prob.crowding_integral === nothing) &&
-                                  !(prob.crowding_integral isa ConstantHazard)
+                    c_changed_n = (n_alive != n_alive_pre_act) && (
+                        (prob.crowding_integral === nothing && prob.crowding_rate isa LinearCrowdingRate) ||
+                        (prob.crowding_integral isa QuadraticRampHazard &&
+                         _safe_quad_trait(prob.crowding_integral.trait_of, n_alive) !=
+                         _safe_quad_trait(prob.crowding_integral.trait_of, n_alive_pre_act))
+                    )
                     c_changed_q = (prob.crowding_integral isa QuadraticRampHazard) &&
                                   (!clocks_initialized || !_quad_params_equal(prob.crowding_integral, old_env, env))
                     must_commit_c = !has_future_duration || n_alive == 0 || c_changed_n || c_changed_q
                     if must_commit_c
                         commit_crowding!(τ_hi, τ_lo, c_rate_pre_act, nothing, n_alive_pre_act, old_env)
-                        n_alive == 0 && (C_rel_hi = 0.0; C_rel_lo = 0.0)
+                        if n_alive == 0
+                            C_rel_hi = 0.0; C_rel_lo = 0.0; C_rel_rat = Rational{BigInt}(0)
+                        end
                     end
                 elseif n_alive == 0
-                    C_rel_hi = 0.0; C_rel_lo = 0.0
+                    C_rel_hi = 0.0; C_rel_lo = 0.0; C_rel_rat = Rational{BigInt}(0)
                 end
 
-                # Z01 / Z03 / A04 / A05: Reconcile deferred pre-action residuals only when active epoch existed and hazard changed (or terminal GeneralClock)
+                # Z01 / Z03 / A04 / A05 / B03: Reconcile deferred pre-action residuals only when active epoch existed and hazard changed (or terminal GeneralClock)
                 intro_slot_set = isempty(pending_intro_slots) ? nothing : Set{Int}(s for (s, _) in pending_intro_slots)
                 same_q_b = clocks_initialized && (prob.birth_hazard isa QuadraticRampHazard) && has_future_duration &&
                            _quad_params_equal(prob.birth_hazard, old_env, env)
@@ -1946,6 +2461,11 @@ function _solve_marked_scan(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
                         alive_mask[i] || continue
                         (intro_slot_set !== nothing && (i in intro_slot_set)) && continue
                         was_due_b = is_sep && birth_hit[i] && _dd_le(τ_birth_dl_hi[i], τ_birth_dl_lo[i], τ_hi, τ_lo)
+                        E_birth_rat[i] = t_sub_bf === nothing ? _advance_birth_residual_rat(
+                            prob, slots[i].mark, old_env, t_orig,
+                            τ_ref_birth_hi[i], τ_ref_birth_lo[i], τ_hi, τ_lo,
+                            E_birth_hi[i], E_birth_lo[i], E_birth_rat[i], b_cached[i], was_due_b
+                        ) : nothing
                         E_birth_hi[i], E_birth_lo[i] = _advance_birth_residual_dd(
                             prob, slots[i], nothing, old_env, t_orig,
                             τ_ref_birth_hi[i], τ_ref_birth_lo[i], τ_hi, τ_lo,
@@ -1959,6 +2479,11 @@ function _solve_marked_scan(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
                         alive_mask[i] || continue
                         (intro_slot_set !== nothing && (i in intro_slot_set)) && continue
                         was_due_i = is_sep && intr_hit[i] && _dd_le(τ_intr_dl_hi[i], τ_intr_dl_lo[i], τ_hi, τ_lo)
+                        E_intr_rat[i] = t_sub_bf === nothing ? _advance_intr_residual_rat(
+                            prob.intrinsic_hazard, slots[i].mark, old_env, t_orig,
+                            τ_ref_intr_hi[i], τ_ref_intr_lo[i], τ_hi, τ_lo,
+                            E_intr_hi[i], E_intr_lo[i], E_intr_rat[i], was_due_i
+                        ) : nothing
                         E_intr_hi[i], E_intr_lo[i] = _advance_intr_residual_dd(
                             prob.intrinsic_hazard, slots[i].mark, old_env, t_orig,
                             τ_ref_intr_hi[i], τ_ref_intr_lo[i], τ_hi, τ_lo,
@@ -1989,6 +2514,11 @@ function _solve_marked_scan(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
                                 end
                                 if !is_new_i
                                     was_due_b = birth_hit[i] && _dd_le(τ_birth_dl_hi[i], τ_birth_dl_lo[i], τ_hi, τ_lo)
+                                    E_birth_rat[i] = t_sub_bf === nothing ? _advance_birth_residual_rat(
+                                        prob, slots[i].mark, old_env, t_orig,
+                                        τ_ref_birth_hi[i], τ_ref_birth_lo[i], τ_hi, τ_lo,
+                                        E_birth_hi[i], E_birth_lo[i], E_birth_rat[i], b_cached[i], was_due_b
+                                    ) : nothing
                                     E_birth_hi[i], E_birth_lo[i] = _advance_birth_residual_dd(
                                         prob, slots[i], nothing, old_env, t_orig,
                                         τ_ref_birth_hi[i], τ_ref_birth_lo[i], τ_hi, τ_lo,
@@ -2143,7 +2673,7 @@ function _solve_marked_scan(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
 
                 eb_next = draw_exp(noise, LANE_MARK_BIRTH, rec.lineage, opp + 1)
                 τ_ref_birth_hi[best_slot] = τ_hi; τ_ref_birth_lo[best_slot] = τ_lo
-                E_birth_hi[best_slot] = eb_next; E_birth_lo[best_slot] = 0.0
+                E_birth_hi[best_slot] = eb_next; E_birth_lo[best_slot] = 0.0; E_birth_rat[best_slot] = nothing
                 H_birth_hi[best_slot] = 0.0; H_birth_lo[best_slot] = 0.0
                 b_seg_active[best_slot] = false
                 if is_sep
@@ -2173,9 +2703,11 @@ function _solve_marked_scan(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
                     child_rec = IndividualRecord{ID, M}(cid, child_key, rec.id, p2_id, t_now, cm, 0, true, lp)
                     eb_c = draw_exp(noise, LANE_MARK_BIRTH, child_key, 1)
                     ei_c = draw_exp(noise, LANE_MARK_DEATH_INTRINSIC, child_key, 1)
-                    tc_hi, tc_lo = _dd_add(C_rel_hi, C_rel_lo, draw_exp(noise, LANE_MARK_DEATH_CROWDING, child_key, 1), 0.0)
+                    ec_c = draw_exp(noise, LANE_MARK_DEATH_CROWDING, child_key, 1)
+                    tc_hi, tc_lo = _dd_add(C_rel_hi, C_rel_lo, ec_c, 0.0)
+                    tc_r = (C_rel_rat !== nothing && C_rel_rat != 0) ? (C_rel_rat + Rational{BigInt}(ec_c)) : nothing
                     bts_c = _cur_exact_ts(t_orig, t_sub_bf, τ_hi, τ_lo)
-                    idx_c = add_individual_slot!(child_rec, τ_hi, τ_lo, eb_c, ei_c, tc_hi, tc_lo, bts_c)
+                    idx_c = add_individual_slot!(child_rec, τ_hi, τ_lo, eb_c, ei_c, tc_hi, tc_lo, bts_c, tc_r)
                     n_alive += 1
                     if is_sep && _dd_lt(τ_hi, τ_lo, T_end_hi, T_end_lo)
                         bi_c = if prob.birth_hazard !== nothing
@@ -2320,6 +2852,8 @@ function _solve_marked_heap(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
     b_rate_slot = zeros(Float64, n_init)
     E_birth_ref_hi = Vector{Float64}(undef, n_init)
     E_birth_ref_lo = zeros(Float64, n_init)
+    E_birth_rat = Vector{Union{Nothing, Rational{BigInt}}}(undef, n_init)
+    fill!(E_birth_rat, nothing)
     birth_hit = falses(n_init)
     τ_birth_dl_hi = fill(Inf, n_init)
     τ_birth_dl_lo = zeros(Float64, n_init)
@@ -2328,12 +2862,16 @@ function _solve_marked_heap(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
     τ_ref_intr_lo = zeros(Float64, n_init)
     E_intr_ref_hi = Vector{Float64}(undef, n_init)
     E_intr_ref_lo = zeros(Float64, n_init)
+    E_intr_rat = Vector{Union{Nothing, Rational{BigInt}}}(undef, n_init)
+    fill!(E_intr_rat, nothing)
     intr_hit = falses(n_init)
     τ_intr_dl_hi = fill(Inf, n_init)
     τ_intr_dl_lo = zeros(Float64, n_init)
 
     T_crowd_hi = Vector{Float64}(undef, n_init)
     T_crowd_lo = zeros(Float64, n_init)
+    T_crowd_rat = Vector{Union{Nothing, Rational{BigInt}}}(undef, n_init)
+    fill!(T_crowd_rat, nothing)
 
     seen_ids = Set{ID}()
     seen_keys = Set{LineageKey}()
@@ -2348,6 +2886,7 @@ function _solve_marked_heap(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
     n_alive = 0
     C_abs_hi, C_abs_lo = 0.0, 0.0
     C_rel_hi, C_rel_lo = 0.0, 0.0
+    C_rel_rat::Union{Nothing, Rational{BigInt}} = Rational{BigInt}(0)
     τ_c_base_hi, τ_c_base_lo = 0.0, 0.0
     c_seg_active = false
     c_seg_rate = 0.0
@@ -2444,6 +2983,7 @@ function _solve_marked_heap(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
         (τ_hi == 0.0 && τ_lo == 0.0) && return nothing
         s_hi, s_lo = τ_hi, τ_lo
         t_sub_bf = _advance_sub_bf(t_orig, t_sub_bf, s_hi, s_lo)
+        C_rel_rat = nothing
         τ_hi, τ_lo = 0.0, 0.0
         T_end_hi, T_end_lo = _f64_rel_dd(t1, t_orig, t_sub_bf)
         τ_c_base_hi, τ_c_base_lo = _dd_sub(τ_c_base_hi, τ_c_base_lo, s_hi, s_lo)
@@ -2516,6 +3056,19 @@ function _solve_marked_heap(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
                                                    τ_c_base_hi, τ_c_base_lo, τ_to_hi, τ_to_lo, t_sub_bf)
             C_abs_hi, C_abs_lo = _dd_add(C_abs_hi, C_abs_lo, dC_hi, dC_lo)
             C_rel_hi, C_rel_lo = _dd_add(C_rel_hi, C_rel_lo, dC_hi, dC_lo)
+            if C_rel_rat !== nothing && t_sub_bf === nothing
+                if dC_hi != 0.0 || dC_lo != 0.0
+                    dC_r = _crowding_delta_rat(prob, n_al, env_c, c_r, t_orig, τ_c_base_hi, τ_c_base_lo, τ_to_hi, τ_to_lo)
+                    if dC_r === nothing
+                        C_rel_rat = nothing
+                    else
+                        C_rel_rat += dC_r
+                        _rat_size_ok(C_rel_rat) || (C_rel_rat = nothing)
+                    end
+                end
+            else
+                C_rel_rat = nothing
+            end
         end
         τ_c_base_hi, τ_c_base_lo = τ_to_hi, τ_to_lo
         return nothing
@@ -2567,15 +3120,23 @@ function _solve_marked_heap(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
     function compact_heaps_if_needed!()
         if n_alive == 0
             C_rel_hi, C_rel_lo = 0.0, 0.0
+            C_rel_rat = Rational{BigInt}(0)
         elseif C_rel_hi > 1e6
             c_entries = _MarkedHeapEntry[]
             sizehint!(c_entries, n_alive)
             @inbounds for i in eachindex(slots)
                 alive_mask[i] || continue
                 T_crowd_hi[i], T_crowd_lo[i] = _dd_sub(T_crowd_hi[i], T_crowd_lo[i], C_rel_hi, C_rel_lo)
+                if C_rel_rat !== nothing
+                    tc_cur = T_crowd_rat[i] === nothing ? (Rational{BigInt}(T_crowd_hi[i]) + Rational{BigInt}(T_crowd_lo[i]) + C_rel_rat) : T_crowd_rat[i]
+                    T_crowd_rat[i] = tc_cur - C_rel_rat
+                else
+                    T_crowd_rat[i] = nothing
+                end
                 push!(c_entries, _MarkedHeapEntry(T_crowd_hi[i], T_crowd_lo[i], slots[i].lineage, i, gens[i], -1))
             end
             C_rel_hi, C_rel_lo = 0.0, 0.0
+            C_rel_rat !== nothing && (C_rel_rat = Rational{BigInt}(0))
             crowd_heap = BinaryMinHeap{_MarkedHeapEntry}(c_entries)
         end
         thresh = max(128, 4 * max(n_alive, 1))
@@ -2616,7 +3177,8 @@ function _solve_marked_heap(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
                                          τ_now_hi::Float64, τ_now_lo::Float64,
                                          eb::Float64, ei::Float64,
                                          tc_hi::Float64, tc_lo::Float64,
-                                         bts::_ExactTS)::Int
+                                         bts::_ExactTS,
+                                         tc_rat::Union{Nothing, Rational{BigInt}} = nothing)::Int
         if !isempty(free_slots)
             s = pop!(free_slots)
             slots[s] = rec
@@ -2624,20 +3186,20 @@ function _solve_marked_heap(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
             gens[s] += 1
             birth_ts_slot[s] = bts
             τ_ref_birth_hi[s] = τ_now_hi; τ_ref_birth_lo[s] = τ_now_lo
-            b_rate_slot[s] = 0.0; E_birth_ref_hi[s] = eb; E_birth_ref_lo[s] = 0.0
+            b_rate_slot[s] = 0.0; E_birth_ref_hi[s] = eb; E_birth_ref_lo[s] = 0.0; E_birth_rat[s] = nothing
             birth_hit[s] = false; τ_birth_dl_hi[s] = Inf; τ_birth_dl_lo[s] = 0.0
             τ_ref_intr_hi[s] = τ_now_hi; τ_ref_intr_lo[s] = τ_now_lo
-            E_intr_ref_hi[s] = ei; E_intr_ref_lo[s] = 0.0; intr_hit[s] = false; τ_intr_dl_hi[s] = Inf; τ_intr_dl_lo[s] = 0.0
-            T_crowd_hi[s] = tc_hi; T_crowd_lo[s] = tc_lo
+            E_intr_ref_hi[s] = ei; E_intr_ref_lo[s] = 0.0; E_intr_rat[s] = nothing; intr_hit[s] = false; τ_intr_dl_hi[s] = Inf; τ_intr_dl_lo[s] = 0.0
+            T_crowd_hi[s] = tc_hi; T_crowd_lo[s] = tc_lo; T_crowd_rat[s] = tc_rat
             return s
         else
             push!(slots, rec); push!(alive_mask, true); push!(gens, 1); push!(birth_ts_slot, bts)
             push!(τ_ref_birth_hi, τ_now_hi); push!(τ_ref_birth_lo, τ_now_lo)
-            push!(b_rate_slot, 0.0); push!(E_birth_ref_hi, eb); push!(E_birth_ref_lo, 0.0)
+            push!(b_rate_slot, 0.0); push!(E_birth_ref_hi, eb); push!(E_birth_ref_lo, 0.0); push!(E_birth_rat, nothing)
             push!(birth_hit, false); push!(τ_birth_dl_hi, Inf); push!(τ_birth_dl_lo, 0.0)
             push!(τ_ref_intr_hi, τ_now_hi); push!(τ_ref_intr_lo, τ_now_lo)
-            push!(E_intr_ref_hi, ei); push!(E_intr_ref_lo, 0.0); push!(intr_hit, false); push!(τ_intr_dl_hi, Inf); push!(τ_intr_dl_lo, 0.0)
-            push!(T_crowd_hi, tc_hi); push!(T_crowd_lo, tc_lo)
+            push!(E_intr_ref_hi, ei); push!(E_intr_ref_lo, 0.0); push!(E_intr_rat, nothing); push!(intr_hit, false); push!(τ_intr_dl_hi, Inf); push!(τ_intr_dl_lo, 0.0)
+            push!(T_crowd_hi, tc_hi); push!(T_crowd_lo, tc_lo); push!(T_crowd_rat, tc_rat)
             return length(slots)
         end
     end
@@ -2795,7 +3357,7 @@ function _solve_marked_heap(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
                                      prob.offspring_mark(parent_snap, mate_rec, pre_state, t_now, draws)
                         eb_next = draw_exp(noise, LANE_MARK_BIRTH, rec.lineage, opp + 1)
                         τ_ref_birth_hi[best_slot] = τ_hi; τ_ref_birth_lo[best_slot] = τ_lo
-                        E_birth_ref_hi[best_slot] = eb_next; E_birth_ref_lo[best_slot] = 0.0
+                        E_birth_ref_hi[best_slot] = eb_next; E_birth_ref_lo[best_slot] = 0.0; E_birth_rat[best_slot] = nothing
                         # X19 / Z07: Fresh isolated snapshot only for non-built-in birth_hazard
                         st_p = (prob.birth_hazard !== nothing && !(prob.birth_hazard isa AbstractIntrinsicHazard)) ?
                                _build_state_snapshot(slots, alive_mask, n_alive, t_now, C_abs_hi + C_abs_lo, env) : nothing
@@ -2822,9 +3384,11 @@ function _solve_marked_heap(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
                             child_rec = IndividualRecord{ID, M}(cid, child_key, rec.id, p2_id, t_now, cm, 0, true, lp)
                             eb_c = draw_exp(noise, LANE_MARK_BIRTH, child_key, 1)
                             ei_c = draw_exp(noise, LANE_MARK_DEATH_INTRINSIC, child_key, 1)
-                            tc_hi, tc_lo = _dd_add(C_rel_hi, C_rel_lo, draw_exp(noise, LANE_MARK_DEATH_CROWDING, child_key, 1), 0.0)
+                            ec_c = draw_exp(noise, LANE_MARK_DEATH_CROWDING, child_key, 1)
+                            tc_hi, tc_lo = _dd_add(C_rel_hi, C_rel_lo, ec_c, 0.0)
+                            tc_r = (C_rel_rat !== nothing && C_rel_rat != 0) ? (C_rel_rat + Rational{BigInt}(ec_c)) : nothing
                             bts_c = _cur_exact_ts(t_orig, t_sub_bf, τ_hi, τ_lo)
-                            idx_c = allocate_slot_only!(child_rec, τ_hi, τ_lo, eb_c, ei_c, tc_hi, tc_lo, bts_c)
+                            idx_c = allocate_slot_only!(child_rec, τ_hi, τ_lo, eb_c, ei_c, tc_hi, tc_lo, bts_c, tc_r)
                             n_alive += 1
                             if _dd_lt(τ_hi, τ_lo, T_end_hi, T_end_lo)
                                 bi_c = if prob.birth_hazard !== nothing
@@ -2883,6 +3447,7 @@ function _solve_marked_heap(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
             if n_alive == 0
                 first_ext === nothing && (first_ext = t_cur)
                 C_rel_hi, C_rel_lo = 0.0, 0.0
+                C_rel_rat = Rational{BigInt}(0)
                 if act_idx > n_acts && _can_short_circuit_extinction(prob)
                     emit_save_up_to!(T_end_hi, T_end_lo, true, 0.0, nothing)
                     τ_hi, τ_lo = T_end_hi, T_end_lo
@@ -2957,6 +3522,17 @@ function _solve_marked_heap(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
                             need_sub_rebase = true
                         end
                     end
+                    if !hit_c && has_future_time && t_sub_bf === nothing && C_rel_rat !== nothing &&
+                       (T_crowd_rat[e_crowd.slot] !== nothing || C_rel_rat != 0) &&
+                       (prob.crowding_integral === nothing || _supports_rel_dd(prob.crowding_integral)) &&
+                       _dd_lt(τ_c_base_hi, τ_c_base_lo, τh_hi, τh_lo)
+                        sl_c = e_crowd.slot
+                        if _check_crowd_horizon_hit(prob, sl_c, slots[sl_c].mark, n_alive, env, c_rate, t_orig,
+                                                    τ_c_base_hi, τ_c_base_lo, C_rel_hi, C_rel_lo, C_rel_rat,
+                                                    e_crowd.key_hi, e_crowd.key_lo, T_crowd_rat[sl_c], τh_hi, τh_lo)
+                            hit_c = true; dc_hi = τh_hi; dc_lo = τh_lo
+                        end
+                    end
                     if hit_c
                         τc_hi, τc_lo = _dd_lt(dc_hi, dc_lo, τ_hi, τ_lo) ? (τ_hi, τ_lo) : (dc_hi, dc_lo)
                     end
@@ -2980,6 +3556,30 @@ function _solve_marked_heap(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
             if need_sub_rebase
                 rebase_sub_bf!()
                 continue
+            end
+
+            # B03 / B04: Exact deterministic boundary (action/knot) precedence against stochastic candidates within ~1e-24
+            if t_sub_bf === nothing && isfinite(τ_min_hi)
+                has_act_bnd = (act_idx <= n_acts) && _dd_le(τ_act_hi, τ_act_lo, T_end_hi, T_end_lo)
+                has_knt_bnd = has_knot && _dd_le(τ_knot_hi, τ_knot_lo, T_end_hi, T_end_lo)
+                if has_act_bnd || has_knt_bnd
+                    τ_det_hi, τ_det_lo = if has_act_bnd && (!has_knt_bnd || _dd_le(τ_act_hi, τ_act_lo, τ_knot_hi, τ_knot_lo))
+                        (τ_act_hi, τ_act_lo)
+                    else
+                        (τ_knot_hi, τ_knot_lo)
+                    end
+                    if _dd_lt(τ_min_hi, τ_min_lo, τ_det_hi, τ_det_lo) &&
+                       (τ_det_hi - τ_min_hi) <= 1e-24 * max(1.0, abs(τ_det_hi)) &&
+                       _det_boundary_wins_heap(prob, slots, alive_mask, gens, n_alive, env, t_orig,
+                                               τ_hi, τ_lo, τh_hi, τh_lo, τ_det_hi, τ_det_lo,
+                                               intr_heap, birth_heap, crowd_heap, pop_intr, pop_birth, pop_crowd,
+                                               e_crowd, τc_hi, τc_lo, state_crowd,
+                                               τ_ref_intr_hi, τ_ref_intr_lo, E_intr_ref_hi, E_intr_ref_lo, E_intr_rat,
+                                               τ_c_base_hi, τ_c_base_lo, C_rel_hi, C_rel_lo, C_rel_rat, T_crowd_rat, c_rate,
+                                               τ_ref_birth_hi, τ_ref_birth_lo, E_birth_ref_hi, E_birth_ref_lo, E_birth_rat, b_rate_slot)
+                        τ_min_hi, τ_min_lo = τ_det_hi, τ_det_lo
+                    end
+                end
             end
 
             is_action = (act_idx <= n_acts) && _dd_le(τ_act_hi, τ_act_lo, T_end_hi, T_end_lo) &&
@@ -3072,7 +3672,7 @@ function _solve_marked_heap(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
                         push!(near_specs, _make_exact_clock_spec(prob, 1, sl, slots[sl].mark, n_alive, env, t_orig,
                                                                  τ_ref_intr_hi[sl], τ_ref_intr_lo[sl],
                                                                  E_intr_ref_hi[sl], E_intr_ref_lo[sl],
-                                                                 0.0, e.key_hi, e.key_lo))
+                                                                 0.0, e.key_hi, e.key_lo, E_intr_rat[sl]))
                         push!(near_meta, (1, idx_e))
                     end
                     for (idx_e, e) in enumerate(pop_crowd)
@@ -3080,9 +3680,15 @@ function _solve_marked_heap(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
                         _dd_le(ck_hi, ck_lo, pr_hi, pr_lo) || continue
                         sl = e.slot
                         rc_hi, rc_lo = _dd_sub(T_crowd_hi[sl], T_crowd_lo[sl], C_rel_hi, C_rel_lo)
+                        rc_ex = if C_rel_rat !== nothing
+                            tc_ex = T_crowd_rat[sl] === nothing ? (Rational{BigInt}(T_crowd_hi[sl]) + Rational{BigInt}(T_crowd_lo[sl])) : T_crowd_rat[sl]
+                            tc_ex - C_rel_rat
+                        else
+                            nothing
+                        end
                         push!(near_specs, _make_exact_clock_spec(prob, 2, sl, slots[sl].mark, n_alive, env, t_orig,
                                                                  τ_c_base_hi, τ_c_base_lo, rc_hi, rc_lo,
-                                                                 c_rate, ck_hi, ck_lo))
+                                                                 c_rate, ck_hi, ck_lo, rc_ex))
                         push!(near_meta, (2, idx_e))
                     end
                     for (idx_e, e) in enumerate(pop_birth)
@@ -3091,7 +3697,7 @@ function _solve_marked_heap(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
                         push!(near_specs, _make_exact_clock_spec(prob, 3, sl, slots[sl].mark, n_alive, env, t_orig,
                                                                  τ_ref_birth_hi[sl], τ_ref_birth_lo[sl],
                                                                  E_birth_ref_hi[sl], E_birth_ref_lo[sl],
-                                                                 b_rate_slot[sl], e.key_hi, e.key_lo))
+                                                                 b_rate_slot[sl], e.key_hi, e.key_lo, E_birth_rat[sl]))
                         push!(near_meta, (3, idx_e))
                     end
                     best_ni = 1
@@ -3216,6 +3822,11 @@ function _solve_marked_heap(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
                                     continue
                                 end
                                 was_due_b = birth_hit[i] && _dd_le(τ_birth_dl_hi[i], τ_birth_dl_lo[i], τ_hi, τ_lo)
+                                E_birth_rat[i] = t_sub_bf === nothing ? _advance_birth_residual_rat(
+                                    prob, slots[i].mark, env, t_orig,
+                                    τ_ref_birth_hi[i], τ_ref_birth_lo[i], τ_hi, τ_lo,
+                                    E_birth_ref_hi[i], E_birth_ref_lo[i], E_birth_rat[i], b_rate_slot[i], was_due_b
+                                ) : nothing
                                 E_birth_ref_hi[i], E_birth_ref_lo[i] = _advance_birth_residual_dd(
                                     prob, slots[i], nothing, env, t_orig,
                                     τ_ref_birth_hi[i], τ_ref_birth_lo[i], τ_hi, τ_lo,
@@ -3389,12 +4000,20 @@ function _solve_marked_heap(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
                         end
                     end
                     if !isempty(ctx._added_marks)
-                        C_rel_now_hi, C_rel_now_lo = if _dd_gt(τ_hi, τ_lo, τ_c_base_hi, τ_c_base_lo)
+                        # B01 / B03: Always initialize introduced thresholds relative to ACTUAL current C_rel (never 0 while C_rel != 0)
+                        C_rel_now_hi, C_rel_now_lo, C_rel_now_rat = if _dd_gt(τ_hi, τ_lo, τ_c_base_hi, τ_c_base_lo)
                             dC_in_hi, dC_in_lo = _crowding_step_delta_dd(prob, nothing, n_alive_pre_act, old_env, c_rate_pre_act,
                                                                          t_orig, τ_c_base_hi, τ_c_base_lo, τ_hi, τ_lo, t_sub_bf)
-                            _dd_add(C_rel_hi, C_rel_lo, dC_in_hi, dC_in_lo)
+                            nh, nl = _dd_add(C_rel_hi, C_rel_lo, dC_in_hi, dC_in_lo)
+                            nr = if C_rel_rat !== nothing && t_sub_bf === nothing
+                                dr = _crowding_delta_rat(prob, n_alive_pre_act, old_env, c_rate_pre_act, t_orig, τ_c_base_hi, τ_c_base_lo, τ_hi, τ_lo)
+                                dr === nothing ? nothing : (C_rel_rat + dr)
+                            else
+                                nothing
+                            end
+                            (nh, nl, nr)
                         else
-                            n_alive == 0 ? (0.0, 0.0) : (C_rel_hi, C_rel_lo)
+                            (C_rel_hi, C_rel_lo, C_rel_rat)
                         end
                         for (intro_ord, (mk, fid)) in enumerate(ctx._added_marks)
                             ck = fid === nothing ? _action_intro_lineage_key(act.id, id_occ, intro_ord) : founder_lineage_key(fid)
@@ -3404,9 +4023,11 @@ function _solve_marked_heap(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
                             rec_new = IndividualRecord{ID, M}(cid, ck, nothing, nothing, t_now, deepcopy(mk), 0, true, lp)
                             eb = draw_exp(noise, LANE_MARK_BIRTH, ck, 1)
                             ei = draw_exp(noise, LANE_MARK_DEATH_INTRINSIC, ck, 1)
-                            tc_hi, tc_lo = _dd_add(C_rel_now_hi, C_rel_now_lo, draw_exp(noise, LANE_MARK_DEATH_CROWDING, ck, 1), 0.0)
+                            ec_i = draw_exp(noise, LANE_MARK_DEATH_CROWDING, ck, 1)
+                            tc_hi, tc_lo = _dd_add(C_rel_now_hi, C_rel_now_lo, ec_i, 0.0)
+                            tc_r = (C_rel_now_rat !== nothing && C_rel_now_rat != 0) ? (C_rel_now_rat + Rational{BigInt}(ec_i)) : nothing
                             bts_n = _cur_exact_ts(t_orig, t_sub_bf, τ_hi, τ_lo)
-                            idx_new = allocate_slot_only!(rec_new, τ_hi, τ_lo, eb, ei, tc_hi, tc_lo, bts_n)
+                            idx_new = allocate_slot_only!(rec_new, τ_hi, τ_lo, eb, ei, tc_hi, tc_lo, bts_n, tc_r)
                             push!(pending_intro_slots, (idx_new, gens[idx_new]))
                             n_alive += 1
                             if events_out !== nothing
@@ -3439,23 +4060,28 @@ function _solve_marked_heap(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
                     _validate_runtime_custom_callable_knots(prob, t_now, t1, env)
                 end
 
-                # Z03 / A03 / A04 / A05: Commit crowding across action only if terminal, extinct, or effective crowding regime changed
+                # Z03 / A03 / A04 / A05 / B02: Commit crowding across action only if terminal, extinct, or effective crowding regime actually changed
                 if _dd_gt(τ_hi, τ_lo, τ_c_base_hi, τ_c_base_lo)
-                    c_changed_n = (n_alive != n_alive_pre_act) &&
-                                  !(prob.crowding_rate isa ZeroCrowdingRate && prob.crowding_integral === nothing) &&
-                                  !(prob.crowding_integral isa ConstantHazard)
+                    c_changed_n = (n_alive != n_alive_pre_act) && (
+                        (prob.crowding_integral === nothing && prob.crowding_rate isa LinearCrowdingRate) ||
+                        (prob.crowding_integral isa QuadraticRampHazard &&
+                         _safe_quad_trait(prob.crowding_integral.trait_of, n_alive) !=
+                         _safe_quad_trait(prob.crowding_integral.trait_of, n_alive_pre_act))
+                    )
                     c_changed_q = (prob.crowding_integral isa QuadraticRampHazard) &&
                                   (!clocks_initialized || !_quad_params_equal(prob.crowding_integral, old_env, env))
                     must_commit_c = !has_future_duration || n_alive == 0 || c_changed_n || c_changed_q
                     if must_commit_c
                         commit_crowding!(τ_hi, τ_lo, c_rate_pre_act, nothing, n_alive_pre_act, old_env)
-                        n_alive == 0 && (C_rel_hi = 0.0; C_rel_lo = 0.0)
+                        if n_alive == 0
+                            C_rel_hi = 0.0; C_rel_lo = 0.0; C_rel_rat = Rational{BigInt}(0)
+                        end
                     end
                 elseif n_alive == 0
-                    C_rel_hi = 0.0; C_rel_lo = 0.0
+                    C_rel_hi = 0.0; C_rel_lo = 0.0; C_rel_rat = Rational{BigInt}(0)
                 end
 
-                # Z01 / Z03 / A04 / A05: Reconcile deferred pre-action residuals only when active epoch existed and hazard changed
+                # Z01 / Z03 / A04 / A05 / B03: Reconcile deferred pre-action residuals only when active epoch existed and hazard changed
                 intro_slot_set = isempty(pending_intro_slots) ? nothing : Set{Int}(s for (s, _) in pending_intro_slots)
                 same_q_b = clocks_initialized && (prob.birth_hazard isa QuadraticRampHazard) && has_future_duration &&
                            _quad_params_equal(prob.birth_hazard, old_env, env)
@@ -3470,6 +4096,11 @@ function _solve_marked_heap(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
                         alive_mask[i] || continue
                         (intro_slot_set !== nothing && (i in intro_slot_set)) && continue
                         was_due_b = birth_hit[i] && _dd_le(τ_birth_dl_hi[i], τ_birth_dl_lo[i], τ_hi, τ_lo)
+                        E_birth_rat[i] = t_sub_bf === nothing ? _advance_birth_residual_rat(
+                            prob, slots[i].mark, old_env, t_orig,
+                            τ_ref_birth_hi[i], τ_ref_birth_lo[i], τ_hi, τ_lo,
+                            E_birth_ref_hi[i], E_birth_ref_lo[i], E_birth_rat[i], b_rate_slot[i], was_due_b
+                        ) : nothing
                         E_birth_ref_hi[i], E_birth_ref_lo[i] = _advance_birth_residual_dd(
                             prob, slots[i], nothing, old_env, t_orig,
                             τ_ref_birth_hi[i], τ_ref_birth_lo[i], τ_hi, τ_lo,
@@ -3483,6 +4114,11 @@ function _solve_marked_heap(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
                         alive_mask[i] || continue
                         (intro_slot_set !== nothing && (i in intro_slot_set)) && continue
                         was_due_i = intr_hit[i] && _dd_le(τ_intr_dl_hi[i], τ_intr_dl_lo[i], τ_hi, τ_lo)
+                        E_intr_rat[i] = t_sub_bf === nothing ? _advance_intr_residual_rat(
+                            prob.intrinsic_hazard, slots[i].mark, old_env, t_orig,
+                            τ_ref_intr_hi[i], τ_ref_intr_lo[i], τ_hi, τ_lo,
+                            E_intr_ref_hi[i], E_intr_ref_lo[i], E_intr_rat[i], was_due_i
+                        ) : nothing
                         E_intr_ref_hi[i], E_intr_ref_lo[i] = _advance_intr_residual_dd(
                             prob.intrinsic_hazard, slots[i].mark, old_env, t_orig,
                             τ_ref_intr_hi[i], τ_ref_intr_lo[i], τ_hi, τ_lo,
@@ -3515,6 +4151,11 @@ function _solve_marked_heap(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
                                 end
                                 if !is_new_i
                                     was_due_b = birth_hit[i] && _dd_le(τ_birth_dl_hi[i], τ_birth_dl_lo[i], τ_hi, τ_lo)
+                                    E_birth_rat[i] = t_sub_bf === nothing ? _advance_birth_residual_rat(
+                                        prob, slots[i].mark, old_env, t_orig,
+                                        τ_ref_birth_hi[i], τ_ref_birth_lo[i], τ_hi, τ_lo,
+                                        E_birth_ref_hi[i], E_birth_ref_lo[i], E_birth_rat[i], b_rate_slot[i], was_due_b
+                                    ) : nothing
                                     E_birth_ref_hi[i], E_birth_ref_lo[i] = _advance_birth_residual_dd(
                                         prob, slots[i], nothing, old_env, t_orig,
                                         τ_ref_birth_hi[i], τ_ref_birth_lo[i], τ_hi, τ_lo,
@@ -3536,6 +4177,15 @@ function _solve_marked_heap(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
                                             rebase_sub_bf!(; rebuild_births = false, rebuild_intr = !inv_intr_eff)
                                             rebased_b = true
                                             break
+                                        end
+                                        if !hb && t_sub_bf === nothing && E_birth_rat[i] !== nothing &&
+                                           _dd_lt(τ_ref_birth_hi[i], τ_ref_birth_lo[i], T_end_hi, T_end_lo) &&
+                                           abs(E_birth_ref_hi[i] - b_rate_slot[i] * (T_end_hi - τ_ref_birth_hi[i])) <= 1e-12 * max(1.0, abs(E_birth_ref_hi[i])) &&
+                                           _exact_clock_hits_horizon(prob, 3, i, slots[i].mark, n_alive, env, t_orig,
+                                                                     τ_ref_birth_hi[i], τ_ref_birth_lo[i],
+                                                                     E_birth_ref_hi[i], E_birth_ref_lo[i], b_rate_slot[i],
+                                                                     T_end_hi, T_end_lo, E_birth_rat[i])
+                                            hb = true; tdb_hi = T_end_hi; tdb_lo = T_end_lo
                                         end
                                         birth_hit[i] = hb; τ_birth_dl_hi[i] = hb ? tdb_hi : Inf; τ_birth_dl_lo[i] = hb ? tdb_lo : 0.0
                                     end
@@ -3560,6 +4210,17 @@ function _solve_marked_heap(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
                                         rebase_sub_bf!(; rebuild_births = false, rebuild_intr = !inv_intr_eff)
                                         rebased_b = true
                                         break
+                                    end
+                                    if !hb && t_sub_bf === nothing && E_birth_rat[i] !== nothing &&
+                                       _dd_lt(τ_ref_birth_hi[i], τ_ref_birth_lo[i], T_end_hi, T_end_lo) &&
+                                       (prob.birth_hazard isa ConstantHazard || prob.birth_hazard isa QuadraticRampHazard) &&
+                                       abs(E_birth_ref_hi[i] - _hazard_integral_rel_dd2(prob.birth_hazard, slots[i].mark, t_orig,
+                                                                                        τ_ref_birth_hi[i], τ_ref_birth_lo[i], T_end_hi, T_end_lo, env, nothing)[1]) <= 1e-12 * max(1.0, abs(E_birth_ref_hi[i])) &&
+                                       _exact_clock_hits_horizon(prob, 3, i, slots[i].mark, n_alive, env, t_orig,
+                                                                 τ_ref_birth_hi[i], τ_ref_birth_lo[i],
+                                                                 E_birth_ref_hi[i], E_birth_ref_lo[i], 0.0,
+                                                                 T_end_hi, T_end_lo, E_birth_rat[i])
+                                        hb = true; tdb_hi = T_end_hi; tdb_lo = T_end_lo
                                     end
                                     birth_hit[i] = hb; τ_birth_dl_hi[i] = hb ? tdb_hi : Inf; τ_birth_dl_lo[i] = hb ? tdb_lo : 0.0
                                 end
@@ -3612,6 +4273,17 @@ function _solve_marked_heap(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
                                     rebase_sub_bf!(; rebuild_births = true, rebuild_intr = false)
                                     rebased_i = true
                                     break
+                                end
+                                if !hi && t_sub_bf === nothing && E_intr_rat[i] !== nothing &&
+                                   _dd_lt(τ_ref_intr_hi[i], τ_ref_intr_lo[i], T_end_hi, T_end_lo) &&
+                                   (prob.intrinsic_hazard isa ConstantHazard || prob.intrinsic_hazard isa QuadraticRampHazard) &&
+                                   abs(E_intr_ref_hi[i] - _hazard_integral_rel_dd2(prob.intrinsic_hazard, slots[i].mark, t_orig,
+                                                                                   τ_ref_intr_hi[i], τ_ref_intr_lo[i], T_end_hi, T_end_lo, env, nothing)[1]) <= 1e-12 * max(1.0, abs(E_intr_ref_hi[i])) &&
+                                   _exact_clock_hits_horizon(prob, 1, i, slots[i].mark, n_alive, env, t_orig,
+                                                             τ_ref_intr_hi[i], τ_ref_intr_lo[i],
+                                                             E_intr_ref_hi[i], E_intr_ref_lo[i], 0.0,
+                                                             T_end_hi, T_end_lo, E_intr_rat[i])
+                                    hi = true; tdi_hi = T_end_hi; tdi_lo = T_end_lo
                                 end
                                 intr_hit[i] = hi; τ_intr_dl_hi[i] = hi ? tdi_hi : Inf; τ_intr_dl_lo[i] = hi ? tdi_lo : 0.0
                             end
@@ -3719,7 +4391,7 @@ function _solve_marked_heap(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
 
                 eb_next = draw_exp(noise, LANE_MARK_BIRTH, rec.lineage, opp + 1)
                 τ_ref_birth_hi[best_slot] = τ_hi; τ_ref_birth_lo[best_slot] = τ_lo
-                E_birth_ref_hi[best_slot] = eb_next; E_birth_ref_lo[best_slot] = 0.0
+                E_birth_ref_hi[best_slot] = eb_next; E_birth_ref_lo[best_slot] = 0.0; E_birth_rat[best_slot] = nothing
                 # X19 / Z07: Fresh isolated snapshot only for non-built-in birth_hazard
                 st_p = (prob.birth_hazard !== nothing && !(prob.birth_hazard isa AbstractIntrinsicHazard)) ?
                        _build_state_snapshot(slots, alive_mask, n_alive, t_now, C_abs_hi + C_abs_lo, env) : nothing
@@ -3747,9 +4419,11 @@ function _solve_marked_heap(prob::MarkedPopulationProblem{ID, M, BR, BH, OM, IH,
                     child_rec = IndividualRecord{ID, M}(cid, child_key, rec.id, p2_id, t_now, cm, 0, true, lp)
                     eb_c = draw_exp(noise, LANE_MARK_BIRTH, child_key, 1)
                     ei_c = draw_exp(noise, LANE_MARK_DEATH_INTRINSIC, child_key, 1)
-                    tc_hi, tc_lo = _dd_add(C_rel_hi, C_rel_lo, draw_exp(noise, LANE_MARK_DEATH_CROWDING, child_key, 1), 0.0)
+                    ec_c = draw_exp(noise, LANE_MARK_DEATH_CROWDING, child_key, 1)
+                    tc_hi, tc_lo = _dd_add(C_rel_hi, C_rel_lo, ec_c, 0.0)
+                    tc_r = (C_rel_rat !== nothing && C_rel_rat != 0) ? (C_rel_rat + Rational{BigInt}(ec_c)) : nothing
                     bts_c = _cur_exact_ts(t_orig, t_sub_bf, τ_hi, τ_lo)
-                    idx_c = allocate_slot_only!(child_rec, τ_hi, τ_lo, eb_c, ei_c, tc_hi, tc_lo, bts_c)
+                    idx_c = allocate_slot_only!(child_rec, τ_hi, τ_lo, eb_c, ei_c, tc_hi, tc_lo, bts_c, tc_r)
                     n_alive += 1
                     if _dd_lt(τ_hi, τ_lo, T_end_hi, T_end_lo)
                         bi_c = if prob.birth_hazard !== nothing

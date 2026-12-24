@@ -1480,6 +1480,37 @@ end
     return hi + lo
 end
 
+# B04: Exact rational stationary point t_stat on segment `seg` of `opt` where z - θ(t) == 0 (returns nothing if v == 0)
+function _quad_seg_stationary_rat(opt::PiecewiseLinearOptimum, seg::Int, z::Float64)::Union{Nothing, Rational{BigInt}}
+    ks = opt.knots
+    nk = length(ks)
+    z_r = Rational{BigInt}(z)
+    if seg <= 0
+        v_r = Rational{BigInt}(opt.left_slope)
+        v_r == 0 && return nothing
+        val_r = Rational{BigInt}(opt.values[1]) + Rational{BigInt}(opt.value_lo[1])
+        return Rational{BigInt}(ks[1]) + (z_r - val_r) // v_r
+    elseif seg >= nk
+        v_r = Rational{BigInt}(opt.right_slope)
+        v_r == 0 && return nothing
+        val_r = Rational{BigInt}(opt.values[nk]) + Rational{BigInt}(opt.value_lo[nk])
+        return Rational{BigInt}(ks[nk]) + (z_r - val_r) // v_r
+    else
+        ka_r = Rational{BigInt}(ks[seg])
+        va_r = Rational{BigInt}(opt.values[seg]) + Rational{BigInt}(opt.value_lo[seg])
+        es = opt.exact_slopes[seg]
+        v_r = if es !== nothing
+            Rational{BigInt}(es)
+        else
+            kb_r = Rational{BigInt}(ks[seg + 1])
+            vb_r = Rational{BigInt}(opt.values[seg + 1]) + Rational{BigInt}(opt.value_lo[seg + 1])
+            (vb_r - va_r) // (kb_r - ka_r)
+        end
+        v_r == 0 && return nothing
+        return ka_r + (z_r - va_r) // v_r
+    end
+end
+
 # Exact Rational{BigInt} piecewise quadratic integral over [ta_rat, tb_rat] (Y12, A01, A02)
 function _quad_integral_exact_rat(opt::PiecewiseLinearOptimum, z::Float64,
                                   bf::Float64, rf::Float64, wf::Float64,
@@ -1737,7 +1768,9 @@ function _invert_hazard_rel_dd2(h::QuadraticRampHazard, mark, t0::Float64,
         if !hit_seg
             return (false, Float64(acc), 0.0)
         end
-        # X03 / Y03: Analytic constant-rate path + polynomial upper-bound + exponential/geometric bracketing + Newton
+        # X03 / Y03 / B04: Analytic constant-rate path + exact rational stationary-root check + safeguarded cubic inversion
+        exact_stat_hit = false
+        t_stat_hit_rat = Rational{BigInt}(0)
         u_seg = if rem_bf <= 0
             BigFloat(0)
         elseif seg_v == 0
@@ -1746,67 +1779,99 @@ function _invert_hazard_rel_dd2(h::QuadraticRampHazard, mark, t0::Float64,
         else
             lo_u = BigFloat(0)
             hi_u = seg_L
-            # Y03: Strict global polynomial upper bounds: H(u) >= a*u AND H(u) >= (v^2 / (24*w)) * u^3
-            if a_bf > 0
-                u_lin_ub = rem_bf / a_bf
-                u_lin_ub < hi_u && (hi_u = u_lin_ub)
-            end
-            u_cub_ub = cbrt((24 * w_bf * rem_bf) / (seg_v * seg_v))
-            if isfinite(u_cub_ub) && u_cub_ub > 0 && u_cub_ub < hi_u
-                # Verify upper bound safely (allow slight safety margin 1.01)
-                cand_ub = min(seg_L, u_cub_ub * BigFloat(1.01))
-                if _quad_ramp_seg_integral_bf(cand_ub, seg_x, seg_v, a_bf, w_bf) >= rem_bf
-                    hi_u = cand_ub
-                end
-            end
-            d0 = a_bf + (seg_x * seg_x) / (2 * w_bf)
-            u = if d0 > 0
-                min(hi_u / 2, rem_bf / d0)
-            else
-                min(hi_u / 2, cbrt((6 * w_bf * rem_bf) / (seg_v * seg_v)))
-            end
-            if !(lo_u < u < hi_u)
-                u = hi_u / 2
-            end
-            for iter in 1:400
-                Hu = _quad_ramp_seg_integral_bf(u, seg_x, seg_v, a_bf, w_bf)
-                if Hu >= rem_bf
-                    hi_u = u
-                else
-                    lo_u = u
-                end
-                tol_u = ldexp(max(hi_u, ldexp(BigFloat(1), -1074)), -140)
-                (hi_u - lo_u <= tol_u) && break
-                u_next = BigFloat(NaN)
-                if lo_u == 0 && Hu > 16 * rem_bf
-                    # Exponential step-down when root is many orders of magnitude below hi_u
-                    u_next = ldexp(hi_u, -16)
-                    if !(lo_u < u_next < hi_u)
-                        u_next = hi_u / 2
-                    end
-                elseif (iter & 1) == 1
-                    du = seg_x - seg_v * u
-                    dHu = a_bf + (du * du) / (2 * w_bf)
-                    if dHu > 0
-                        cand = u - (Hu - rem_bf) / dHu
-                        if isfinite(cand) && lo_u < cand < hi_u
-                            u_next = cand
+            # B04: When b == r (a_bf == 0), h(t) vanishes ONLY at the unique rational stationary point t_stat;
+            # certify H(ta, t_stat) vs target in exact Rational{BigInt} to avoid cube-root precision loss!
+            if a_bf == 0 && t_base_bf === nothing && !isinf(target_hi)
+                t_stat_r = _quad_seg_stationary_rat(opt, seg, z)
+                if t_stat_r !== nothing
+                    t0_r = Rational{BigInt}(_canon_time(t0))
+                    ta_r = t0_r + Rational{BigInt}(τa_hi) + Rational{BigInt}(τa_lo)
+                    tb_r = t0_r + Rational{BigInt}(τb_hi) + Rational{BigInt}(τb_lo)
+                    if ta_r < t_stat_r <= tb_r
+                        H_st = _quad_integral_exact_rat(opt, z, bf, rf, wf, ta_r, t_stat_r)
+                        tr = Rational{BigInt}(target_hi) + Rational{BigInt}(target_lo)
+                        if H_st == tr
+                            exact_stat_hit = true
+                            t_stat_hit_rat = t_stat_r - t0_r
+                        elseif H_st > tr
+                            u_st_bf = BigFloat(t_stat_r) - seg_a
+                            (u_st_bf >= 0 && u_st_bf < hi_u) && (hi_u = u_st_bf)
+                        else
+                            u_st_bf = BigFloat(t_stat_r) - seg_a
+                            (u_st_bf > lo_u && u_st_bf <= seg_L) && (lo_u = u_st_bf)
                         end
                     end
                 end
-                if !(isfinite(u_next) && lo_u < u_next < hi_u)
-                    if lo_u > 0 && hi_u > 4 * lo_u
-                        u_next = sqrt(lo_u * hi_u)
-                    else
-                        u_next = (lo_u + hi_u) / 2
+            end
+            if exact_stat_hit
+                BigFloat(0)
+            else
+                # Y03: Strict global polynomial upper bounds: H(u) >= a*u AND H(u) >= (v^2 / (24*w)) * u^3
+                if a_bf > 0
+                    u_lin_ub = rem_bf / a_bf
+                    u_lin_ub < hi_u && (hi_u = u_lin_ub)
+                end
+                u_cub_ub = cbrt((24 * w_bf * rem_bf) / (seg_v * seg_v))
+                if isfinite(u_cub_ub) && u_cub_ub > 0 && u_cub_ub < hi_u
+                    # Verify upper bound safely (allow slight safety margin 1.01)
+                    cand_ub = min(seg_L, u_cub_ub * BigFloat(1.01))
+                    if _quad_ramp_seg_integral_bf(cand_ub, seg_x, seg_v, a_bf, w_bf) >= rem_bf
+                        hi_u = cand_ub
                     end
                 end
-                u = u_next
+                d0 = a_bf + (seg_x * seg_x) / (2 * w_bf)
+                u = if d0 > 0
+                    min(hi_u / 2, rem_bf / d0)
+                else
+                    min(hi_u / 2, cbrt((6 * w_bf * rem_bf) / (seg_v * seg_v)))
+                end
+                if !(lo_u < u < hi_u)
+                    u = (lo_u + hi_u) / 2
+                end
+                for iter in 1:400
+                    Hu = _quad_ramp_seg_integral_bf(u, seg_x, seg_v, a_bf, w_bf)
+                    if Hu >= rem_bf
+                        hi_u = u
+                    else
+                        lo_u = u
+                    end
+                    tol_u = ldexp(max(hi_u, ldexp(BigFloat(1), -1074)), -140)
+                    (hi_u - lo_u <= tol_u) && break
+                    u_next = BigFloat(NaN)
+                    if lo_u == 0 && Hu > 16 * rem_bf
+                        # Exponential step-down when root is many orders of magnitude below hi_u
+                        u_next = ldexp(hi_u, -16)
+                        if !(lo_u < u_next < hi_u)
+                            u_next = hi_u / 2
+                        end
+                    elseif (iter & 1) == 1
+                        du = seg_x - seg_v * u
+                        dHu = a_bf + (du * du) / (2 * w_bf)
+                        if dHu > 0
+                            cand = u - (Hu - rem_bf) / dHu
+                            if isfinite(cand) && lo_u < cand < hi_u
+                                u_next = cand
+                            end
+                        end
+                    end
+                    if !(isfinite(u_next) && lo_u < u_next < hi_u)
+                        if lo_u > 0 && hi_u > 4 * lo_u
+                            u_next = sqrt(lo_u * hi_u)
+                        else
+                            u_next = (lo_u + hi_u) / 2
+                        end
+                    end
+                    u = u_next
+                end
+                hi_u
             end
-            hi_u
         end
-        u_tot = (seg_a - ta_bf) + u_seg
-        τ_hit_bf = (BigFloat(τa_hi) + BigFloat(τa_lo)) + u_tot
+        τ_hit_bf = if exact_stat_hit
+            BigFloat(t_stat_hit_rat)
+        else
+            u_tot = (seg_a - ta_bf) + u_seg
+            (BigFloat(τa_hi) + BigFloat(τa_lo)) + u_tot
+        end
         h_hi = Float64(τ_hit_bf)
         h_lo = Float64(τ_hit_bf - BigFloat(h_hi))
         h_hi, h_lo = _dd_twosum(h_hi, h_lo)
@@ -2602,7 +2667,7 @@ MarkedPopulationSolution{ID, M, C}(t, n, census, events, individuals, pedigree,
         nothing,
         _ExactTS(isempty(t) ? 0.0 : Float64(t[end])),
         false,
-        false,
+        events === nothing,
     )
 
 MarkedPopulationSolution{ID, M, C}(t, n, census, events, individuals, pedigree,
@@ -2610,10 +2675,11 @@ MarkedPopulationSolution{ID, M, C}(t, n, census, events, individuals, pedigree,
                                    tspan, initial_founders) where {ID, M, C} =
     MarkedPopulationSolution{ID, M, C}(
         t, n, census, events, individuals, pedigree, retcode, first_ext, n_events, coupling_guarantee,
-        tspan, initial_founders, tspan[2], nothing, true, nothing, _ExactTS(Float64(tspan[2])), false, false,
+        tspan, initial_founders, tspan[2], nothing, true, nothing, _ExactTS(Float64(tspan[2])), false,
+        events === nothing,
     )
 
-# Z14 / A10: Backwards-compatible 16-, 17-, and 18-argument constructors (parameterized + type-inferred outer forms)
+# Z14 / A10 / B06: Backwards-compatible 16-, 17-, and 18-argument constructors (conservative completeness default when history is absent)
 function MarkedPopulationSolution{ID, M, C}(t, n, census, events, individuals, pedigree,
                                             retcode, first_ext, n_events, coupling_guarantee,
                                             tspan, initial_founders, t_reached, lifecycle,
@@ -2632,7 +2698,8 @@ function MarkedPopulationSolution{ID, M, C}(t, n, census, events, individuals, p
     return MarkedPopulationSolution{ID, M, C}(
         t, n, census, events, individuals, pedigree, retcode, first_ext, n_events, coupling_guarantee,
         tspan, initial_founders, t_reached, lifecycle, t_reached_complete,
-        ldd, _ExactTS(Float64(t_reached)), false, false,
+        ldd, _ExactTS(Float64(t_reached)), false,
+        events === nothing && lifecycle === nothing,
     )
 end
 
@@ -2643,7 +2710,8 @@ MarkedPopulationSolution{ID, M, C}(t, n, census, events, individuals, pedigree,
     MarkedPopulationSolution{ID, M, C}(
         t, n, census, events, individuals, pedigree, retcode, first_ext, n_events, coupling_guarantee,
         tspan, initial_founders, t_reached, lifecycle, t_reached_complete,
-        lifecycle_dd, t_reached_dd, false, false,
+        lifecycle_dd, t_reached_dd, false,
+        events === nothing && lifecycle === nothing,
     )
 
 MarkedPopulationSolution{ID, M, C}(t, n, census, events, individuals, pedigree,
@@ -2654,7 +2722,8 @@ MarkedPopulationSolution{ID, M, C}(t, n, census, events, individuals, pedigree,
     MarkedPopulationSolution{ID, M, C}(
         t, n, census, events, individuals, pedigree, retcode, first_ext, n_events, coupling_guarantee,
         tspan, initial_founders, t_reached, lifecycle, t_reached_complete,
-        lifecycle_dd, t_reached_dd, has_biparental, false,
+        lifecycle_dd, t_reached_dd, has_biparental,
+        events === nothing && lifecycle === nothing,
     )
 
 MarkedPopulationSolution{ID, M, C}(t, n, census, events, individuals, pedigree,
@@ -2662,7 +2731,8 @@ MarkedPopulationSolution{ID, M, C}(t, n, census, events, individuals, pedigree,
                                    tspan, initial_founders, t_reached, lifecycle) where {ID, M, C} =
     MarkedPopulationSolution{ID, M, C}(
         t, n, census, events, individuals, pedigree, retcode, first_ext, n_events, coupling_guarantee,
-        tspan, initial_founders, t_reached, lifecycle, true, nothing, _ExactTS(Float64(t_reached)), false, false,
+        tspan, initial_founders, t_reached, lifecycle, true, nothing, _ExactTS(Float64(t_reached)), false,
+        events === nothing && lifecycle === nothing,
     )
 
 MarkedPopulationSolution{ID, M, C}(t, n, census, events, individuals, pedigree,
@@ -2670,7 +2740,8 @@ MarkedPopulationSolution{ID, M, C}(t, n, census, events, individuals, pedigree,
                                    tspan, initial_founders, t_reached, lifecycle, t_reached_complete) where {ID, M, C} =
     MarkedPopulationSolution{ID, M, C}(
         t, n, census, events, individuals, pedigree, retcode, first_ext, n_events, coupling_guarantee,
-        tspan, initial_founders, t_reached, lifecycle, t_reached_complete, nothing, _ExactTS(Float64(t_reached)), false, false,
+        tspan, initial_founders, t_reached, lifecycle, t_reached_complete, nothing, _ExactTS(Float64(t_reached)), false,
+        events === nothing && lifecycle === nothing,
     )
 
 # A10: Type-inferred outer constructors forwarding to all historical arities (10, 12, 14, 15, 16, 17, 18)
@@ -3166,7 +3237,7 @@ function _reconstruct_pedigree_nodes(sol::MarkedPopulationSolution{ID, M, C}) wh
             p1i = get(id_to_raw, nd.parent1, 0)
             if p1i == 0
                 if sol.pedigree === nothing && sol.events === nothing
-                    throw(ArgumentError("Pedigree references missing parent ID $(nd.parent1) for individual $(nd.id) (pass `save_pedigree = true` or `save_events = true` to retain extinct intermediate ancestors)."))
+                    throw(ArgumentError("Pedigree references missing parent ID $(nd.parent1) for individual $(nd.id) (pass `save_pedigree = true` or `save_events = true` to retain extinct ancestors absent from `initial_founders`, including extinct introduced founders)."))
                 end
                 throw(ArgumentError("Pedigree references missing parent ID $(nd.parent1) for individual $(nd.id)."))
             end
@@ -3447,11 +3518,14 @@ to `solve(...)` to support death/cull tip times and historical `t_end < sol.t_re
   or fabricated.
 - When `extant_only = true`, prunes extinct lineages and collapses unary extinct internal
   ancestors, yielding a dated ultrametric phylogeny over extant individuals at `t_horizon`
-  (requires `save_pedigree = true` or `save_events = true` whenever surviving individuals
-  descend from extinct non-founder ancestors).
+  (requires `save_pedigree = true` or `save_events = true` whenever a surviving individual's
+  ancestry includes an extinct individual absent from `initial_founders`, including an
+  extinct introduced founder). Tip labels (`<prefix><idx>`) are numbered by reconstructed
+  topological node index, so enabling history recording can renumber surviving tips when
+  additional extinct individuals are reconstructed.
 - Throws `ArgumentError` on biparental pedigrees (`parent2 !== nothing`), missing authoritative
-  origins or unknown initial death dates, unrecorded removals on complete export, missing
-  extinct intermediate ancestors, queries beyond `sol.t_reached_dd`, or historical queries
+  origins or unknown initial death dates, unrecorded or uncertified removals on complete export,
+  missing extinct ancestors, queries beyond `sol.t_reached_dd`, or historical queries
   when neither `save_pedigree` nor `save_events` was enabled.
 """
 function to_newick(sol::MarkedPopulationSolution{ID, M, C};

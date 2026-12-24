@@ -271,6 +271,14 @@ function _canon_sig_val(x)
             for a in args
                 if a isa Tuple{Symbol, Rational{BigInt}} && a[1] === :num
                     num_sum += a[2]
+                elseif a isa Tuple{Symbol, String, Tuple} && a[1] === :call && a[2] == "+"
+                    for sub in a[3]
+                        if sub isa Tuple{Symbol, Rational{BigInt}} && sub[1] === :num
+                            num_sum += sub[2]
+                        else
+                            push!(rest, sub)
+                        end
+                    end
                 else
                     push!(rest, a)
                 end
@@ -286,6 +294,14 @@ function _canon_sig_val(x)
             for a in args
                 if a isa Tuple{Symbol, Rational{BigInt}} && a[1] === :num
                     num_prod *= a[2]
+                elseif a isa Tuple{Symbol, String, Tuple} && a[1] === :call && a[2] == "*"
+                    for sub in a[3]
+                        if sub isa Tuple{Symbol, Rational{BigInt}} && sub[1] === :num
+                            num_prod *= sub[2]
+                        else
+                            push!(rest, sub)
+                        end
+                    end
                 else
                     push!(rest, a)
                 end
@@ -355,6 +371,38 @@ function _lineage_rule_semantics_equal(a::LineageRule, b::LineageRule)::Bool
            a.role == b.role
 end
 
+function _rebuild_dedup_reaction_system(ms::ReactionSystem, dedup_eqs)
+    sivs = getfield(ms, :sivs)
+    if isempty(sivs)
+        return ReactionSystem(
+            dedup_eqs, Catalyst.get_iv(ms), Catalyst.unknowns(ms), Catalyst.parameters(ms);
+            observed = Catalyst.get_observed(ms),
+            systems = Catalyst.get_systems(ms),
+            initial_conditions = ModelingToolkitBase.initial_conditions(ms),
+            bindings = ModelingToolkitBase.bindings(ms),
+            combinatoric_ratelaws = Catalyst.combinatoric_ratelaws(ms),
+            continuous_events = ModelingToolkitBase.get_continuous_events(ms),
+            discrete_events = ModelingToolkitBase.get_discrete_events(ms),
+            metadata = getfield(ms, :metadata),
+            name = nameof(ms),
+        )
+    else
+        return ReactionSystem(
+            dedup_eqs, Catalyst.get_iv(ms), Catalyst.unknowns(ms), Catalyst.parameters(ms);
+            spatial_ivs = sivs,
+            observed = Catalyst.get_observed(ms),
+            systems = Catalyst.get_systems(ms),
+            initial_conditions = ModelingToolkitBase.initial_conditions(ms),
+            bindings = ModelingToolkitBase.bindings(ms),
+            combinatoric_ratelaws = Catalyst.combinatoric_ratelaws(ms),
+            continuous_events = ModelingToolkitBase.get_continuous_events(ms),
+            discrete_events = ModelingToolkitBase.get_discrete_events(ms),
+            metadata = getfield(ms, :metadata),
+            name = nameof(ms),
+        )
+    end
+end
+
 """
     sellke_extend(rs1::ReactionSystem, rs2::ReactionSystem)
 
@@ -362,10 +410,12 @@ Extends incomplete `ReactionSystem` components (built with [`@sellke_component`]
 `Catalyst.@network_component`) via `ModelingToolkitBase.extend` and merges any system-level
 `SellkeSystemMetadata` from both systems (detecting conflicting keys, conflicting
 `LineageRule` annotations, or mixed tagged/untagged structurally identical reactions —
-including numerically equivalent rates, symbolic rate coefficients, and stoichiometries such
-as `1` vs `1.0` or `2β` vs `2.0β` — symmetrically in both argument orders as hard errors).
-Components built with [`@sellke_component`](@ref) retain 1-to-1 reaction-level `sellke_rx`
-linkage for non-conflicting surviving reactions through `complete(sellke_extend(c1, c2))`,
+including numerically equivalent rates, rational/floating symbolic rate coefficients, and
+stoichiometries such as `1` vs `1.0`, `2β` vs `2.0β`, or `β/2` vs `0.5β` — symmetrically in
+both argument orders as hard errors, and deduplicating canonically equivalent identical-rule
+reactions so surviving reactions and `LineageRule`s stay 1-to-1). Components built with
+[`@sellke_component`](@ref) retain 1-to-1 reaction-level `sellke_rx` linkage for
+non-conflicting surviving reactions through `complete(sellke_extend(c1, c2))`,
 `adapt_reaction_system`, `stratify`, and `SellkeIndividual`. Complete systems returned
 directly by `@sellke_network` / `@reaction_network` cannot be passed to
 `ModelingToolkitBase.extend`.
@@ -380,22 +430,14 @@ function sellke_extend(rs1::ReactionSystem, rs2::ReactionSystem)
         return merged_sys
     end
 
-    # W28 / X13 / Y18 / Y19: Group reactions by structural signature across both components,
-    # rejecting conflicting rules OR mixed tagged/untagged duplicates symmetrically in both orders,
-    # and pruning dropped duplicate tags across EVERY return path.
+    # W28 / X13 / Y18 / Y19 / B05: Group reactions by canonical structural signature across both
+    # components, rejecting conflicting rules OR mixed tagged/untagged duplicates symmetrically in
+    # both orders, deduplicating canonically equivalent identical-rule reactions retained by
+    # Catalyst (e.g. β/2 vs 0.5β), and pruning dropped duplicate tags across EVERY return path.
     has_any_lineage = (m1 !== nothing && !isempty(m1.lineage_rules)) ||
                       (m2 !== nothing && !isempty(m2.lineage_rules))
     dropped_dup_tags = Set{Symbol}()
     if has_any_lineage
-        surviving_tags_by_sig = Dict{Any, Set{Symbol}}()
-        for rx in Catalyst.reactions(merged_sys)
-            sig = _rx_structural_sig(rx)
-            tg = _rx_sellke_tag(rx)
-            if tg !== nothing
-                push!(get!(surviving_tags_by_sig, sig, Set{Symbol}()), tg)
-            end
-        end
-
         sig_rules = Dict{Any, Vector{Tuple{Symbol, LineageRule}}}()
         sig_has_untagged = Set{Any}()
         for (rs_i, mi) in ((rs1, m1), (rs2, m2))
@@ -422,6 +464,40 @@ function sellke_extend(rs1::ReactionSystem, rs2::ReactionSystem)
                     throw(ArgumentError("Conflicting LineageRule metadata on structurally identical reaction merged during sellke_extend: `$(lr0.rx_tag)` (role `:$(lr0.role)`) vs `$(lrk.rx_tag)` (role `:$(lrk.role)`)."))
                 end
             end
+        end
+
+        # B05: Deduplicate canonically equivalent identical-rule reactions that Catalyst kept distinct
+        seen_dedup_sigs = Set{Any}()
+        merged_eqs = Catalyst.equations(merged_sys)
+        dedup_eqs = similar(merged_eqs, 0)
+        sizehint!(dedup_eqs, length(merged_eqs))
+        for eq in merged_eqs
+            if eq isa Catalyst.Reaction
+                sig = _rx_structural_sig(eq)
+                if haskey(sig_rules, sig)
+                    if sig in seen_dedup_sigs
+                        continue
+                    end
+                    push!(seen_dedup_sigs, sig)
+                end
+            end
+            push!(dedup_eqs, eq)
+        end
+        if length(dedup_eqs) < length(merged_eqs)
+            merged_sys = _rebuild_dedup_reaction_system(merged_sys, dedup_eqs)
+        end
+
+        surviving_tags_by_sig = Dict{Any, Set{Symbol}}()
+        for rx in Catalyst.reactions(merged_sys)
+            sig = _rx_structural_sig(rx)
+            tg = _rx_sellke_tag(rx)
+            if tg !== nothing
+                push!(get!(surviving_tags_by_sig, sig, Set{Symbol}()), tg)
+            end
+        end
+
+        for (sig, entries) in sig_rules
+            tg0, lr0 = entries[1]
             surv_for_sig = get(surviving_tags_by_sig, sig, nothing)
             has_linked_survivor = false
             if surv_for_sig !== nothing

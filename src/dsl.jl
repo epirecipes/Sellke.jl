@@ -2100,10 +2100,11 @@ Compose two components with `complete(sellke_extend(c1, c2))` while retaining 1-
 reaction-level metadata for non-conflicting surviving reactions through `adapt_reaction_system`,
 `stratify`, and `SellkeIndividual` (conflicting `LineageRule` annotations or mixed
 tagged/untagged structurally identical reactions — including numerically equivalent rates,
-symbolic rate coefficients, and stoichiometries such as `1` vs `1.0` or `2β` vs `2.0β` —
-within or across components merged by `ModelingToolkitBase.extend` are rejected symmetrically
-in both argument orders as `ArgumentError`, and deduplicated identical rules prune dropped
-duplicate tags).
+rational/floating symbolic rate coefficients, and stoichiometries such as `1` vs `1.0`,
+`2β` vs `2.0β`, or `β/2` vs `0.5β` — within or across components merged by `sellke_extend`
+are rejected symmetrically in both argument orders as `ArgumentError`, while canonically
+equivalent identical-rule reactions are deduplicated to a single reaction and single
+`LineageRule` with pruned duplicate tags).
 """
 macro sellke_component(ex)
     parsed = _parse_sellke_block(ex)
