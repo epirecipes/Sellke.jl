@@ -591,8 +591,12 @@ end
                                         τa_hi::Float64, τa_lo::Float64,
                                         τb_hi::Float64, τb_lo::Float64,
                                         target_hi::Float64, target_lo::Float64, env,
-                                        t_base_bf::Union{Nothing, BigFloat} = nothing)::Tuple{Bool, Float64, Float64}
+                                        t_base_bf::Union{Nothing, BigFloat} = nothing,
+                                        target_exact_r::Union{Nothing, Rational{BigInt}} = nothing)::Tuple{Bool, Float64, Float64}
     _validate_hazard_target(target_hi)
+    if target_exact_r !== nothing && target_exact_r <= 0
+        return (true, τa_hi, τa_lo)
+    end
     (target_hi < 0.0 || (target_hi == 0.0 && target_lo <= 0.0)) && return (true, τa_hi, τa_lo)
     d_hi, d_lo = _dd_sub(τb_hi, τb_lo, τa_hi, τa_lo)
     (d_hi < 0.0 || (d_hi == 0.0 && d_lo <= 0.0) || h.rate == 0.0) && return (false, 0.0, 0.0)
@@ -1646,8 +1650,12 @@ function _invert_hazard_rel_dd2(h::QuadraticRampHazard, mark, t0::Float64,
                                 τa_hi::Float64, τa_lo::Float64,
                                 τb_hi::Float64, τb_lo::Float64,
                                 target_hi::Float64, target_lo::Float64, env,
-                                t_base_bf::Union{Nothing, BigFloat} = nothing)::Tuple{Bool, Float64, Float64}
+                                t_base_bf::Union{Nothing, BigFloat} = nothing,
+                                target_exact_r::Union{Nothing, Rational{BigInt}} = nothing)::Tuple{Bool, Float64, Float64}
     _validate_hazard_target(target_hi)
+    if target_exact_r !== nothing && target_exact_r <= 0
+        return (true, τa_hi, τa_lo)
+    end
     (target_hi < 0.0 || (target_hi == 0.0 && target_lo <= 0.0)) && return (true, τa_hi, τa_lo)
     d_hi, d_lo = _dd_sub(τb_hi, τb_lo, τa_hi, τa_lo)
     (d_hi < 0.0 || (d_hi == 0.0 && d_lo <= 0.0)) && return (false, 0.0, 0.0)
@@ -1655,7 +1663,8 @@ function _invert_hazard_rel_dd2(h::QuadraticRampHazard, mark, t0::Float64,
     z = _safe_quad_trait(h.trait_of, mark)
     ta = t_base_bf === nothing ? _dd_abs_f64(t0, τa_hi, τa_lo) : Float64(t_base_bf + BigFloat(τa_hi) + BigFloat(τa_lo))
     tb = t_base_bf === nothing ? _dd_abs_f64(t0, τb_hi, τb_lo) : Float64(t_base_bf + BigFloat(τb_hi) + BigFloat(τb_lo))
-    # Y02 / Z01 / Z02 / A02: Fast single-segment RELATIVE path preserving full 106-bit accuracy
+    # Y02 / Z01 / Z02 / A02 / C04: Fast single-segment RELATIVE path preserving full 106-bit accuracy
+    # (skip when exact rational target is supplied on a stationary-capable moving segment b == r)
     if t_base_bf === nothing && !isinf(target_hi) &&
        max(abs(t0), abs(ta), abs(tb)) <= 1e4 * max(d_hi, 1e-300) &&
        τa_lo == 0.0 && τb_lo == 0.0 && tb > ta && (tb - ta) == d_hi && !opt.has_value_lo &&
@@ -1665,12 +1674,12 @@ function _invert_hazard_rel_dd2(h::QuadraticRampHazard, mark, t0::Float64,
             if vc_ef.m == 0.0
                 # Z02: Pure constant QuadraticRampHazard delegates directly to exact 106-bit ConstantHazard;
                 # non-zero (x != 0 || rf != 0) constant segments fall through to exact BigFloat division below.
-                if x_ef.m == 0.0 && rf == 0.0
+                if x_ef.m == 0.0 && rf == 0.0 && target_exact_r === nothing
                     return _invert_hazard_rel_dd2(ConstantHazard(bf), mark, t0,
                                                   τa_hi, τa_lo, τb_hi, τb_lo,
                                                   target_hi, target_lo, env, t_base_bf)
                 end
-            elseif target_lo == 0.0
+            elseif target_lo == 0.0 && target_exact_r === nothing
                 a_ef = _ef_sub(_ef(bf), _ef(rf))
                 w_ef = _ef(wf)
                 target_ef = _ef(target_hi)
@@ -1710,7 +1719,8 @@ function _invert_hazard_rel_dd2(h::QuadraticRampHazard, mark, t0::Float64,
         z_bf = BigFloat(z)
         a_bf = BigFloat(bf) - BigFloat(rf)
         w_bf = BigFloat(wf)
-        target_bf = isinf(target_hi) ? BigFloat(Inf) : (BigFloat(target_hi) + BigFloat(target_lo))
+        target_bf = isinf(target_hi) ? BigFloat(Inf) :
+                    (target_exact_r !== nothing ? BigFloat(target_exact_r) : (BigFloat(target_hi) + BigFloat(target_lo)))
         tol_shift = -(prec - 56)
 
         ks = opt.knots
@@ -1725,7 +1735,7 @@ function _invert_hazard_rel_dd2(h::QuadraticRampHazard, mark, t0::Float64,
         seg_v = BigFloat(0)
         rem_bf = target_bf
 
-        # Y12: Helper for exact Rational{BigInt} check when acc is within 2^tol_shift of target_bf
+        # Y12 / C04: Helper for exact Rational{BigInt} check when acc is within 2^tol_shift of target_bf
         @inline function _exact_endpoint_ge(t_check_bf::BigFloat, t_check_f64::Float64, approx_H::BigFloat)::Bool
             isinf(target_hi) && return false
             diff_bf = approx_H - target_bf
@@ -1737,7 +1747,7 @@ function _invert_hazard_rel_dd2(h::QuadraticRampHazard, mark, t0::Float64,
                 tb_rat = t_check_bf == tb_bf ?
                          (Rational{BigInt}(_canon_time(t0)) + Rational{BigInt}(τb_hi) + Rational{BigInt}(τb_lo)) :
                          Rational{BigInt}(t_check_f64)
-                tr = Rational{BigInt}(target_hi) + Rational{BigInt}(target_lo)
+                tr = target_exact_r !== nothing ? target_exact_r : (Rational{BigInt}(target_hi) + Rational{BigInt}(target_lo))
                 return _quad_integral_exact_rat(opt, z, bf, rf, wf, ta_rat, tb_rat) >= tr
             end
             return approx_H >= target_bf
@@ -1789,7 +1799,7 @@ function _invert_hazard_rel_dd2(h::QuadraticRampHazard, mark, t0::Float64,
                     tb_r = t0_r + Rational{BigInt}(τb_hi) + Rational{BigInt}(τb_lo)
                     if ta_r < t_stat_r <= tb_r
                         H_st = _quad_integral_exact_rat(opt, z, bf, rf, wf, ta_r, t_stat_r)
-                        tr = Rational{BigInt}(target_hi) + Rational{BigInt}(target_lo)
+                        tr = target_exact_r !== nothing ? target_exact_r : (Rational{BigInt}(target_hi) + Rational{BigInt}(target_lo))
                         if H_st == tr
                             exact_stat_hit = true
                             t_stat_hit_rat = t_stat_r - t0_r
@@ -1965,8 +1975,12 @@ end
                                         τa_hi::Float64, τa_lo::Float64,
                                         τb_hi::Float64, τb_lo::Float64,
                                         target_hi::Float64, target_lo::Float64, env,
-                                        t_base_bf::Union{Nothing, BigFloat} = nothing)::Tuple{Bool, Float64, Float64}
+                                        t_base_bf::Union{Nothing, BigFloat} = nothing,
+                                        target_exact_r::Union{Nothing, Rational{BigInt}} = nothing)::Tuple{Bool, Float64, Float64}
     _validate_hazard_target(target_hi)
+    if target_exact_r !== nothing && target_exact_r <= 0
+        return (true, τa_hi, τa_lo)
+    end
     (target_hi < 0.0 || (target_hi == 0.0 && target_lo <= 0.0)) && return (true, τa_hi, τa_lo)
     _dd_le(τb_hi, τb_lo, τa_hi, τa_lo) && return (false, 0.0, 0.0)
     ta = t_base_bf === nothing ? _dd_abs_f64(t0, τa_hi, τa_lo) : _canon_time(Float64(t_base_bf + BigFloat(τa_hi) + BigFloat(τa_lo)))
@@ -2663,7 +2677,7 @@ MarkedPopulationSolution{ID, M, C}(t, n, census, events, individuals, pedigree,
         IndividualRecord{ID, M}[],
         isempty(t) ? 0.0 : t[end],
         nothing,
-        true,
+        retcode != SciMLBase.ReturnCode.MaxIters,
         nothing,
         _ExactTS(isempty(t) ? 0.0 : Float64(t[end])),
         false,
@@ -2675,7 +2689,8 @@ MarkedPopulationSolution{ID, M, C}(t, n, census, events, individuals, pedigree,
                                    tspan, initial_founders) where {ID, M, C} =
     MarkedPopulationSolution{ID, M, C}(
         t, n, census, events, individuals, pedigree, retcode, first_ext, n_events, coupling_guarantee,
-        tspan, initial_founders, tspan[2], nothing, true, nothing, _ExactTS(Float64(tspan[2])), false,
+        tspan, initial_founders, tspan[2], nothing, retcode != SciMLBase.ReturnCode.MaxIters, nothing,
+        _ExactTS(Float64(tspan[2])), false,
         events === nothing,
     )
 
@@ -2731,7 +2746,8 @@ MarkedPopulationSolution{ID, M, C}(t, n, census, events, individuals, pedigree,
                                    tspan, initial_founders, t_reached, lifecycle) where {ID, M, C} =
     MarkedPopulationSolution{ID, M, C}(
         t, n, census, events, individuals, pedigree, retcode, first_ext, n_events, coupling_guarantee,
-        tspan, initial_founders, t_reached, lifecycle, true, nothing, _ExactTS(Float64(t_reached)), false,
+        tspan, initial_founders, t_reached, lifecycle, retcode != SciMLBase.ReturnCode.MaxIters, nothing,
+        _ExactTS(Float64(t_reached)), false,
         events === nothing && lifecycle === nothing,
     )
 
@@ -3551,9 +3567,9 @@ function to_newick(sol::MarkedPopulationSolution{ID, M, C};
     if cmp_hor < 0 && sol.events === nothing && sol.lifecycle === nothing
         throw(ArgumentError("Historical `to_newick(..., t_end = $t_end)` for t_end < t_reached = $(sol.t_reached) requires `save_pedigree = true` or `save_events = true` so individual introduction and removal times are recorded."))
     end
-    # A08: Reject complete export when any removal occurred without saved pedigree/event history
+    # A08 / B06 / C07: Reject complete export when removals occurred or cannot be ruled out without saved history
     if !extant_only && sol.has_unrecorded_removals && sol.events === nothing && sol.lifecycle === nothing
-        throw(ArgumentError("Cannot export complete dated phylogeny: removals occurred without `save_pedigree = true` or `save_events = true`; pass `save_pedigree = true` or `save_events = true`, or use `extant_only = true`."))
+        throw(ArgumentError("Cannot export complete dated phylogeny: removals occurred or cannot be ruled out because neither `save_pedigree = true` nor `save_events = true` was retained; pass `save_pedigree = true` or `save_events = true`, or use `extant_only = true`."))
     end
     # Z09: Guard biparental history even when biparental offspring died without save_pedigree/save_events
     if sol.has_biparental

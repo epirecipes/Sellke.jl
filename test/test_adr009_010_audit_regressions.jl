@@ -2079,11 +2079,16 @@ end
             s_act = solve(p_act, Alg(max_events = 2, tie_tol = tol); save_events = true)
             @test [(e.kind, e.time) for e in s_act.events] == [(:cull, 0.5), (:action, 0.5)]
 
-            # Non-stationary moving ramp crossing at exact 1/3 vs simultaneous cull action
-            h_ns = Qb(w = b22_b / 2, optimum = ramp_hold_optimum(speed = 9 * b22_b))
-            p_ns = Pb(22; birth_hazard = h_ns, actions = [MarkedAction(1 / 3, c -> cull!(c, r -> true))], clock_structure = cs)
-            s_ns = solve(p_ns, Alg(max_events = 2, tie_tol = tol); save_events = true)
-            @test [e.kind for e in s_ns.events] == [:cull, :action]
+            # Strict-before non-stationary control (Float64(1/3) < 1//3) + exact representable non-stationary tie at 0.5 (C06)
+            h_ns_pre = Qb(w = b22_b / 2, optimum = ramp_hold_optimum(speed = 9 * b22_b))
+            p_ns_pre = Pb(22; birth_hazard = h_ns_pre, actions = [MarkedAction(1 / 3, c -> cull!(c, r -> true))], clock_structure = cs)
+            s_ns_pre = solve(p_ns_pre, Alg(max_events = 2, tie_tol = tol); save_events = true)
+            @test [e.kind for e in s_ns_pre.events] == [:cull, :action]
+
+            h_ns_exact = Qb(w = 3 * b22_b, trait_of = x -> 0.0, optimum = ramp_hold_optimum(speed = 12 * b22_b))
+            p_ns_exact = Pb(22; birth_hazard = h_ns_exact, actions = [MarkedAction(0.5, c -> cull!(c, r -> true))], clock_structure = cs)
+            s_ns_exact = solve(p_ns_exact, Alg(max_events = 2, tie_tol = tol); save_events = true)
+            @test [(e.kind, e.time) for e in s_ns_exact.events] == [(:cull, 0.5), (:action, 0.5)]
         end
     end
 
@@ -2162,4 +2167,115 @@ end
     end
     @test err_b07 isa ArgumentError
     @test occursin("initial_founders", sprint(showerror, err_b07))
+end
+
+@testset "Pass 8 Verification Audit Regressions (C01-C07)" begin
+    noise_c = SellkeNoise(1, 1)
+    Fc(i) = IndividualRecord(i, founder_lineage_key(i), 0.0)
+    Ec(l, i = 1) = draw_exp(noise_c, l, founder_lineage_key(i), 1)
+    Bc(i) = Ec(LANE_MARK_BIRTH, i)
+    Dc(i) = Ec(LANE_MARK_DEATH_INTRINSIC, i)
+    Cc(i) = Ec(LANE_MARK_DEATH_CROWDING, i)
+    Pc(i = 1; kw...) = MarkedPopulationProblem(;
+        initial_individuals = [Fc(i)],
+        tspan = (0.0, 1.0),
+        offspring_mark = (args...) -> 0.0,
+        noise = noise_c,
+        clock_structure = SeparableClock(),
+        kw...,
+    )
+    configs_c = (
+        (SeparableClock(), MarkedScanSolver),
+        (SeparableClock(), MarkedHeapSolver),
+        (GeneralClock(), MarkedScanSolver),
+    )
+
+    # C01: Exact crowding horizon recovery in Heap batch collection (no BoundsError, exact death at 1.0)
+    add_c01 = MarkedAction(0.15, c -> introduce!(c, 0.0; founder_id = 2); can_introduce = true)
+    cr_c01(s, t) = s.n_alive == 1 ? 1.0 : (t < 0.3 ? 2 * Cc(2) : Cc(2))
+    for (cs, Alg) in configs_c, tol in (0.0, 1e-10)
+        s = solve(Pc(actions = [add_c01], crowding_rate = cr_c01, hazard_knots_fn = e -> (0.3,), clock_structure = cs),
+                  Alg(max_events = 2, tie_tol = tol); save_events = true)
+        @test [(e.kind, e.time) for e in s.events] == [(:introduction, 0.15), (:action, 0.15), (:death_crowding, 1.0)]
+    end
+
+    # C02: Deterministic knots preserve exact exhaustion (terminal knot, zero-rate nonterminal knot, and intrinsic vs birth tie)
+    for (cs, Alg) in configs_c, tol in (0.0, 1e-10)
+        s_term = solve(Pc(actions = [add_c01], crowding_rate = cr_c01, hazard_knots_fn = e -> (0.3, 1.0), clock_structure = cs),
+                       Alg(max_events = 2, tie_tol = tol); save_events = true)
+        @test [(e.kind, e.time) for e in s_term.events] == [(:introduction, 0.15), (:action, 0.15), (:death_crowding, 1.0)]
+
+        cr_zero(s, t) = s.n_alive == 1 ? 1.0 : (t < 0.3 ? 2 * Cc(2) : (t < 1.0 ? Cc(2) : 0.0))
+        s_zero = solve(Pc(tspan = (0.0, 1.5), actions = [add_c01], crowding_rate = cr_zero,
+                          hazard_knots_fn = e -> (0.3, 1.0), clock_structure = cs),
+                       Alg(max_events = 2, tie_tol = tol); save_events = true)
+        @test [(e.kind, e.time) for e in s_zero.events] == [(:introduction, 0.15), (:action, 0.15), (:death_crowding, 1.0)]
+    end
+
+    env_c02(a) = (b = a * Dc(1), optimum = ramp_hold_optimum())
+    chg_c02(t, a) = MarkedAction(t, c -> set_environment!(c, env_c02(a)))
+    for (cs, Alg) in configs_c, tol in (0.0, 1e-10)
+        s = solve(Pc(
+            environment = env_c02(2),
+            actions = [chg_c02(0.01, 0), chg_c02(0.02, 1)],
+            intrinsic_hazard = QuadraticRampHazard(b = 0.0, r = 0.0, w = 1.0, optimum = nothing),
+            birth_rate = (r, s, t) -> s.environment.b == 0 ? 0.0 : (s.environment.b == Dc(1) ? Bc(1) : 2 * Bc(1)),
+            hazard_knots_fn = e -> (1.0,),
+            clock_structure = cs,
+        ), Alg(max_events = 2, tie_tol = tol); save_events = true)
+        @test [(e.kind, e.time) for e in s.events] == [(:action, 0.01), (:action, 0.02), (:death_intrinsic, 1.0)]
+    end
+
+    # C03: Heap birth deadlines rebuilt at rate knots preserve exact terminal crossings (with & without terminal knot)
+    for ks in ((0.01, 0.02), (0.01, 0.02, 1.0))
+        for (cs, Alg) in configs_c, tol in (0.0, 1e-10)
+            s = solve(Pc(2; birth_rate = (r, s, t) -> t < 0.01 ? 2 * Bc(2) : (t < 0.02 ? 0.0 : Bc(2)),
+                         hazard_knots_fn = e -> ks, clock_structure = cs),
+                      Alg(max_events = 2, tie_tol = tol); save_events = true)
+            @test [(e.kind, e.time) for e in s.events] == [(:birth, 1.0)]
+        end
+    end
+
+    # C04: Restarted stationary moving ramp preserves exact root (0.5) and both biological and deterministic action precedence
+    b22_c = Bc(22)
+    opt_c04(t_stop) = (optimum = ramp_hold_optimum(speed = 12 * b22_c, stop = t_stop),)
+    h_c04 = QuadraticRampHazard(b = 0.0, r = 0.0, w = 3 * b22_c, trait_of = x -> 6 * b22_c, optimum = nothing)
+    a_c04 = MarkedAction(0.03, c -> set_environment!(c, opt_c04(1.0)))
+    for (cs, Alg) in configs_c, tol in (0.0, 1e-10)
+        s_tie = solve(Pc(22; environment = opt_c04(2.0), birth_hazard = h_c04, actions = [a_c04],
+                         intrinsic_hazard = ConstantHazard(2 * Dc(22)), clock_structure = cs),
+                      Alg(max_events = 2, tie_tol = tol); save_events = true)
+        @test [(e.kind, e.time) for e in s_tie.events] == [(:action, 0.03), (:death_intrinsic, 0.5)]
+
+        s_act = solve(Pc(22; environment = opt_c04(2.0), birth_hazard = h_c04,
+                         actions = [a_c04, MarkedAction(0.5, c -> cull!(c, r -> true))], clock_structure = cs),
+                      Alg(max_events = 2, tie_tol = tol); save_events = true)
+        @test [(e.kind, e.time) for e in s_act.events] == [(:action, 0.03), (:cull, 0.5), (:action, 0.5)]
+    end
+
+    # C05: Legacy arity 10, 12, 14 constructors do not certify MaxIters truncated solutions as complete
+    p_c05 = Pc(initial_individuals = [Fc(1), Fc(2)], birth_rate = (r, s, t) -> Bc(r.id))
+    s_c05 = solve(p_c05, MarkedScanSolver(max_events = 1); save_events = true)
+    @test s_c05.retcode == SciMLBase.ReturnCode.MaxIters && !s_c05.t_reached_complete
+    @test_throws ArgumentError to_newick(s_c05)
+    for n_args in (10, 12, 14)
+        args_n = ntuple(i -> getfield(s_c05, i), n_args)
+        for r in (MarkedPopulationSolution(args_n...), typeof(s_c05)(args_n...))
+            @test !r.t_reached_complete
+            @test_throws ArgumentError to_newick(r)
+        end
+    end
+
+    # C07: Conservative legacy rejection distinguishes unverified history from known removals
+    s_c07 = solve(Pc())
+    r_c07 = MarkedPopulationSolution(ntuple(i -> getfield(s_c07, i), 18)...)
+    @test s_c07.has_unrecorded_removals == false && r_c07.has_unrecorded_removals == true
+    err_c07 = try
+        to_newick(r_c07)
+        nothing
+    catch ex
+        ex
+    end
+    @test err_c07 isa ArgumentError
+    @test occursin("cannot be ruled out", sprint(showerror, err_c07))
 end
