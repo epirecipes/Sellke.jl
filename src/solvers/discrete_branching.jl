@@ -116,6 +116,24 @@ function _clone_prob_info_vec(pv::Union{Nothing, Vector{_DiscreteProbRxInfo}})
     ]
 end
 
+# F01: Deep-copy nested mutable compiled containers (CompiledAutonomousExit arrays,
+# Level1Data B/P matrices, SellkeDiscrete algorithm intervention payloads) so mutating
+# any child or parent branch cannot alias cached reports, checkpoints, or siblings.
+function _clone_auto_exits_vec(v::Vector{Union{Nothing, CompiledAutonomousExit}})
+    return Vector{Union{Nothing, CompiledAutonomousExit}}(deepcopy(v))
+end
+
+function _clone_l1_arg(l1::Union{Nothing, Level1Data})::Union{Nothing, Level1Data}
+    return l1 === nothing ? nothing : deepcopy(l1)
+end
+
+function _clone_discrete_alg(alg::SellkeDiscrete{WellMixed})::SellkeDiscrete{WellMixed}
+    return SellkeDiscrete(alg.dt, alg.hazard_mode, alg.within_step, alg.dwell_rounding,
+                          alg.contact, copy(alg.initial_infected),
+                          ScheduledIntervention[_clone_scheduled_iv(iv) for iv in alg.interventions],
+                          alg.rebase_interval)
+end
+
 function _compute_discrete_fingerprint(prob::SellkeProblem, alg::SellkeDiscrete,
                                        noise::AbstractSellkeNoise)::UInt64
     adapted = prob.report.structural.adapted
@@ -292,7 +310,7 @@ function _clone_discrete_state(s::DiscreteSimulationState{P, N})::DiscreteSimula
         s.fingerprint,
         s.schema_version,
         s.prob,
-        s.alg,
+        _clone_discrete_alg(s.alg),
         s.noise,
         s.report,
         s.adapted,
@@ -317,17 +335,17 @@ function _clone_discrete_state(s::DiscreteSimulationState{P, N})::DiscreteSimula
         s.entry_key === nothing ? nothing : copy(s.entry_key),
         copy(s.track_absorbing),
         s.active_report,
-        s.l1_arg,
+        _clone_l1_arg(s.l1_arg),
         s.cur_pvals === nothing ? nothing : copy(s.cur_pvals),
         copy(s.iv_touched_params),
-        s.driven_h_exprs,
-        s.entry_p_exprs,
+        s.driven_h_exprs === nothing ? nothing : copy(s.driven_h_exprs),
+        s.entry_p_exprs === nothing ? nothing : copy(s.entry_p_exprs),
         s.driven_h_eval,
         s.driven_het_base_eval,
         s.entry_eval,
         _clone_prob_info_vec(s.prob_info),
-        copy(s.auto_exits_vec),
-        Vector{Union{Nothing, CompiledAutonomousExit}}[copy(v) for v in s.epoch_specs],
+        _clone_auto_exits_vec(s.auto_exits_vec),
+        Vector{Union{Nothing, CompiledAutonomousExit}}[_clone_auto_exits_vec(v) for v in s.epoch_specs],
         copy(s.epoch_times),
         copy(s.sus_dists),
         copy(s.inf_dists),
@@ -419,9 +437,9 @@ function _apply_state_due_ivs!(state::DiscreteSimulationState, t_cur::Float64, t
             state.entry_eval = _compile_hazard_functions(adapted, state.entry_p_exprs, state.cur_pvals; cache_key = state.entry_key)
             iv_rep = _get_cached_iv_epoch_report(state.report, state.cur_pvals, state.iv_touched_params)
             state.active_report = iv_rep
-            state.auto_exits_vec = copy(_get_cached_auto_exits_vec(iv_rep))
+            state.auto_exits_vec = _clone_auto_exits_vec(_get_cached_auto_exits_vec(iv_rep))
             _validate_discrete_prob_auto_exits(adapted, sc, state.auto_exits_vec, state.hazard_mode)
-            push!(state.epoch_specs, copy(state.auto_exits_vec))
+            push!(state.epoch_specs, _clone_auto_exits_vec(state.auto_exits_vec))
             push!(state.epoch_times, t_cur)
             st.cur_epoch = length(state.epoch_specs)
             sd_new, id_new = _get_cached_het_dists(iv_rep)
@@ -498,8 +516,8 @@ function _apply_state_due_ivs!(state::DiscreteSimulationState, t_cur::Float64, t
                 state.driven_het_base_eval = state.driven_h_eval
                 fill!(state.het_rx_mode, 0)
             end
-            state.l1_arg = _discrete_l1_arg(iv_rep, state.exit_grouping, nG, nD,
-                                            state.hazard_mode, state.kernel_vec, plan.active_driven)
+            state.l1_arg = _clone_l1_arg(_discrete_l1_arg(iv_rep, state.exit_grouping, nG, nD,
+                                                          state.hazard_mode, state.kernel_vec, plan.active_driven))
         end
     end
     return applied
@@ -616,20 +634,25 @@ function start_discrete(prob::SellkeProblem,
     end
 
     base_active_reactions = Set{Int}(active_report.active_reactions)
-    base_pvals_src = cur_pvals !== nothing ? cur_pvals : active_report.param_values
+    # F02: When prob.interventions is a declarative InterventionProgram (not overridden by
+    # alg.interventions), keep base_p_sym as the UNMODIFIED original parameter dictionary so
+    # pre-start active spans (sp.lo < t0 < sp.hi) retained in effect_atoms are never scaled twice!
+    has_prob_prog = isempty(alg.interventions) && prob.interventions isa InterventionProgram
+    base_pvals_src = has_prob_prog ? report.param_values :
+                     (cur_pvals !== nothing ? cur_pvals : active_report.param_values)
     base_p_sym = Dict{Symbol, Float64}(
         adapted.parameter_names[i] => Float64(base_pvals_src[adapted.parameters[i]])
         for i in eachindex(adapted.parameters)
     )
 
-    # Seed declarative effect_atoms from pre-existing t0..t_end interventions (E05)
+    # Seed declarative effect_atoms from pre-existing interventions (E05 / F02)
     effect_atoms = Tuple{Int, InterventionAtom}[]
     next_atom_seq = 0
-    if isempty(alg.interventions) && prob.interventions isa InterventionProgram
+    if has_prob_prog
         for a in prob.interventions.atoms
             a.kind === :parameter || continue
             sp = a.support::TimeSpan
-            if sp.hi > t0 && sp.lo <= t_end
+            if sp.lo <= t_end
                 next_atom_seq += 1
                 push!(effect_atoms, (next_atom_seq, a))
             end
@@ -645,7 +668,7 @@ function start_discrete(prob::SellkeProblem,
         end
     end
 
-    auto_exits_vec = copy(_get_cached_auto_exits_vec(active_report))
+    auto_exits_vec = _clone_auto_exits_vec(_get_cached_auto_exits_vec(active_report))
     _validate_discrete_prob_auto_exits(adapted, sc, auto_exits_vec, hazard_mode)
     sd_raw, id_raw = _get_cached_het_dists(active_report)
     sus_dists = copy(sd_raw)
@@ -862,7 +885,7 @@ function start_discrete(prob::SellkeProblem,
     end
 
     st = _DiscreteLoopState(t0, 0, ev_seq, 0, 1, 1, 0, 0, SciMLBase.ReturnCode.Success, 1, false)
-    epoch_specs = Vector{Vector{Union{Nothing, CompiledAutonomousExit}}}([copy(auto_exits_vec)])
+    epoch_specs = Vector{Vector{Union{Nothing, CompiledAutonomousExit}}}([_clone_auto_exits_vec(auto_exits_vec)])
     epoch_times = Float64[t0]
     ev_times = save_events_eff ? Float64[] : nothing
     ev_rxs = save_events_eff ? Int[] : nothing
@@ -870,7 +893,7 @@ function start_discrete(prob::SellkeProblem,
     has_time_dep = !adapted.is_autonomous || any(rx -> rx.time_dependent, adapted.reactions)
     save_grid_raw = _build_save_grid(saveat_eff, t0, t_end)
     save_grid = save_grid_raw === nothing ? nothing : copy(save_grid_raw)
-    l1_arg = _discrete_l1_arg(active_report, exit_grouping, nG, nD, hazard_mode, kernel_vec, active_driven)
+    l1_arg = _clone_l1_arg(_discrete_l1_arg(active_report, exit_grouping, nG, nD, hazard_mode, kernel_vec, active_driven))
     fp = _compute_discrete_fingerprint(prob, eff_alg, noise)
 
     state = DiscreteSimulationState{typeof(prob), typeof(noise)}(
@@ -901,7 +924,7 @@ function start_discrete(prob::SellkeProblem,
     if state.st.iv_cursor <= length(state.ivs) && state.ivs[state.st.iv_cursor].time <= t0 + tol_t0
         _apply_state_due_ivs!(state, t0, tol_t0)
     end
-    _drain_discrete_zero_exits!(
+    n_dr_t0 = _drain_discrete_zero_exits!(
         state.event_heap, t0, tol_t0, false,
         adapted.reactions, plan.is_auto, plan.driven_to_class_vec, plan.groups_by_class,
         state.auto_exits_vec, state.inf_dists, state.has_het_inf, state.kernel_vec, state.active_inf_pool,
@@ -911,6 +934,10 @@ function start_discrete(prob::SellkeProblem,
         save_events_eff, state.ev_times, state.ev_rxs, maxevents_eff, state.st,
         state.u_eff_exp, state.total_Λ, state.Λ_val, state.Λ_exp
     )
+    if n_dr_t0 > 0
+        _maybe_rebase_discrete!(state.pools, state.plan, state.Λ, state.total_Λ,
+                                state.Λ_val, state.Λ_exp, state.rebase_every, state.st)
+    end
 
     # Initial save at t0
     if save_grid === nothing
@@ -1165,10 +1192,9 @@ function schedule_effect!(state::DiscreteSimulationState, effect, time::Real;
             state.save_events, state.ev_times, state.ev_rxs, state.maxevents, state.st,
             state.u_eff_exp, state.total_Λ, state.Λ_val, state.Λ_exp
         )
-        if n_drained > 0 && div(state.st.n_events, state.rebase_every) > state.st.rebase_count
-            _rebase_pools!(state.pools, state.plan.groups, state.plan.groups_by_class,
-                           state.Λ, state.total_Λ, state.Λ_val, state.Λ_exp)
-            state.st.rebase_count = div(state.st.n_events, state.rebase_every)
+        if n_drained > 0
+            _maybe_rebase_discrete!(state.pools, state.plan, state.Λ, state.total_Λ,
+                                    state.Λ_val, state.Λ_exp, state.rebase_every, state.st)
         end
         if n_drained > 0 && !isempty(state.ts) && abs(state.ts[end] - state.st.t) <= tol
             state.us[end] = copy(state.u)
@@ -1239,10 +1265,9 @@ function advance_to!(state::DiscreteSimulationState, target_time::Real)
             state.save_events, state.ev_times, state.ev_rxs, state.maxevents, st,
             state.u_eff_exp, state.total_Λ, state.Λ_val, state.Λ_exp
         )
-        if n_dr_iv > 0 && div(st.n_events, state.rebase_every) > st.rebase_count
-            _rebase_pools!(state.pools, state.plan.groups, state.plan.groups_by_class,
-                           state.Λ, state.total_Λ, state.Λ_val, state.Λ_exp)
-            st.rebase_count = div(st.n_events, state.rebase_every)
+        if n_dr_iv > 0
+            _maybe_rebase_discrete!(state.pools, state.plan, state.Λ, state.total_Λ,
+                                    state.Λ_val, state.Λ_exp, state.rebase_every, st)
         end
 
         if state.save_grid === nothing
@@ -1348,5 +1373,5 @@ function finalize_solution(state::DiscreteSimulationState)
     return SellkeSolution(ts_out, us_out, sol_prob, eff_alg, state.st.retcode,
                           species_names, ledger, state.st.n_events, state.st.rebase_count,
                           min_margin, sev_dict, final_Λ, state.noise, state.report,
-                          tree_out, nothing, sol_obs_mode)
+                          tree_out, nothing, sol_obs_mode, state.st.t)
 end

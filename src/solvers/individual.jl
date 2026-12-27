@@ -1468,6 +1468,84 @@ function _get_cached_donor_linearity(report::CompilationReport, groups::Vector{_
     end
 end
 
+# Shared structural infectious-seed identification when parametric pruning removes all
+# active transmission/entry reactions (e.g., β == 0.0; E08 / F03). Restricts to genuine
+# infection reactions (driven reactions carrying a non-driven catalyst or explicit
+# donor LineageRule), never pulling unrelated non-infection exits like S --> R into the
+# infectious subsystem. Falls back to non-absorbing structural 0 --> dst entries only if
+# no catalytic infection reaction exists in the network.
+function _structural_infectious_seed_species(sc::StructuralClassification,
+                                             active_auto::AbstractVector{Int} = sc.autonomous)::Vector{Int}
+    n_sp = length(sc.adapted.species)
+    seen = falses(n_sp)
+    seeds = Int[]
+    auto_set = Set(active_auto)
+    driven_set = Set(sc.driven)
+    lrules = sc.adapted.system_metadata === nothing ? nothing : sc.adapted.system_metadata.lineage_rules
+    has_catalytic_infection = false
+
+    for r_idx in eachindex(sc.adapted.reactions)
+        src = sc.reaction_sources[r_idx]
+        dst = sc.reaction_dests[r_idx]
+        (src !== nothing && (src in driven_set)) || continue
+        rx = sc.adapted.reactions[r_idx]
+
+        # Check for non-driven infectious catalysts or explicit donor LineageRule
+        is_infection_rx = false
+        for (cat_sp, _) in rx.catalysts
+            if !(cat_sp in driven_set)
+                is_infection_rx = true
+                if (cat_sp in auto_set) && !seen[cat_sp]
+                    seen[cat_sp] = true
+                    push!(seeds, cat_sp)
+                end
+            end
+        end
+        if lrules !== nothing && !isempty(lrules) && rx.misc isa Symbol && haskey(lrules, rx.misc)
+            lr = lrules[rx.misc]
+            if lr.donor_species !== nothing
+                d_idx = findfirst(==(lr.donor_species), sc.adapted.species_names)
+                if d_idx !== nothing && !(d_idx in driven_set)
+                    is_infection_rx = true
+                    if (d_idx in auto_set) && !seen[d_idx]
+                        seen[d_idx] = true
+                        push!(seeds, d_idx)
+                    end
+                end
+            end
+        end
+        if is_infection_rx
+            has_catalytic_infection = true
+            if dst !== nothing && dst != src && (dst in auto_set) && !(dst in driven_set) && !seen[dst]
+                seen[dst] = true
+                push!(seeds, dst)
+            end
+        end
+    end
+
+    if !has_catalytic_infection
+        # Pure external-import models with no catalytic transmission: seed from 0 --> dst
+        # only when dst has an outgoing autonomous reaction (not a pure absorbing sink).
+        has_auto_out = falses(n_sp)
+        for r_idx in eachindex(sc.adapted.reactions)
+            s = sc.reaction_sources[r_idx]
+            if s !== nothing && !(s in driven_set)
+                has_auto_out[s] = true
+            end
+        end
+        for r_idx in eachindex(sc.adapted.reactions)
+            src = sc.reaction_sources[r_idx]
+            dst = sc.reaction_dests[r_idx]
+            if src === nothing && dst !== nothing && (dst in auto_set) && !(dst in driven_set) &&
+               has_auto_out[dst] && !seen[dst]
+                seen[dst] = true
+                push!(seeds, dst)
+            end
+        end
+    end
+    return seeds
+end
+
 function _compute_infectious_subsystem(sc::StructuralClassification,
                                        auto_exits_vec::Vector{Union{Nothing, CompiledAutonomousExit}},
                                        groups::Vector{_DrivenExitGroup},
@@ -1503,29 +1581,10 @@ function _compute_infectious_subsystem(sc::StructuralClassification,
         end
     end
     if isempty(queue)
-        # E08: Structural fallback when all transmission/entry reactions were parametrically
-        # pruned (e.g., β == 0.0): preserve founder episodes in structurally infectious/exposed
-        # autonomous compartments (catalysts or non-driven destinations of structural reactions).
-        auto_set = Set(active_auto)
-        driven_set = Set(sc.driven)
-        for r_idx in eachindex(sc.adapted.reactions)
-            src = sc.reaction_sources[r_idx]
-            dst = sc.reaction_dests[r_idx]
-            if src !== nothing && (src in driven_set)
-                rx = sc.adapted.reactions[r_idx]
-                for (cat_sp, _) in rx.catalysts
-                    if (cat_sp in auto_set) && !(cat_sp in driven_set) && !in_sub[cat_sp]
-                        in_sub[cat_sp] = true
-                        push!(queue, cat_sp)
-                    end
-                end
-                if dst !== nothing && dst != src && (dst in auto_set) && !(dst in driven_set) && !in_sub[dst]
-                    in_sub[dst] = true
-                    push!(queue, dst)
-                end
-            elseif src === nothing && dst !== nothing && (dst in auto_set) && !(dst in driven_set) && !in_sub[dst]
-                in_sub[dst] = true
-                push!(queue, dst)
+        for sp in _structural_infectious_seed_species(sc, active_auto)
+            if !in_sub[sp]
+                in_sub[sp] = true
+                push!(queue, sp)
             end
         end
     end

@@ -20,15 +20,15 @@ Fields:
 - `has_case_id::Bool`: per-realization unique episode ID available
 - `has_stable_entity_id::Bool`: whether `entity_id` is a 1:1 stable person/node identity across
   policy branches (always `false` under homogeneous `:lazy_ord` ordered thresholds, dynamic
-  entries/pulses, or reinfection/multi-visit keys)
+  entries/pulses, dynamic recruitment into driven pools, or reinfection/multi-visit keys)
 - `has_donor::Bool`: donor case ID / compartment available
 - `has_origin::Bool`: origin classification (`:founder`, `:transmission`, `:import`, `:pulse`, `:unknown`)
 - `has_compartment::Bool`: entry compartment recorded
-- `has_reinfection::Bool`: whether effective model dynamics allow a directed return cycle from
-  the post-driven subsystem back to a driven compartment (or multi-visit entity IDs occurred)
+- `has_reinfection::Bool`: whether realized nonzero dynamics over attained epochs allow a directed
+  return cycle from the post-driven subsystem back to a driven compartment (or multi-visit entity IDs occurred)
 - `has_exact_horizon::Bool`: whether `horizon_time` is certified by `ReturnCode.Success` and
-  an exact attained horizon (never certified when `t_end == Inf` with partial `saveat`)
-- `horizon_time::Float64`: observation horizon used to interpret ongoing (`recovery_time == Inf`) episodes
+  an exact attained simulation horizon (distinguished from absorbing-state padded `saveat` endpoints)
+- `horizon_time::Float64`: attained observation horizon used to interpret ongoing (`recovery_time == Inf`) episodes
 - `retcode::SciMLBase.ReturnCode.T`: solution return code
 - `is_complete_save::Bool`: `retcode == ReturnCode.Success && observation_mode === :full_events`
 - `reasons::Vector{String}`: human-readable diagnostics for any missing or caveated capability
@@ -111,39 +111,126 @@ function _episode_is_structured_nodes(sol::SellkeSolution)::Bool
              sol.alg.contact isa MultiLayer))
 end
 
-# Collect the union of active reactions across initial and all scheduled intervention epochs (E07)
-function _episode_effective_epochs(sol::SellkeSolution)::Tuple{Set{Int}, Vector{CompilationReport}}
-    rep0 = sol.report
-    eff_rxs = Set{Int}(rep0.active_reactions)
-    epoch_reps = CompilationReport[rep0]
-    ivs = _solution_interventions(sol)
-    isempty(ivs) && return (eff_rxs, epoch_reps)
+# Compute attained stopping horizon separately from padded/truncated saveat grids (E03 / F07)
+function _episode_horizon_time(sol::SellkeSolution)::Tuple{Float64, Bool, Bool}
+    t0, t_end = sol.prob.tspan
+    t_saved_end = isempty(sol.t) ? t0 : sol.t[end]
+    max_ev_t = (sol.events !== nothing && !isempty(sol.events.times)) ? maximum(sol.events.times) : t0
+    max_tree_t = t0
+    if sol.transmission_tree !== nothing
+        tr = sol.transmission_tree
+        for ti in tr.infection_time
+            isfinite(ti) && ti > max_tree_t && (max_tree_t = ti)
+        end
+        for trc in tr.recovery_time
+            isfinite(trc) && trc > max_tree_t && (max_tree_t = trc)
+        end
+    end
 
+    # When the solver persisted its explicit attained simulation time (F07), use it directly!
+    if isfinite(sol.attained_time)
+        att = sol.attained_time
+        padded_extrap = t_saved_end > att
+        if sol.retcode == SciMLBase.ReturnCode.Success
+            if isfinite(t_end)
+                return (min(t_end, att), true, padded_extrap)
+            else
+                return (att, true, padded_extrap)
+            end
+        else
+            return (att, false, padded_extrap)
+        end
+    end
+
+    # Fallback for solvers that do not persist `attained_time`
+    if sol.retcode == SciMLBase.ReturnCode.Success
+        if isfinite(t_end)
+            return (t_end, true, false)
+        elseif sol.observation_mode === :full_events
+            return (max(t_saved_end, max_tree_t, max_ev_t), true, false)
+        else
+            return (max(t_saved_end, max_tree_t, max_ev_t), false, false)
+        end
+    else
+        return (max(t_saved_end, max_tree_t, max_ev_t), false, false)
+    end
+end
+
+# Evaluate realized NONZERO active reactions over attained epochs (keep_params = ∅) so
+# zero-valued intervention updates (ω -> 0, η -> 0) and future unattained post-MaxIters
+# interventions do NOT fabricate reinfection or entry capabilities (E07 / F06).
+# Separately return the compiled initial report (with keep_params = touched) for pool-mode check (F04).
+function _episode_effective_epochs(sol::SellkeSolution, horizon_t::Float64)
+    rep0 = sol.report
     ad = rep0.structural.adapted
-    t_end = sol.prob.tspan[2]
+    ivs = _solution_interventions(sol)
+    t0 = sol.prob.tspan[1]
+
+    # 1. Realized nonzero reactions at t0 (applying any pre-t0 updates) with EMPTY keep_params
+    empty_keep = Set{Symbol}()
     cur_pvals = copy(rep0.param_values)
-    touched = Set{Symbol}()
+    pre_changed = false
     for iv in ivs
-        (isfinite(t_end) && iv.time > t_end) && continue
+        iv.time < t0 || continue
+        for (psym, pval) in iv.updates
+            p_idx = findfirst(==(psym), ad.parameter_names)
+            p_idx === nothing && continue
+            cur_pvals[ad.parameters[p_idx]] = pval
+            pre_changed = true
+        end
+    end
+    rep_t0_realized = pre_changed ?
+        classify_params(rep0.structural, cur_pvals; equivalence = rep0.equivalence,
+                        allow_shed_species = rep0.allow_shed_species, keep_params = empty_keep) :
+        classify_params(rep0.structural, rep0.param_values; equivalence = rep0.equivalence,
+                        allow_shed_species = rep0.allow_shed_species, keep_params = empty_keep)
+    eff_rxs = Set{Int}(rep_t0_realized.active_reactions)
+    realized_reps = CompilationReport[rep_t0_realized]
+
+    # Collect compiled-plan touched params across all scheduled interventions (matching solver init, F04)
+    all_touched = Set{Symbol}()
+    for iv in ivs
+        for (psym, _) in iv.updates
+            push!(all_touched, psym)
+        end
+    end
+    compiled_init_rep = isempty(all_touched) ? rep0 :
+        _get_cached_iv_epoch_report(rep0, cur_pvals, all_touched)
+
+    # Walk attained epochs (t0 <= iv.time <= horizon_t; strictly < horizon_t if horizon_t == t_end?
+    # Note: an intervention at iv.time == horizon_t governs (horizon_t, ...], never executing
+    # within [t0, horizon_t], except at t0 == horizon_t when zero-exits could drain.)
+    for iv in ivs
+        iv.time < t0 && continue
+        if isfinite(horizon_t)
+            if horizon_t > t0
+                iv.time >= horizon_t && continue
+            else
+                iv.time > horizon_t && continue
+            end
+        end
         isempty(iv.updates) && continue
         changed = false
         for (psym, pval) in iv.updates
             p_idx = findfirst(==(psym), ad.parameter_names)
             p_idx === nothing && continue
-            cur_pvals[ad.parameters[p_idx]] = pval
-            push!(touched, psym)
-            changed = true
+            if cur_pvals[ad.parameters[p_idx]] != pval
+                cur_pvals[ad.parameters[p_idx]] = pval
+                changed = true
+            end
         end
         if changed
-            iv_rep = _get_cached_iv_epoch_report(rep0, cur_pvals, touched)
-            union!(eff_rxs, iv_rep.active_reactions)
-            push!(epoch_reps, iv_rep)
+            ep_rep = classify_params(rep0.structural, cur_pvals; equivalence = rep0.equivalence,
+                                     allow_shed_species = rep0.allow_shed_species, keep_params = empty_keep)
+            union!(eff_rxs, ep_rep.active_reactions)
+            push!(realized_reps, ep_rep)
         end
     end
-    return (eff_rxs, epoch_reps)
+
+    return (eff_rxs = eff_rxs, realized_reps = realized_reps, compiled_init_rep = compiled_init_rep)
 end
 
-# Directed-reachability cycle detection + actual entity/visit inspection (E07, E11)
+# Directed-reachability cycle detection over realized active reactions + actual entity/visit inspection (E07, E11, F06)
 function _episode_model_has_reinfection(sol::SellkeSolution, eff_rxs::Set{Int})::Bool
     tree = sol.transmission_tree
     is_struct = _episode_is_structured_nodes(sol)
@@ -153,9 +240,8 @@ function _episode_model_has_reinfection(sol::SellkeSolution, eff_rxs::Set{Int}):
         for eid in tree.entity_ids
             eid in seen_eids && return true
             push!(seen_eids, eid)
-            cls = Int(eid >> 48)
             if is_struct
-                # Structured solvers encode multi-visit keys as (visit << 48) | node_id
+                cls = Int(eid >> 48)
                 cls > 0 && return true
                 node_lo = eid & 0x0000_ffff_ffff_ffff
                 node_lo in seen_nodes && return true
@@ -171,7 +257,6 @@ function _episode_model_has_reinfection(sol::SellkeSolution, eff_rxs::Set{Int}):
     driven_set = Set(sc.driven)
     isempty(driven_set) && return false
 
-    # Build directed species transition graph over effective active reactions
     adj = [Int[] for _ in 1:n_sp]
     for r in eff_rxs
         src = sc.reaction_sources[r]
@@ -232,7 +317,7 @@ function _episode_model_has_entries(sol::SellkeSolution, eff_rxs::Set{Int})::Boo
     return false
 end
 
-function _episode_model_has_pulses(sol::SellkeSolution)::Bool
+function _episode_model_has_pulses(sol::SellkeSolution, horizon_t::Float64)::Bool
     tree = sol.transmission_tree
     if tree !== nothing
         for eid in tree.entity_ids
@@ -240,28 +325,47 @@ function _episode_model_has_pulses(sol::SellkeSolution)::Bool
         end
     end
     for iv in _solution_interventions(sol)
-        !isempty(iv.state_pulses) && return true
+        !isempty(iv.state_pulses) && (!isfinite(horizon_t) || iv.time <= horizon_t) && return true
     end
     return false
 end
 
-# Check if every active driven class genuinely uses :per_agent rather than :lazy_ord (E07)
-function _episode_wellmixed_uses_per_agent(sol::SellkeSolution, epoch_reps::Vector{CompilationReport})::Bool
+# Check if every active driven class genuinely ran in :per_agent (or :labelled) mode (E07 / F04)
+function _episode_wellmixed_uses_per_agent(sol::SellkeSolution,
+                                           compiled_init_rep::CompilationReport,
+                                           realized_reps::Vector{CompilationReport})::Bool
     sol.prob.equivalence === :labelled && return true
-    rep0 = sol.report
-    plan = _get_cached_driven_plan(rep0, sol.prob.exit_grouping)
-    isempty(plan.active_driven) && return true
-    sus_dists, inf_dists = _get_cached_het_dists(rep0)
-    kernels = _get_cached_infectivity_kernels(rep0)
-    thresh_map = _compile_driven_thresholds(rep0)
-    for (c_idx, d_sp) in enumerate(plan.active_driven)
-        gl_ids = plan.groups_by_class[c_idx]
-        has_multi_grp = length(gl_ids) > 1
-        has_sus = sus_dists[d_sp] !== nothing
-        has_inf_or_k = (inf_dists[d_sp] !== nothing) || (kernels !== nothing && haskey(kernels, d_sp))
-        has_thresh = any(gid -> length(plan.groups[gid].rx_idxs) == 1 &&
-                                haskey(thresh_map, plan.groups[gid].rx_idxs[1]), gl_ids)
-        if !(has_multi_grp || has_sus || has_inf_or_k || has_thresh)
+    # Check both the effective compiled initialization report (including intervention-touched
+    # parameters, F04) AND all attained realized epoch reports!
+    reps_to_check = CompilationReport[compiled_init_rep]
+    for r in realized_reps
+        push!(reps_to_check, r)
+    end
+    any_active_driven = false
+    for rep in reps_to_check
+        (rep.level === :rtc || rep.level === :unsupported) && continue
+        plan = _get_cached_driven_plan(rep, sol.prob.exit_grouping)
+        isempty(plan.active_driven) && continue
+        any_active_driven = true
+        sus_dists, inf_dists = _get_cached_het_dists(rep)
+        kernels = _get_cached_infectivity_kernels(rep)
+        thresh_map = _compile_driven_thresholds(rep)
+        for (c_idx, d_sp) in enumerate(plan.active_driven)
+            gl_ids = plan.groups_by_class[c_idx]
+            has_multi_grp = length(gl_ids) > 1
+            has_sus = sus_dists[d_sp] !== nothing
+            has_inf_or_k = (inf_dists[d_sp] !== nothing) || (kernels !== nothing && haskey(kernels, d_sp))
+            has_thresh = any(gid -> length(plan.groups[gid].rx_idxs) == 1 &&
+                                    haskey(thresh_map, plan.groups[gid].rx_idxs[1]), gl_ids)
+            if !(has_multi_grp || has_sus || has_inf_or_k || has_thresh)
+                return false
+            end
+        end
+    end
+    # Never grant stable identity via empty-plan shortcut if driven transmissions occurred
+    if !any_active_driven && sol.transmission_tree !== nothing
+        tr = sol.transmission_tree
+        if any(>(0), tr.infector) || any(eid -> 1 <= Int(eid >> 48) < 10000, tr.entity_ids)
             return false
         end
     end
@@ -269,15 +373,15 @@ function _episode_wellmixed_uses_per_agent(sol::SellkeSolution, epoch_reps::Vect
 end
 
 function _episode_has_stable_entity_id(sol::SellkeSolution, eff_rxs::Set{Int},
-                                       epoch_reps::Vector{CompilationReport},
-                                       has_reinfection::Bool)::Bool
+                                       compiled_init_rep::CompilationReport,
+                                       realized_reps::Vector{CompilationReport},
+                                       has_reinfection::Bool,
+                                       horizon_t::Float64)::Bool
     sol.transmission_tree === nothing && return false
     isempty(sol.transmission_tree.entity_ids) && return false
     has_entries = _episode_model_has_entries(sol, eff_rxs)
-    has_pulses = _episode_model_has_pulses(sol)
-    # Also check for dynamic post-t0 recruitment into driven pools (class_idx + 10000)
+    has_pulses = _episode_model_has_pulses(sol, horizon_t)
     has_dynamic_pool_entry = any(eid -> 10000 <= Int(eid >> 48) < 20000, sol.transmission_tree.entity_ids)
-    # Any dynamic entry, pulse, recruitment, or reinfection/multi-visit breaks 1:1 person identity
     (has_entries || has_pulses || has_reinfection || has_dynamic_pool_entry) && return false
     if sol.alg isa SellkeDiscrete && sol.alg.contact isa Households
         return false
@@ -285,61 +389,18 @@ function _episode_has_stable_entity_id(sol::SellkeSolution, eff_rxs::Set{Int},
     if _episode_is_structured_nodes(sol)
         return true
     end
-    return _episode_wellmixed_uses_per_agent(sol, epoch_reps)
+    return _episode_wellmixed_uses_per_agent(sol, compiled_init_rep, realized_reps)
 end
 
-function _episode_horizon_time(sol::SellkeSolution)::Tuple{Float64, Bool}
-    t0, t_end = sol.prob.tspan
-    t_saved_end = isempty(sol.t) ? t0 : sol.t[end]
-    max_ev_t = (sol.events !== nothing && !isempty(sol.events.times)) ? maximum(sol.events.times) : t0
-    max_tree_t = t0
-    if sol.transmission_tree !== nothing
-        tr = sol.transmission_tree
-        for ti in tr.infection_time
-            isfinite(ti) && ti > max_tree_t && (max_tree_t = ti)
-        end
-        for trc in tr.recovery_time
-            isfinite(trc) && trc > max_tree_t && (max_tree_t = trc)
-        end
-    end
-
-    if sol.retcode == SciMLBase.ReturnCode.Success
-        if isfinite(t_end)
-            # Do not extend a finite horizon using later timestamps (E03)
-            return (t_end, true)
-        elseif sol.observation_mode === :full_events
-            return (max(t_saved_end, max_tree_t, max_ev_t), true)
-        else
-            # t_end == Inf with partial saveat/prefix: true stopping horizon is not certified (E03)
-            return (max(t_saved_end, max_tree_t, max_ev_t), false)
-        end
-    else
-        return (max(t_saved_end, max_tree_t, max_ev_t), false)
-    end
-end
-
+# Consistent with _compute_infectious_subsystem via shared _structural_infectious_seed_species (E08 / F03)
 function _episode_has_unrecorded_founders(sol::SellkeSolution)::Bool
     tr = sol.transmission_tree
     tr === nothing && return false
     !isempty(tr.node_ids) && return false
     sc = sol.report.structural
     u0 = sol.prob.u0
-    driven_set = Set(sc.driven)
-    for r_idx in eachindex(sc.adapted.reactions)
-        src = sc.reaction_sources[r_idx]
-        dst = sc.reaction_dests[r_idx]
-        if src !== nothing && (src in driven_set)
-            for (cat_sp, _) in sc.adapted.reactions[r_idx].catalysts
-                if !(cat_sp in driven_set) && u0[cat_sp] > 0
-                    return true
-                end
-            end
-            if dst !== nothing && dst != src && !(dst in driven_set) && u0[dst] > 0
-                return true
-            end
-        end
-    end
-    return false
+    seeds = _structural_infectious_seed_species(sc, sc.autonomous)
+    return any(sp -> u0[sp] > 0, seeds)
 end
 
 """
@@ -350,13 +411,17 @@ Inspect `sol` and report truthfully whether individual episodes can be extracted
 capability is absent or caveated.
 """
 function episode_capabilities(sol::SellkeSolution)::EpisodeCapabilities
-    eff_rxs, epoch_reps = _episode_effective_epochs(sol)
+    horizon_t, exact_h, padded_extrap = _episode_horizon_time(sol)
+    ep_info = _episode_effective_epochs(sol, horizon_t)
+    eff_rxs = ep_info.eff_rxs
     unrecorded_founders = _episode_has_unrecorded_founders(sol)
     has_ep = (sol.transmission_tree !== nothing) && !unrecorded_founders
     src = has_ep ? :transmission_tree : :none
     has_reinf = _episode_model_has_reinfection(sol, eff_rxs)
-    stable_eid = has_ep && _episode_has_stable_entity_id(sol, eff_rxs, epoch_reps, has_reinf)
-    horizon_t, exact_h = _episode_horizon_time(sol)
+    stable_eid = has_ep && _episode_has_stable_entity_id(sol, eff_rxs,
+                                                         ep_info.compiled_init_rep,
+                                                         ep_info.realized_reps,
+                                                         has_reinf, horizon_t)
     is_complete_save = (sol.retcode == SciMLBase.ReturnCode.Success) &&
                        (sol.observation_mode === :full_events)
 
@@ -373,19 +438,22 @@ function episode_capabilities(sol::SellkeSolution)::EpisodeCapabilities
         end
     end
     if sol.retcode != SciMLBase.ReturnCode.Success
-        push!(reasons, "Simulation did not complete normally (retcode = $(sol.retcode)); episodes are censored at observed horizon_time = $horizon_t and require `allow_incomplete = true`.")
+        push!(reasons, "Simulation did not complete normally (retcode = $(sol.retcode)); episodes are censored at attained horizon_time = $horizon_t and require `allow_incomplete = true`.")
     end
     if !exact_h && sol.retcode == SciMLBase.ReturnCode.Success
         push!(reasons, "Infinite-horizon run with partial/subsampled saving (observation_mode = :$(sol.observation_mode)) does not certify the exact extinction horizon; observed horizon_time = $horizon_t is a lower bound.")
     end
+    if padded_extrap
+        push!(reasons, "Saved trajectory extends past attained stopping time $horizon_t to $(sol.t[end]) via absorbing-state extrapolation; episodes are censored at attained horizon_time = $horizon_t.")
+    end
     if sol.observation_mode !== :full_events
-        push!(reasons, "Saved state trajectory uses partial/subsampled or prefix output (observation_mode = :$(sol.observation_mode)); episode records reflect horizon_time = $horizon_t.")
+        push!(reasons, "Saved state trajectory uses partial/subsampled or prefix output (observation_mode = :$(sol.observation_mode)); episode records reflect attained horizon_time = $horizon_t.")
     end
     if has_ep && !stable_eid
         if _episode_is_structured_nodes(sol) && has_reinf
             push!(reasons, "Structured reinfection encodes visit-specific entity_ids `(visit << 48) | node_id` rather than 1:1 person identities; use `entity_id & 0x0000ffffffffffff` for the underlying node index.")
         else
-            push!(reasons, "Entity IDs are within-realization solver keys rather than 1:1 cross-policy stable person identities (ordered Sellke thresholds, dynamic entries/pulses, or reinfection do not confer stable 1:1 identity across branches).")
+            push!(reasons, "Entity IDs are within-realization solver keys rather than 1:1 cross-policy stable person identities (ordered Sellke thresholds, dynamic entries/pulses, recruitment, or reinfection do not confer stable 1:1 identity across branches).")
         end
     end
     if has_reinf
@@ -469,8 +537,8 @@ function each_episode(sol::SellkeSolution; allow_incomplete::Bool = false)::Vect
     t0 = sol.prob.tspan[1]
     horizon_t = caps.horizon_time
     is_structured_nodes = _episode_is_structured_nodes(sol)
-    eff_rxs, _ = _episode_effective_epochs(sol)
-    has_entries = _episode_model_has_entries(sol, eff_rxs)
+    ep_info = _episode_effective_epochs(sol, horizon_t)
+    has_entries = _episode_model_has_entries(sol, ep_info.eff_rxs)
     ivs = _solution_interventions(sol)
     has_t0_any_pulse = any(iv -> !isempty(iv.state_pulses) && iv.time <= t0, ivs)
     t0_transfer_dests = Set{Symbol}()

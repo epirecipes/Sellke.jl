@@ -224,14 +224,21 @@ end
     end
 
     @testset "Codex ADR-011 audit regressions (E03, E07, E08, E10, E11)" begin
-        # E03: Infinite-horizon partial saveat must NOT claim exact horizon_time = 1.0
+        # E03 / F07: Infinite-horizon partial saveat reports persisted attained extinction horizon
+        # (never truncated 1.0), while a solver without attained_time stays uncertified
         prob_inf = SellkeProblem(rn_sir, [:S => 30, :I => 4, :R => 0], (0.0, Inf),
                                  [:β => 0.5, :γ => 0.2, :N => 34.0]; seed = 1)
         sol_inf_part = solve(prob_inf, SellkeDiscrete(; dt = 1.0);
                              saveat = [0.0, 1.0], save_events = true)
         caps_inf = episode_capabilities(sol_inf_part)
-        @test !caps_inf.has_exact_horizon
+        @test isfinite(sol_inf_part.attained_time)
+        @test caps_inf.horizon_time == sol_inf_part.attained_time
         @test caps_inf.horizon_time >= sol_inf_part.events.times[end]
+        @test caps_inf.has_exact_horizon
+        @test !caps_inf.is_complete_save
+
+        sol_inf_ind = solve(prob_inf, SellkeIndividual(); saveat = [0.0, 1.0], save_events = true)
+        @test !episode_capabilities(sol_inf_ind).has_exact_horizon
 
         # E07: Dynamically activated imports (η) and reinfection (ω) update capabilities
         rn_dyn = @sellke_network begin
@@ -307,5 +314,93 @@ end
                                [:β => 0.5, :γ => 0.2, :N => 34.0]; seed = 1)
         sol_prec = solve(q_prec, SellkeDiscrete(; dt = 1.0); save_transmission_tree = true)
         @test !episode_capabilities(sol_prec).has_reinfection
+    end
+
+    @testset "Pass 2 Codex audit regressions (F03, F04, F06, F07)" begin
+        # F03: Zero transmission with competing non-infection exit (S --> R) must NOT pull R into episodes
+        rn_mg = @sellke_network begin
+            β / N, S + I --> 2I
+            γ, I --> R
+            0.15, S --> R
+        end
+        q_mg0 = SellkeProblem(rn_mg, [:S => 30, :I => 4, :R => 0], (0.0, 10.0),
+                              [:β => 0.0, :γ => 0.2, :N => 34.0]; seed = 1)
+        for alg_mg in (SellkeDiscrete(; dt = 1.0), SellkeIndividual())
+            sol_mg = solve(q_mg0, alg_mg; save_transmission_tree = true)
+            eps_mg = each_episode(sol_mg)
+            @test length(eps_mg) == 4
+            @test count(z -> z.compartment === :R, eps_mg) == 0
+            @test all(z -> z.origin === :founder && z.compartment === :I, eps_mg)
+        end
+        # F03b: No initial infectives + R(0) = 4 must accept legitimately empty infection tree
+        q_mg_empty = SellkeProblem(rn_mg, [:S => 30, :I => 0, :R => 4], (0.0, 10.0),
+                                   [:β => 0.0, :γ => 0.2, :N => 34.0]; seed = 1)
+        sol_mge = solve(q_mg_empty, SellkeDiscrete(; dt = 1.0); save_transmission_tree = true)
+        @test episode_capabilities(sol_mge).has_episodes
+        @test isempty(each_episode(sol_mge))
+
+        # F04: Dynamically activated transmission (:lazy_ord) must report has_stable_entity_id == false
+        q_act = SellkeProblem(rn_sir, [:S => 30, :I => 4, :R => 0], (0.0, 10.0),
+                              [:β => 0.0, :γ => 0.2, :N => 34.0]; seed = 1)
+        sol_act_rf = solve(q_act, SellkeDiscrete(; dt = 1.0,
+                           interventions = [ScheduledIntervention(1.0, [:β => 1.0])]);
+                           save_transmission_tree = true)
+        @test !episode_capabilities(sol_act_rf).has_stable_entity_id
+        st_act = start_discrete(q_act, SellkeDiscrete(; dt = 1.0);
+                                save_transmission_tree = true, mutable_params = [:β])
+        schedule_effect!(st_act, :β => 1.0, 1.0)
+        sol_act_br = finalize_solution(advance_to!(st_act, 10.0))
+        @test !episode_capabilities(sol_act_br).has_stable_entity_id
+
+        # F06: Zero-valued intervention updates (ω -> 0, η -> 0) and unattained post-MaxIters
+        # interventions must NOT fabricate reinfection or entry capabilities
+        rn_dyn = @sellke_network begin
+            β / N, S + I --> 2I
+            γ, I --> R
+            η, 0 --> I
+            ω, R --> S
+        end
+        q_zero_iv = SellkeProblem(rn_dyn, [:S => 30, :I => 4, :R => 0], (0.0, 10.0),
+                                  [:β => 0.5, :γ => 0.2, :N => 34.0, :η => 0.0, :ω => 0.0];
+                                  equivalence = :labelled, seed = 1)
+        for ivs_z in (ScheduledIntervention[],
+                      [ScheduledIntervention(1.0, [:ω => 0.0])],
+                      [ScheduledIntervention(1.0, [:η => 0.0])])
+            c_z = episode_capabilities(solve(q_zero_iv, SellkeDiscrete(; dt = 1.0, interventions = ivs_z);
+                                             save_transmission_tree = true))
+            @test !c_z.has_reinfection
+            @test c_z.has_stable_entity_id
+        end
+        # Unattained future waning after early MaxIters must not flag has_reinfection
+        sol_early_max = solve(q_zero_iv, SellkeDiscrete(; dt = 1.0,
+                              interventions = [ScheduledIntervention(5.0, [:ω => 1.0])]);
+                              save_transmission_tree = true, maxevents = 1)
+        @test sol_early_max.retcode == SciMLBase.ReturnCode.MaxIters
+        @test !episode_capabilities(sol_early_max).has_reinfection
+
+        # F07: Padded saveat endpoints past extinction on t_end == Inf must NOT inflate horizon_time
+        q_ext0 = SellkeProblem(rn_sir, [:S => 30, :I => 4, :R => 0], (0.0, Inf),
+                               [:β => 0.0, :γ => 0.0, :N => 34.0]; seed = 1)
+        st_ext0 = start_discrete(q_ext0, SellkeDiscrete(; dt = 1.0);
+                                 saveat = [0.0, 30.0], save_transmission_tree = true)
+        advance_to!(st_ext0, Inf)
+        sol_ext0 = finalize_solution(st_ext0)
+        caps_ext0 = episode_capabilities(sol_ext0)
+        @test sol_ext0.t == [0.0, 30.0]
+        @test caps_ext0.horizon_time == 0.0
+        @test caps_ext0.has_exact_horizon
+        @test first(each_episode(sol_ext0)).censor_time == 0.0
+        @test any(r -> occursin("extrapolation", r), caps_ext0.reasons)
+
+        # Ordinary SIR extinct before saveat=[0, 100] reports true attained extinction time (< 100)
+        q_sir_inf = SellkeProblem(rn_sir, [:S => 30, :I => 4, :R => 0], (0.0, Inf),
+                                  [:β => 0.5, :γ => 0.2, :N => 34.0]; seed = 1)
+        sol_pad = solve(q_sir_inf, SellkeDiscrete(; dt = 1.0);
+                        saveat = [0.0, 100.0], save_transmission_tree = true)
+        caps_pad = episode_capabilities(sol_pad)
+        @test sol_pad.t == [0.0, 100.0]
+        @test caps_pad.horizon_time == sol_pad.attained_time
+        @test caps_pad.horizon_time < 100.0
+        @test caps_pad.has_exact_horizon
     end
 end

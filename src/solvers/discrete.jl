@@ -1360,6 +1360,18 @@ end
     return min(0.25 * s_eff, max(16.0 * eps(max(abs(t_ref), s_eff)), 1e-12 * s_eff))
 end
 
+# Shared rebase-accounting helper so initialization, scheduled interventions,
+# completed steps, and immediate dynamic drains rebase identically (E14 / F09)
+@inline function _maybe_rebase_discrete!(pools, plan::_DrivenPlan,
+                                         Λ, total_Λ, Λ_val, Λ_exp,
+                                         rebase_every::Int, st::_DiscreteLoopState)
+    if div(st.n_events, rebase_every) > st.rebase_count
+        _rebase_pools!(pools, plan.groups, plan.groups_by_class, Λ, total_Λ, Λ_val, Λ_exp)
+        st.rebase_count = div(st.n_events, rebase_every)
+    end
+    return nothing
+end
+
 function _discrete_wellmixed_inner_loop!(
     driven_h_eval::_CompiledHazards{FH},
     driven_het_base_eval::_CompiledHazards{FB},
@@ -1512,8 +1524,9 @@ function _discrete_wellmixed_inner_loop!(
             end
         end
 
-        # Check extinction under unbounded horizon (stop_lim == Inf; E06: commit step_idx only
-        # after passing extinction/maxevents checks so unexecuted steps never advance step_idx)
+        # Extinction check applies strictly on unbounded advances (stop_lim == Inf) so finite
+        # reviews can still schedule future activations; unbounded step-budget check (F05)
+        # applies whenever !isfinite(t_end) so finite reviews never bypass maxevents!
         if !isfinite(stop_lim)
             if isempty(event_heap) && !has_entries && !has_time_dep &&
                (AM === Nothing || isempty(active_inf_pool.eids))
@@ -1533,14 +1546,13 @@ function _discrete_wellmixed_inner_loop!(
                     return false
                 end
             end
-            if next_step > maxevents
-                st.retcode = SciMLBase.ReturnCode.MaxIters
-                return false
-            end
+        end
+        if !isfinite(t_end) && next_step > maxevents
+            st.retcode = SciMLBase.ReturnCode.MaxIters
+            return false
         end
 
         st.extinct = false
-        st.step_idx = next_step
         step_idx = next_step
 
         # Accumulate start-of-step severities over [t, t_next]
@@ -1773,7 +1785,7 @@ function _discrete_wellmixed_inner_loop!(
                         pop!(h_g)
                         score = if within_step === :substep
                             isfinite(Δg) ? clamp((q_top - Λ_old[g_id]) / Δg, 0.0, 1.0) :
-                                           -draw_uniform(noise, LANE_Q_IND, pack_entity_id(pool.class_idx, ag), g_loc, st.step_idx + 1)
+                                           -draw_uniform(noise, LANE_Q_IND, pack_entity_id(pool.class_idx, ag), g_loc, step_idx + 1)
                         else
                             Float64(g_loc)
                         end
@@ -2194,6 +2206,7 @@ function _discrete_wellmixed_inner_loop!(
 
         if st.retcode == SciMLBase.ReturnCode.MaxIters
             if step_events > 0
+                st.step_idx = step_idx
                 st.t = t_next
                 if save_grid === nothing
                     push!(ts, t_next)
@@ -2208,13 +2221,13 @@ function _discrete_wellmixed_inner_loop!(
             end
             return false
         end
+        st.step_idx = step_idx
         st.t = t_next
 
         # Periodic hazard rebasing runs at the same deterministic phase of every completed step
         # before any intervention pause check so pre-scheduled and dynamically scheduled reviews match (E14)
-        if step_events > 0 && div(st.n_events, rebase_every) > st.rebase_count
-            _rebase_pools!(pools, groups, groups_by_class, Λ, total_Λ, Λ_val, Λ_exp)
-            st.rebase_count = div(st.n_events, rebase_every)
+        if step_events > 0
+            _maybe_rebase_discrete!(pools, plan, Λ, total_Λ, Λ_val, Λ_exp, rebase_every, st)
         end
 
         # Pause for any ScheduledIntervention occurring on (t_prev, t_next]
@@ -2667,7 +2680,7 @@ function _simulate_discrete_wellmixed(report::CompilationReport,
     if st.iv_cursor <= length(ivs) && ivs[st.iv_cursor].time <= t0 + tol_t0
         _apply_due_ivs!(t0, tol_t0)
     end
-    _drain_discrete_zero_exits!(
+    n_dr_t0 = _drain_discrete_zero_exits!(
         event_heap, t0, tol_t0, false,
         adapted.reactions, plan.is_auto, plan.driven_to_class_vec, plan.groups_by_class,
         auto_exits_vec, inf_dists, has_het_inf, kernel_vec, active_inf_pool,
@@ -2677,6 +2690,9 @@ function _simulate_discrete_wellmixed(report::CompilationReport,
         save_events, ev_times, ev_rxs, maxevents, st,
         u_eff_exp, total_Λ, Λ_val, Λ_exp
     )
+    if n_dr_t0 > 0
+        _maybe_rebase_discrete!(pools, plan, Λ, total_Λ, Λ_val, Λ_exp, rebase_every, st)
+    end
 
     # Saveat grid
     save_grid = _build_save_grid(saveat, t0, t_end)
@@ -2731,9 +2747,8 @@ function _simulate_discrete_wellmixed(report::CompilationReport,
             save_events, ev_times, ev_rxs, maxevents, st,
             u_eff_exp, total_Λ, Λ_val, Λ_exp
         )
-        if n_dr_iv > 0 && div(st.n_events, rebase_every) > st.rebase_count
-            _rebase_pools!(pools, groups, groups_by_class, Λ, total_Λ, Λ_val, Λ_exp)
-            st.rebase_count = div(st.n_events, rebase_every)
+        if n_dr_iv > 0
+            _maybe_rebase_discrete!(pools, plan, Λ, total_Λ, Λ_val, Λ_exp, rebase_every, st)
         end
 
         # Record step state after applying end-of-step interventions and zero-duration drains
@@ -2794,7 +2809,7 @@ function _simulate_discrete_wellmixed(report::CompilationReport,
     return (t = ts, u = us, retcode = st.retcode, events = ledger, n_events = st.n_events,
             rebase_count = st.rebase_count, min_margin = min_margin,
             severity = sev_dict, final_pressure = final_Λ,
-            transmission_tree = tree_out)
+            transmission_tree = tree_out, attained_time = st.t)
 end
 
 # ---------------------------------------------------------------------------

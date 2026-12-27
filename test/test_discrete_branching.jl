@@ -441,4 +441,74 @@ using Sellke
                           interventions = [ScheduledIntervention(2.0, [:γ => 0.7])]))
         @test finalize_solution(st_g0_ok).u == sol_g0_rf.u
     end
+
+    @testset "Pass 2 Codex audit regressions (F01, F02, F05, F09)" begin
+        q_p = SellkeProblem(rn_sir, [:S => 30, :I => 4, :R => 0], (0.0, 10.0),
+                            [:β => 0.5, :γ => 0.2, :N => 34.0]; seed = 1)
+
+        # F01: Deep isolation of nested compiled arrays (CompiledAutonomousExit.rates, l1_arg.B, alg.interventions)
+        x_f1 = start_discrete(q_p, SellkeDiscrete(; dt = 1.0,
+                              interventions = [ScheduledIntervention(5.0, [:β => 0.3])]);
+                              save_events = true, save_transmission_tree = true)
+        cp_f1 = checkpoint(x_f1)
+        a_f1 = fork_state(cp_f1)
+        b_f1 = fork_state(cp_f1)
+        a_f1.auto_exits_vec[2].rates[1] = 0.9
+        a_f1.l1_arg.B[1] = 0.0
+        a_f1.alg.interventions[1].updates[1] = :β => 0.01
+        @test x_f1.epoch_specs[1][2].rates[1] == 0.2
+        @test cp_f1._state.epoch_specs[1][2].rates[1] == 0.2
+        @test b_f1.epoch_specs[1][2].rates[1] == 0.2
+        @test b_f1.alg.interventions[1].updates[1] == (:β => 0.3)
+        @test finalize_solution(advance_to!(b_f1, 10.0)).u == finalize_solution(advance_to!(x_f1, 10.0)).u
+
+        # F02: Pre-start active InterventionProgram span is NOT scaled twice upon dynamic scheduling
+        a_pre = scale_param(:β, 0.5; during = (-2.0, 6.0))
+        q_pre = remake(SellkeProblem(rn_sir, [:S => 30, :I => 4, :R => 0], (0.0, 10.0),
+                                     [:β => 0.5, :γ => 0.2, :N => 34.0]; seed = 3);
+                       interventions = InterventionProgram([a_pre]))
+        x_f2 = start_discrete(q_pre, SellkeDiscrete(; dt = 1.0))
+        schedule_effect!(x_f2, set_param(:γ, 0.2; at = 3.0))
+        @test [(v.time, v.updates) for v in x_f2.ivs] == [(6.0, [:β => 0.5])]
+        sol_f2_br = finalize_solution(advance_to!(x_f2, 10.0))
+        sol_f2_rf = solve(q_pre, SellkeDiscrete(; dt = 1.0))
+        @test sol_f2_br.u == sol_f2_rf.u
+
+        # F05: Finite review on unbounded t_end = Inf obeys original maxevents budget;
+        # abandoned zero-event MaxIters step never increments step_idx
+        q_f5 = SellkeProblem(rn_sir, [:S => 30, :I => 4, :R => 0], (0.0, Inf),
+                             [:β => 0.05, :γ => 0.05, :N => 34.0]; seed = 1, maxevents = 3)
+        x_f5 = start_discrete(q_f5, SellkeDiscrete(; dt = 1.0); save_events = true)
+        advance_to!(x_f5, 8.0)
+        @test x_f5.st.retcode == SciMLBase.ReturnCode.MaxIters
+        @test x_f5.st.t == 3.0
+        sol_f5_rf = solve(q_f5, SellkeDiscrete(; dt = 1.0); save_events = true)
+        @test x_f5.u == sol_f5_rf.u[end]
+        @test x_f5.st.n_events == sol_f5_rf.n_events
+
+        q_f5b = SellkeProblem(rn_sir, [:S => 30, :I => 4, :R => 0], (0.0, Inf),
+                              [:β => 0.5, :γ => 0.2, :N => 34.0]; seed = 1)
+        x_f5b = advance_to!(start_discrete(q_f5b, SellkeDiscrete(; dt = 1.0); maxevents = 3), Inf)
+        @test x_f5b.st.retcode == SciMLBase.ReturnCode.MaxIters
+        @test x_f5b.st.t == 2.0
+        @test x_f5b.st.step_idx == 2
+        @test x_f5b.ts == [0.0, 1.0, 2.0]
+
+        # F09: Time-zero autonomous zero-exit drain matches rebase_count between dynamic & replay
+        rn_dr = @sellke_network begin
+            β / N, S + I --> 2I
+            ~ Dirac(τ), I --> R
+        end
+        q_dr = SellkeProblem(rn_dr, [:S => 30, :I => 4, :R => 0], (0.0, 10.0),
+                             [:β => 0.5, :τ => 5.0, :N => 34.0]; seed = 1)
+        v_t0 = ScheduledIntervention(0.0, [:τ => 0.0]; carry_autonomous = true)
+        x_f9 = start_discrete(q_dr, SellkeDiscrete(; dt = 1.0, rebase_interval = 3); save_events = true)
+        schedule_effect!(x_f9, v_t0)
+        sol_f9_br = finalize_solution(advance_to!(x_f9, 10.0))
+        sol_f9_rf = solve(q_dr, SellkeDiscrete(; dt = 1.0, rebase_interval = 3, interventions = [v_t0]);
+                          save_events = true)
+        @test sol_f9_br.n_events == sol_f9_rf.n_events
+        @test sol_f9_br.rebase_count == sol_f9_rf.rebase_count
+        @test sol_f9_br.u == sol_f9_rf.u
+    end
 end

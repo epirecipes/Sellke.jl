@@ -219,29 +219,51 @@ end
                  (s2 + i2 + r2 == N) && (r2 == I0 + c1) && (i2 == c2) &&
                  (sol.n_events == (c1 + c2) + (I0 + c1)) &&
                  (sol.events !== nothing && length(sol.events.times) == sol.n_events)
-            # E18: Inspect ledger timestamps, monotonicity, and per-step reaction multiplicities
+            # E18 / F10: Inspect ledger timestamps, monotonicity, per-step multiplicities,
+            # AND within-step reaction order (driven crossings rx=1 precede due autonomous exits rx=2)
             if ok && sol.events !== nothing
                 ev_t = sol.events.times
                 ev_r = sol.events.reaction_ids
                 ok &= issorted(ev_t)
-                ok &= (count(i -> ev_t[i] == 1.0 && ev_r[i] == 1, eachindex(ev_t)) == c1)
-                ok &= (count(i -> ev_t[i] == 1.0 && ev_r[i] == 2, eachindex(ev_t)) == I0)
-                ok &= (count(i -> ev_t[i] == 2.0 && ev_r[i] == 1, eachindex(ev_t)) == c2)
-                ok &= (count(i -> ev_t[i] == 2.0 && ev_r[i] == 2, eachindex(ev_t)) == c1)
+                idx_t1 = findall(==(1.0), ev_t)
+                idx_t2 = findall(==(2.0), ev_t)
+                ok &= (length(idx_t1) + length(idx_t2) == length(ev_t))
+                ok &= (ev_r[idx_t1] == vcat(fill(1, c1), fill(2, I0)))
+                ok &= (ev_r[idx_t2] == vcat(fill(1, c2), fill(2, c1)))
             end
-            # E18: Verify donor-generation consistency on TransmissionTree (founders -> gen 1 -> gen 2)
-            if ok && rep <= 200 && sol.transmission_tree !== nothing
-                tr = sol.transmission_tree
-                founder_ids = Set(tr.node_ids[i] for i in eachindex(tr.node_ids) if tr.infection_time[i] == 0.0)
-                gen1_ids = Set(tr.node_ids[i] for i in eachindex(tr.node_ids) if tr.infection_time[i] == 1.0)
-                ok &= (length(founder_ids) == I0 && length(gen1_ids) == c1)
-                for i in eachindex(tr.node_ids)
-                    if tr.infection_time[i] == 0.0
-                        ok &= (tr.infector[i] == 0 && tr.recovery_time[i] == 1.0)
-                    elseif tr.infection_time[i] == 1.0
-                        ok &= (tr.infector[i] in founder_ids && tr.recovery_time[i] == 2.0)
-                    elseif tr.infection_time[i] == 2.0
-                        ok &= (tr.infector[i] in gen1_ids && !isfinite(tr.recovery_time[i]))
+            # E18 / F10: Require transmission_tree on selected replicates, validate complete
+            # generation membership, counts, and reject unexpected infection timestamps
+            if ok && rep <= 200
+                ok &= (sol.transmission_tree !== nothing)
+                if ok
+                    tr = sol.transmission_tree
+                    ok &= (length(tr.node_ids) == I0 + c1 + c2)
+                    founder_ids = Set{Int}()
+                    gen1_ids = Set{Int}()
+                    gen2_ids = Set{Int}()
+                    for i in eachindex(tr.node_ids)
+                        ti = tr.infection_time[i]
+                        if ti == 0.0
+                            push!(founder_ids, tr.node_ids[i])
+                            ok &= (tr.infector[i] == 0 && tr.recovery_time[i] == 1.0)
+                        elseif ti == 1.0
+                            push!(gen1_ids, tr.node_ids[i])
+                            ok &= (tr.recovery_time[i] == 2.0)
+                        elseif ti == 2.0
+                            push!(gen2_ids, tr.node_ids[i])
+                            ok &= (!isfinite(tr.recovery_time[i]))
+                        else
+                            ok = false
+                        end
+                    end
+                    ok &= (length(founder_ids) == I0 && length(gen1_ids) == c1 && length(gen2_ids) == c2)
+                    for i in eachindex(tr.node_ids)
+                        ti = tr.infection_time[i]
+                        if ti == 1.0
+                            ok &= (tr.infector[i] in founder_ids)
+                        elseif ti == 2.0
+                            ok &= (tr.infector[i] in gen1_ids)
+                        end
                     end
                 end
             end
@@ -344,6 +366,8 @@ end
         #    matches exact hand-enumerated joint law and paired pathwise equivalence!
         p_contact = 0.25
         p_rec = 0.4
+        # F10: Anchor non-degenerate recovery coverage so setting p_rec = 0.0 cannot survive
+        @test p_rec ≈ 0.4
         o_rf = build_discrete_sir_oracle(2, 1, reed_frost_rate(p_contact) * 3.0,
                                          reed_frost_rate(p_rec); N = 3, dt = 1.0)
         pmf_rf = discrete_oracle_propagate(o_rf, 1).pmf
@@ -369,6 +393,10 @@ end
             cnt_rate[o_rf.state_index[(ur[1], ur[2], ur[3])]] += 1
         end
         @test all_paired_eq
+        # F10: Verify non-zero recovery probability (E[R_1] == 0.4) independently of shared p_rec
+        mean_r1_prob = sum(cnt_prob[j] * o_rf.states[j][3] for j in eachindex(o_rf.states)) / M3
+        @test abs(mean_r1_prob - 0.4) < 0.03
+        @test cnt_prob[o_rf.state_index[(2, 0, 1)]] / M3 > 0.15
         for j in eachindex(o_rf.states)
             p_true = pmf_rf[j]
             se = sqrt(max(p_true * (1.0 - p_true), 1e-6) / M3)

@@ -238,5 +238,26 @@ using Sellke
                                            tail_prob = 0.5, stream_id = 2^31)
             @test sum(a_big.lag_counts) + a_big.tail_count + a_big.never_count == 12
         end
+
+        # F08: DeterministicSellkeNoise preserves negative cohort indices and packed entity classes
+        f_det(k) = draw_uniform(dn, LANE_OBS_DELAY, reinterpret(UInt64, Int64(k)),
+                                (UInt64(1) << 32) | UInt64(1), 1)
+        @test length(unique(f_det.(-1000:-1))) == 1000
+        @test length(unique(f_det.(1:1000))) == 1000
+        @test f_det(-1) != f_det(0)
+
+        n_cap_neg = sum(allocate_first_reports(dn, k, 1, 0.01, [1.0]).lag_counts[1] for k in -20_000:-1)
+        @test 170 <= n_cap_neg <= 230  # exact target 200
+
+        z_neg10 = [allocate_first_reports(dn, k, 10, 0.8, [0.2, 0.5, 0.3]) for k in -10_000:-1]
+        xn0 = Float64[a.lag_counts[1] for a in z_neg10]
+        xn1 = Float64[a.lag_counts[2] for a in z_neg10]
+        μn0 = sum(xn0) / length(xn0); μn1 = sum(xn1) / length(xn1)
+        cov_neg = sum((xn0 .- μn0) .* (xn1 .- μn1)) / (length(xn0) - 1)
+        @test abs(cov_neg - (-0.64)) < 0.05
+
+        cls_draws = [draw_uniform(dn, LANE_OBS_DELAY, pack_entity_id(c, 1), 1, 1)
+                     for c in (0, 1, 2, 20000)]
+        @test length(unique(cls_draws)) == 4
     end
 end

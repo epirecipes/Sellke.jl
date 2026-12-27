@@ -943,19 +943,24 @@ end
         dim = 63
         shift = _det_cp_shift(u_eid, sub_key, lane, noise.seed_offset)
     elseif LANE_OBS_CAPTURE <= lane <= LANE_OBS_TEST
-        # Dedicated observation lanes (ADR-011 / E12 / E17): assign distinct irrationally
-        # independent √p Weyl coordinates to each conditional cell/step (`stage_idx`) while
-        # advancing `seq_idx` along `entity_id` / cohort index so multi-cell cohort draws
-        # are jointly equidistributed on [0, 1)^D without inter-cell correlation.
-        if stage_idx >= n_a
+        # Dedicated observation lanes (ADR-011 / E12 / E17 / F08): assign distinct irrationally
+        # independent √p Weyl coordinates per cell (`stage_idx`) while preserving EVERY bit of
+        # signed cohort indices (including negative cohorts k < 0) and high 16-bit packed entity
+        # classes (`cls = u_eid >> 48`). Fall back to full-key Philox beyond 64 lags or huge indices.
+        k_signed = reinterpret(Int64, u_eid)
+        is_neg_signed = (cls == 0xffff) && (k_signed < 0) && (k_signed > -Int64(1) << 36)
+        is_small_pos  = (cls != 0xffff) && (lo < (Int(1) << 36))
+        if stage_idx >= n_a || (!is_neg_signed && !is_small_pos)
             w = philox4x64_10(lane, u_eid, sub_key, UInt64(stage_idx),
                               noise.seed_offset ⊻ 0x243f6a8885a308d3, UInt64(1))[1]
             return uniform53(w)
         end
-        raw_seq = (u_eid + UInt64(1)) & 0x0000_ffff_ffff_ffff
-        seq_idx = raw_seq == UInt64(0) ? 1 : Int(raw_seq)
+        seq_idx = is_neg_signed ? Int(-k_signed) : (lo + 1)
+        cls_tag = is_neg_signed ? UInt64(0xffff) : UInt64(cls)
         dim = 1 + Int(((lane - LANE_OBS_CAPTURE) * UInt64(11) + UInt64(stage_idx)) % UInt64(n_a))
-        shift = _det_cp_shift(sub_key, UInt64(stage_idx), lane,
+        shift = _det_cp_shift(sub_key ⊻ (cls_tag * 0xbf58476d1ce4e5b9),
+                              UInt64(stage_idx) ⊻ (cls_tag << 32),
+                              lane,
                               noise.seed_offset ⊻ 0x9e3779b97f4a7c15)
     else
         seq_idx = max(1, s)

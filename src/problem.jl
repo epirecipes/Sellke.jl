@@ -329,6 +329,7 @@ struct SellkeSolution{P, A}
     transmission_tree::Union{Nothing, TransmissionTree}
     hybrid_metadata::Union{Nothing, HybridMetadata}
     observation_mode::Symbol
+    attained_time::Float64
 end
 
 function Base.show(io::IO, sol::SellkeSolution)
@@ -351,13 +352,19 @@ SellkeSolution(t, u, prob, alg, retcode, species_names, events, n_events,
                rebase_count, min_margin, severity, final_pressure, noise, report, tree) =
     SellkeSolution(t, u, prob, alg, retcode, species_names, events, n_events,
                    rebase_count, min_margin, severity, final_pressure, noise, report, tree,
-                   nothing, :full_events)
+                   nothing, :full_events, NaN)
 
 SellkeSolution(t, u, prob, alg, retcode, species_names, events, n_events,
                rebase_count, min_margin, severity, final_pressure, noise, report, tree, hmeta) =
     SellkeSolution(t, u, prob, alg, retcode, species_names, events, n_events,
                    rebase_count, min_margin, severity, final_pressure, noise, report, tree,
-                   hmeta, :full_events)
+                   hmeta, :full_events, NaN)
+
+SellkeSolution(t, u, prob, alg, retcode, species_names, events, n_events,
+               rebase_count, min_margin, severity, final_pressure, noise, report, tree, hmeta, obs_mode) =
+    SellkeSolution(t, u, prob, alg, retcode, species_names, events, n_events,
+                   rebase_count, min_margin, severity, final_pressure, noise, report, tree,
+                   hmeta, obs_mode, NaN)
 
 # Right-continuous piecewise-constant evaluation sol(t)
 function (sol::SellkeSolution)(t_query::Real)
@@ -856,11 +863,12 @@ function SciMLBase.solve(prob::SellkeProblem, alg = SellkeAuto();
                                  maxevents = maxevents_eff,
                                  initial_condition = prob.initial_condition,
                                  exit_grouping = prob.exit_grouping)
+        att_t = hasproperty(res, :attained_time) ? Float64(res.attained_time) : NaN
         return SellkeSolution(res.t, res.u, prob, eff_alg, res.retcode,
                               prob.report.structural.adapted.species_names,
                               res.events, res.n_events, res.rebase_count, res.min_margin,
                               res.severity, res.final_pressure, tape, prob.report,
-                              res.transmission_tree, nothing, obs_mode)
+                              res.transmission_tree, nothing, obs_mode, att_t)
     elseif resolved_alg isa SellkeRTC
         (_has_problem_flow(prob) || _has_problem_interventions(prob)) &&
             throw(ArgumentError("SellkeProblem has `@flow`/`continuous_flow` or `interventions`; use `SellkeAuto()` or `SellkeHybrid(...)` instead of `SellkeRTC()`."))
