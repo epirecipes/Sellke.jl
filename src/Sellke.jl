@@ -33,6 +33,7 @@ include("solvers/hybrid.jl")
 include("solvers/network.jl")
 include("solvers/discrete.jl")
 include("problem.jl")
+include("episodes.jl")
 include("stratify.jl")
 include("observations.jl")
 include("convert.jl")
@@ -90,6 +91,7 @@ export SellkeMetadataKey, SellkeSystemMetadata, FlowSpec,
        SheddingSpec, Level1Data, StructuralClassification, CompilationReport,
        classify_structure, classify_params, classify, analyze_sellke,
        TransmissionTree, secondary_cases, to_newick, to_phylotree,
+       EpisodeCapabilities, EpisodeRecord, episode_capabilities, each_episode,
        AbstractContactStructure, WellMixed, NetworkContact, complete_network,
        Households, MultiLayer, SpatialKernel,
        AbstractSellkeAlgorithm, SellkeRTC, InjectedRTCTape, KeyedRTCStream, EventLedger, RTCSolution,

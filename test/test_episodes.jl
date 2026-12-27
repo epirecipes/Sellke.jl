@@ -1,0 +1,225 @@
+# ===========================================================================
+# S1: Read-Only Episode Extraction & Capability Report Tests (ADR-011)
+# ===========================================================================
+
+using Test
+using Catalyst
+using Distributions
+using SciMLBase
+using Sellke
+
+# Helper: reaggregate EpisodeRecords into (S, I, R) at arbitrary time t for closed SIR
+function _reaggregate_sir(eps::Vector{EpisodeRecord}, S0::Int, I0::Int, t::Float64)
+    n_entered = count(ep -> ep.origin != :founder && ep.entry_time <= t, eps)
+    n_exited  = count(ep -> !ep.censored && ep.exit_time !== nothing && ep.exit_time <= t, eps)
+    n_active  = count(ep -> ep.entry_time <= t && (ep.censored || ep.exit_time === nothing || ep.exit_time > t), eps)
+    S_t = S0 - n_entered
+    I_t = n_active
+    R_t = n_exited
+    return (S_t, I_t, R_t)
+end
+
+@testset "S1: Read-Only Episode Extraction & Capabilities" begin
+    rn_sir = @sellke_network begin
+        β / N, S + I --> 2I
+        γ, I --> R
+    end
+
+    @testset "Exact reaggregation to S, I, R, censoring, and draw invariance (SellkeDiscrete & SellkeIndividual)" begin
+        S0, I0, N = 30, 3, 33
+        prob = SellkeProblem(rn_sir, [:S => S0, :I => I0, :R => 0], (0.0, 12.0),
+                             [:β => 0.45, :γ => 0.2, :N => Float64(N)]; seed = 41001)
+        alg_d = SellkeDiscrete(; dt = 1.0, hazard_mode = :exp_survival)
+
+        # Default solve leaves transmission_tree and events off
+        sol_default = solve(prob, alg_d)
+        @test sol_default.transmission_tree === nothing
+        @test sol_default.events === nothing
+        caps_def = episode_capabilities(sol_default)
+        @test !caps_def.has_episodes
+        @test caps_def.source === :none
+        @test !isempty(caps_def.reasons)
+        @test_throws ArgumentError each_episode(sol_default)
+
+        # Enabling save_transmission_tree & save_events leaves epidemic draws bit-for-bit unchanged
+        sol_tree = solve(prob, alg_d; save_transmission_tree = true, save_events = true)
+        @test sol_tree.t == sol_default.t
+        @test sol_tree.u == sol_default.u
+
+        caps = episode_capabilities(sol_tree)
+        @test caps.has_episodes
+        @test caps.source === :transmission_tree
+        @test caps.has_case_id && caps.has_donor && caps.has_origin && caps.has_compartment
+        @test !caps.has_stable_entity_id  # homogeneous :counts uses :lazy_ord ordered ranks
+        @test !caps.has_reinfection
+        @test caps.has_exact_horizon
+        @test caps.horizon_time == 12.0
+        @test caps.is_complete_save
+
+        eps = each_episode(sol_tree)
+        @test length(eps) == I0 + (S0 - sol_tree(12.0)[1])
+        @test count(ep -> ep.origin === :founder, eps) == I0
+        @test all(ep -> ep.donor_case_id === nothing, filter(ep -> ep.origin === :founder, eps))
+        @test all(ep -> ep.donor_case_id !== nothing && ep.donor_compartment === :I,
+                  filter(ep -> ep.origin === :transmission, eps))
+        @test all(ep -> ep.compartment === :I, eps)
+        @test all(ep -> ep.censored ? (ep.exit_time === nothing && ep.censor_time == 12.0) :
+                                      (ep.exit_time !== nothing && ep.censor_time == ep.exit_time && ep.exit_time <= 12.0), eps)
+
+        # Exact reaggregation at every saved time point
+        for (tk, uk) in zip(sol_tree.t, sol_tree.u)
+            @test _reaggregate_sir(eps, S0, I0, tk) == (uk[1], uk[2], uk[3])
+        end
+
+        # Verify censoring occurs on a short horizon where founders/cases remain active
+        prob_short = remake(prob; tspan = (0.0, 2.0))
+        sol_short = solve(prob_short, alg_d; save_transmission_tree = true)
+        eps_short = each_episode(sol_short)
+        @test any(ep -> ep.censored && ep.exit_time === nothing && ep.censor_time == 2.0, eps_short)
+        for (tk, uk) in zip(sol_short.t, sol_short.u)
+            @test _reaggregate_sir(eps_short, S0, I0, tk) == (uk[1], uk[2], uk[3])
+        end
+
+        # Continuous-time SellkeIndividual reaggregation parity
+        sol_ind = solve(prob, SellkeIndividual(); save_transmission_tree = true)
+        eps_ind = each_episode(sol_ind)
+        @test length(eps_ind) == I0 + (S0 - sol_ind(12.0)[1])
+        for (tk, uk) in zip(sol_ind.t, sol_ind.u)
+            @test _reaggregate_sir(eps_ind, S0, I0, tk) == (uk[1], uk[2], uk[3])
+        end
+    end
+
+    @testset "Simultaneous discrete events (Dirac(1.0))" begin
+        rn_dirac = @sellke_network begin
+            β / N, S + I --> 2I
+            ~ Dirac(1.0), I --> R
+        end
+        S0, I0, N = 20, 4, 24
+        prob_d = SellkeProblem(rn_dirac, [:S => S0, :I => I0, :R => 0], (0.0, 3.0),
+                               [:β => 1.2, :N => Float64(N)]; seed = 41002)
+        sol_d = solve(prob_d, SellkeDiscrete(; dt = 1.0); save_transmission_tree = true)
+        eps_d = each_episode(sol_d)
+        # All 4 founders enter at 0.0 and exit simultaneously at 1.0
+        founders = filter(ep -> ep.origin === :founder, eps_d)
+        @test length(founders) == I0
+        @test all(ep -> ep.entry_time == 0.0 && ep.exit_time == 1.0 && !ep.censored, founders)
+        for (tk, uk) in zip(sol_d.t, sol_d.u)
+            @test _reaggregate_sir(eps_d, S0, I0, tk) == (uk[1], uk[2], uk[3])
+        end
+    end
+
+    @testset "External imports, absent tree with EventLedger, Households, partial saveat, MaxIters" begin
+        # External import reaction (0 -> I) alongside founders and transmissions
+        rn_imp = @sellke_network begin
+            β / N, S + I --> 2I
+            γ, I --> R
+            η, 0 --> I
+        end
+        prob_imp = SellkeProblem(rn_imp, [:S => 15, :I => 2, :R => 0], (0.0, 10.0),
+                                 [:β => 0.3, :γ => 0.25, :η => 0.5, :N => 17.0]; seed = 41003)
+        sol_imp = solve(prob_imp, SellkeDiscrete(; dt = 1.0); save_transmission_tree = true)
+        eps_imp = each_episode(sol_imp)
+        @test count(ep -> ep.origin === :founder, eps_imp) == 2
+        @test count(ep -> ep.origin === :import, eps_imp) >= 1
+        @test all(ep -> ep.donor_case_id === nothing, filter(ep -> ep.origin === :import, eps_imp))
+
+        # EventLedger alone MUST be refused (no fabricated individual entry–exit links)
+        sol_ev_only = solve(prob_imp, SellkeDiscrete(; dt = 1.0); save_events = true)
+        @test sol_ev_only.events !== nothing
+        @test sol_ev_only.transmission_tree === nothing
+        caps_ev = episode_capabilities(sol_ev_only)
+        @test !caps_ev.has_episodes
+        @test any(r -> occursin("EventLedger", r), caps_ev.reasons)
+        @test_throws ArgumentError each_episode(sol_ev_only)
+
+        # Households contact does not record a TransmissionTree
+        prob_hh = SellkeProblem(rn_sir, [:S => 8, :I => 2, :R => 0], (0.0, 5.0),
+                                [:β => 0.4, :γ => 0.2, :N => 10.0]; seed = 41004)
+        sol_hh = solve(prob_hh, SellkeDiscrete(; dt = 1.0,
+                                               contact = Households(fill(2, 5); β_global = 0.1, β_local = 0.5)))
+        caps_hh = episode_capabilities(sol_hh)
+        @test !caps_hh.has_episodes
+        @test any(r -> occursin("Households", r), caps_hh.reasons)
+        @test_throws ArgumentError each_episode(sol_hh)
+
+        # Partial saveat: horizon reflects full simulation, is_complete_save == false
+        prob_base = SellkeProblem(rn_sir, [:S => 20, :I => 2, :R => 0], (0.0, 10.0),
+                                  [:β => 0.5, :γ => 0.2, :N => 22.0]; seed = 41005)
+        sol_part = solve(prob_base, SellkeDiscrete(; dt = 1.0);
+                         saveat = [0.0, 3.0, 6.0], save_transmission_tree = true)
+        caps_part = episode_capabilities(sol_part)
+        @test caps_part.has_episodes
+        @test !caps_part.is_complete_save
+        @test caps_part.horizon_time == 10.0
+        @test caps_part.has_exact_horizon
+        eps_part = each_episode(sol_part)
+        for (tk, uk) in zip(sol_part.t, sol_part.u)
+            @test _reaggregate_sir(eps_part, 20, 2, tk) == (uk[1], uk[2], uk[3])
+        end
+
+        # MaxIters incomplete return code: throws by default, allowed with allow_incomplete = true
+        sol_max = solve(prob_base, SellkeDiscrete(; dt = 1.0);
+                        maxevents = 1, save_transmission_tree = true)
+        @test sol_max.retcode == SciMLBase.ReturnCode.MaxIters
+        caps_max = episode_capabilities(sol_max)
+        @test caps_max.has_episodes
+        @test !caps_max.has_exact_horizon
+        @test !caps_max.is_complete_save
+        @test_throws ArgumentError each_episode(sol_max)
+        eps_max = each_episode(sol_max; allow_incomplete = true)
+        @test length(eps_max) >= 2
+        @test all(ep -> ep.censor_time <= caps_max.horizon_time, eps_max)
+    end
+
+    @testset "Reinfection (SIRS), stable entity ID contract, and ambiguous origin preservation" begin
+        # SIRS reinfection model
+        rn_sirs = @sellke_network begin
+            β / N, S + I --> 2I
+            γ, I --> R
+            ω, R --> S
+        end
+        prob_sirs = SellkeProblem(rn_sirs, [:S => 15, :I => 5, :R => 0], (0.0, 20.0),
+                                  [:β => 0.8, :γ => 0.4, :ω => 0.5, :N => 20.0]; seed = 41006)
+        sol_sirs = solve(prob_sirs, SellkeDiscrete(; dt = 1.0); save_transmission_tree = true)
+        caps_sirs = episode_capabilities(sol_sirs)
+        @test caps_sirs.has_episodes
+        @test caps_sirs.has_reinfection
+        @test !caps_sirs.has_stable_entity_id
+        @test any(r -> occursin("reinfection", r), caps_sirs.reasons)
+        eps_sirs = each_episode(sol_sirs)
+        @test allunique(ep.case_id for ep in eps_sirs)
+
+        # Labelled well-mixed SIR (no reinfection/entries/pulses) grants stable entity IDs
+        prob_lbl = SellkeProblem(rn_sir, [:S => 10, :I => 2, :R => 0], (0.0, 8.0),
+                                 [:β => 0.4, :γ => 0.2, :N => 12.0];
+                                 equivalence = :labelled, seed = 41007)
+        sol_lbl = solve(prob_lbl, SellkeDiscrete(; dt = 1.0); save_transmission_tree = true)
+        caps_lbl = episode_capabilities(sol_lbl)
+        @test caps_lbl.has_stable_entity_id
+        eps_lbl = each_episode(sol_lbl)
+        @test all(ep -> ep.entity_id !== nothing, eps_lbl)
+
+        # NetworkContact grants stable node entity IDs
+        g = complete_network(12)
+        sol_net = solve(SellkeProblem(rn_sir, [:S => 10, :I => 2, :R => 0], (0.0, 8.0),
+                                      [:β => 0.4, :γ => 0.2, :N => 12.0]; seed = 41008),
+                        SellkeDiscrete(; dt = 1.0, contact = g,
+                                       initial_infected = [1, 2]);
+                        save_transmission_tree = true)
+        caps_net = episode_capabilities(sol_net)
+        @test caps_net.has_episodes
+        @test caps_net.has_stable_entity_id
+
+        # Spontaneous/external S -> I forcing (infector == 0, t > t0, driven class) preserves :unknown origin
+        rn_spont = @sellke_network begin
+            β / N, S + I --> 2I
+            ε, S --> I
+            γ, I --> R
+        end
+        prob_spont = SellkeProblem(rn_spont, [:S => 15, :I => 0, :R => 0], (0.0, 8.0),
+                                   [:β => 0.2, :ε => 0.25, :γ => 0.2, :N => 15.0]; seed = 41009)
+        sol_spont = solve(prob_spont, SellkeDiscrete(; dt = 1.0); save_transmission_tree = true)
+        eps_spont = each_episode(sol_spont)
+        @test any(ep -> ep.origin === :unknown && ep.donor_case_id === nothing, eps_spont)
+    end
+end
