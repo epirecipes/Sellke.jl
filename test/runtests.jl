@@ -62,6 +62,7 @@ const ALL_TEST_FILES = [
     "test_marked_individual.jl",
     "test_remaster_lineage.jl",
     "test_adr009_010_audit_regressions.jl",
+    "discrete_surveillance_parity.jl",
 ]
 
 selected = isempty(ARGS) ? ALL_TEST_FILES : ARGS
