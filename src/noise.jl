@@ -38,6 +38,13 @@ const LANE_MARK_SEGREGATION     = UInt64(20)  # Mendelian / segregation draws
 const LANE_MARK_MATE            = UInt64(21)  # Mate-choice draws conditioned on sorted eligible pool
 const LANE_MARK_ENV             = UInt64(22)  # Stochastic environment draws
 const LANE_MARK_OBS             = UInt64(23)  # Observation / survey noise draws
+# Dedicated surveillance observation lanes (ADR-011 / S2)
+const LANE_OBS_CAPTURE          = UInt64(24)  # Ascertainment / capture indicator draws
+const LANE_OBS_DELAY            = UInt64(25)  # Reporting delay, second-hazard & cohort multinomial draws
+const LANE_OBS_LINKAGE          = UInt64(26)  # Date / onset / contact linkage draws
+const LANE_OBS_REVISION         = UInt64(27)  # Record revision / supersession draws
+const LANE_OBS_AVAIL            = UInt64(28)  # Result availability / turnaround draws
+const LANE_OBS_TEST             = UInt64(29)  # Diagnostic test error draws
 
 """
     philox4x64_10(c0::UInt64, c1::UInt64, c2::UInt64, c3::UInt64,
@@ -565,12 +572,22 @@ const SELLKE_LANE_GROUPS = Dict{Symbol, Tuple{Vararg{UInt64}}}(
     :marked     => (LANE_MARK_BIRTH, LANE_MARK_DEATH_INTRINSIC, LANE_MARK_DEATH_CROWDING,
                     LANE_MARK_MUTATION, LANE_MARK_SEGREGATION, LANE_MARK_MATE,
                     LANE_MARK_ENV, LANE_MARK_OBS),
+    :obs_capture  => (LANE_OBS_CAPTURE,),
+    :obs_delay    => (LANE_OBS_DELAY,),
+    :obs_linkage  => (LANE_OBS_LINKAGE,),
+    :obs_revision => (LANE_OBS_REVISION,),
+    :obs_avail    => (LANE_OBS_AVAIL,),
+    :obs_test     => (LANE_OBS_TEST,),
+    :obs        => (LANE_OBS_CAPTURE, LANE_OBS_DELAY, LANE_OBS_LINKAGE,
+                    LANE_OBS_REVISION, LANE_OBS_AVAIL, LANE_OBS_TEST),
     :all        => (LANE_Q_ORD, LANE_PERM, LANE_Q_IND, LANE_DWELL, LANE_BRANCH,
                     LANE_INIT, LANE_REENTRY, LANE_CHANNEL, LANE_DONOR, LANE_NULL,
                     LANE_HET_SUS, LANE_HET_INF, LANE_THRESH, LANE_CARRY, LANE_PULSE,
                     LANE_MARK_BIRTH, LANE_MARK_DEATH_INTRINSIC, LANE_MARK_DEATH_CROWDING,
                     LANE_MARK_MUTATION, LANE_MARK_SEGREGATION, LANE_MARK_MATE,
-                    LANE_MARK_ENV, LANE_MARK_OBS),
+                    LANE_MARK_ENV, LANE_MARK_OBS,
+                    LANE_OBS_CAPTURE, LANE_OBS_DELAY, LANE_OBS_LINKAGE,
+                    LANE_OBS_REVISION, LANE_OBS_AVAIL, LANE_OBS_TEST),
 )
 
 function _lanes_to_mask(lanes)::UInt64

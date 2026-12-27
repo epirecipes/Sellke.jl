@@ -1277,3 +1277,423 @@ function observation_loglikelihood(obs::AbstractObservationModel,
         return observation_loglikelihood(obs, sig, y_obs)
     end
 end
+
+# ===========================================================================
+# Keyed First-Report Marks & Cohort Multinomial Allocation (ADR-011 / S2)
+# ===========================================================================
+#
+# Semantically keyed observation samplers strictly decoupled from infection
+# thresholds Q_i (using dedicated Philox4x64 lanes LANE_OBS_CAPTURE / LANE_OBS_DELAY).
+# Preserves `DelayedReporting`'s intentional rejection of `BinomialReporting` /
+# `PrevalenceSurvey` and never silently substitutes a product likelihood for
+# delayed binomial calendar totals.
+
+@inline function _obs_u64_id(x::Integer)::UInt64
+    return x isa UInt64 ? x : reinterpret(UInt64, Int64(x))
+end
+
+@inline function _pack_obs_stream_attempt(stream_id::Integer, attempt::Integer)::UInt64
+    sid = Int64(stream_id)
+    att = Int64(attempt)
+    (0 <= sid <= Int64(typemax(UInt32))) ||
+        throw(ArgumentError("stream_id must lie in 0:$(typemax(UInt32)); got $stream_id."))
+    (1 <= att <= Int64(typemax(UInt32))) ||
+        throw(ArgumentError("attempt must lie in 1:$(typemax(UInt32)); got $attempt."))
+    return (UInt64(sid) << 32) | UInt64(att)
+end
+
+function _validate_first_report_params(α::Real, delay_pmf::AbstractVector{<:Real},
+                                       tail_prob::Real)::Tuple{Float64, Vector{Float64}, Float64}
+    αf = Float64(α)
+    (isfinite(αf) && 0.0 <= αf <= 1.0) ||
+        throw(DomainError(α, "Capture probability α must lie in [0, 1]; got $α."))
+    tp = Float64(tail_prob)
+    (isfinite(tp) && 0.0 <= tp <= 1.0) ||
+        throw(DomainError(tail_prob, "tail_prob must lie in [0, 1]; got $tail_prob."))
+    isempty(delay_pmf) &&
+        throw(ArgumentError("delay_pmf must be non-empty (lag 0, 1, ..., D)."))
+    h = Vector{Float64}(undef, length(delay_pmf))
+    s = 0.0
+    @inbounds for i in eachindex(delay_pmf)
+        hi = Float64(delay_pmf[i])
+        (isfinite(hi) && hi >= 0.0) ||
+            throw(DomainError(delay_pmf[i], "delay_pmf entries must be finite and non-negative; got $(delay_pmf[i])."))
+        h[i] = hi
+        s += hi
+    end
+    tot = s + tp
+    abs(tot - 1.0) <= 1e-9 ||
+        throw(DomainError(tot, "sum(delay_pmf) + tail_prob must equal 1 (within 1e-9); got $tot."))
+    return αf, h, tp
+end
+
+@inline function _invert_discrete_delay(h::Vector{Float64}, tp::Float64, u::Float64)::Union{Nothing, Int}
+    acc = 0.0
+    @inbounds for i in eachindex(h)
+        acc += h[i]
+        if u <= acc
+            return i - 1
+        end
+    end
+    if tp > 0.0
+        return nothing
+    end
+    # Rounding guard on the final positive support atom
+    @inbounds for i in length(h):-1:1
+        if h[i] > 0.0
+            return i - 1
+        end
+    end
+    return 0
+end
+
+"""
+    FirstReportMark
+
+Result of `mark_first_report` or `mark_first_report_hazard` representing one
+individual's first-report observation outcome, separating never-captured (`:never`),
+truncated-tail (`:tail`), captured-after-cutoff (`:late`), and visible (`:reported`)
+outcomes.
+"""
+struct FirstReportMark
+    captured::Bool
+    delay::Union{Nothing, Int}
+    report_step::Union{Nothing, Int}
+    visible::Bool
+    status::Symbol
+    method::Symbol
+end
+
+function Base.show(io::IO, m::FirstReportMark)
+    print(io, "FirstReportMark(status=:", m.status,
+          ", captured=", m.captured,
+          ", delay=", m.delay,
+          ", report_step=", m.report_step,
+          ", visible=", m.visible,
+          ", method=:", m.method, ")")
+end
+
+"""
+    mark_first_report(noise::AbstractSellkeNoise, entry_step::Integer, α::Real,
+                      delay_pmf::AbstractVector{<:Real};
+                      entity_id::Integer, episode_id::Integer = 1, attempt::Integer = 1,
+                      tail_prob::Real = 0.0, cutoff::Union{Nothing, Integer} = nothing,
+                      method::Symbol = :two_draw) -> FirstReportMark
+
+Generate a semantically keyed individual first-report mark strictly independent of
+the infection resistance threshold `Q_i`, using `LANE_OBS_CAPTURE` and `LANE_OBS_DELAY`.
+
+Supported marginally equivalent methods (ADR-011 / S2):
+- `:two_draw` *(default)*: independent `U_c` (`LANE_OBS_CAPTURE`) and `U_d` (`LANE_OBS_DELAY`);
+  varying `α` preserves delays of shared captured cases.
+- `:one_draw`: single `U` (`LANE_OBS_CAPTURE`); returns `:never` if `U >= α`, otherwise
+  inverts `delay_pmf` at `U / α`.
+- `:hazard`: unit-exponential threshold (`LANE_OBS_DELAY`) against the cumulative defective
+  reporting hazard `∑ -log(1 - r_j)` where `r_j = α h_j / (1 - α H(j - 1))`.
+
+When `cutoff !== nothing`, captured cases with `entry_step + delay > cutoff` are marked
+`status = :late, visible = false` (distinct from `:never`).
+"""
+function mark_first_report(noise::AbstractSellkeNoise,
+                           entry_step::Integer,
+                           α::Real,
+                           delay_pmf::AbstractVector{<:Real};
+                           entity_id::Integer,
+                           episode_id::Integer = 1,
+                           attempt::Integer = 1,
+                           tail_prob::Real = 0.0,
+                           cutoff::Union{Nothing, Integer} = nothing,
+                           method::Symbol = :two_draw)::FirstReportMark
+    αf, h, tp = _validate_first_report_params(α, delay_pmf, tail_prob)
+    att = Int(attempt)
+    att >= 1 || throw(ArgumentError("attempt must be >= 1; got $attempt."))
+    ep_id = Int64(episode_id)
+    ep_id >= 0 || throw(ArgumentError("episode_id must be >= 0; got $episode_id."))
+    eid_u64 = _obs_u64_id(entity_id)
+    sub_u64 = UInt64(ep_id)
+    ent = Int(entry_step)
+
+    captured = false
+    delay::Union{Nothing, Int} = nothing
+
+    if method === :two_draw
+        u_c = draw_uniform(noise, LANE_OBS_CAPTURE, eid_u64, sub_u64, att)
+        if αf > 0.0 && u_c < αf
+            captured = true
+            u_d = draw_uniform(noise, LANE_OBS_DELAY, eid_u64, sub_u64, att)
+            delay = _invert_discrete_delay(h, tp, u_d)
+        end
+    elseif method === :one_draw
+        u = draw_uniform(noise, LANE_OBS_CAPTURE, eid_u64, sub_u64, att)
+        if αf > 0.0 && u < αf
+            captured = true
+            u_cond = clamp(u / αf, 0.0, 1.0)
+            delay = _invert_discrete_delay(h, tp, u_cond)
+        end
+    elseif method === :hazard
+        if αf > 0.0
+            e_thresh = draw_exp(noise, LANE_OBS_DELAY, eid_u64, sub_u64, att)
+            cum_h = 0.0
+            H_prev = 0.0
+            @inbounds for i in eachindex(h)
+                surv_prev = 1.0 - αf * H_prev
+                surv_prev <= 0.0 && break
+                p_i = αf * h[i]
+                if p_i > 0.0
+                    r_i = p_i / surv_prev
+                    if r_i >= 1.0
+                        captured = true
+                        delay = i - 1
+                        break
+                    end
+                    cum_h += -log1p(-r_i)
+                    if cum_h >= e_thresh
+                        captured = true
+                        delay = i - 1
+                        break
+                    end
+                end
+                H_prev += h[i]
+            end
+            if !captured && tp > 0.0
+                surv_prev = 1.0 - αf * H_prev
+                if surv_prev > 0.0
+                    r_tail = (αf * tp) / surv_prev
+                    if r_tail >= 1.0
+                        captured = true
+                        delay = nothing
+                    elseif r_tail > 0.0
+                        cum_h += -log1p(-r_tail)
+                        if cum_h >= e_thresh
+                            captured = true
+                            delay = nothing
+                        end
+                    end
+                end
+            end
+        end
+    else
+        throw(ArgumentError("Unsupported mark_first_report method `:$method`; expected `:two_draw`, `:one_draw`, or `:hazard`."))
+    end
+
+    if !captured
+        return FirstReportMark(false, nothing, nothing, false, :never, method)
+    elseif delay === nothing
+        return FirstReportMark(true, nothing, nothing, false, :tail, method)
+    end
+    rep_step = ent + delay
+    if cutoff === nothing || rep_step <= Int(cutoff)
+        return FirstReportMark(true, delay, rep_step, true, :reported, method)
+    else
+        return FirstReportMark(true, delay, rep_step, false, :late, method)
+    end
+end
+
+"""
+    mark_first_report_hazard(noise::AbstractSellkeNoise, entry_step::Integer,
+                             r_hazards::AbstractVector{<:Real};
+                             entity_id::Integer, episode_id::Integer = 1,
+                             attempt::Integer = 1,
+                             cutoff::Union{Nothing, Integer} = nothing) -> FirstReportMark
+
+Generate a first-report mark directly from conditional per-lag reporting probabilities
+`r_hazards[d + 1] ∈ [0, 1]` (probability of being reported at lag `d` conditional on
+still being unreported prior to lag `d`), using a fresh unit-exponential threshold on
+`LANE_OBS_DELAY`. Useful when time-varying staffing alters the hazard of pending reports.
+"""
+function mark_first_report_hazard(noise::AbstractSellkeNoise,
+                                  entry_step::Integer,
+                                  r_hazards::AbstractVector{<:Real};
+                                  entity_id::Integer,
+                                  episode_id::Integer = 1,
+                                  attempt::Integer = 1,
+                                  cutoff::Union{Nothing, Integer} = nothing)::FirstReportMark
+    att = Int(attempt)
+    att >= 1 || throw(ArgumentError("attempt must be >= 1; got $attempt."))
+    ep_id = Int64(episode_id)
+    ep_id >= 0 || throw(ArgumentError("episode_id must be >= 0; got $episode_id."))
+    eid_u64 = _obs_u64_id(entity_id)
+    sub_u64 = UInt64(ep_id)
+    ent = Int(entry_step)
+
+    # Validate all hazards upfront
+    r_vec = Vector{Float64}(undef, length(r_hazards))
+    @inbounds for i in eachindex(r_hazards)
+        ri = Float64(r_hazards[i])
+        (isfinite(ri) && 0.0 <= ri <= 1.0) ||
+            throw(DomainError(r_hazards[i], "r_hazards entries must lie in [0, 1]; got $(r_hazards[i])."))
+        r_vec[i] = ri
+    end
+
+    e_thresh = draw_exp(noise, LANE_OBS_DELAY, eid_u64, sub_u64, att)
+    cum_h = 0.0
+    @inbounds for i in eachindex(r_vec)
+        ri = r_vec[i]
+        ri == 0.0 && continue
+        if ri == 1.0
+            d = i - 1
+            rep_step = ent + d
+            vis = (cutoff === nothing || rep_step <= Int(cutoff))
+            return FirstReportMark(true, d, rep_step, vis, vis ? :reported : :late, :hazard)
+        end
+        cum_h += -log1p(-ri)
+        if cum_h >= e_thresh
+            d = i - 1
+            rep_step = ent + d
+            vis = (cutoff === nothing || rep_step <= Int(cutoff))
+            return FirstReportMark(true, d, rep_step, vis, vis ? :reported : :late, :hazard)
+        end
+    end
+    return FirstReportMark(false, nothing, nothing, false, :never, :hazard)
+end
+
+"""
+    CohortFirstReportAllocation
+
+Result of `allocate_first_reports` storing exact multinomial first-report counts for a
+cohort of `n_entrants` individuals entering at `cohort_step`:
+- `lag_counts`: counts reported at lags `0, 1, ..., D`
+- `tail_count`: count falling into the explicit truncation tail (`tail_prob`)
+- `never_count`: count never captured (`1 - α`)
+- `visible_counts`: lags with `cohort_step + d <= cutoff` (equal to `lag_counts` when `cutoff === nothing`)
+- `late_count`: finite-lag captured counts with `cohort_step + d > cutoff`
+
+Guarantees exact conservation: `sum(lag_counts) + tail_count + never_count == n_entrants`
+and `sum(visible_counts) + late_count == sum(lag_counts)`.
+"""
+struct CohortFirstReportAllocation
+    cohort_step::Int
+    n_entrants::Int
+    lag_counts::Vector{Int}
+    tail_count::Int
+    never_count::Int
+    cutoff::Union{Nothing, Int}
+    visible_counts::Vector{Int}
+    late_count::Int
+end
+
+function Base.show(io::IO, a::CohortFirstReportAllocation)
+    print(io, "CohortFirstReportAllocation(cohort_step=", a.cohort_step,
+          ", n_entrants=", a.n_entrants,
+          ", captured=", sum(a.lag_counts) + a.tail_count,
+          ", never=", a.never_count,
+          ", cutoff=", a.cutoff, ")")
+end
+
+@inline function _sample_keyed_binomial(noise::AbstractSellkeNoise, lane::UInt64,
+                                        entity_u64::UInt64, sub_u64::UInt64,
+                                        step::Int, n::Int, p::Float64)::Int
+    (n == 0 || p <= 0.0) && return 0
+    p >= 1.0 && return n
+    u = draw_uniform(noise, lane, entity_u64, sub_u64, step)
+    return Int(Distributions.quantile(Distributions.Binomial(n, p), u))
+end
+
+"""
+    allocate_first_reports(noise::AbstractSellkeNoise, cohort_step::Integer,
+                           n_entrants::Integer, α::Real,
+                           delay_pmf::AbstractVector{<:Real};
+                           stream_id::Integer = 1, attempt::Integer = 1,
+                           tail_prob::Real = 0.0,
+                           cutoff::Union{Nothing, Integer} = nothing) -> CohortFirstReportAllocation
+
+Draw an exact multinomial first-report allocation for a cohort of `n_entrants` cases
+entering at `cohort_step`:
+
+    (Z_0, ..., Z_D, Z_tail, Z_∞) | C_k ~ Multinomial(C_k; α h_0, ..., α h_D, α tail_prob, 1 - α)
+
+using sequential conditional-binomial inverse-CDF sampling keyed deterministically on
+`(LANE_OBS_DELAY, cohort_step, stream_id, attempt)`. Row-order invariant, thread-invariant,
+conserves total cohort size exactly, and induces the exact negative conditional covariance
+`-C_k p_d p_e` between distinct cells.
+"""
+function allocate_first_reports(noise::AbstractSellkeNoise,
+                                cohort_step::Integer,
+                                n_entrants::Integer,
+                                α::Real,
+                                delay_pmf::AbstractVector{<:Real};
+                                stream_id::Integer = 1,
+                                attempt::Integer = 1,
+                                tail_prob::Real = 0.0,
+                                cutoff::Union{Nothing, Integer} = nothing)::CohortFirstReportAllocation
+    n = Int(n_entrants)
+    n >= 0 || throw(DomainError(n_entrants, "n_entrants must be >= 0; got $n_entrants."))
+    αf, h, tp = _validate_first_report_params(α, delay_pmf, tail_prob)
+    cohort_u64 = _obs_u64_id(cohort_step)
+    sub_u64 = _pack_obs_stream_attempt(stream_id, attempt)
+    cs = Int(cohort_step)
+    L = length(h)
+
+    lag_counts = zeros(Int, L)
+    rem = n
+    rem_prob = 1.0
+    @inbounds for j in 1:L
+        p_j = αf * h[j]
+        if rem > 0 && p_j > 0.0 && rem_prob > 0.0
+            p_cond = clamp(p_j / rem_prob, 0.0, 1.0)
+            z_j = _sample_keyed_binomial(noise, LANE_OBS_DELAY, cohort_u64, sub_u64, j, rem, p_cond)
+            lag_counts[j] = z_j
+            rem -= z_j
+        end
+        rem_prob = max(0.0, rem_prob - p_j)
+    end
+
+    tail_count = 0
+    if tp > 0.0
+        p_tail = αf * tp
+        if rem > 0 && p_tail > 0.0 && rem_prob > 0.0
+            p_cond = clamp(p_tail / rem_prob, 0.0, 1.0)
+            tail_count = _sample_keyed_binomial(noise, LANE_OBS_DELAY, cohort_u64, sub_u64, L + 1, rem, p_cond)
+            rem -= tail_count
+        end
+        rem_prob = max(0.0, rem_prob - p_tail)
+    end
+    never_count = rem
+
+    cut = cutoff === nothing ? nothing : Int(cutoff)
+    if cut === nothing
+        visible_counts = copy(lag_counts)
+        late_count = 0
+    else
+        visible_counts = zeros(Int, L)
+        late_count = 0
+        @inbounds for j in 1:L
+            if cs + (j - 1) <= cut
+                visible_counts[j] = lag_counts[j]
+            else
+                late_count += lag_counts[j]
+            end
+        end
+    end
+
+    return CohortFirstReportAllocation(cs, n, lag_counts, tail_count, never_count,
+                                       cut, visible_counts, late_count)
+end
+
+"""
+    aggregate_report_totals(allocs::AbstractVector{CohortFirstReportAllocation},
+                            steps::AbstractUnitRange{<:Integer};
+                            visible_only::Bool = true) -> Vector{Int}
+
+Sum cohort first-report allocations onto calendar report steps `t ∈ steps` where
+`t = alloc.cohort_step + lag`. When `visible_only = true` (default), sums `visible_counts`
+(respecting each allocation's `cutoff`); when `false`, sums all finite-lag `lag_counts`.
+"""
+function aggregate_report_totals(allocs::AbstractVector{CohortFirstReportAllocation},
+                                 steps::AbstractUnitRange{<:Integer};
+                                 visible_only::Bool = true)::Vector{Int}
+    t_lo = Int(first(steps))
+    t_hi = Int(last(steps))
+    totals = zeros(Int, length(steps))
+    for alloc in allocs
+        cs = alloc.cohort_step
+        cnts = visible_only ? alloc.visible_counts : alloc.lag_counts
+        @inbounds for j in eachindex(cnts)
+            t_rep = cs + (j - 1)
+            if t_lo <= t_rep <= t_hi
+                totals[t_rep - t_lo + 1] += cnts[j]
+            end
+        end
+    end
+    return totals
+end
