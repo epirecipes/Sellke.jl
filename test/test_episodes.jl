@@ -222,4 +222,90 @@ end
         eps_spont = each_episode(sol_spont)
         @test any(ep -> ep.origin === :unknown && ep.donor_case_id === nothing, eps_spont)
     end
+
+    @testset "Codex ADR-011 audit regressions (E03, E07, E08, E10, E11)" begin
+        # E03: Infinite-horizon partial saveat must NOT claim exact horizon_time = 1.0
+        prob_inf = SellkeProblem(rn_sir, [:S => 30, :I => 4, :R => 0], (0.0, Inf),
+                                 [:β => 0.5, :γ => 0.2, :N => 34.0]; seed = 1)
+        sol_inf_part = solve(prob_inf, SellkeDiscrete(; dt = 1.0);
+                             saveat = [0.0, 1.0], save_events = true)
+        caps_inf = episode_capabilities(sol_inf_part)
+        @test !caps_inf.has_exact_horizon
+        @test caps_inf.horizon_time >= sol_inf_part.events.times[end]
+
+        # E07: Dynamically activated imports (η) and reinfection (ω) update capabilities
+        rn_dyn = @sellke_network begin
+            β / N, S + I --> 2I
+            γ, I --> R
+            η, 0 --> I
+            ω, R --> S
+        end
+        q_dyn = SellkeProblem(rn_dyn, [:S => 30, :I => 4, :R => 0], (0.0, 10.0),
+                              [:β => 0.5, :γ => 0.2, :N => 34.0, :η => 0.0, :ω => 0.0];
+                              equivalence = :labelled, seed = 1)
+        sol_eta = solve(q_dyn, SellkeDiscrete(; dt = 1.0,
+                        interventions = [ScheduledIntervention(1.0, [:η => 1.0])]);
+                        save_transmission_tree = true)
+        caps_eta = episode_capabilities(sol_eta)
+        @test !caps_eta.has_stable_entity_id
+        @test any(ep -> ep.origin === :import, each_episode(sol_eta))
+
+        sol_omega = solve(q_dyn, SellkeDiscrete(; dt = 1.0,
+                          interventions = [ScheduledIntervention(1.0, [:ω => 1.0])]);
+                          save_transmission_tree = true)
+        caps_omega = episode_capabilities(sol_omega)
+        @test caps_omega.has_reinfection
+        @test !caps_omega.has_stable_entity_id
+
+        # E07: Structured reinfection encodes visit IDs, NOT 1:1 person IDs
+        rn_sirs_net = @sellke_network begin
+            β / N, S + I --> 2I
+            γ, I --> R
+            0.5, R --> S
+        end
+        q_net_sirs = SellkeProblem(rn_sirs_net, [:S => 30, :I => 4, :R => 0], (0.0, 10.0),
+                                   [:β => 34.0, :γ => 0.2, :N => 34.0]; seed = 1)
+        sol_net_sirs = solve(q_net_sirs, SellkeDiscrete(; dt = 1.0, contact = complete_network(34));
+                             save_transmission_tree = true)
+        caps_ns = episode_capabilities(sol_net_sirs)
+        @test caps_ns.has_reinfection
+        @test !caps_ns.has_stable_entity_id
+
+        # E08: Zero transmission (β = 0.0) preserves founder episodes in both Discrete & Individual
+        q_b0 = SellkeProblem(rn_sir, [:S => 30, :I => 4, :R => 0], (0.0, 10.0),
+                             [:β => 0.0, :γ => 0.2, :N => 34.0]; seed = 1)
+        for alg_b0 in (SellkeDiscrete(; dt = 1.0), SellkeIndividual())
+            sol_b0 = solve(q_b0, alg_b0; save_transmission_tree = true)
+            caps_b0 = episode_capabilities(sol_b0)
+            @test caps_b0.has_episodes
+            eps_b0 = each_episode(sol_b0)
+            @test length(eps_b0) == 4
+            @test all(ep -> ep.origin === :founder && ep.compartment === :I, eps_b0)
+            for (tk, uk) in zip(sol_b0.t, sol_b0.u)
+                @test _reaggregate_sir(eps_b0, 30, 4, tk) == (uk[1], uk[2], uk[3])
+            end
+        end
+
+        # E10: Time-zero transfer pulse R -> I is NOT misclassified as :founder
+        q_tr = SellkeProblem(rn_sir, [:S => 30, :I => 4, :R => 4], (0.0, 10.0),
+                             [:β => 0.5, :γ => 0.2, :N => 34.0]; seed = 1)
+        pulse_t0 = ScheduledIntervention(0.0, [:β => 0.4];
+                                         state_pulses = [StatePulse(:transfer, :R, :I, 2, false)])
+        sol_tr = solve(q_tr, SellkeDiscrete(; dt = 1.0, interventions = [pulse_t0]);
+                       save_transmission_tree = true)
+        eps_tr = each_episode(sol_tr)
+        @test count(ep -> ep.origin === :founder, eps_tr) == 0
+        @test count(ep -> ep.entry_time == 0.0 && ep.origin === :unknown, eps_tr) == 6
+
+        # E11: One-way precursor recruitment (J -> S) is NOT reinfection
+        rn_prec = @sellke_network begin
+            β / N, S + I --> 2I
+            γ, I --> R
+            0.4, J --> S
+        end
+        q_prec = SellkeProblem(rn_prec, [:S => 30, :I => 4, :R => 0, :J => 5], (0.0, 10.0),
+                               [:β => 0.5, :γ => 0.2, :N => 34.0]; seed = 1)
+        sol_prec = solve(q_prec, SellkeDiscrete(; dt = 1.0); save_transmission_tree = true)
+        @test !episode_capabilities(sol_prec).has_reinfection
+    end
 end

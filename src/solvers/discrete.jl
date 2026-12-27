@@ -851,7 +851,14 @@ mutable struct _DiscreteLoopState
     rebase_count::Int
     retcode::SciMLBase.ReturnCode.T
     cur_epoch::Int
+    extinct::Bool
 end
+
+_DiscreteLoopState(t::Float64, step_idx::Int, ev_seq::Int, entry_agent_seq::Int,
+                   save_cursor::Int, iv_cursor::Int, n_events::Int, rebase_count::Int,
+                   retcode::SciMLBase.ReturnCode.T, cur_epoch::Int) =
+    _DiscreteLoopState(t, step_idx, ev_seq, entry_agent_seq, save_cursor, iv_cursor,
+                       n_events, rebase_count, retcode, cur_epoch, false)
 
 function _apply_discrete_state_pulses!(
     pulses::Vector{StatePulse},
@@ -1460,19 +1467,19 @@ function _discrete_wellmixed_inner_loop!(
             return false
         end
 
-        st.step_idx += 1
-        step_idx = st.step_idx
+        next_step = st.step_idx + 1
         step_dt = isfinite(t_end) ? min(dt, t_end - t) : dt
-        t_next = _discrete_step_time(step_range_wm, t0, dt, step_idx, t_end)
+        t_next = _discrete_step_time(step_range_wm, t0, dt, next_step, t_end)
         if t_next <= t
             throw(DomainError(dt, "SellkeDiscrete time step dt=$dt is below Float64 resolution at t=$t (t_next == t); cannot advance toward t_end=$t_end."))
         end
         tol_t_step = _discrete_time_tol(max(abs(t_next), abs(t0)), dt, horizon_ref)
-        is_partial_final = isfinite(t_end) && (step_range_wm !== nothing ? (step_idx + 1 > length(step_range_wm)) : (step_dt < dt - tol_t_step))
+        is_partial_final = isfinite(t_end) && (step_range_wm !== nothing ? (next_step + 1 > length(step_range_wm)) : (step_dt < dt - tol_t_step))
         # In :probability (discrete-generation) mode, a partial remainder < dt before the next
         # generation tick does not fire a full generation transition; advance time holding state constant,
         # accumulate severity, flush strictly intermediate saveat points, and let outer loop record t_end!
         if is_partial_final && hazard_mode === :probability
+            st.step_idx = next_step
             @inbounds for si in eachindex(u)
                 raw_sev[si] += Float64(u[si]) * step_dt
             end
@@ -1505,8 +1512,9 @@ function _discrete_wellmixed_inner_loop!(
             end
         end
 
-        # Check extinction under t_end == Inf (accounting for immune susceptibles with Q == Inf)
-        if !isfinite(t_end)
+        # Check extinction under unbounded horizon (stop_lim == Inf; E06: commit step_idx only
+        # after passing extinction/maxevents checks so unexecuted steps never advance step_idx)
+        if !isfinite(stop_lim)
             if isempty(event_heap) && !has_entries && !has_time_dep &&
                (AM === Nothing || isempty(active_inf_pool.eids))
                 any_pos = false
@@ -1521,14 +1529,19 @@ function _discrete_wellmixed_inner_loop!(
                     end
                 end
                 if !any_pos && st.iv_cursor > length(ivs)
+                    st.extinct = true
                     return false
                 end
             end
-            if step_idx > maxevents
+            if next_step > maxevents
                 st.retcode = SciMLBase.ReturnCode.MaxIters
                 return false
             end
         end
+
+        st.extinct = false
+        st.step_idx = next_step
+        step_idx = next_step
 
         # Accumulate start-of-step severities over [t, t_next]
         @inbounds for u_idx in plan.active_auto
@@ -2197,6 +2210,13 @@ function _discrete_wellmixed_inner_loop!(
         end
         st.t = t_next
 
+        # Periodic hazard rebasing runs at the same deterministic phase of every completed step
+        # before any intervention pause check so pre-scheduled and dynamically scheduled reviews match (E14)
+        if step_events > 0 && div(st.n_events, rebase_every) > st.rebase_count
+            _rebase_pools!(pools, groups, groups_by_class, Λ, total_Λ, Λ_val, Λ_exp)
+            st.rebase_count = div(st.n_events, rebase_every)
+        end
+
         # Pause for any ScheduledIntervention occurring on (t_prev, t_next]
         if st.iv_cursor <= length(ivs) && ivs[st.iv_cursor].time <= t_next + tol_t_step
             return true
@@ -2212,12 +2232,6 @@ function _discrete_wellmixed_inner_loop!(
                 push!(us, copy(u))
                 st.save_cursor += 1
             end
-        end
-
-        # Periodic hazard rebasing for indefinite Float64 precision on endemic runs
-        if step_events > 0 && div(st.n_events, rebase_every) > st.rebase_count
-            _rebase_pools!(pools, groups, groups_by_class, Λ, total_Λ, Λ_val, Λ_exp)
-            st.rebase_count = div(st.n_events, rebase_every)
         end
 
         if st.retcode == SciMLBase.ReturnCode.MaxIters
@@ -2527,6 +2541,10 @@ function _simulate_discrete_wellmixed(report::CompilationReport,
     entry_p_exprs = nothing
     entry_key = isempty(entry_rxs) ? nothing : Int[-r for r in entry_rxs]
     has_time_dep = !adapted.is_autonomous || any(rx -> rx.time_dependent, adapted.reactions)
+    l1_arg = (active_report.level === :final_size && active_report.level1 !== nothing &&
+              exit_grouping === :role && nG == nD && hazard_mode === :exp_survival &&
+              kernel_vec === nothing && size(active_report.level1.B, 1) == nD &&
+              active_report.level1.classes == active_driven) ? active_report.level1 : nothing
 
     # Helper to drain all ScheduledInterventions up to `t_cur` (used both at `t0` and after steps)
     function _apply_due_ivs!(t_cur::Float64, tol_t_cur::Float64)
@@ -2625,6 +2643,11 @@ function _simulate_discrete_wellmixed(report::CompilationReport,
                     driven_het_base_eval = driven_h_eval
                     fill!(het_rx_mode, 0)
                 end
+                active_report = iv_rep
+                l1_arg = (iv_rep.level === :final_size && iv_rep.level1 !== nothing &&
+                          exit_grouping === :role && nG == nD && hazard_mode === :exp_survival &&
+                          kernel_vec === nothing && size(iv_rep.level1.B, 1) == nD &&
+                          iv_rep.level1.classes == active_driven) ? iv_rep.level1 : nothing
             end
             if !isempty(iv.state_pulses)
                 event_heap = _apply_discrete_state_pulses!(
@@ -2654,11 +2677,6 @@ function _simulate_discrete_wellmixed(report::CompilationReport,
         save_events, ev_times, ev_rxs, maxevents, st,
         u_eff_exp, total_Λ, Λ_val, Λ_exp
     )
-
-    use_l1_B = (active_report.level === :final_size && active_report.level1 !== nothing &&
-                exit_grouping === :role && nG == nD && hazard_mode === :exp_survival &&
-                kernel_vec === nothing && isempty(alg.interventions))
-    l1_arg = use_l1_B ? active_report.level1 : nothing
 
     # Saveat grid
     save_grid = _build_save_grid(saveat, t0, t_end)
@@ -2703,7 +2721,7 @@ function _simulate_discrete_wellmixed(report::CompilationReport,
         # Apply any ScheduledIntervention occurring on (t_prev, t_cur] and drain any newly scheduled zero-duration exits
         tol_t_cur = _discrete_time_tol(max(abs(t_cur), abs(t0)), dt, horizon_outer)
         _apply_due_ivs!(t_cur, tol_t_cur)
-        _drain_discrete_zero_exits!(
+        n_dr_iv = _drain_discrete_zero_exits!(
             event_heap, t_cur, tol_t_cur, false,
             adapted.reactions, plan.is_auto, plan.driven_to_class_vec, plan.groups_by_class,
             auto_exits_vec, inf_dists, has_het_inf, kernel_vec, active_inf_pool,
@@ -2713,6 +2731,10 @@ function _simulate_discrete_wellmixed(report::CompilationReport,
             save_events, ev_times, ev_rxs, maxevents, st,
             u_eff_exp, total_Λ, Λ_val, Λ_exp
         )
+        if n_dr_iv > 0 && div(st.n_events, rebase_every) > st.rebase_count
+            _rebase_pools!(pools, groups, groups_by_class, Λ, total_Λ, Λ_val, Λ_exp)
+            st.rebase_count = div(st.n_events, rebase_every)
+        end
 
         # Record step state after applying end-of-step interventions and zero-duration drains
         if save_grid === nothing

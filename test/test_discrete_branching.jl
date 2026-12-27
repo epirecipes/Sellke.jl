@@ -273,4 +273,172 @@ using Sellke
         end
         @test branch_finals == replay_finals
     end
+
+    @testset "Codex ADR-011 audit regressions (E02-E06, E09, E14-E16)" begin
+        # E02: Multi-destination Level-1 model matches solve bit-for-bit (both uninterrupted & scheduled)
+        rn_md = @sellke_network begin
+            @species S(t) I(t) E(t) R(t)
+            β / N, S + I --> E + I
+            β / N, S + I --> 2I
+            0.5, E --> I
+            γ, I --> R
+        end
+        q_md = SellkeProblem(rn_md, [:S => 30, :I => 4, :E => 0, :R => 0], (0.0, 10.0),
+                             [:β => 0.5, :γ => 0.2, :N => 34.0]; seed = 1)
+        st_md = start_discrete(q_md, SellkeDiscrete(; dt = 1.0);
+                               save_events = true, save_transmission_tree = true)
+        advance_to!(st_md, 10.0)
+        sol_md_br = finalize_solution(st_md)
+        sol_md_rf = solve(q_md, SellkeDiscrete(; dt = 1.0);
+                          save_events = true, save_transmission_tree = true)
+        @test sol_md_br.u == sol_md_rf.u
+        @test sol_md_br.events.times == sol_md_rf.events.times
+        @test sol_md_br.events.reaction_ids == sol_md_rf.events.reaction_ids
+        @test sol_md_br.transmission_tree.infector == sol_md_rf.transmission_tree.infector
+
+        # Scheduled intervention on multi-destination Level-1 also matches replay bit-for-bit
+        st_md2 = start_discrete(q_md, SellkeDiscrete(; dt = 1.0);
+                                save_events = true, save_transmission_tree = true)
+        advance_to!(st_md2, 4.0)
+        schedule_effect!(st_md2, :β => 0.2, 4.0)
+        advance_to!(st_md2, 10.0)
+        sol_md2_br = finalize_solution(st_md2)
+        sol_md2_rf = solve(q_md, SellkeDiscrete(; dt = 1.0,
+                           interventions = [ScheduledIntervention(4.0, [:β => 0.2])]);
+                           save_events = true, save_transmission_tree = true)
+        @test sol_md2_br.u == sol_md2_rf.u
+        @test sol_md2_br.events.times == sol_md2_rf.events.times
+
+        # E03: Mid-run prefix solution reports actual horizon (day 2, not day 10) and never flushes future saveat
+        q_p = SellkeProblem(rn_sir, [:S => 30, :I => 4, :R => 0], (0.0, 10.0),
+                            [:β => 0.5, :γ => 0.2, :N => 34.0]; seed = 1)
+        st_pre = start_discrete(q_p, SellkeDiscrete(; dt = 1.0); save_transmission_tree = true)
+        advance_to!(st_pre, 2.0)
+        sol_pre = finalize_solution(st_pre)
+        caps_pre = episode_capabilities(sol_pre)
+        @test caps_pre.horizon_time == 2.0
+        @test caps_pre.has_exact_horizon
+        @test !caps_pre.is_complete_save
+        cens_pre = filter(e -> e.censored, each_episode(sol_pre))
+        @test !isempty(cens_pre) && all(e -> e.censor_time == 2.0, cens_pre)
+
+        q_inf = SellkeProblem(rn_sir, [:S => 30, :I => 4, :R => 0], (0.0, Inf),
+                              [:β => 0.5, :γ => 0.2, :N => 34.0]; seed = 1)
+        st_inf = start_discrete(q_inf, SellkeDiscrete(; dt = 1.0); saveat = [0.0, 2.0, 5.0, 15.0])
+        advance_to!(st_inf, 2.0)
+        sol_inf_pre = finalize_solution(st_inf)
+        @test sol_inf_pre.t == [0.0, 2.0]
+
+        # E04: Checkpoint & fork complete container isolation (save_grid, ivs[1].updates, auto_exits_vec, etc.)
+        st_iso = start_discrete(q_p, SellkeDiscrete(; dt = 1.0,
+                                interventions = [ScheduledIntervention(5.0, [:β => 0.3])]);
+                                saveat = [0.0, 3.0, 10.0])
+        cp_iso = checkpoint(st_iso)
+        f1 = fork_state(cp_iso)
+        f2 = fork_state(cp_iso)
+        f1.save_grid[2] = 4.0
+        f1.ivs[1].updates[1] = :β => 0.1
+        @test f2.save_grid == [0.0, 3.0, 10.0]
+        @test cp_iso._state.save_grid == [0.0, 3.0, 10.0]
+        @test st_iso.ivs[1].updates == [:β => 0.3]
+        @test f2.ivs[1].updates == [:β => 0.3]
+
+        # E05: Overlapping InterventionAtom TimeSpans match InterventionProgram algebra & preserve carry_autonomous
+        st_ov = start_discrete(q_p, SellkeDiscrete(; dt = 1.0))
+        schedule_effect!(st_ov, scale_param(:β, 0.5; during = (2.0, 6.0)), 2.0)
+        schedule_effect!(st_ov, scale_param(:β, 0.5; during = (4.0, 8.0)), 4.0)
+        @test [(v.time, v.updates) for v in st_ov.ivs] == [
+            (2.0, [:β => 0.25]),
+            (4.0, [:β => 0.125]),
+            (6.0, [:β => 0.25]),
+            (8.0, [:β => 0.50]),
+        ]
+
+        atom_nc = scale_param(:γ, 3.0; during = (1.0, 6.0), carry_autonomous = false)
+        st_nc = start_discrete(q_p, SellkeDiscrete(; dt = 1.0))
+        schedule_effect!(st_nc, atom_nc, 1.0)
+        advance_to!(st_nc, 10.0)
+        sol_nc_ref = solve(remake(q_p; interventions = InterventionProgram([atom_nc])),
+                           SellkeDiscrete(; dt = 1.0))
+        @test finalize_solution(st_nc).u == sol_nc_ref.u
+
+        # Reject expired/mismatched TimeSpan atom
+        @test_throws ArgumentError schedule_effect!(start_discrete(q_p, SellkeDiscrete(; dt = 1.0)),
+                                                    scale_param(:β, 0.5; during = (1.0, 3.0)), 6.0)
+        # Vector of repeated same-parameter effects composes in order
+        st_rep = start_discrete(q_p, SellkeDiscrete(; dt = 1.0))
+        schedule_effect!(st_rep, [:β => ScaleEffect(0.5), :β => AddEffect(0.1)], 2.0)
+        @test st_rep.ivs[1].updates == [:β => 0.35]
+
+        # E06: Extinction under t_end == Inf never consumes an unexecuted step_idx
+        q_ext = SellkeProblem(rn_sir, [:S => 30, :I => 4, :R => 0], (0.0, Inf),
+                              [:β => 0.0, :γ => 0.0, :N => 34.0]; seed = 1)
+        st_ext = start_discrete(q_ext, SellkeDiscrete(; dt = 1.0); mutable_params = [:β])
+        advance_to!(st_ext, 1.0)
+        @test st_ext.st.t == 1.0 && st_ext.st.step_idx == 1
+        schedule_effect!(st_ext, :β => 2.0, 1.0)
+        advance_to!(st_ext, 2.0)
+        sol_ext_ref = solve(q_ext, SellkeDiscrete(; dt = 1.0,
+                            interventions = [ScheduledIntervention(1.0, [:β => 2.0])]))
+        @test st_ext.u == sol_ext_ref(2.0)
+
+        # Repeated advance_to!(state, Inf) on an extinct ordinary SIR does not increment step_idx
+        st_ext2 = start_discrete(q_inf, SellkeDiscrete(; dt = 1.0))
+        advance_to!(st_ext2, Inf)
+        sidx_done = st_ext2.st.step_idx
+        advance_to!(st_ext2, Inf)
+        @test st_ext2.st.step_idx == sidx_done
+
+        # E09: start_discrete honors prob.kwargs defaults and :sampled observation_mode
+        q_kw = SellkeProblem(rn_sir, [:S => 30, :I => 4, :R => 0], (0.0, 10.0),
+                             [:β => 0.5, :γ => 0.2, :N => 34.0]; seed = 1,
+                             saveat = [0.0, 2.0, 4.0], save_events = true,
+                             save_transmission_tree = true, maxevents = 1)
+        sol_kw_br = finalize_solution(advance_to!(start_discrete(q_kw, SellkeDiscrete(; dt = 1.0)), 10.0))
+        sol_kw_rf = solve(q_kw, SellkeDiscrete(; dt = 1.0))
+        @test sol_kw_br.retcode == sol_kw_rf.retcode == SciMLBase.ReturnCode.MaxIters
+        @test sol_kw_br.n_events == sol_kw_rf.n_events
+        @test sol_kw_br.t == sol_kw_rf.t
+        @test sol_kw_br.u == sol_kw_rf.u
+        @test sol_kw_br.observation_mode == sol_kw_rf.observation_mode == :sampled
+
+        # E14: Periodic rebasing parity between dynamic schedule_effect! and pre-scheduled replay
+        q_reb = SellkeProblem(rn_sir, [:S => 30, :I => 4, :R => 0], (0.0, 4.0),
+                              [:β => 0.5, :γ => 0.2, :N => 34.0]; seed = 1)
+        st_reb = start_discrete(q_reb, SellkeDiscrete(; dt = 1.0, rebase_interval = 5))
+        advance_to!(st_reb, 4.0)
+        schedule_effect!(st_reb, :β => 0.25, 4.0)
+        sol_reb_br = finalize_solution(st_reb)
+        sol_reb_rf = solve(q_reb, SellkeDiscrete(; dt = 1.0, rebase_interval = 5,
+                           interventions = [ScheduledIntervention(4.0, [:β => 0.25])]))
+        @test sol_reb_br.rebase_count == sol_reb_rf.rebase_count
+        @test sol_reb_br.min_margin == sol_reb_rf.min_margin
+        @test sol_reb_br.final_pressure == sol_reb_rf.final_pressure
+
+        # E15: finalize_solution does NOT mutate live per-agent heaps
+        rn_mg = @sellke_network begin
+            β / N, S + I --> 2I
+            γ, I --> R
+            0.15, S --> R
+        end
+        q_mg = SellkeProblem(rn_mg, [:S => 30, :I => 4, :R => 0], (0.0, 10.0),
+                             [:β => 0.5, :γ => 0.2, :N => 34.0]; seed = 1)
+        st_mg = start_discrete(q_mg, SellkeDiscrete(; dt = 1.0))
+        advance_to!(st_mg, 4.0)
+        lens_before = length.(st_mg.pools[1].group_heaps)
+        finalize_solution(st_mg)
+        @test length.(st_mg.pools[1].group_heaps) == lens_before
+
+        # E16: Pruned autonomous reactions (γ = 0 -> 0.7) also obey the mutable_params guard
+        q_g0 = SellkeProblem(rn_sir, [:S => 30, :I => 4, :R => 0], (0.0, 10.0),
+                             [:β => 0.5, :γ => 0.0, :N => 34.0]; seed = 1)
+        st_g0_bad = start_discrete(q_g0, SellkeDiscrete(; dt = 1.0))
+        @test_throws ArgumentError schedule_effect!(st_g0_bad, :γ => 0.7, 2.0)
+        st_g0_ok = start_discrete(q_g0, SellkeDiscrete(; dt = 1.0); mutable_params = [:γ])
+        schedule_effect!(st_g0_ok, :γ => 0.7, 2.0)
+        advance_to!(st_g0_ok, 10.0)
+        sol_g0_rf = solve(q_g0, SellkeDiscrete(; dt = 1.0,
+                          interventions = [ScheduledIntervention(2.0, [:γ => 0.7])]))
+        @test finalize_solution(st_g0_ok).u == sol_g0_rf.u
+    end
 end

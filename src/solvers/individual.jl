@@ -1082,6 +1082,26 @@ end
     end
 end
 
+# Non-mutating read-only threshold query for snapshot/solution extraction (E15)
+function _peek_group_threshold_readonly(pool::_DrivenClassPool, g_loc::Int)::Float64
+    if pool.mode === :lazy_ord
+        q1 = pool.init_Q_next
+        q2 = isempty(pool.reentry_heap) ? Inf : first(pool.reentry_heap)[1]
+        return min(q1, q2)
+    else
+        h = pool.group_heaps[g_loc]
+        mask = pool.active_mask
+        n_mask = length(mask)
+        best = Inf
+        @inbounds for (q, ag) in h.valtree
+            if ag <= n_mask && mask[ag] && q < best
+                best = q
+            end
+        end
+        return best
+    end
+end
+
 @inline function _peek_overflow_agent(pool::_DrivenClassPool, g_loc::Int)::Tuple{Int, Float64, Float64}
     pool.mode === :per_agent || return (0, Inf, 0.0)
     isempty(pool.overflow_heaps) && return (0, Inf, 0.0)
@@ -1479,6 +1499,33 @@ function _compute_infectious_subsystem(sc::StructuralClassification,
             if d !== nothing && (d in auto_set) && !in_sub[d]
                 in_sub[d] = true
                 push!(queue, d)
+            end
+        end
+    end
+    if isempty(queue)
+        # E08: Structural fallback when all transmission/entry reactions were parametrically
+        # pruned (e.g., β == 0.0): preserve founder episodes in structurally infectious/exposed
+        # autonomous compartments (catalysts or non-driven destinations of structural reactions).
+        auto_set = Set(active_auto)
+        driven_set = Set(sc.driven)
+        for r_idx in eachindex(sc.adapted.reactions)
+            src = sc.reaction_sources[r_idx]
+            dst = sc.reaction_dests[r_idx]
+            if src !== nothing && (src in driven_set)
+                rx = sc.adapted.reactions[r_idx]
+                for (cat_sp, _) in rx.catalysts
+                    if (cat_sp in auto_set) && !(cat_sp in driven_set) && !in_sub[cat_sp]
+                        in_sub[cat_sp] = true
+                        push!(queue, cat_sp)
+                    end
+                end
+                if dst !== nothing && dst != src && (dst in auto_set) && !(dst in driven_set) && !in_sub[dst]
+                    in_sub[dst] = true
+                    push!(queue, dst)
+                end
+            elseif src === nothing && dst !== nothing && (dst in auto_set) && !(dst in driven_set) && !in_sub[dst]
+                in_sub[dst] = true
+                push!(queue, dst)
             end
         end
     end

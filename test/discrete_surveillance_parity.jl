@@ -207,17 +207,44 @@ end
         all_ok_dirac = true
         for rep in 1:M
             sol = solve(remake(prob_d; noise = SellkeNoise(9101, rep)), alg_d;
-                        save_events = true)
+                        save_events = true, save_transmission_tree = (rep <= 200))
             u1 = sol(1.0)
             s1, i1, r1 = u1[1], u1[2], u1[3]
             c1 = S0 - s1
             u2 = sol(2.0)
             s2, i2, r2 = u2[1], u2[2], u2[3]
+            c2 = s1 - s2
             ok = (sol.retcode == SciMLBase.ReturnCode.Success) &&
                  (s1 + i1 + r1 == N) && (r1 == I0) && (i1 == c1) &&
-                 (s2 + i2 + r2 == N) && (r2 == I0 + c1) && (i2 == s1 - s2) &&
-                 (sol.n_events == (S0 - s2) + r2) &&
+                 (s2 + i2 + r2 == N) && (r2 == I0 + c1) && (i2 == c2) &&
+                 (sol.n_events == (c1 + c2) + (I0 + c1)) &&
                  (sol.events !== nothing && length(sol.events.times) == sol.n_events)
+            # E18: Inspect ledger timestamps, monotonicity, and per-step reaction multiplicities
+            if ok && sol.events !== nothing
+                ev_t = sol.events.times
+                ev_r = sol.events.reaction_ids
+                ok &= issorted(ev_t)
+                ok &= (count(i -> ev_t[i] == 1.0 && ev_r[i] == 1, eachindex(ev_t)) == c1)
+                ok &= (count(i -> ev_t[i] == 1.0 && ev_r[i] == 2, eachindex(ev_t)) == I0)
+                ok &= (count(i -> ev_t[i] == 2.0 && ev_r[i] == 1, eachindex(ev_t)) == c2)
+                ok &= (count(i -> ev_t[i] == 2.0 && ev_r[i] == 2, eachindex(ev_t)) == c1)
+            end
+            # E18: Verify donor-generation consistency on TransmissionTree (founders -> gen 1 -> gen 2)
+            if ok && rep <= 200 && sol.transmission_tree !== nothing
+                tr = sol.transmission_tree
+                founder_ids = Set(tr.node_ids[i] for i in eachindex(tr.node_ids) if tr.infection_time[i] == 0.0)
+                gen1_ids = Set(tr.node_ids[i] for i in eachindex(tr.node_ids) if tr.infection_time[i] == 1.0)
+                ok &= (length(founder_ids) == I0 && length(gen1_ids) == c1)
+                for i in eachindex(tr.node_ids)
+                    if tr.infection_time[i] == 0.0
+                        ok &= (tr.infector[i] == 0 && tr.recovery_time[i] == 1.0)
+                    elseif tr.infection_time[i] == 1.0
+                        ok &= (tr.infector[i] in founder_ids && tr.recovery_time[i] == 2.0)
+                    elseif tr.infection_time[i] == 2.0
+                        ok &= (tr.infector[i] in gen1_ids && !isfinite(tr.recovery_time[i]))
+                    end
+                end
+            end
             all_ok_dirac &= ok
             c1_counts[c1 + 1] += 1
         end
@@ -292,11 +319,14 @@ end
         alg2 = SellkeDiscrete(; dt = dt2, hazard_mode = :exp_survival)
         M2 = 15_000
         cnt2 = zeros(Int, length(o2.states))
+        all_ok_dt2 = true
         for rep in 1:M2
             sol = solve(remake(prob2; noise = SellkeNoise(20261, rep)), alg2)
+            all_ok_dt2 &= (sol.retcode == SciMLBase.ReturnCode.Success)
             u_end = sol(1.0)
             cnt2[o2.state_index[(u_end[1], u_end[2], u_end[3])]] += 1
         end
+        @test all_ok_dt2
         for j in eachindex(o2.states)
             p_hat = cnt2[j] / M2
             p_true = pmf2[j]
@@ -309,27 +339,41 @@ end
         end
 
         # 3. Documented semantics difference: :probability uses per-contact probability p
-        #    while :exp_survival uses rate β = reed_frost_rate(p) * N
+        #    while :exp_survival uses rate β = reed_frost_rate(p) * N and γ = reed_frost_rate(p_rec).
+        #    E18: Verify the full joint (S_1, I_1, R_1) distribution (both infection AND recovery)
+        #    matches exact hand-enumerated joint law and paired pathwise equivalence!
         p_contact = 0.25
         p_rec = 0.4
+        o_rf = build_discrete_sir_oracle(2, 1, reed_frost_rate(p_contact) * 3.0,
+                                         reed_frost_rate(p_rec); N = 3, dt = 1.0)
+        pmf_rf = discrete_oracle_propagate(o_rf, 1).pmf
         prob_p = SellkeProblem(rn_sir, [:S => 2, :I => 1, :R => 0], (0.0, 1.0),
                                [:β => p_contact * 3.0, :γ => p_rec, :N => 3.0])
         prob_r = SellkeProblem(rn_sir, [:S => 2, :I => 1, :R => 0], (0.0, 1.0),
                                [:β => reed_frost_rate(p_contact) * 3.0,
                                 :γ => reed_frost_rate(p_rec), :N => 3.0])
         M3 = 10_000
-        s1_prob = 0.0
-        s1_rate = 0.0
+        cnt_prob = zeros(Int, length(o_rf.states))
+        cnt_rate = zeros(Int, length(o_rf.states))
+        all_paired_eq = true
         for rep in 1:M3
             sp = solve(remake(prob_p; noise = SellkeNoise(20262, rep)),
                        SellkeDiscrete(; dt = 1.0, hazard_mode = :probability))
             sr = solve(remake(prob_r; noise = SellkeNoise(20262, rep)),
                        SellkeDiscrete(; dt = 1.0, hazard_mode = :exp_survival))
-            s1_prob += sp(1.0)[1]
-            s1_rate += sr(1.0)[1]
+            up = sp(1.0); ur = sr(1.0)
+            all_paired_eq &= (sp.retcode == SciMLBase.ReturnCode.Success &&
+                              sr.retcode == SciMLBase.ReturnCode.Success &&
+                              up == ur)
+            cnt_prob[o_rf.state_index[(up[1], up[2], up[3])]] += 1
+            cnt_rate[o_rf.state_index[(ur[1], ur[2], ur[3])]] += 1
         end
-        # Both match exact E[S_1] = 2 * (1 - p_contact) = 1.5
-        @test abs(s1_prob / M3 - 1.5) < 0.03
-        @test abs(s1_rate / M3 - 1.5) < 0.03
+        @test all_paired_eq
+        for j in eachindex(o_rf.states)
+            p_true = pmf_rf[j]
+            se = sqrt(max(p_true * (1.0 - p_true), 1e-6) / M3)
+            @test abs(cnt_prob[j] / M3 - p_true) <= 4.0 * se + 1e-3
+            @test abs(cnt_rate[j] / M3 - p_true) <= 4.0 * se + 1e-3
+        end
     end
 end

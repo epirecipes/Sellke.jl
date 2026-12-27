@@ -1314,16 +1314,24 @@ function _validate_first_report_params(α::Real, delay_pmf::AbstractVector{<:Rea
         throw(ArgumentError("delay_pmf must be non-empty (lag 0, 1, ..., D)."))
     h = Vector{Float64}(undef, length(delay_pmf))
     s = 0.0
-    @inbounds for i in eachindex(delay_pmf)
-        hi = Float64(delay_pmf[i])
+    for (idx, raw_h) in enumerate(delay_pmf)
+        hi = Float64(raw_h)
         (isfinite(hi) && hi >= 0.0) ||
-            throw(DomainError(delay_pmf[i], "delay_pmf entries must be finite and non-negative; got $(delay_pmf[i])."))
-        h[i] = hi
+            throw(DomainError(raw_h, "delay_pmf entries must be finite and non-negative; got $raw_h."))
+        @inbounds h[idx] = hi
         s += hi
     end
     tot = s + tp
     abs(tot - 1.0) <= 1e-9 ||
         throw(DomainError(tot, "sum(delay_pmf) + tail_prob must equal 1 (within 1e-9); got $tot."))
+    # Normalize accepted masses within tolerance so rounding residuals cannot become phantom :never mass (E13)
+    if tot != 1.0
+        inv_tot = 1.0 / tot
+        @inbounds for idx in eachindex(h)
+            h[idx] *= inv_tot
+        end
+        tp *= inv_tot
+    end
     return αf, h, tp
 end
 
@@ -1433,6 +1441,16 @@ function mark_first_report(noise::AbstractSellkeNoise,
     elseif method === :hazard
         if αf > 0.0
             e_thresh = draw_exp(noise, LANE_OBS_DELAY, eid_u64, sub_u64, att)
+            # Track the final positive support atom so α == 1.0 guarantees capture despite float rounding (E13)
+            last_pos_idx = 0
+            if tp == 0.0
+                @inbounds for i in length(h):-1:1
+                    if h[i] > 0.0
+                        last_pos_idx = i
+                        break
+                    end
+                end
+            end
             cum_h = 0.0
             H_prev = 0.0
             @inbounds for i in eachindex(h)
@@ -1440,6 +1458,11 @@ function mark_first_report(noise::AbstractSellkeNoise,
                 surv_prev <= 0.0 && break
                 p_i = αf * h[i]
                 if p_i > 0.0
+                    if αf == 1.0 && tp == 0.0 && i == last_pos_idx
+                        captured = true
+                        delay = i - 1
+                        break
+                    end
                     r_i = p_i / surv_prev
                     if r_i >= 1.0
                         captured = true
@@ -1456,17 +1479,22 @@ function mark_first_report(noise::AbstractSellkeNoise,
                 H_prev += h[i]
             end
             if !captured && tp > 0.0
-                surv_prev = 1.0 - αf * H_prev
-                if surv_prev > 0.0
-                    r_tail = (αf * tp) / surv_prev
-                    if r_tail >= 1.0
-                        captured = true
-                        delay = nothing
-                    elseif r_tail > 0.0
-                        cum_h += -log1p(-r_tail)
-                        if cum_h >= e_thresh
+                if αf == 1.0
+                    captured = true
+                    delay = nothing
+                else
+                    surv_prev = 1.0 - αf * H_prev
+                    if surv_prev > 0.0
+                        r_tail = (αf * tp) / surv_prev
+                        if r_tail >= 1.0
                             captured = true
                             delay = nothing
+                        elseif r_tail > 0.0
+                            cum_h += -log1p(-r_tail)
+                            if cum_h >= e_thresh
+                                captured = true
+                                delay = nothing
+                            end
                         end
                     end
                 end
@@ -1516,13 +1544,13 @@ function mark_first_report_hazard(noise::AbstractSellkeNoise,
     sub_u64 = UInt64(ep_id)
     ent = Int(entry_step)
 
-    # Validate all hazards upfront
+    # Validate all hazards upfront (safe for arbitrary AbstractVector axes, E01)
     r_vec = Vector{Float64}(undef, length(r_hazards))
-    @inbounds for i in eachindex(r_hazards)
-        ri = Float64(r_hazards[i])
+    for (idx, raw_r) in enumerate(r_hazards)
+        ri = Float64(raw_r)
         (isfinite(ri) && 0.0 <= ri <= 1.0) ||
-            throw(DomainError(r_hazards[i], "r_hazards entries must lie in [0, 1]; got $(r_hazards[i])."))
-        r_vec[i] = ri
+            throw(DomainError(raw_r, "r_hazards entries must lie in [0, 1]; got $raw_r."))
+        @inbounds r_vec[idx] = ri
     end
 
     e_thresh = draw_exp(noise, LANE_OBS_DELAY, eid_u64, sub_u64, att)
@@ -1627,13 +1655,27 @@ function allocate_first_reports(noise::AbstractSellkeNoise,
     lag_counts = zeros(Int, L)
     rem = n
     rem_prob = 1.0
+    last_pos_lag = 0
+    if αf == 1.0 && tp == 0.0
+        @inbounds for j in L:-1:1
+            if h[j] > 0.0
+                last_pos_lag = j
+                break
+            end
+        end
+    end
     @inbounds for j in 1:L
         p_j = αf * h[j]
-        if rem > 0 && p_j > 0.0 && rem_prob > 0.0
-            p_cond = clamp(p_j / rem_prob, 0.0, 1.0)
-            z_j = _sample_keyed_binomial(noise, LANE_OBS_DELAY, cohort_u64, sub_u64, j, rem, p_cond)
-            lag_counts[j] = z_j
-            rem -= z_j
+        if rem > 0 && p_j > 0.0
+            if αf == 1.0 && tp == 0.0 && j == last_pos_lag
+                lag_counts[j] = rem
+                rem = 0
+            elseif rem_prob > 0.0
+                p_cond = clamp(p_j / rem_prob, 0.0, 1.0)
+                z_j = _sample_keyed_binomial(noise, LANE_OBS_DELAY, cohort_u64, sub_u64, j, rem, p_cond)
+                lag_counts[j] = z_j
+                rem -= z_j
+            end
         end
         rem_prob = max(0.0, rem_prob - p_j)
     end
@@ -1641,10 +1683,15 @@ function allocate_first_reports(noise::AbstractSellkeNoise,
     tail_count = 0
     if tp > 0.0
         p_tail = αf * tp
-        if rem > 0 && p_tail > 0.0 && rem_prob > 0.0
-            p_cond = clamp(p_tail / rem_prob, 0.0, 1.0)
-            tail_count = _sample_keyed_binomial(noise, LANE_OBS_DELAY, cohort_u64, sub_u64, L + 1, rem, p_cond)
-            rem -= tail_count
+        if rem > 0 && p_tail > 0.0
+            if αf == 1.0
+                tail_count = rem
+                rem = 0
+            elseif rem_prob > 0.0
+                p_cond = clamp(p_tail / rem_prob, 0.0, 1.0)
+                tail_count = _sample_keyed_binomial(noise, LANE_OBS_DELAY, cohort_u64, sub_u64, L + 1, rem, p_cond)
+                rem -= tail_count
+            end
         end
         rem_prob = max(0.0, rem_prob - p_tail)
     end

@@ -859,12 +859,13 @@ end
 
 @inline function draw_uniform(noise::DeterministicSellkeNoise, lane::UInt64,
                               entity_id::Integer, sub_id::Integer, step::Integer)::Float64
-    u_eid = UInt64(entity_id)
+    u_eid = entity_id isa UInt64 ? entity_id : reinterpret(UInt64, Int64(entity_id))
     lo = Int(u_eid & 0x0000_ffff_ffff_ffff)
     cls = Int(u_eid >> 48)
     s = Int(step)
-    sub = Int(sub_id)
-    sub_slot = sub >= 1000 ? (17 + (sub - 1000)) : max(0, sub)
+    sub_key = sub_id isa UInt64 ? sub_id : reinterpret(UInt64, Int64(sub_id))
+    sub = sub_key <= UInt64(typemax(Int)) ? Int(sub_key) : -1
+    sub_slot = sub >= 1000 ? (17 + (sub - 1000)) : (sub >= 0 ? sub : Int(sub_key & UInt64(63)))
     stage_idx = max(0, s - 1)
     n_a = length(_DET_WEYL_ALPHAS)
 
@@ -876,7 +877,6 @@ end
     dim = 1
     shift = 0.0
     use_vdc2 = false
-    sub_key = reinterpret(UInt64, Int64(sub))
     if lane == LANE_DWELL
         seq_idx = lo >= 1 ? lo : max(1, s)
         dim = 1 + ((sub_slot + 5 * stage_idx) % 32)
@@ -942,6 +942,21 @@ end
         seq_idx = max(1, s)
         dim = 63
         shift = _det_cp_shift(u_eid, sub_key, lane, noise.seed_offset)
+    elseif LANE_OBS_CAPTURE <= lane <= LANE_OBS_TEST
+        # Dedicated observation lanes (ADR-011 / E12 / E17): assign distinct irrationally
+        # independent √p Weyl coordinates to each conditional cell/step (`stage_idx`) while
+        # advancing `seq_idx` along `entity_id` / cohort index so multi-cell cohort draws
+        # are jointly equidistributed on [0, 1)^D without inter-cell correlation.
+        if stage_idx >= n_a
+            w = philox4x64_10(lane, u_eid, sub_key, UInt64(stage_idx),
+                              noise.seed_offset ⊻ 0x243f6a8885a308d3, UInt64(1))[1]
+            return uniform53(w)
+        end
+        raw_seq = (u_eid + UInt64(1)) & 0x0000_ffff_ffff_ffff
+        seq_idx = raw_seq == UInt64(0) ? 1 : Int(raw_seq)
+        dim = 1 + Int(((lane - LANE_OBS_CAPTURE) * UInt64(11) + UInt64(stage_idx)) % UInt64(n_a))
+        shift = _det_cp_shift(sub_key, UInt64(stage_idx), lane,
+                              noise.seed_offset ⊻ 0x9e3779b97f4a7c15)
     else
         seq_idx = max(1, s)
         dim = 64
@@ -1115,10 +1130,14 @@ next_replicate(noise::QMCSellkeNoise, rep::Integer) =
 
 @inline function _qmc_coord(noise::QMCSellkeNoise, lane::UInt64, entity_id::Integer,
                             sub_id::Integer, step::Integer)::Int
-    lo = Int(UInt64(entity_id) & 0x0000_ffff_ffff_ffff)
-    cls = Int(UInt64(entity_id) >> 48)
+    (lane == LANE_Q_ORD || lane == LANE_Q_IND || lane == LANE_DWELL) || return 0
+    u_eid = entity_id isa UInt64 ? entity_id : reinterpret(UInt64, Int64(entity_id))
+    lo = Int(u_eid & 0x0000_ffff_ffff_ffff)
+    cls = Int(u_eid >> 48)
     s = Int(step)
-    sub = Int(sub_id)
+    sub_u64 = sub_id isa UInt64 ? sub_id : reinterpret(UInt64, Int64(sub_id))
+    sub_u64 <= UInt64(typemax(Int)) || return 0
+    sub = Int(sub_u64)
     max_dim = noise.max_qmc_dim
     nc = noise.n_classes
     if lane == LANE_Q_ORD && cls == 0 && sub == 0 && 1 <= lo <= nc && s >= 1

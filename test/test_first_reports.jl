@@ -198,4 +198,45 @@ using Sellke
         @test_throws ArgumentError mark_first_report(noise, 1, 0.5, [1.0]; entity_id = 1, method = :bogus)
         @test_throws DomainError allocate_first_reports(noise, 1, -1, 0.5, [1.0])
     end
+
+    @testset "Codex ADR-011 audit regressions (E01, E12, E13, E17)" begin
+        # E01: Non-1-based AbstractVector inputs (e.g., Base.Slice(0:1)) work safely
+        h_slice = Base.Slice(0:1)  # values [0, 1], axes (0:1,)
+        m_sl = mark_first_report(SellkeNoise(1, 1), 0, 1.0, h_slice; entity_id = 1)
+        @test m_sl.captured && m_sl.delay == 1 && m_sl.report_step == 1
+        m_hz = mark_first_report_hazard(SellkeNoise(1, 1), 0, h_slice; entity_id = 1)
+        @test m_hz.captured && m_hz.delay == 1 && m_hz.report_step == 1
+        a_sl = allocate_first_reports(SellkeNoise(1, 1), 0, 10, 1.0, h_slice)
+        @test a_sl.lag_counts == [0, 10] && a_sl.never_count == 0
+
+        # E12: DeterministicSellkeNoise cohort draws match exact multinomial marginals & covariance
+        dn = DeterministicSellkeNoise()
+        z_det = [allocate_first_reports(dn, k, 1, 0.75, [1 / 3, 2 / 3]) for k in 1:20_000]
+        @test abs(sum(a -> a.lag_counts[1], z_det) / 20_000 - 0.25) < 0.01
+        @test abs(sum(a -> a.lag_counts[2], z_det) / 20_000 - 0.50) < 0.01
+        @test abs(sum(a -> a.never_count, z_det) / 20_000 - 0.25) < 0.01
+
+        z10 = [allocate_first_reports(dn, k, 10, 0.8, [0.2, 0.5, 0.3]) for k in 1:10_000]
+        x0 = Float64[a.lag_counts[1] for a in z10]
+        x1 = Float64[a.lag_counts[2] for a in z10]
+        μ0 = sum(x0) / length(x0); μ1 = sum(x1) / length(x1)
+        cov01 = sum((x0 .- μ0) .* (x1 .- μ1)) / (length(x0) - 1)
+        # Target Cov(Z0, Z1) = -10 * 0.16 * 0.40 = -0.64
+        @test abs(cov01 - (-0.64)) < 0.05
+
+        # E13: Accepted PMF rounding residual within 1e-9 NEVER produces :never when α == 1.0
+        h_res = [0.3, 0.6999999995]
+        a_res = allocate_first_reports(SellkeNoise(1, 529723), 1, 10_000, 1.0, h_res)
+        @test a_res.never_count == 0
+        @test sum(a_res.lag_counts) == 10_000
+        @test all(mark_first_report(SellkeNoise(1, r), 0, 1.0, h_res;
+                                    entity_id = 1, method = :hazard).captured for r in 1:500)
+
+        # E17: Large valid UInt32 stream_id = 2^31 works on DeterministicSellkeNoise & QMCSellkeNoise
+        for tape in (DeterministicSellkeNoise(), QMCSellkeNoise(7))
+            a_big = allocate_first_reports(tape, -1, 12, 0.75, [0.2, 0.3];
+                                           tail_prob = 0.5, stream_id = 2^31)
+            @test sum(a_big.lag_counts) + a_big.tail_count + a_big.never_count == 12
+        end
+    end
 end
