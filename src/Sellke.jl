@@ -33,6 +33,7 @@ include("solvers/hybrid.jl")
 include("solvers/network.jl")
 include("solvers/discrete.jl")
 include("problem.jl")
+include("solvers/discrete_branching.jl")
 include("episodes.jl")
 include("stratify.jl")
 include("observations.jl")
@@ -103,6 +104,8 @@ export SellkeMetadataKey, SellkeSystemMetadata, FlowSpec,
        SellkeFinalSize, FinalSizeResult, BetaInterval, RaoBlackwellResult,
        final_size, beta_interval, rao_blackwell_posterior,
        SellkeIndividual, SellkeOrderStat, SellkeNetwork, SellkeDiscrete, SellkeAuto,
+       DiscreteSimulationState, DiscreteCheckpoint,
+       start_discrete, advance_to!, checkpoint, fork_state, schedule_effect!, finalize_solution,
        reed_frost_rate,
        ScheduledIntervention, ContinuousFlow, AbstractHazardInversion,
        CalendarTimeInversion, AnalyticInversion, CHVInversion, ThinningInversion,

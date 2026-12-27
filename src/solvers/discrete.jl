@@ -1415,7 +1415,8 @@ function _discrete_wellmixed_inner_loop!(
     Λ_exp::Vector{Int},
     ΔΛ_val::Vector{Float64},
     ΔΛ_exp::Vector{Int},
-    h_exp_buf::Vector{Int}
+    h_exp_buf::Vector{Int},
+    stop_time::Float64 = t_end
 )::Bool where {FH, FB, FE, K, AM, L1 <: Union{Nothing, Level1Data}}
     groups = plan.groups
     groups_by_class = plan.groups_by_class
@@ -1434,8 +1435,16 @@ function _discrete_wellmixed_inner_loop!(
 
     horizon_ref = isfinite(t_end) ? max(0.0, t_end - t0) : dt
     step_range_wm = _build_discrete_step_range(t0, dt, t_end)
-    while st.t < t_end - _discrete_time_tol(max(abs(st.t), abs(t0)), dt, horizon_ref)
+    stop_lim = min(t_end, stop_time)
+    while st.t < stop_lim - _discrete_time_tol(max(abs(st.t), abs(t0)), dt, horizon_ref)
         t = st.t
+        if stop_lim < t_end
+            t_peek = _discrete_step_time(step_range_wm, t0, dt, st.step_idx + 1, t_end)
+            tol_peek = _discrete_time_tol(max(abs(t_peek), abs(t0)), dt, horizon_ref)
+            if t_peek > stop_lim + tol_peek
+                return false
+            end
+        end
         # 0. Drain any instantaneous (zero-duration) autonomous exits already due at t before evaluating hazards
         _drain_discrete_zero_exits!(
             event_heap, t, 0.0, false,
