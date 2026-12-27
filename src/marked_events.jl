@@ -587,6 +587,16 @@ end
 
 # Relative-offset exact inversion on compensated [τa, τb] for ConstantHazard (W02, W06, W07, W09, X10, X11)
 # 106-bit relative-offset integration & inversion for ConstantHazard (W02, W06-W09, X10-X11, Y07)
+@inline function _rat_to_dd_exact(r::Rational{BigInt})::Tuple{Float64, Float64}
+    r == 0 && return (0.0, 0.0)
+    return setprecision(BigFloat, 256) do
+        v = BigFloat(r)
+        hi = Float64(v)
+        lo = Float64(v - BigFloat(hi))
+        _dd_twosum(hi, lo)
+    end
+end
+
 @inline function _invert_hazard_rel_dd2(h::ConstantHazard, mark, t0::Float64,
                                         τa_hi::Float64, τa_lo::Float64,
                                         τb_hi::Float64, τb_lo::Float64,
@@ -604,6 +614,19 @@ end
     r_ef = _ef(h.rate)
     H_ef = _ef_mul(r_ef, L_ef)
     isinf(target_hi) && return (false, _ef_to_f64(H_ef), 0.0)
+    if t_base_bf === nothing && target_exact_r !== nothing && isfinite(h.rate) && 1e-15 <= abs(h.rate) <= 1e12
+        τa_r = Rational{BigInt}(τa_hi) + Rational{BigInt}(τa_lo)
+        τb_r = Rational{BigInt}(τb_hi) + Rational{BigInt}(τb_lo)
+        τ_r = τa_r + target_exact_r // Rational{BigInt}(h.rate)
+        τ_r > τb_r && return (false, _ef_to_f64(H_ef), 0.0)
+        h_hi, h_lo = _rat_to_dd_exact(τ_r)
+        if _dd_gt(h_hi, h_lo, τb_hi, τb_lo)
+            return (true, τb_hi, τb_lo)
+        elseif _dd_lt(h_hi, h_lo, τa_hi, τa_lo)
+            return (true, τa_hi, τa_lo)
+        end
+        return (true, h_hi, h_lo)
+    end
     _exact_rate_span_cmp(h.rate, d_hi, d_lo, target_hi, target_lo) < 0 && return (false, _ef_to_f64(H_ef), 0.0)
     dt_hi, dt_lo = _dd_div_f64(target_hi, target_lo, h.rate)
     h_hi, h_lo = _dd_add(τa_hi, τa_lo, dt_hi, dt_lo)
@@ -1784,8 +1807,29 @@ function _invert_hazard_rel_dd2(h::QuadraticRampHazard, mark, t0::Float64,
         u_seg = if rem_bf <= 0
             BigFloat(0)
         elseif seg_v == 0
-            rate_bf = a_bf + (seg_x * seg_x) / (2 * w_bf)
-            rate_bf > 0 ? clamp(rem_bf / rate_bf, BigFloat(0), seg_L) : seg_L
+            if t_base_bf === nothing && target_exact_r !== nothing && !isinf(target_hi)
+                t0_r = Rational{BigInt}(_canon_time(t0))
+                ta_r = t0_r + Rational{BigInt}(τa_hi) + Rational{BigInt}(τa_lo)
+                t_seg_a_r = seg_a == ta_bf ? ta_r : Rational{BigInt}(ks[seg])
+                val_r = seg <= 0 ? (Rational{BigInt}(opt.values[1]) + Rational{BigInt}(opt.value_lo[1])) :
+                        (seg >= nk ? (Rational{BigInt}(opt.values[nk]) + Rational{BigInt}(opt.value_lo[nk])) :
+                         (Rational{BigInt}(opt.values[seg]) + Rational{BigInt}(opt.value_lo[seg])))
+                x_r = Rational{BigInt}(z) - val_r
+                rate_r = (Rational{BigInt}(bf) - Rational{BigInt}(rf)) + (x_r * x_r) // (2 * Rational{BigInt}(wf))
+                if rate_r > 0
+                    H_pre = t_seg_a_r > ta_r ? _quad_integral_exact_rat(opt, z, bf, rf, wf, ta_r, t_seg_a_r) : Rational{BigInt}(0)
+                    rem_r = target_exact_r - H_pre
+                    t_hit_r = rem_r <= 0 ? t_seg_a_r : (t_seg_a_r + rem_r // rate_r)
+                    exact_stat_hit = true
+                    t_stat_hit_rat = t_hit_r - t0_r
+                end
+            end
+            if exact_stat_hit
+                BigFloat(0)
+            else
+                rate_bf = a_bf + (seg_x * seg_x) / (2 * w_bf)
+                rate_bf > 0 ? clamp(rem_bf / rate_bf, BigFloat(0), seg_L) : seg_L
+            end
         else
             lo_u = BigFloat(0)
             hi_u = seg_L
@@ -2669,30 +2713,64 @@ struct MarkedPopulationSolution{ID, M, C}
     has_unrecorded_removals::Bool
 end
 
-MarkedPopulationSolution{ID, M, C}(t, n, census, events, individuals, pedigree,
-                                   retcode, first_ext, n_events, coupling_guarantee) where {ID, M, C} =
-    MarkedPopulationSolution{ID, M, C}(
+function _legacy_obs_max_time(events, individuals)::Float64
+    t_obs = -Inf
+    if events !== nothing
+        for ev in events
+            tf = Float64(ev.time)
+            isfinite(tf) && tf > t_obs && (t_obs = tf)
+        end
+    end
+    for ind in individuals
+        tf = Float64(ind.birth_time)
+        isfinite(tf) && tf > t_obs && (t_obs = tf)
+    end
+    return t_obs
+end
+
+function MarkedPopulationSolution{ID, M, C}(t, n, census, events, individuals, pedigree,
+                                            retcode, first_ext, n_events, coupling_guarantee) where {ID, M, C}
+    t_obs_hist = _legacy_obs_max_time(events, individuals)
+    t0_inf = isempty(t) ? (isfinite(t_obs_hist) ? t_obs_hist : 0.0) : Float64(t[1])
+    t_grid_end = isempty(t) ? -Inf : Float64(t[end])
+    has_later_hist = isfinite(t_obs_hist) && (isempty(t) || t_obs_hist > t_grid_end)
+    t_reached_inf = max(t0_inf, isempty(t) ? t0_inf : t_grid_end, isfinite(t_obs_hist) ? t_obs_hist : t0_inf)
+    # D04 / D05: If retained events/births occur strictly after t[end], sparse saveat hides the true horizon -> uncertified
+    t_complete_inf = (retcode != SciMLBase.ReturnCode.MaxIters) && !has_later_hist
+    return MarkedPopulationSolution{ID, M, C}(
         t, n, census, events, individuals, pedigree, retcode, first_ext, n_events, coupling_guarantee,
-        isempty(t) ? (0.0, 0.0) : (t[1], t[end]),
+        (t0_inf, t_reached_inf),
         IndividualRecord{ID, M}[],
-        isempty(t) ? 0.0 : t[end],
+        t_reached_inf,
         nothing,
-        retcode != SciMLBase.ReturnCode.MaxIters,
+        t_complete_inf,
         nothing,
-        _ExactTS(isempty(t) ? 0.0 : Float64(t[end])),
+        _ExactTS(t_reached_inf),
         false,
         events === nothing,
     )
+end
 
-MarkedPopulationSolution{ID, M, C}(t, n, census, events, individuals, pedigree,
-                                   retcode, first_ext, n_events, coupling_guarantee,
-                                   tspan, initial_founders) where {ID, M, C} =
-    MarkedPopulationSolution{ID, M, C}(
+function MarkedPopulationSolution{ID, M, C}(t, n, census, events, individuals, pedigree,
+                                            retcode, first_ext, n_events, coupling_guarantee,
+                                            tspan, initial_founders) where {ID, M, C}
+    t0_f = Float64(tspan[1])
+    t1_f = Float64(tspan[2])
+    # D03 / D05: On truncated solves (MaxIters), never fabricate t_reached = tspan[2]; infer bounded observed time and mark uncertified
+    is_trunc = (retcode == SciMLBase.ReturnCode.MaxIters)
+    t_reached_inf = if is_trunc
+        t_obs = max(isempty(t) ? -Inf : Float64(t[end]), _legacy_obs_max_time(events, individuals))
+        isfinite(t_obs) ? clamp(t_obs, min(t0_f, t1_f), max(t0_f, t1_f)) : t0_f
+    else
+        t1_f
+    end
+    return MarkedPopulationSolution{ID, M, C}(
         t, n, census, events, individuals, pedigree, retcode, first_ext, n_events, coupling_guarantee,
-        tspan, initial_founders, tspan[2], nothing, retcode != SciMLBase.ReturnCode.MaxIters, nothing,
-        _ExactTS(Float64(tspan[2])), false,
+        tspan, initial_founders, t_reached_inf, nothing, !is_trunc, nothing,
+        _ExactTS(t_reached_inf), false,
         events === nothing,
     )
+end
 
 # Z14 / A10 / B06: Backwards-compatible 16-, 17-, and 18-argument constructors (conservative completeness default when history is absent)
 function MarkedPopulationSolution{ID, M, C}(t, n, census, events, individuals, pedigree,
@@ -3562,7 +3640,7 @@ function to_newick(sol::MarkedPopulationSolution{ID, M, C};
         throw(ArgumentError("Cannot export phylogeny at t_end = $(t_end) beyond completed simulation time t_reached = $(sol.t_reached) (retcode = $(sol.retcode))."))
     end
     if cmp_hor == 0 && !sol.t_reached_complete
-        throw(ArgumentError("Cannot export phylogeny at t_end = $(something(t_end, sol.t_reached)): simulation stopped with $(sol.retcode) before completing simultaneous events at t = $(sol.t_reached)."))
+        throw(ArgumentError("Cannot export phylogeny at t_end = $(something(t_end, sol.t_reached)): simulation horizon completion at t = $(sol.t_reached) (retcode = $(sol.retcode)) is not certified (a simultaneous batch may have been interrupted or the completed simulation horizon was not retained)."))
     end
     if cmp_hor < 0 && sol.events === nothing && sol.lifecycle === nothing
         throw(ArgumentError("Historical `to_newick(..., t_end = $t_end)` for t_end < t_reached = $(sol.t_reached) requires `save_pedigree = true` or `save_events = true` so individual introduction and removal times are recorded."))

@@ -2279,3 +2279,124 @@ end
     @test err_c07 isa ArgumentError
     @test occursin("cannot be ruled out", sprint(showerror, err_c07))
 end
+
+@testset "Pass 9 Verification Audit Regressions (D01-D05)" begin
+    noise_d = SellkeNoise(1, 1)
+    Fd(i, z = 0.0) = IndividualRecord(i, founder_lineage_key(i), z)
+    Ed(l, i = 1) = draw_exp(noise_d, l, founder_lineage_key(i), 1)
+    Bd(i) = Ed(LANE_MARK_BIRTH, i)
+    Cd(i) = Ed(LANE_MARK_DEATH_CROWDING, i)
+    Dd(i) = Ed(LANE_MARK_DEATH_INTRINSIC, i)
+    Pd(fs; kw...) = MarkedPopulationProblem(;
+        initial_individuals = fs,
+        noise = noise_d,
+        tspan = (0.0, 1.0),
+        clock_structure = SeparableClock(),
+        offspring_mark = (args...) -> 0.0,
+        kw...,
+    )
+    configs_d = (
+        (SeparableClock(), MarkedScanSolver),
+        (SeparableClock(), MarkedHeapSolver),
+        (GeneralClock(), MarkedScanSolver),
+    )
+
+    # D01-A: Stationary crowding ramp interrupted by stochastic birth (372-bit rational denominator) dies at exact 0.5 across all configs & horizons
+    ramp_d(b, opt) = QuadraticRampHazard(b = 0.0, r = 0.0, w = 3 * b, trait_of = x -> 6 * b, optimum = opt)
+    for T_d01 in (0.5, 1.0), has_k in (false, true)
+        for (cs, Alg) in configs_d, tol in (0.0, 1e-10)
+            p = Pd(
+                [Fd(7, 1.0)];
+                tspan = (0.0, T_d01),
+                birth_rate = (r, s, t) -> 7 * r.mark,
+                crowding_integral = ramp_d(Cd(7), ramp_hold_optimum(speed = 12 * Cd(7), stop = 0.5)),
+                hazard_knots_fn = has_k ? (e -> (0.5,)) : nothing,
+                clock_structure = cs,
+            )
+            sv = T_d01 == 0.5 ? [0.0, 0.5] : [0.0, 0.5, 1.0]
+            s = solve(p, Alg(tie_tol = tol); save_events = true, saveat = sv, census_timing = :post_action)
+            @test length(s.events) == 2
+            @test s.events[1].kind === :birth && s.events[2].kind === :death_crowding && s.events[2].time == 0.5
+            @test s.n == (T_d01 == 0.5 ? [1, 1] : [1, 1, 1])
+        end
+    end
+
+    # D01-B: Early environment replacement at 1e-6 (260/262-bit denominators) preserves stationary birth & intrinsic action precedence
+    opt_d01(b, t_stop) = (optimum = ramp_hold_optimum(speed = 12 * b, stop = t_stop),)
+    for (cs, Alg) in configs_d, tol in (0.0, 1e-10)
+        b22 = Bd(22)
+        ab = MarkedAction(1e-6, c -> set_environment!(c, opt_d01(b22, 0.5)))
+        sb = solve(Pd([Fd(22)]; environment = opt_d01(b22, 2.0), birth_hazard = ramp_d(b22, nothing),
+                      actions = [ab], clock_structure = cs), Alg(tie_tol = tol); save_events = true)
+        @test [(e.kind, e.time) for e in sb.events] == [(:action, 1e-6), (:birth, 0.5)]
+
+        d22 = Dd(22)
+        ad = MarkedAction(1e-6, c -> set_environment!(c, opt_d01(d22, 0.5)))
+        sd = solve(Pd([Fd(22)]; environment = opt_d01(d22, 2.0), intrinsic_hazard = ramp_d(d22, nothing),
+                      actions = [ad, MarkedAction(0.5, c -> cull!(c, r -> true))], clock_structure = cs),
+                   Alg(tie_tol = tol); save_events = true)
+        @test [(e.kind, e.time) for e in sd.events] == [(:action, 1e-6), (:cull, 0.5), (:action, 0.5)]
+    end
+
+    # D02: Successful scalar deadlines reconcile exact crossing coordinates across census boundaries & historical Newick
+    d02_cases = (
+        (:birth, 4, 0.04, 1.0, :pre_action, [1, 1], "(ind_2:0.0,ind_1:0.0);"),
+        (:crowd, 1, 0.015, 1.0, :pre_action, [1, 1], "(ind_1:1.0);"),
+        (:birth, 7, 0.05, 1.01, :post_action, [1, 2], "(ind_2:0.0,ind_1:0.0);"),
+    )
+    for (chan, fid, x, T_end, ctim, exp_n, exp_nwk) in d02_cases
+        v = chan === :birth ? Bd(fid) : Cd(fid)
+        rate_fn = t -> t < x ? 2 * v : (t < 2 * x ? 0.0 : v)
+        ks = T_end == 1.0 ? [x, 2 * x] : [x, 2 * x, 1.0]
+        kw_ch = chan === :birth ? (; birth_rate = (r, s, t) -> rate_fn(t)) : (; crowding_rate = (s, t) -> rate_fn(t))
+        for (cs, Alg) in configs_d, tol in (0.0, 1e-10)
+            p = Pd([Fd(fid)]; tspan = (0.0, T_end), hazard_knots_fn = e -> ks, clock_structure = cs, kw_ch...)
+            s = solve(p, Alg(tie_tol = tol); saveat = [0.0, 1.0], save_events = true, save_pedigree = true, census_timing = ctim)
+            @test length(s.events) == 1 && s.events[1].time == 1.0
+            @test s.n == exp_n
+            @test to_newick(s; t_end = 1.0) == exp_nwk
+        end
+    end
+
+    # D03: Legacy arity-12 constructor on MaxIters truncated solve does not fabricate t_reached = tspan[2]
+    p_d03 = Pd([Fd(1), Fd(2)]; birth_rate = (r, s, t) -> 2 * Bd(r.id))
+    s_d03 = solve(p_d03, MarkedScanSolver(max_events = 1); save_events = true)
+    @test s_d03.retcode == SciMLBase.ReturnCode.MaxIters && s_d03.t_reached == 0.5 && !s_d03.t_reached_complete
+    args12 = ntuple(i -> getfield(s_d03, i), 12)
+    for z in (MarkedPopulationSolution(args12...), typeof(s_d03)(args12...))
+        @test z.t_reached == 0.5 && !z.t_reached_complete
+        @test_throws ArgumentError to_newick(z)
+        @test_throws ArgumentError to_newick(z; t_end = 0.5)
+        @test_throws ArgumentError to_newick(z; t_end = 0.75)
+        @test to_newick(z; t_end = 0.25) == "(ind_1:0.25,ind_2:0.25);"
+    end
+
+    # D04: Legacy arity-10 constructor on sparse saveat does not silently truncate recorded later births
+    s_d04 = solve(Pd([Fd(1)]; birth_rate = (r, s, t) -> Bd(1)), MarkedScanSolver(); saveat = [0.0, 0.5], save_events = true)
+    args10 = ntuple(i -> getfield(s_d04, i), 10)
+    for z in (MarkedPopulationSolution(args10...), typeof(s_d04)(args10...))
+        @test z.t_reached == 1.0 && !z.t_reached_complete
+        @test_throws ArgumentError to_newick(z)
+        @test to_newick(z; t_end = 0.5) == "(ind_1:0.5);"
+    end
+
+    # D05: Conservative completion rejection uses uncertainty-aware diagnostic wording
+    p_d05 = Pd([Fd(1), Fd(2)]; birth_rate = (r, s, t) -> r.id == 1 ? 2 * Bd(1) : Bd(2))
+    s_d05 = solve(p_d05, MarkedScanSolver(max_events = 1); saveat = [0.0, 0.5, 1.0], save_events = true)
+    @test s_d05.retcode == SciMLBase.ReturnCode.MaxIters && s_d05.t_reached == 0.5 && s_d05.t_reached_complete
+    for n_args in (10, 12, 14)
+        args_n = ntuple(i -> getfield(s_d05, i), n_args)
+        for z in (MarkedPopulationSolution(args_n...), typeof(s_d05)(args_n...))
+            err_d05 = try
+                to_newick(z)
+                nothing
+            catch ex
+                ex
+            end
+            @test err_d05 isa ArgumentError
+            msg_d05 = sprint(showerror, err_d05)
+            @test occursin("not certified", msg_d05)
+            @test !occursin("before completing simultaneous events", msg_d05)
+        end
+    end
+end

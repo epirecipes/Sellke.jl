@@ -436,7 +436,23 @@ function _select_mate_authoritative(mate_selector,
     throw(ArgumentError("mate_selector returned individual $(mate_cand.id) which is not living in the current population at t=$t."))
 end
 
-# Shared compensated-time birth deadline helper with 106-bit residual & exact comparison (W07, W09, X10, X11, Y04, Y07, Z04)
+@noinline function _exact_const_deadline_dd(τ_ref_hi::Float64, τ_ref_lo::Float64,
+                                            τ_end_hi::Float64, τ_end_lo::Float64,
+                                            E_exact_r::Rational{BigInt}, rate::Float64)::Tuple{Bool, Float64, Float64}
+    τ_ref_r = Rational{BigInt}(τ_ref_hi) + Rational{BigInt}(τ_ref_lo)
+    τ_end_r = Rational{BigInt}(τ_end_hi) + Rational{BigInt}(τ_end_lo)
+    τ_r = τ_ref_r + E_exact_r // Rational{BigInt}(rate)
+    τ_r > τ_end_r && return (false, Inf, 0.0)
+    h_hi, h_lo = _rat_to_dd_exact(τ_r)
+    if _dd_gt(h_hi, h_lo, τ_end_hi, τ_end_lo)
+        return (true, τ_end_hi, τ_end_lo)
+    elseif _dd_lt(h_hi, h_lo, τ_ref_hi, τ_ref_lo)
+        return (true, τ_ref_hi, τ_ref_lo)
+    end
+    return (true, h_hi, h_lo)
+end
+
+# Shared compensated-time birth deadline helper with 106-bit residual & exact comparison (W07, W09, X10, X11, Y04, Y07, Z04, D02)
 function _compute_birth_deadline_rel_dd(prob::MarkedPopulationProblem,
                                         rec::IndividualRecord,
                                         state::Union{Nothing, MarkedPopulationState},
@@ -459,6 +475,9 @@ function _compute_birth_deadline_rel_dd(prob::MarkedPopulationProblem,
         if prob.birth_hazard isa ConstantHazard
             r = prob.birth_hazard.rate
             r <= 0.0 && return (false, Inf, 0.0)
+            if t_sub_bf === nothing && E_exact_r !== nothing && _f64_rat_safe(r)
+                return _exact_const_deadline_dd(τ_ref_hi, τ_ref_lo, T_end_hi, T_end_lo, E_exact_r, r)
+            end
             _exact_rate_span_cmp(r, d_hi, d_lo, E_hi, E_lo) < 0 && return (false, Inf, 0.0)
             dt_hi, dt_lo = _dd_div_f64(E_hi, E_lo, r)
             h_hi, h_lo = _dd_add(τ_ref_hi, τ_ref_lo, dt_hi, dt_lo)
@@ -479,6 +498,9 @@ function _compute_birth_deadline_rel_dd(prob::MarkedPopulationProblem,
                                             E_hi, E_lo, t_sub_bf)
     else
         bi <= 0.0 && return (false, Inf, 0.0)
+        if t_sub_bf === nothing && E_exact_r !== nothing && _f64_rat_safe(bi)
+            return _exact_const_deadline_dd(τ_ref_hi, τ_ref_lo, T_end_hi, T_end_lo, E_exact_r, bi)
+        end
         # X10 / X11: Exact real-number comparison rate * (d_hi + d_lo) >= (E_hi + E_lo)
         _exact_rate_span_cmp(bi, d_hi, d_lo, E_hi, E_lo) < 0 && return (false, Inf, 0.0)
         dt_hi, dt_lo = _dd_div_f64(E_hi, E_lo, bi)
@@ -719,9 +741,9 @@ end
     end
 end
 
-# B03: Exact Rational{BigInt} helpers for crowding/birth/intrinsic boundary exposure & residuals (zero cost on normal stochastic steps)
+# B03 / D01: Exact Rational{BigInt} helpers for crowding/birth/intrinsic boundary exposure & residuals (4096-bit denominator supports ordinary cubic quadratic segments)
 @inline function _rat_size_ok(r::Rational{BigInt})::Bool
-    return ndigits(denominator(r); base = 2) <= 256 && ndigits(numerator(r); base = 2) <= 512
+    return ndigits(denominator(r); base = 2) <= 4096 && ndigits(numerator(r); base = 2) <= 8192
 end
 
 @inline function _f64_rat_safe(x::Float64)::Bool
@@ -1162,6 +1184,18 @@ end
     return (hi, tdi_hi, tdi_lo)
 end
 
+@noinline function _exact_crowd_const_deadline_dd(τ_base_hi::Float64, τ_base_lo::Float64,
+                                                  τh_hi::Float64, τh_lo::Float64,
+                                                  C_rel_rat::Rational{BigInt},
+                                                  Tc_hi::Float64, Tc_lo::Float64,
+                                                  Tc_rat::Union{Nothing, Rational{BigInt}},
+                                                  rate_c::Float64)::Tuple{Bool, Float64, Float64}
+    tc_ex = Tc_rat === nothing ? (Rational{BigInt}(Tc_hi) + Rational{BigInt}(Tc_lo)) : Tc_rat
+    rc_ex = tc_ex - C_rel_rat
+    rc_ex <= 0 && return (true, τ_base_hi, τ_base_lo)
+    return _exact_const_deadline_dd(τ_base_hi, τ_base_lo, τh_hi, τh_lo, rc_ex, rate_c)
+end
+
 @inline function _crowding_candidate_certified_rel_dd(prob::MarkedPopulationProblem,
                                                       state_cur::Union{Nothing, MarkedPopulationState},
                                                       sl::Int, mark, n_alive::Int, env,
@@ -1189,6 +1223,19 @@ end
         C_rel_hi, C_rel_lo, Tc_hi, Tc_lo, t_sub_bf, rc_inv_r
     )
     if has_rat && (prob.crowding_integral === nothing || _supports_rel_dd(prob.crowding_integral))
+        if hit_c && (prob.crowding_integral === nothing || prob.crowding_integral isa ConstantHazard)
+            rate_c = prob.crowding_integral === nothing ? c_rate : prob.crowding_integral.rate
+            if rate_c > 0.0 && _f64_rat_safe(rate_c)
+                # D02: Reconcile successful scalar crowding deadlines near any Float64 boundary (e.g. saveat/knot/horizon) via exact rational root
+                s_hi, s_lo = _dd_add(t_orig, 0.0, dc_hi, dc_lo)
+                if abs(dc_lo) <= 1e-24 * max(1.0, abs(dc_hi)) || abs(s_lo) <= 1e-24 * max(1.0, abs(s_hi))
+                    hit_c, dc_hi, dc_lo = _exact_crowd_const_deadline_dd(
+                        τ_base_hi, τ_base_lo, τh_hi, τh_lo, C_rel_rat::Rational{BigInt},
+                        Tc_hi, Tc_lo, Tc_rat, rate_c
+                    )
+                end
+            end
+        end
         if !hit_c && _dd_lt(τ_base_hi, τ_base_lo, τh_hi, τh_lo)
             if _check_crowd_horizon_hit(prob, sl, mark, n_alive, env, c_rate, t_orig,
                                         τ_base_hi, τ_base_lo, C_rel_hi, C_rel_lo, C_rel_rat::Rational{BigInt},
