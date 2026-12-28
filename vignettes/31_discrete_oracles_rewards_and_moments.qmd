@@ -1,0 +1,347 @@
+---
+title: "31. Action-Indexed Discrete Oracles, Transition-Reward Moments & Staged Model Fluctuations"
+subtitle: "Action-indexed exact DTMC oracles on a common state space, multi-day epoch composition with chain-rule sensitivities, incidence-augmented (S, I, R, C) kernels, cancellation-free Sobel Law-of-Total-Variance reward DP, cross-time incidence covariances, and Catalyst discrete linear-noise moment extraction"
+engine: julia
+---
+
+## Overview
+
+Vignettes 27 and 28 introduced `SellkeDiscrete` alongside the single-regime finite-state synchronous binomial SIR oracle (`build_discrete_sir_oracle`) and the 3-state SIR fluctuation covariance recursion (`discrete_fluctuation_covariance`). Adaptive surveillance and sequential epidemic decision problems require four additional exact, reusable mathematical primitives (ADR-012 / S4):
+
+1. **Action-indexed exact DTMC oracles & multi-day epoch composition** (`build_action_indexed_sir_oracle`, `compose_epoch_kernel`): build one `ExactDiscreteOracle` per admissible intervention action on a **strictly shared** $(S, I, R)$ state ordering and compose chronological multi-day epochs $P_{\text{epoch}} = P_{a_1} \cdots P_{a_m}$ with exact chain-rule parameter sensitivities.
+2. **Incidence-augmented joint kernels** (`build_incidence_augmented_sir_oracle`, `reset_epoch_incidence`, `discrete_augmented_propagate`): propagate the exact joint distribution of $(S_k, I_k, R_k, C_k)$—tracking either single-step incidence (`mode = :step`) or multi-day cumulative epoch incidence (`mode = :epoch`)—whenever observations or rewards depend on intermediate incidence rather than endpoints alone.
+3. **Exact cumulative transition-reward moments, cross-covariances & sensitivities** (`discrete_transition_reward_moments`, `discrete_transition_reward_covariance`, `discrete_path_reward_moments`): compute exact $\mathbb{E}[W]$, $\mathrm{Var}(W)$, $\mathrm{Cov}(W_1, W_2)$, and analytical gradients $\partial_\theta \mathbb{E}[W]$, $\partial_\theta \mathrm{Var}(W)$ via Sobel's (1982) cancellation-free Law-of-Total-Variance backward dynamic program, validated directly against independent path enumeration.
+4. **Catalyst/Sellke discrete linear-noise moment extraction** (`discrete_model_moments`): extract the deterministic discrete mean-field trajectory $x_{k+1} = F(x_k)$, exact symbolic Jacobians $DF(x_k)$, conditional Multinomial competing-exit reaction innovation covariances $R_k$ evaluated along $x_k$, Gaussian linear-noise state covariances $\Sigma_{k+1} = DF(x_k)\Sigma_k DF(x_k)^\top + V_k$, and martingale vs. endogenous-feedback score variances directly from arbitrary autonomous geometric or staged Catalyst models (e.g., Erlang SEIR with competing recovery/mortality exits, in both `:exp_survival` and `:probability` modes).
+
+These exact primitives build on classical chain-binomial Markov chains (Bailey 1957; Ball 2019), Bellman variance recursions (Sobel 1982; Puterman 1994), and discrete linear-noise approximations (McVinish & Pollett 2012), while keeping `Sellke.jl` completely decoupled from downstream inference or decision packages.
+
+---
+
+## 1. Action-Indexed Oracles & Chronological Multi-Day Epoch Composition
+
+Consider a small closed population ($S_0 = 5$, $I_0 = 1$, $N = 6$, $\Delta = 1\text{ day}$) with four admissible daily control actions scaling a baseline $(\beta_0, \gamma_0) = (0.75, 0.25)$:
+
+- `:baseline` — $(\beta_0, \gamma_0)$
+- `:moderate` — $(0.6\,\beta_0, \gamma_0)$
+- `:lockdown` — $(0.25\,\beta_0, \gamma_0)$
+- `:rapid_iso` — $(0.6\,\beta_0, 1.8\,\gamma_0)$
+
+Every action shares the exact same canonical `(S, I, R)` state vector so transition matrices can be composed in chronological order and differentiated with respect to the shared baseline parameters $(\beta_0, \gamma_0)$ via chain-rule weights:
+
+```{julia}
+using Sellke, Catalyst, Distributions, LinearAlgebra, Random, SciMLBase, Statistics
+
+S0, I0, N, dt = 5, 1, 6, 1.0
+β0, γ0 = 0.75, 0.25
+
+ao = build_action_indexed_sir_oracle(S0, I0, [
+    :baseline  => (β = β0,        γ = γ0),
+    :moderate  => (β = 0.6 * β0,  γ = γ0),
+    :lockdown  => (β = 0.25 * β0, γ = γ0),
+    :rapid_iso => (β = 0.6 * β0,  γ = 1.8 * γ0),
+]; N = N, dt = dt)
+
+println(ao)
+println("Shared state count: ", length(ao.states), ", initial state: ", ao.states[ao.initial_index])
+
+# Compare early vs. late lockdown over a 4-day epoch (non-commutativity of action order!)
+sched_early = [:lockdown, :lockdown, :baseline, :baseline]
+sched_late  = [:baseline, :baseline, :lockdown, :lockdown]
+wβ_early = [0.25, 0.25, 1.0, 1.0]
+wβ_late  = [1.0,  1.0,  0.25, 0.25]
+
+ep_early = compose_epoch_kernel(ao, sched_early; dβ_weights = wβ_early)
+ep_late  = compose_epoch_kernel(ao, sched_late;  dβ_weights = wβ_late)
+
+f_cases = st -> Float64(S0 - st[1])
+res_early = discrete_oracle_propagate(ep_early, 1; param = :β, f = f_cases)
+res_late  = discrete_oracle_propagate(ep_late,  1; param = :β, f = f_cases)
+
+println("\n4-day expected secondary cases (action-order non-commutativity):")
+println("  Early lockdown [:lockdown, :lockdown, :baseline, :baseline] : E[C] = ",
+        round(res_early.expectation; digits = 5), ", ∂E[C]/∂β₀ = ", round(res_early.gradient; digits = 5))
+println("  Late  lockdown [:baseline, :baseline, :lockdown, :lockdown] : E[C] = ",
+        round(res_late.expectation; digits = 5),  ", ∂E[C]/∂β₀ = ", round(res_late.gradient; digits = 5))
+
+# Verify exact chain-rule derivative against central finite differences
+h = 1e-6
+ao_p = build_action_indexed_sir_oracle(S0, I0, [
+    :baseline => (β0 + h, γ0), :lockdown => (0.25 * (β0 + h), γ0)]; N = N, dt = dt)
+ao_m = build_action_indexed_sir_oracle(S0, I0, [
+    :baseline => (β0 - h, γ0), :lockdown => (0.25 * (β0 - h), γ0)]; N = N, dt = dt)
+fd_early = (discrete_oracle_propagate(compose_epoch_kernel(ao_p, sched_early), 1; f = f_cases).expectation -
+            discrete_oracle_propagate(compose_epoch_kernel(ao_m, sched_early), 1; f = f_cases).expectation) / (2h)
+println("  Central FD check on ∂E[C]/∂β₀ (early) : ", round(fd_early; digits = 5),
+        " (|err| = ", round(abs(res_early.gradient - fd_early); sigdigits = 2), ")")
+```
+
+---
+
+## 2. Incidence-Augmented `(S, I, R, C)` Kernels Across Multi-Day Epochs
+
+An endpoint state distribution over $(S_K, I_K, R_K)$ determines the *total* cumulative infections $S_0 - S_K$, but cannot separate daily incidence $C_k$ or within-epoch incidence when conditioning on surveillance reports between review dates. `build_incidence_augmented_sir_oracle` builds the exact joint kernel on $(S, I, R, C)$ in two modes:
+
+- `mode = :step`: `C` records new infections on the most recent step.
+- `mode = :epoch`: `C` accumulates infections across multiple days within a review epoch and resets cleanly via `reset_epoch_incidence` at epoch boundaries.
+
+```{julia}
+aug_step  = build_incidence_augmented_sir_oracle(S0, I0, β0, γ0; N = N, dt = dt, mode = :step)
+aug_epoch = build_incidence_augmented_sir_oracle(S0, I0, β0, γ0; N = N, dt = dt, mode = :epoch)
+
+println(aug_step)
+println(aug_epoch)
+
+# Exact daily incidence distribution & sensitivity on Day 3
+day3 = discrete_augmented_propagate(aug_step, 3; param = :β, f = st -> Float64(st[4]))
+println("\nDay-3 incidence PMF P(C_3 = c), c = 0..$S0:")
+println("  ", round.(day3.incidence_pmf; digits = 4))
+println("  E[C_3] = ", round(day3.expectation; digits = 5),
+        ", ∂E[C_3]/∂β = ", round(day3.gradient; digits = 5))
+
+# Exact two-epoch propagation (Days 1-2, linearly reset BOTH pmf and dpmf, Days 3-4)
+ep1 = discrete_augmented_propagate(aug_epoch, 2; param = :β, f = st -> Float64(st[4]))
+rst = reset_epoch_incidence(aug_epoch, ep1)
+ep2 = discrete_augmented_propagate(aug_epoch, 2; param = :β,
+                                   init_dist = rst.pmf, init_ddist = rst.dpmf,
+                                   f = st -> Float64(st[4]))
+
+println("\nTwo consecutive 2-day review epochs (exact incidence law & sensitivity):")
+println("  Epoch 1 (Days 1-2): E[C_ep1] = ", round(ep1.expectation; digits = 5),
+        ", ∂E[C_ep1]/∂β = ", round(ep1.gradient; digits = 5),
+        ", PMF = ", round.(ep1.incidence_pmf; digits = 4))
+println("  Epoch 2 (Days 3-4): E[C_ep2] = ", round(ep2.expectation; digits = 5),
+        ", ∂E[C_ep2]/∂β = ", round(ep2.gradient; digits = 5),
+        ", PMF = ", round.(ep2.incidence_pmf; digits = 4))
+
+# Consistency check: marginal (S, I, R) distribution & sensitivity match ExactDiscreteOracle to machine precision
+base_day4 = discrete_oracle_propagate(ao[:baseline], 4; param = :β)
+println("  Max |augmented state_pmf - base pmf| at Day 4: ",
+        round(maximum(abs.(ep2.state_pmf .- base_day4.pmf)); sigdigits = 2))
+println("  Epoch-sum gradient check ∂E[C_ep1+C_ep2]/∂β = ",
+        round(ep1.gradient + ep2.gradient; digits = 5),
+        " vs. base ∂E[S0-S4]/∂β = ",
+        round(discrete_oracle_propagate(ao[:baseline], 4; param = :β, f = f_cases).gradient; digits = 5))
+```
+
+---
+
+## 3. Exact Transition-Reward Moments, Sensitivities & Cross-Time Covariances
+
+For any action schedule $(a_1, \dots, a_K)$, step transition reward $R_k(X_{k-1}, X_k, c_k, d_k)$, and terminal reward $R_{\mathrm{term}}(X_K)$, consider the cumulative pathwise loss
+$$W = \sum_{k=1}^K R_k(X_{k-1}, X_k, c_k, d_k) + R_{\mathrm{term}}(X_K).$$
+
+`discrete_transition_reward_moments` evaluates $\mathbb{E}[W]$ and $\mathrm{Var}(W)$ via Sobel's (1982) manifestly nonnegative Law-of-Total-Variance recursion—avoiding catastrophic cancellation in $\mathbb{E}[W^2] - \mathbb{E}[W]^2$—together with exact analytical sensitivities $\partial_\theta \mathbb{E}[W]$ and $\partial_\theta \mathrm{Var}(W)$. On small horizons, `discrete_path_reward_moments` cross-checks every number by brute-force path enumeration:
+
+```{julia}
+S_t, I_t, N_t = 3, 1, 4
+ao_t = build_action_indexed_sir_oracle(S_t, I_t, [
+    :baseline  => (β = β0,        γ = γ0),
+    :moderate  => (β = 0.6 * β0,  γ = γ0),
+    :lockdown  => (β = 0.25 * β0, γ = γ0),
+    :rapid_iso => (β = 0.6 * β0,  γ = 1.8 * γ0),
+]; N = N_t, dt = 1.0)
+
+# Policy loss: surge-penalized daily incidence (c^2) + active prevalence + terminal outbreak penalty
+action_costs = Dict(:baseline => 0.0, :moderate => 0.8, :lockdown => 2.2, :rapid_iso => 1.4)
+term_loss = st -> Float64(3.0 * (S_t - st[1]) + (st[2] > 0 ? 2.5 : 0.0))
+
+policies = [
+    ("No intervention",    [:baseline,  :baseline,  :baseline,  :baseline],  [1.0, 1.0, 1.0, 1.0]),
+    ("Moderate sustained", [:moderate,  :moderate,  :moderate,  :moderate],  [0.6, 0.6, 0.6, 0.6]),
+    ("Early lockdown",     [:lockdown,  :lockdown,  :moderate,  :baseline],  [0.25, 0.25, 0.6, 1.0]),
+    ("Rapid isolation",    [:rapid_iso, :rapid_iso, :moderate,  :baseline],  [0.6, 0.6, 0.6, 1.0]),
+]
+
+println("Exact Policy Evaluation (Sobel Backward DP vs. Brute-Force Path Enumeration):")
+for (label, sched, wβ) in policies
+    step_loss = (k, st_p, st_n, c, d) -> action_costs[sched[k]] + 1.5 * c^2 + 0.5 * st_n[2]
+    dp = discrete_transition_reward_moments(ao_t, sched;
+             step_reward = step_loss, terminal_reward = term_loss,
+             param = :β, param_weights = wβ)
+    en = discrete_path_reward_moments(ao_t, sched;
+             step_reward = step_loss, terminal_reward = term_loss)
+    println("  ", rpad(label, 20),
+            " E[W]=", round(dp.mean; digits = 4),
+            " SD=", round(dp.std; digits = 4),
+            " ∂E/∂β₀=", round(dp.dmean; digits = 4),
+            " ∂Var/∂β₀=", round(dp.dvariance; digits = 4),
+            " (|DP-enum|=", round(abs(dp.variance - en.variance); sigdigits = 2),
+            ", paths=", en.n_paths, ")")
+end
+```
+
+### Exact Cross-Time Incidence Covariance Matrix
+
+Using `discrete_transition_reward_covariance`, we compute the exact $K \times K$ covariance matrix $\mathrm{Cov}(C_s, C_t)$ across days $s, t \in \{1, \dots, 4\}$ (something single-time state covariances alone cannot supply) and verify the exact sum-of-variances identity for total cases $\sum_{k=1}^4 C_k$:
+
+```{julia}
+K_cov = 4
+orc_c = ao[:baseline]
+c_on(day) = (k, _, _, c, _) -> (k == day ? Float64(c) : 0.0)
+
+C_cov = Matrix{Float64}(undef, K_cov, K_cov)
+for s in 1:K_cov, t in 1:K_cov
+    res = discrete_transition_reward_covariance(orc_c, K_cov;
+              step_reward1 = c_on(s), step_reward2 = c_on(t))
+    C_cov[s, t] = res.covariance
+end
+println("Exact 4×4 cross-time incidence covariance matrix Cov(C_s, C_t):")
+display(round.(C_cov; digits = 4))
+
+tot_inc = discrete_transition_reward_moments(orc_c, K_cov; step_reward = (_, _, _, c, _) -> Float64(c))
+println("\nIdentity check Var(∑ C_k) = ", round(tot_inc.variance; digits = 6),
+        " vs. sum(C_cov) = ", round(sum(C_cov); digits = 6),
+        " (|diff| = ", round(abs(tot_inc.variance - sum(C_cov)); sigdigits = 2), ")")
+```
+
+---
+
+## 4. Catalyst Discrete Model Moments & Score-Variance Decomposition
+
+For larger populations and multi-stage compartmental models where finite-state enumeration is intractable, `discrete_model_moments(prob, K; dt, score_weights)` extracts reaction stoichiometries $\nu$, the deterministic discrete mean-field trajectory $x_{k+1} = F(x_k)$, exact symbolic Jacobians $DF(x_k)$, conditional Multinomial competing-exit innovation covariances $R_k$ and $V_k = \nu R_k \nu^\top$ evaluated along $x_k$, and the Gaussian linear-noise state fluctuation covariance recursion $\Sigma_{k+1} = DF(x_k)\Sigma_k DF(x_k)^\top + V_k$ directly from a Catalyst `@sellke_network`. (Note that for nonlinear epidemic dynamics $x_k$ is the deterministic large-$N$ mean-field trajectory rather than the exact finite-$N$ expectation $\mathbb{E}[u_k/N]$, and $\Sigma_k$ is the linear-noise approximation to $N\,\mathrm{Cov}(u_k/N)$.)
+
+First verify machine-precision agreement with `discrete_fluctuation_covariance` on geometric SIR (now exact to $\sim 10^{-15}$ thanks to symbolic Jacobians), and examine the gap between martingale conditional-innovation score variance and full unconditional linear-noise variance under endogenous epidemic feedback:
+
+```{julia}
+rn_sir = @sellke_network begin
+    β / N, S + I --> 2I
+    γ, I --> R
+end
+prob_sir = SellkeProblem(rn_sir, [:S => 980, :I => 20, :R => 0], (0.0, 15.0),
+                         [:β => 0.45, :γ => 0.20, :N => 1000.0]; seed = 3101)
+
+dmm_sir = discrete_model_moments(prob_sir, 12; dt = 1.0, score_weights = [1.0, 0.0])
+ref_sir = discrete_fluctuation_covariance(0.98, 0.02, 0.45, 0.20, 12; dt = 1.0)
+
+max_mean_err = maximum(maximum(abs.(dmm_sir.means[k] .- [ref_sir.s[k], ref_sir.i[k], ref_sir.r[k]])) for k in 1:13)
+max_cov_err  = maximum(maximum(abs.(dmm_sir.state_covs[k] .- ref_sir.cov[k])) for k in 1:13)
+
+println("SIR parity vs. discrete_fluctuation_covariance:")
+println("  max |mean diff| = ", round(max_mean_err; sigdigits = 2),
+        ", max |Σ_k diff| = ", round(max_cov_err; sigdigits = 2))
+println("  Cumulative-infection score variance (w = [1, 0]):")
+println("    Martingale conditional-innovation var : ", round(dmm_sir.score_innovation_variance; digits = 5))
+println("    Full endogenous-feedback var          : ", round(dmm_sir.score_total_variance; digits = 5),
+        "  (exact match to Σ_12[S,S] = ", round(dmm_sir.state_covs[end][1, 1]; digits = 5), ")")
+```
+
+Now apply `discrete_model_moments` to a 6-compartment staged Erlang SEIR model with mutually exclusive competing exits ($I \to R$ recovery vs. $I \to D$ mortality) and benchmark the linear-noise mean and scaled fluctuation variance against `SellkeDiscrete` simulations ($N = 2000$):
+
+```{julia}
+rn_seird = @sellke_network begin
+    β / N, S + I --> E1 + I
+    2σ, E1 --> E2
+    2σ, E2 --> I
+    γ_r, I --> R
+    γ_d, I --> D
+end
+N_st = 2000
+prob_seird = SellkeProblem(rn_seird,
+                           [:S => 1940, :E1 => 20, :E2 => 10, :I => 30, :R => 0, :D => 0],
+                           (0.0, 14.0),
+                           [:β => 0.55, :σ => 0.30, :γ_r => 0.16, :γ_d => 0.04, :N => Float64(N_st)];
+                           seed = 3102)
+dmm_st = discrete_model_moments(prob_seird, 14; dt = 1.0)
+println(dmm_st)
+println("Competing-exit off-diagonal covariance R_1[I->R, I->D] = ",
+        round(dmm_st.reaction_covs[1][4, 5]; digits = 6), " (strictly negative!)")
+
+M_mc = 300
+alg_d = SellkeDiscrete(; dt = 1.0, hazard_mode = :exp_survival)
+end_props = Matrix{Float64}(undef, M_mc, 6)
+for r in 1:M_mc
+    sol = solve(remake(prob_seird; noise = SellkeNoise(3102, r)), alg_d; saveat = [14.0])
+    end_props[r, :] .= sol.u[end] ./ Float64(N_st)
+end
+
+println("\nDay-14 Staged SEIRD Linear-Noise Predictions vs. SellkeDiscrete (N=$N_st, M=$M_mc):")
+for (j, sp) in enumerate(dmm_st.species_names)
+    em = mean(end_props[:, j])
+    ev = N_st * var(end_props[:, j])
+    pm = dmm_st.means[end][j]
+    pv = dmm_st.state_covs[end][j, j]
+    println("  ", rpad(String(sp), 4),
+            " mean: pred=", round(pm; digits = 4), " emp=", round(em; digits = 4),
+            " | N*Var: pred=", round(pv; digits = 4), " emp=", round(ev; digits = 4))
+end
+```
+
+### Explicit Scope Guards
+
+`discrete_model_moments` strictly rejects non-Markovian dwells, flows, embedded interventions, or non-`:fresh` initial conditions rather than silently returning biased approximations:
+
+```{julia}
+rn_nonmarkov = @sellke_network begin
+    β / N, S + I --> 2I
+    ~ Gamma(3.0, 1.0), I --> R
+end
+prob_nm = SellkeProblem(rn_nonmarkov, [:S => 90, :I => 10, :R => 0], (0.0, 10.0), [:β => 0.4, :N => 100.0])
+try
+    discrete_model_moments(prob_nm, 5)
+catch e
+    println("Rejected as expected: ", sprint(showerror, e))
+end
+```
+
+---
+
+## 5. End-to-End Integration: Exact Oracles + Checkpointed Branching + Cohort Reporting (S0–S4)
+
+Finally, we connect the S4 exact oracle directly to S3 checkpointed branching (`start_discrete`, `checkpoint`, `fork_state`, `schedule_effect!`) and S2 keyed cohort reporting (`allocate_first_reports`, `aggregate_report_totals`), showing how a shared epidemic past branches cleanly under alternative policies and feeds a delayed surveillance stream:
+
+```{julia}
+prob_small = SellkeProblem(rn_sir, [:S => S0, :I => I0, :R => 0], (0.0, 4.0),
+                           [:β => β0, :γ => γ0, :N => Float64(N)]; seed = 3109)
+alg_wm = SellkeDiscrete(; dt = 1.0, hazard_mode = :exp_survival)
+
+# Fork at review day 2: continue :baseline vs. switch to :lockdown (β -> 0.25 β0)
+M_br = 800
+cases_base = Vector{Float64}(undef, M_br)
+cases_lock = Vector{Float64}(undef, M_br)
+for r in 1:M_br
+    ns = SellkeNoise(3109, r)
+    st = start_discrete(prob_small, alg_wm, ns; mutable_params = [:β])
+    advance_to!(st, 2.0)
+    snap = checkpoint(st)
+
+    st_b = fork_state(snap)
+    advance_to!(st_b, 4.0)
+    sol_b = finalize_solution(st_b)
+
+    st_l = fork_state(snap)
+    schedule_effect!(st_l, :β => 0.25 * β0, 2.0)
+    advance_to!(st_l, 4.0)
+    sol_l = finalize_solution(st_l)
+
+    cases_base[r] = Float64(S0 - sol_b.u[end][1])
+    cases_lock[r] = Float64(S0 - sol_l.u[end][1])
+end
+
+ex_base = discrete_oracle_propagate(compose_epoch_kernel(ao, fill(:baseline, 4)), 1; f = f_cases).expectation
+ex_lock = discrete_oracle_propagate(ep_late, 1; f = f_cases).expectation
+println("Checkpointed branching (M=$M_br) vs. ActionIndexedDiscreteOracle exact expectations:")
+println("  Baseline  : MC = ", round(mean(cases_base); digits = 3), " ± ", round(std(cases_base)/sqrt(M_br); digits = 3),
+        "  (exact = ", round(ex_base; digits = 3), ")")
+println("  Lockdown@2: MC = ", round(mean(cases_lock); digits = 3), " ± ", round(std(cases_lock)/sqrt(M_br); digits = 3),
+        "  (exact = ", round(ex_lock; digits = 3), ")")
+
+# Feed one cohort incidence trajectory through keyed Multinomial delayed reporting (S2)
+sol_ex = solve(prob_seird, alg_d; saveat = 0.0:1.0:14.0)
+daily_C = [sol_ex.u[k][1] - sol_ex.u[k + 1][1] for k in 1:14]
+allocs = [allocate_first_reports(sol_ex.noise, k, daily_C[k], 0.65, [0.25, 0.50, 0.25]; cutoff = 14) for k in 1:14]
+totals = aggregate_report_totals(allocs, 1:14; visible_only = true)
+println("\nDelayed surveillance stream on staged SEIRD (capture α=0.65, lag=[0.25, 0.50, 0.25], cutoff=14):")
+println("  Total true infections : ", sum(daily_C))
+println("  Visible by day 14     : ", sum(totals),
+        "  (conservation check: sum(lag)+tail+never == C_k holds identically for every cohort!)")
+```
+
+---
+
+## References
+
+- **Bailey, N. T. J.** (1957). *The Mathematical Theory of Epidemics*. Griffin, London.
+- **Ball, F.** (2019). *Stochastic multitype SIR epidemics among a population partitioned into households*. Adv. Appl. Probab. 51(4):1041–1077.
+- **McVinish, R. & Pollett, P. K.** (2012). *The deterministic limit of a stochastic logistic model with individual variation*. Math. Biosci. 241(1):109–114.
+- **Puterman, M. L.** (1994). *Markov Decision Processes: Discrete Stochastic Dynamic Programming*. Wiley.
+- **Sobel, M. J.** (1982). *The variance of discounted Markov decision processes*. J. Appl. Probab. 19(4):794–802.

@@ -856,7 +856,8 @@ function SciMLBase.solve(prob::SellkeProblem, alg = SellkeAuto();
         eff_alg = eff_ivs === resolved_alg.interventions ? resolved_alg :
                   SellkeDiscrete(resolved_alg.dt, resolved_alg.hazard_mode, resolved_alg.within_step,
                                  resolved_alg.dwell_rounding, resolved_alg.contact,
-                                 resolved_alg.initial_infected, eff_ivs, resolved_alg.rebase_interval)
+                                 resolved_alg.initial_infected, eff_ivs, resolved_alg.rebase_interval,
+                                 resolved_alg.contact_interventions)
         res = _simulate_discrete(prob.report, prob.u0, prob.tspan, eff_alg;
                                  noise = tape, saveat = saveat_eff, save_events = save_events_eff,
                                  save_transmission_tree = save_tree_eff,

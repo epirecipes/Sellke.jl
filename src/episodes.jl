@@ -108,7 +108,8 @@ function _episode_is_structured_nodes(sol::SellkeSolution)::Bool
            (sol.alg isa SellkeDiscrete &&
             (sol.alg.contact isa NetworkContact ||
              sol.alg.contact isa SpatialKernel ||
-             sol.alg.contact isa MultiLayer))
+             sol.alg.contact isa MultiLayer ||
+             sol.alg.contact isa Households))
 end
 
 # Compute attained stopping horizon separately from padded/truncated saveat grids (E03 / F07)
@@ -156,15 +157,56 @@ function _episode_horizon_time(sol::SellkeSolution)::Tuple{Float64, Bool, Bool}
     end
 end
 
+# Map nominal intervention timestamp to the solver's effective boundary time (G15).
+function _episode_effective_iv_time(sol::SellkeSolution, iv_t::Float64,
+                                    t0::Float64, t_end::Float64)::Float64
+    if !(sol.alg isa SellkeDiscrete)
+        return iv_t
+    end
+    dt = sol.alg.dt
+    horizon = isfinite(t_end) ? max(0.0, t_end - t0) : dt
+    tol_t0 = _discrete_time_tol(abs(t0), dt, horizon)
+    iv_t <= t0 + tol_t0 && return t0
+    step_range = _build_discrete_step_range(t0, dt, t_end)
+    if step_range !== nothing
+        # Find first discrete step boundary t_b >= iv_t - tol
+        k_est = max(1, ceil(Int, (iv_t - t0) / dt))
+        k = min(k_est, length(step_range))
+        while k > 1
+            t_prev = _discrete_step_time(step_range, t0, dt, k - 1, t_end)
+            tol_p = _discrete_time_tol(max(abs(t_prev), abs(t0)), dt, horizon)
+            if iv_t <= t_prev + tol_p
+                k -= 1
+            else
+                break
+            end
+        end
+        t_b = _discrete_step_time(step_range, t0, dt, k, t_end)
+        tol_b = _discrete_time_tol(max(abs(t_b), abs(t0)), dt, horizon)
+        if iv_t > t_b + tol_b
+            t_b = _discrete_step_time(step_range, t0, dt, k + 1, t_end)
+        end
+        return isfinite(t_end) ? min(t_b, t_end) : t_b
+    end
+    k = max(1, ceil(Int, (iv_t - t0) / dt))
+    t_b = t0 + Float64(k) * dt
+    tol_b = _discrete_time_tol(max(abs(t_b), abs(t0)), dt, horizon)
+    if k > 1 && iv_t <= (t0 + Float64(k - 1) * dt) + tol_b
+        t_b = t0 + Float64(k - 1) * dt
+    end
+    return isfinite(t_end) ? min(t_b, t_end) : t_b
+end
+
 # Evaluate realized NONZERO active reactions over attained epochs (keep_params = ∅) so
-# zero-valued intervention updates (ω -> 0, η -> 0) and future unattained post-MaxIters
-# interventions do NOT fabricate reinfection or entry capabilities (E07 / F06).
+# zero-valued intervention updates (ω -> 0, η -> 0), overwritten same-boundary updates,
+# and future unattained post-MaxIters / post-horizon discrete boundary interventions do NOT
+# fabricate reinfection or entry capabilities (E07 / F06 / G15).
 # Separately return the compiled initial report (with keep_params = touched) for pool-mode check (F04).
 function _episode_effective_epochs(sol::SellkeSolution, horizon_t::Float64)
     rep0 = sol.report
     ad = rep0.structural.adapted
     ivs = _solution_interventions(sol)
-    t0 = sol.prob.tspan[1]
+    t0, t_end = sol.prob.tspan
 
     # 1. Realized nonzero reactions at t0 (applying any pre-t0 updates) with EMPTY keep_params
     empty_keep = Set{Symbol}()
@@ -179,6 +221,50 @@ function _episode_effective_epochs(sol::SellkeSolution, horizon_t::Float64)
             pre_changed = true
         end
     end
+
+    # Collect compiled-plan touched params across all scheduled interventions within (-Inf, t_end]
+    all_touched = Set{Symbol}()
+    for iv in ivs
+        iv.time <= t_end || continue
+        for (psym, _) in iv.updates
+            push!(all_touched, psym)
+        end
+    end
+    compiled_init_rep = isempty(all_touched) ? rep0 :
+        _get_cached_iv_epoch_report(rep0, cur_pvals, all_touched)
+
+    # Group t0 <= iv.time <= t_end updates by effective discrete/continuous boundary time (G15)
+    dt_tol = sol.alg isa SellkeDiscrete ?
+        _discrete_time_tol(max(abs(horizon_t), abs(t0)), sol.alg.dt, isfinite(t_end) ? max(0.0, t_end - t0) : sol.alg.dt) :
+        1e-12 * max(1.0, abs(t0), isfinite(horizon_t) ? abs(horizon_t) : 1.0)
+
+    boundary_times = Float64[]
+    boundary_batches = Vector{Vector{Pair{Symbol, Float64}}}()
+    for iv in ivs
+        iv.time < t0 && continue
+        iv.time > t_end && continue
+        isempty(iv.updates) && continue
+        t_eff = _episode_effective_iv_time(sol, iv.time, t0, t_end)
+        if !isempty(boundary_times) && abs(t_eff - boundary_times[end]) <= dt_tol
+            append!(boundary_batches[end], iv.updates)
+        else
+            push!(boundary_times, t_eff)
+            push!(boundary_batches, copy(iv.updates))
+        end
+    end
+
+    # Apply any effective t0 batch before classifying initial governing epoch
+    start_batch = 1
+    if !isempty(boundary_times) && abs(boundary_times[1] - t0) <= dt_tol
+        for (psym, pval) in boundary_batches[1]
+            p_idx = findfirst(==(psym), ad.parameter_names)
+            p_idx === nothing && continue
+            cur_pvals[ad.parameters[p_idx]] = pval
+            pre_changed = true
+        end
+        start_batch = 2
+    end
+
     rep_t0_realized = pre_changed ?
         classify_params(rep0.structural, cur_pvals; equivalence = rep0.equivalence,
                         allow_shed_species = rep0.allow_shed_species, keep_params = empty_keep) :
@@ -187,31 +273,18 @@ function _episode_effective_epochs(sol::SellkeSolution, horizon_t::Float64)
     eff_rxs = Set{Int}(rep_t0_realized.active_reactions)
     realized_reps = CompilationReport[rep_t0_realized]
 
-    # Collect compiled-plan touched params across all scheduled interventions (matching solver init, F04)
-    all_touched = Set{Symbol}()
-    for iv in ivs
-        for (psym, _) in iv.updates
-            push!(all_touched, psym)
-        end
-    end
-    compiled_init_rep = isempty(all_touched) ? rep0 :
-        _get_cached_iv_epoch_report(rep0, cur_pvals, all_touched)
-
-    # Walk attained epochs (t0 <= iv.time <= horizon_t; strictly < horizon_t if horizon_t == t_end?
-    # Note: an intervention at iv.time == horizon_t governs (horizon_t, ...], never executing
-    # within [t0, horizon_t], except at t0 == horizon_t when zero-exits could drain.)
-    for iv in ivs
-        iv.time < t0 && continue
+    # Walk subsequent attained effective boundaries (strictly before horizon_t when horizon_t > t0)
+    for b in start_batch:length(boundary_times)
+        t_eff = boundary_times[b]
         if isfinite(horizon_t)
             if horizon_t > t0
-                iv.time >= horizon_t && continue
+                t_eff >= horizon_t - dt_tol && continue
             else
-                iv.time > horizon_t && continue
+                t_eff > horizon_t + dt_tol && continue
             end
         end
-        isempty(iv.updates) && continue
         changed = false
-        for (psym, pval) in iv.updates
+        for (psym, pval) in boundary_batches[b]
             p_idx = findfirst(==(psym), ad.parameter_names)
             p_idx === nothing && continue
             if cur_pvals[ad.parameters[p_idx]] != pval
@@ -230,7 +303,7 @@ function _episode_effective_epochs(sol::SellkeSolution, horizon_t::Float64)
     return (eff_rxs = eff_rxs, realized_reps = realized_reps, compiled_init_rep = compiled_init_rep)
 end
 
-# Directed-reachability cycle detection over realized active reactions + actual entity/visit inspection (E07, E11, F06)
+# Directed-reachability cycle detection over realized active reactions + actual repeated node/entity inspection (E07, E11, F06, G14)
 function _episode_model_has_reinfection(sol::SellkeSolution, eff_rxs::Set{Int})::Bool
     tree = sol.transmission_tree
     is_struct = _episode_is_structured_nodes(sol)
@@ -241,8 +314,8 @@ function _episode_model_has_reinfection(sol::SellkeSolution, eff_rxs::Set{Int}):
             eid in seen_eids && return true
             push!(seen_eids, eid)
             if is_struct
-                cls = Int(eid >> 48)
-                cls > 0 && return true
+                # G14: Detect actual reinfection via repeated underlying node ID (NOT cls > 1,
+                # since one-way precursor J -> S increments reentry_count on first infection!)
                 node_lo = eid & 0x0000_ffff_ffff_ffff
                 node_lo in seen_nodes && return true
                 push!(seen_nodes, node_lo)
@@ -383,10 +456,10 @@ function _episode_has_stable_entity_id(sol::SellkeSolution, eff_rxs::Set{Int},
     has_pulses = _episode_model_has_pulses(sol, horizon_t)
     has_dynamic_pool_entry = any(eid -> 10000 <= Int(eid >> 48) < 20000, sol.transmission_tree.entity_ids)
     (has_entries || has_pulses || has_reinfection || has_dynamic_pool_entry) && return false
-    if sol.alg isa SellkeDiscrete && sol.alg.contact isa Households
-        return false
-    end
     if _episode_is_structured_nodes(sol)
+        # G14: If a structured node entered the susceptible pool dynamically (e.g., precursor J -> S),
+        # its raw packed entity_id carries visit prefix > 1 rather than canonical founder/initial-S visit 0/1.
+        any(eid -> Int(eid >> 48) > 1, sol.transmission_tree.entity_ids) && return false
         return true
     end
     return _episode_wellmixed_uses_per_agent(sol, compiled_init_rep, realized_reps)
@@ -429,8 +502,10 @@ function episode_capabilities(sol::SellkeSolution)::EpisodeCapabilities
     if unrecorded_founders
         push!(reasons, "TransmissionTree recorded zero episodes despite positive initial occupancy in structurally infectious compartments; tree coverage is incomplete.")
     elseif !has_ep
-        if sol.alg isa SellkeDiscrete && sol.alg.contact isa Households
-            push!(reasons, "Households contact structure in SellkeDiscrete does not record a TransmissionTree; use aggregate compartment counts or a supported contact structure.")
+        if sol.alg isa SellkeNetwork && sol.alg.contact isa Households
+            push!(reasons, "Households contact structure in SellkeNetwork does not record a TransmissionTree; use aggregate compartment counts or SellkeDiscrete(contact = Households(...); save_transmission_tree = true).")
+        elseif sol.alg isa SellkeDiscrete && sol.alg.contact isa Households
+            push!(reasons, "No TransmissionTree recorded for Households in SellkeDiscrete (`save_transmission_tree = true` was not enabled).")
         elseif sol.events !== nothing
             push!(reasons, "No TransmissionTree recorded (`save_transmission_tree = true` was not enabled or is unsupported for this model/algorithm). EventLedger(times, reaction_ids) records aggregate reactions only and cannot establish individual entry–exit links.")
         else

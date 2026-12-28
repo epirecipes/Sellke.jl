@@ -15,3 +15,4 @@ Numbered design decisions recording the context, options evaluated, final frozen
 - [ADR-009: Marked Parent-Linked Population Processes & Integrated Clocks in `Sellke.Experimental` (`SK-01` / `SK-02`)](adr-009-marked-population-events.md)
 - [ADR-010: ReMASTER-Style `:tag` Parent–Child Lineage Syntax in `@sellke_network` and `Sellke.Experimental`](adr-010-remaster-lineage-syntax.md)
 - [ADR-011: Discrete Surveillance Contracts, Episode Views, Keyed First-Report Marks & Checkpointed Branching (`S0`–`S3`)](adr-011-discrete-surveillance-and-branching.md)
+- [ADR-012: Action-Indexed Discrete Oracles, Reward Moments & Structured Discrete Control (`S4`–`S5`)](adr-012-discrete-oracles-and-structured-control.md)

@@ -253,6 +253,34 @@ const VIGNETTE_PARTS = [
                 "Non-Markovian presymptomatic/asymptomatic facility outbreaks (`@branch`), scheduled vs. state-triggered mass testing & isolation (`@interventions`), frequency vs. sensitivity vs. turnaround delay, `MultiLayer` nested cell-and-wing cohorting, imperfect `PrevalenceSurvey` screening",
                 "4, 6–7, 12, 21",
             ),
+            VignetteEntry(
+                30,
+                "30_marked_populations_and_remaster_lineages",
+                "Marked Population Processes & ReMASTER-Style Lineage Syntax",
+                "ReMASTER-style `:tag` & `:(p1, p2)` parent–child lineage rules in `@sellke_network` and `Sellke.Experimental.@marked_rules`, multi-catalyst `TransmissionTree` disambiguation, `stratify` lineage lifting, `MarkedPopulationProblem` (`MarkedHeapSolver` vs. `MarkedScanSolver`, `QuadraticRampHazard`), lineage-keyed coupling (`LineageKey`), clonal ultrametric `to_newick` & biparental `pedigree_summary`",
+                "4, 6, 24",
+            ),
+        ],
+    ),
+    VignettePart(
+        "Part IX",
+        "Discrete-Time Control, Decision Oracles & Structured Interventions",
+        "Action-indexed exact DTMC oracles, multi-day epoch composition, incidence-augmented kernels, Bellman transition-reward moments, Catalyst staged discrete model moments, and scheduled parameter/channel control on structured discrete populations with exact household transmission trees.",
+        [
+            VignetteEntry(
+                31,
+                "31_discrete_oracles_rewards_and_moments",
+                "Action-Indexed Discrete Oracles, Transition-Reward Moments & Staged Model Fluctuations",
+                "`ActionIndexedDiscreteOracle`, `compose_epoch_kernel`, `AugmentedDiscreteOracle` (`:step` & `:epoch` + `reset_epoch_incidence`), cancellation-free Sobel DP `discrete_transition_reward_moments` & `discrete_transition_reward_covariance`, `discrete_path_reward_moments`, Catalyst `discrete_model_moments` (staged SEIRD & score-variance decomposition), integration with `start_discrete`/`fork_state` & `allocate_first_reports`",
+                "27, 28",
+            ),
+            VignetteEntry(
+                32,
+                "32_structured_discrete_control_and_households",
+                "Structured Discrete-Time Control, Channel Interventions & Household Transmission Trees",
+                "`structured_discrete_capabilities`, scheduled `ScheduledIntervention` / `@interventions` & channel-specific `ContactIntervention` (`edge_scale`, `β_global`, `β_local`, `layer_scales`) across `NetworkContact`, `SpatialKernel`, `MultiLayer`, and `Households`, exact cause-conditioned `Households` `TransmissionTree`, `episode_capabilities`/`each_episode`, and keyed `mark_first_report` surveillance",
+                "6, 12, 27, 31",
+            ),
         ],
     ),
 ]
@@ -262,12 +290,12 @@ const MATURITY_TABLE = """
 
 | Capability | Vignettes | Scope / Guarantees |
 |---|---|---|
-| Core continuous & discrete Sellke engines (`SellkeOrderStat`, `SellkeIndividual`, `SellkeHybrid`, `SellkeRTC`, `SellkeNetwork`, `SellkeDiscrete`, `SellkeChainBinomial`) | 1–2, 4–12, 15, 27, 29 | Production core; validated against exact CTMC/DTMC oracles (`03`, `28`) |
-| Exact small-population CTMC/DTMC & Ball (1986) oracles | 3, 28 | Exact finite-state reference benchmarks (`BigFloat` support for Ball final size) |
+| Core continuous & discrete Sellke engines (`SellkeOrderStat`, `SellkeIndividual`, `SellkeHybrid`, `SellkeRTC`, `SellkeNetwork`, `SellkeDiscrete`, `SellkeChainBinomial`) | 1–2, 4–12, 15, 27, 29, 32 | Production core; validated against exact CTMC/DTMC oracles (`03`, `28`, `31`) |
+| Exact small-population CTMC/DTMC, Ball (1986) & action-indexed reward oracles | 3, 28, 31 | Exact finite-state reference benchmarks (`BigFloat` support for Ball final size; Sobel DP & path-enumeration verification) |
 | Continuous waning (`SellkeWaning`), low-rank mixing (`LowRankContact`, `build_epn`), Volterra FLLN/FCLT | 9, 13, 18 | Validated individual-based solvers and mean-field/Gaussian scaling limits on their documented model classes (acyclic DAGs for FCLT; finite-step `dt`/`dt_max` numerical discretization) |
 | Coupling, Sobol' GSA, expectation gradients, cavity, rare-event IS | 14, 19–23 | Unbiased score (autonomous Markov), auxiliary-path, cavity, and RB-IS estimators plus `O(h²)`-biased coupled FD and non-Markov FD score on supported model families; see each vignette for scope guards |
 | Non-centered, centered & ASIS Sellke MCMC / SMC | 25, 26, 28 | Research-grade inference workflows; `centered_da_mcmc` & `asis_sellke_mcmc` target single-driven-class closed Markovian models (`SellkeOrderStat`), while `ncp_elliptical_slice`, `ncp_smc` & `discrete_episode_mcmc` target closed homogeneous models mapped onto threshold, dwell & branch lanes (with strict runtime lane enforcement) |
-| `Sellke.Experimental` (`LowRankMixing`, `DSASpec`) | 13, 24 | Prototype / mean-field research modules (clearly namespaced under `Sellke.Experimental`) |
+| `Sellke.Experimental` (`LowRankMixing`, `DSASpec`, `MarkedPopulationProblem`, `@marked_rules`) | 13, 24, 30 | Prototype, mean-field, and continuous-mark population modules (clearly namespaced under `Sellke.Experimental`) |
 
 ## Which Engine or Method Should I Use?
 
@@ -322,10 +350,10 @@ function generate_all()
     index_qmd = """
     ---
     title: "Sellke.jl Vignettes"
-    subtitle: "An 8-Part Curriculum from Stochastic SIR Basics to Non-Markovian Inference, Networks, Discrete-Time Theory, and Applied Outbreak Control"
+    subtitle: "A 9-Part Curriculum from Stochastic SIR Basics to Non-Markovian Inference, Networks, Discrete-Time Control, and Applied Outbreak Modeling"
     ---
 
-    Welcome to the **Sellke.jl** vignette series ($(n) executable Quarto `.qmd` notebooks using the Julia engine). The series is organized into eight thematic parts progressing from foundational simulation and exact oracle validation through non-Markovian dynamics, structured populations, asymptotic limits, coupling/differentiation, Bayesian inference, discrete-time Sellke theory, and applied outbreak control.
+    Welcome to the **Sellke.jl** vignette series ($(n) executable Quarto `.qmd` notebooks using the Julia engine). The series is organized into nine thematic parts progressing from foundational simulation and exact oracle validation through non-Markovian dynamics, structured populations, asymptotic limits, coupling/differentiation, Bayesian inference, discrete-time Sellke theory, applied outbreak & evolutionary modeling, and discrete-time control & decision oracles.
 
     ## Curriculum
 
@@ -343,7 +371,7 @@ function generate_all()
     docs_md = """
     # Vignettes
 
-    The vignettes are $(n) executable Quarto documents (Julia engine) in the `vignettes/` directory of the repository, organized into eight parts. They are rendered by the Documentation workflow and bundled into this site; the links below open the rendered HTML pages. To render them locally:
+    The vignettes are $(n) executable Quarto documents (Julia engine) in the `vignettes/` directory of the repository, organized into nine parts. They are rendered by the Documentation workflow and bundled into this site; the links below open the rendered HTML pages. To render them locally:
 
     ```sh
     cd vignettes

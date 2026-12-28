@@ -555,6 +555,7 @@ function start_discrete(prob::SellkeProblem,
                         mutable_params::AbstractVector{Symbol} = Symbol[])
     alg.contact isa WellMixed ||
         throw(ArgumentError("start_discrete currently supports only well-mixed `SellkeDiscrete(; contact = WellMixed())`; got `$(typeof(alg.contact))`."))
+    _validate_contact_intervention_fields(alg.contact, alg.contact_interventions)
     _has_problem_flow(prob) &&
         throw(ArgumentError("SellkeProblem has `@flow`/`continuous_flow`, which is unsupported by `SellkeDiscrete`."))
 

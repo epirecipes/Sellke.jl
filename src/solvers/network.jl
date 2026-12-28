@@ -115,14 +115,21 @@ function _extract_network_infection_params(report::CompilationReport)
     rx_for_comp = Dict{Int, Vector{Tuple{Int, Float64, Union{Int, Nothing}}}}() # c => [(r_idx, coeff, dest)]
 
     for r in out_rxs
-        h_sub = Symbolics.substitute(sc.per_capita_hazards[r], subs_map)
-        vars = Symbolics.get_variables(h_sub)
-        deps = [si for (si, sp) in enumerate(sps) if (si in auto_set) && any(v -> isequal(v, sp), vars)]
+        # G06: Identify donor species from structural symbolic hazard BEFORE numerical substitution
+        # so zero-valued touched transmission parameters (β = 0) preserve donor & candidate metadata.
+        h_raw = sc.per_capita_hazards[r]
+        raw_vars = Symbolics.get_variables(h_raw)
+        deps = [si for (si, sp) in enumerate(sps) if (si in auto_set) && any(v -> isequal(v, sp), raw_vars)]
         length(deps) == 1 ||
             throw(ArgumentError("SellkeNetwork requires pairwise linear infection reactions from `$(adapted.species_names[s_sp])`; reaction `$(adapted.reactions[r].id)` depends on $(adapted.species_names[deps])."))
         c_sp = deps[1]
-        ok, coeff_ex = _linear_factor_in(h_sub, sps[c_sp])
-        coeff = ok ? _extract_const_float(coeff_ex) : nothing
+        h_sub = Symbolics.substitute(h_raw, subs_map)
+        coeff = if _is_symbolically_zero(h_sub)
+            0.0
+        else
+            ok, coeff_ex = _linear_factor_in(h_sub, sps[c_sp])
+            ok ? _extract_const_float(coeff_ex) : nothing
+        end
         (coeff !== nothing && isfinite(coeff) && coeff >= 0.0) ||
             throw(ArgumentError("SellkeNetwork cannot extract constant linear contact rate for reaction `$(adapted.reactions[r].id)`."))
         κ_by_comp[c_sp] = get(κ_by_comp, c_sp, 0.0) + coeff
@@ -213,12 +220,14 @@ end
 
 function _compute_network_inf_subsystem(sc::StructuralClassification,
                                         auto_exits_vec::Vector{Union{Nothing, CompiledAutonomousExit}},
-                                        κ_by_comp::Dict{Int, Float64})::BitVector
+                                        κ_by_comp::Dict{Int, Float64};
+                                        active_rxs::Union{Nothing, AbstractVector{Int}} = nothing,
+                                        include_zero_donors::Bool = false)::BitVector
     n_sp = length(sc.adapted.species)
     in_sub = falses(n_sp)
     queue = Int[]
     for (sp, v) in κ_by_comp
-        if v > 0.0 && !in_sub[sp]
+        if (v > 0.0 || include_zero_donors) && !in_sub[sp]
             in_sub[sp] = true
             push!(queue, sp)
         end
@@ -243,6 +252,18 @@ function _compute_network_inf_subsystem(sc::StructuralClassification,
             d = sc.reaction_dests[r_idx]
             if d !== nothing && d != u_idx
                 push!(rev_adj[d], u_idx)
+            end
+        end
+    end
+    # G07: When scheduled parameter interventions may activate currently-zero autonomous
+    # progression reactions (e.g. σ: 0 -> 1 in SEIR), include all active_rxs edges in reachability.
+    if active_rxs !== nothing
+        auto_set = Set(sc.autonomous)
+        for r_idx in active_rxs
+            src = sc.reaction_sources[r_idx]
+            dst = sc.reaction_dests[r_idx]
+            if src !== nothing && dst !== nothing && (src in auto_set) && dst != src
+                push!(rev_adj[dst], src)
             end
         end
     end

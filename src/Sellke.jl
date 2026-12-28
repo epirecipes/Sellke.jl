@@ -31,6 +31,7 @@ include("solvers/individual.jl")
 include("solvers/order_stat.jl")
 include("solvers/hybrid.jl")
 include("solvers/network.jl")
+include("discrete_structured_control.jl")
 include("solvers/discrete.jl")
 include("problem.jl")
 include("solvers/discrete_branching.jl")
@@ -50,6 +51,7 @@ include("volterra_limits.jl")
 include("oracles.jl")
 include("gradients.jl")
 include("discrete_methods.jl")
+include("discrete_oracle_control.jl")
 include("plotting.jl")
 include("experimental.jl")
 
@@ -104,6 +106,7 @@ export SellkeMetadataKey, SellkeSystemMetadata, FlowSpec,
        SellkeFinalSize, FinalSizeResult, BetaInterval, RaoBlackwellResult,
        final_size, beta_interval, rao_blackwell_posterior,
        SellkeIndividual, SellkeOrderStat, SellkeNetwork, SellkeDiscrete, SellkeAuto,
+       ContactIntervention, StructuredDiscreteCapabilities, structured_discrete_capabilities,
        DiscreteSimulationState, DiscreteCheckpoint,
        start_discrete, advance_to!, checkpoint, fork_state, schedule_effect!, finalize_solution,
        reed_frost_rate,
@@ -148,6 +151,12 @@ export SellkeMetadataKey, SellkeSystemMetadata, FlowSpec,
        CavityResult, network_sir_cavity_exact, randomized_cavity_gradient,
        MessagePassingSolution, network_sir_message_passing,
        ExactDiscreteOracle, build_discrete_sir_oracle, discrete_oracle_propagate,
+       ActionIndexedDiscreteOracle, build_action_indexed_sir_oracle, compose_epoch_kernel,
+       AugmentedDiscreteOracle, build_incidence_augmented_sir_oracle,
+       reset_epoch_incidence, discrete_augmented_propagate,
+       TransitionRewardMoments, discrete_transition_reward_moments,
+       discrete_transition_reward_covariance, discrete_path_reward_moments,
+       DiscreteModelMoments, discrete_model_moments,
        discrete_boundary_gradient, discrete_score_gradient, discrete_weak_derivative_gradient,
        draw_truncated_exp, discrete_competing_exit, discrete_episode_mcmc,
        discrete_dkw_band, verify_discrete_dkw_coverage, discrete_fluctuation_covariance,

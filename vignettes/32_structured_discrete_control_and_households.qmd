@@ -1,0 +1,328 @@
+---
+title: "32. Structured Discrete-Time Control, Channel Interventions & Household Transmission Trees"
+subtitle: "Explicit structured capability contracts, scheduled parameter and channel-specific ContactIntervention control across NetworkContact, SpatialKernel, MultiLayer, and Households, exact cause-conditioned household transmission trees, episode extraction, and keyed counterfactual surveillance"
+engine: julia
+---
+
+## Overview
+
+Real-world epidemic interventions rarely act uniformly across all contacts: school closures shut one mixing layer while households remain open, community lockdowns reduce global mixing without stopping within-household transmission, and rapid isolation shortens infectious durations mid-outbreak. `Sellke.jl` extends discrete-time structured simulation (`SellkeDiscrete`) with explicit capability gating, scheduled parameter & channel-specific contact interventions, and exact two-level `Households` transmission trees (ADR-012 / S5):
+
+1. **Explicit Capability Matrix (`structured_discrete_capabilities`):** every contact structure (`WellMixed`, `NetworkContact`, `SpatialKernel`, `MultiLayer`, `Households`) reports exactly which intervention types, identity guarantees, and outputs it supports—explicitly separating positive donor trees from negative/uninfected exposure rosters (`supports_negative_contacts == false`).
+2. **Scheduled Parameter & Channel Control (`ScheduledIntervention`, `@interventions`, `ContactIntervention`):**
+   - Model parameters (`:β`, `:γ`, etc., including mid-flight dwell carry `carry_autonomous = true`) work across all four structured contact engines in both `:exp_survival` and `:probability` modes.
+   - Channel-specific `ContactIntervention`s target `edge_scale` (`NetworkContact` / `SpatialKernel`), `β_global` & `β_local` (`Households`), and `β_global` & `layer_scales` (`MultiLayer`).
+   - Unsupported combinations (`StatePulse`s on structured contacts, mismatched contact fields, generalized `[threshold = Dist]` clocks) remain strictly rejected with clear `ArgumentError`s.
+3. **Exact Cause-Conditioned `Households` Transmission Trees & Episodes (`save_transmission_tree = true`, `episode_capabilities`, `each_episode`):** two-level `Households` in `SellkeDiscrete` attributes local vs. global donors on `LANE_DONOR` with zero perturbation to infection counts or times, integrates seamlessly with `each_episode(sol)` (`has_stable_entity_id == true` without reinfection), and feeds directly into keyed surveillance marking (`mark_first_report`).
+
+---
+
+## 1. Querying the Structured Discrete Capability Matrix
+
+Before launching a structured control experiment, inspect `structured_discrete_capabilities` across all five contact structures to see exact support boundaries and allowed `ContactIntervention` keywords:
+
+```{julia}
+using Sellke, Catalyst, Distributions, Random, SciMLBase, Statistics
+
+contacts = [
+    ("WellMixed",      WellMixed()),
+    ("NetworkContact", complete_network(8; weight = 1.0 / 8.0)),
+    ("SpatialKernel",  SpatialKernel([0.0 1.0 2.0 3.0; 0.0 0.0 0.0 0.0], d -> exp(-d))),
+    ("MultiLayer",     MultiLayer(8, [(groups = [[1,2,3,4], [5,6,7,8]], β = 0.8, freq_dep = true)]; β_global = 0.15)),
+    ("Households",     Households([4, 4]; β_global = 0.15, β_local = 0.8)),
+]
+
+println(rpad("Contact", 16), rpad("ParamIV", 9), rpad("ChanIV", 8), rpad("Pulse", 7),
+        rpad("Tree", 6), rpad("StableID", 10), rpad("NegCont", 9), "Allowed Contact Fields")
+println("-"^92)
+for (name, c) in contacts
+    cap = structured_discrete_capabilities(c)
+    println(rpad(name, 16),
+            rpad(cap.supports_param_interventions, 9),
+            rpad(cap.supports_contact_interventions, 8),
+            rpad(cap.supports_state_pulses, 7),
+            rpad(cap.supports_transmission_tree, 6),
+            rpad(cap.supports_stable_entity_id, 10),
+            rpad(cap.supports_negative_contacts, 9),
+            cap.allowed_contact_fields)
+end
+```
+
+Notice three explicit truthfulness contracts:
+- `supports_state_pulses` is `false` on structured contacts (instantaneous population transfers require well-mixed `SellkeDiscrete()` or `SellkeHybrid()`).
+- `supports_negative_contacts` is `false` everywhere: a `TransmissionTree` records positive transmission links only and never fabricates exposed-uninfected contact denominators.
+- `supports_stable_entity_id` reflects each contact engine's default non-reinfection configuration (`false` for default well-mixed `:lazy_ord`, though labelled heterogeneous well-mixed models may still achieve stable IDs, while structured contacts require no reinfection or dynamic recruitment—always check `episode_capabilities(sol).has_stable_entity_id` on the realized solution).
+
+---
+
+## 2. Network & Spatial Control Validated Against an Exact Oracle
+
+First verify that `SellkeDiscrete` on `complete_network(N; weight = 1/N)` under a mid-epidemic scheduled parameter intervention (`:β` cut by 70% and `:γ` doubled with `carry_autonomous = true` at Day 2) matches `ActionIndexedDiscreteOracle` (Vignette 31) exactly:
+
+```{julia}
+rn_sir = @sellke_network begin
+    β, S + I --> 2I
+    γ, I --> R
+end
+
+S0, I0, N_k, K_k = 5, 1, 6, 6
+β0, γ0 = 0.9, 0.25
+ao = build_action_indexed_sir_oracle(S0, I0, [
+    :open    => (β = β0,       γ = γ0),
+    :control => (β = 0.3 * β0, γ = 2.0 * γ0),
+]; N = N_k, dt = 1.0)
+ep_exact = compose_epoch_kernel(ao, [:open, :open, :control, :control, :control, :control])
+ex_cases = discrete_oracle_propagate(ep_exact, 1; f = st -> Float64(S0 - st[1])).expectation
+
+net_k = complete_network(N_k; weight = 1.0 / Float64(N_k))
+prob_k = SellkeProblem(rn_sir, [:S => S0, :I => I0, :R => 0], (0.0, Float64(K_k)), [:β => β0, :γ => γ0]; seed = 3201)
+alg_k = SellkeDiscrete(; dt = 1.0, contact = net_k, initial_infected = [1],
+                       interventions = [ScheduledIntervention(2.0, [:β => 0.3 * β0, :γ => 2.0 * γ0];
+                                                              carry_autonomous = true)])
+
+M_k = 1500
+mc_cases = [Float64(S0 - solve(remake(prob_k; noise = SellkeNoise(3201, r)), alg_k; saveat = [Float64(K_k)]).u[end][1])
+            for r in 1:M_k]
+println("Complete-graph K_6 scheduled control vs. ActionIndexedDiscreteOracle (M=$M_k):")
+println("  Exact E[cases] = ", round(ex_cases; digits = 4),
+        " | SellkeDiscrete(NetworkContact) = ", round(mean(mc_cases); digits = 4),
+        " ± ", round(std(mc_cases) / sqrt(M_k); digits = 4))
+```
+
+### Spatial Kernel Social Distancing (`ContactIntervention(; edge_scale = ...)`)
+
+On a 2D `SpatialKernel` population ($N = 60$), we compare baseline spread against a temporary 75% contact reduction (`edge_scale = 0.25` during Days 3–15, restoring `1.0` on Day 15) using identical `SellkeNoise` seeds for paired counterfactual estimation:
+
+```{julia}
+rng_sp = Random.Xoshiro(3202)
+N_sp = 60
+coords = 5.0 .* rand(rng_sp, 2, N_sp)
+sp_contact = SpatialKernel(coords, d -> 0.065 * exp(-d / 1.2); cutoff = 3.0)
+prob_sp = SellkeProblem(rn_sir, [:S => N_sp - 3, :I => 3, :R => 0], (0.0, 25.0),
+                        [:β => 1.0, :γ => 0.25]; seed = 3203)
+
+alg_sp_base = SellkeDiscrete(; dt = 1.0, contact = sp_contact, initial_infected = [1, 2, 3])
+alg_sp_dist = SellkeDiscrete(; dt = 1.0, contact = sp_contact, initial_infected = [1, 2, 3],
+                             contact_interventions = [
+                                 ContactIntervention(3.0;  edge_scale = 0.25),
+                                 ContactIntervention(15.0; edge_scale = 1.0),
+                             ])
+
+M_sp = 100
+sp_diffs = Float64[]
+sp_base_fs = Float64[]
+sp_dist_fs = Float64[]
+for r in 1:M_sp
+    ns = SellkeNoise(3203, r)
+    sb = solve(remake(prob_sp; noise = ns), alg_sp_base; saveat = [25.0])
+    sd = solve(remake(prob_sp; noise = ns), alg_sp_dist; saveat = [25.0])
+    fb = Float64(N_sp - 3 - sb.u[end][1])
+    fd = Float64(N_sp - 3 - sd.u[end][1])
+    push!(sp_base_fs, fb); push!(sp_dist_fs, fd); push!(sp_diffs, fb - fd)
+end
+println("SpatialKernel (N=$N_sp, M=$M_sp paired replicates):")
+println("  Baseline final size   : ", round(mean(sp_base_fs); digits = 2))
+println("  Distancing (d3..d15)  : ", round(mean(sp_dist_fs); digits = 2))
+println("  Paired cases averted  : ", round(mean(sp_diffs); digits = 2),
+        " ± ", round(std(sp_diffs) / sqrt(M_sp); digits = 2))
+```
+
+---
+
+## 3. Targeted Layer Closures in a 3-Layer Community (`MultiLayer`)
+
+Build an $N = 80$ community partitioned into three overlapping contact layers plus background global mixing:
+1. **Layer 1 (Households):** 20 households of size 4 ($\beta = 0.45$, frequency-dependent)
+2. **Layer 2 (Schools):** 4 schools of size 20 ($\beta = 0.35$, frequency-dependent)
+3. **Layer 3 (Workplaces):** 8 workplaces of size 10 ($\beta = 0.25$, frequency-dependent)
+4. **Global community mixing:** $\beta_{\text{global}} = 0.08$
+
+Compare three targeted channel strategies implemented at Day 4 via `ContactIntervention(; β_global = ..., layer_scales = ...)`:
+
+```{julia}
+N_ml = 80
+hh_grps = [collect((4*(h-1)+1):(4*h)) for h in 1:20]
+sch_grps = [collect((20*(s-1)+1):(20*s)) for s in 1:4]
+# Interleave households across workplaces so layers overlap realistically
+wrk_grps = [Int[w + 8*(j-1) for j in 1:10] for w in 1:8]
+
+ml_comm = MultiLayer(N_ml, [
+    (groups = hh_grps,  β = 0.45, freq_dep = true),
+    (groups = sch_grps, β = 0.35, freq_dep = true),
+    (groups = wrk_grps, β = 0.25, freq_dep = true),
+]; β_global = 0.08)
+
+prob_ml = SellkeProblem(rn_sir, [:S => N_ml - 3, :I => 3, :R => 0], (0.0, 28.0),
+                        [:β => 1.0, :γ => 0.25]; seed = 3210)
+
+strategies = [
+    ("No closure",              ContactIntervention[]),
+    ("School closure (L2=0)",   [ContactIntervention(4.0; layer_scales = [1.0, 0.0, 1.0])]),
+    ("Work telework (L3=0.2)",  [ContactIntervention(4.0; layer_scales = [1.0, 1.0, 0.2])]),
+    ("Schools + Global cut",    [ContactIntervention(4.0; β_global = 0.01, layer_scales = [1.0, 0.0, 0.5])]),
+]
+
+M_ml = 80
+println("3-Layer Community Counterfactuals (N=$N_ml, M=$M_ml paired replicates):")
+for (label, civs) in strategies
+    alg_s = SellkeDiscrete(; dt = 1.0, contact = ml_comm, initial_infected = [1, 21, 41],
+                           contact_interventions = civs)
+    fs = [Float64(N_ml - 3 - solve(remake(prob_ml; noise = SellkeNoise(3210, r)), alg_s; saveat = [28.0]).u[end][1])
+          for r in 1:M_ml]
+    println("  ", rpad(label, 25), " mean secondary cases = ", round(mean(fs); digits = 2),
+            " ± ", round(std(fs) / sqrt(M_ml); digits = 2))
+end
+```
+
+---
+
+## 4. Two-Level `Households`: Community Lockdown, Exact Transmission Trees & Episodes
+
+Two-level `Households` avoids expanding global mixing into an $O(N^2)$ graph while supporting:
+- scheduled model parameter interventions (`ScheduledIntervention` / `@interventions`),
+- channel-specific `ContactIntervention(; β_global = ..., β_local = ...)`, and
+- exact cause-conditioned `save_transmission_tree = true` via `LANE_DONOR` with **zero perturbation** to infection counts or event times!
+
+Here we simulate 25 households of size 4 ($N = 100$) under a Day-6 community lockdown (`β_global: 0.25 -> 0.02`, keeping `β_local = 1.10` unchanged), verify zero perturbation, inspect within-household vs. between-household transmission shares before and after lockdown, and feed the extracted `EpisodeRecord`s into keyed delayed surveillance (`mark_first_report`):
+
+```{julia}
+hh_sizes = fill(4, 25)
+N_hh = sum(hh_sizes)
+hh_pop = Households(hh_sizes; β_global = 0.25, β_local = 1.10, freq_dep_local = true)
+
+# Composable @interventions on γ (faster isolation starting Day 10) + ContactIntervention on β_global (Day 6)
+prog_iso = @interventions begin
+    scale_param(:γ, 1.6; during = (10.0, 25.0), carry_autonomous = true)
+end
+prob_hh = SellkeProblem(rn_sir, [:S => N_hh - 2, :I => 2, :R => 0], (0.0, 25.0),
+                        [:β => 1.0, :γ => 0.18]; seed = 3220)
+ivs_iso = compile_interventions(prog_iso, Dict(:β => 1.0, :γ => 0.18))
+civs_lock = [ContactIntervention(6.0; β_global = 0.02)]
+
+alg_hh = SellkeDiscrete(; dt = 1.0, contact = hh_pop, initial_infected = [1, 5],
+                        interventions = ivs_iso, contact_interventions = civs_lock)
+
+sol_notree = solve(prob_hh, alg_hh; save_events = true, save_transmission_tree = false)
+sol_tree   = solve(prob_hh, alg_hh; save_events = true, save_transmission_tree = true)
+
+println("Zero-perturbation check (save_transmission_tree = true vs false):")
+println("  Identical u(t)   : ", sol_notree.u == sol_tree.u)
+println("  Identical events : ", sol_notree.events.times == sol_tree.events.times &&
+                                 sol_notree.events.reaction_ids == sol_tree.events.reaction_ids)
+
+# Episode extraction & exact (S, I, R) reaggregation
+caps = episode_capabilities(sol_tree)
+eps = each_episode(sol_tree)
+println("\nEpisode capabilities on Households:")
+println("  ", caps)
+println("  Extracted ", length(eps), " episodes (founders=", count(e -> e.origin === :founder, eps),
+        ", secondary=", count(e -> e.origin === :transmission, eps),
+        ", right-censored=", count(e -> e.censored, eps), ")")
+
+# Verify exact (S, I, R) count reconstruction at every saved step
+reagg_ok = all(zip(sol_tree.t, sol_tree.u)) do (tk, uk)
+    n_sec = count(e -> e.origin === :transmission && e.entry_time <= tk + 1e-12, eps)
+    n_rec = count(e -> e.exit_time !== nothing && e.exit_time <= tk + 1e-12, eps)
+    (N_hh - 2 - n_sec, 2 + n_sec - n_rec, n_rec) == (uk[1], uk[2], uk[3])
+end
+println("  Exact (S, I, R) reaggregation at all ", length(sol_tree.t), " saved times: ", reagg_ok)
+
+# Quantify within-household vs. between-household transmission shift before vs. after Day-6 lockdown
+pre_in, pre_out, post_in, post_out = let pi = 0, po = 0, ai = 0, ao = 0
+    for r in 1:60
+        sr = solve(remake(prob_hh; noise = SellkeNoise(3220, r)), alg_hh; save_transmission_tree = true)
+        tr = sr.transmission_tree
+        node_of_nid = Dict(tr.node_ids[k] => Int(tr.entity_ids[k] & 0x0000_ffff_ffff_ffff) for k in eachindex(tr.node_ids))
+        for k in eachindex(tr.node_ids)
+            tr.infector[k] == 0 && continue
+            same_hh = hh_pop.household_of[node_of_nid[tr.node_ids[k]]] == hh_pop.household_of[node_of_nid[tr.infector[k]]]
+            if tr.infection_time[k] <= 6.0
+                same_hh ? (pi += 1) : (po += 1)
+            else
+                same_hh ? (ai += 1) : (ao += 1)
+            end
+        end
+    end
+    (pi, po, ai, ao)
+end
+println("\nWithin-household transmission fraction (60 replicates):")
+println("  Days 1–6  (pre-lockdown, β_glob=0.25) : ",
+        round(100 * pre_in / max(1, pre_in + pre_out); digits = 1), "% within-household")
+println("  Days 7–25 (lockdown,     β_glob=0.02) : ",
+        round(100 * post_in / max(1, post_in + post_out); digits = 1), "% within-household")
+
+# Pipe stable-identity household episodes directly into keyed first-report surveillance (S2)
+marks = [mark_first_report(sol_tree.noise, round(Int, ep.entry_time), 0.70, [0.3, 0.5, 0.2];
+                           entity_id = ep.entity_id, cutoff = 25, method = :two_draw)
+         for ep in eps if ep.origin === :transmission]
+println("\nSurveillance line-list on household outbreak (α=0.70, lag=[0.3, 0.5, 0.2], cutoff=25):")
+println("  Reported=", count(m -> m.status === :reported, marks),
+        ", Late=", count(m -> m.status === :late, marks),
+        ", Never=", count(m -> m.status === :never, marks))
+```
+
+---
+
+## 5. Non-Exponential Dwells, SIRS Identity Semantics & Explicit Rejections
+
+Finally, demonstrate three critical edge-case contracts on structured discrete engines:
+1. **Simultaneous recovery & transmission (`Dirac(1.0)` dwell):** every secondary infection still attributes its recovering donor accurately.
+2. **SIRS reinfection on `Households`:** `episode_capabilities` truthfully flags `has_reinfection = true` and `has_stable_entity_id = false` because node entity keys encode multi-visit IDs.
+3. **Strict rejection of unsupported combinations:** `StatePulse`s and mismatched `ContactIntervention` fields fail fast with informative `ArgumentError`s.
+
+```{julia}
+# 1. Dirac(1.0) simultaneous recovery + transmission donor attribution
+rn_dirac = @sellke_network begin
+    β, S + I --> 2I
+    ~ Dirac(1.0), I --> R
+end
+prob_d1 = SellkeProblem(rn_dirac, [:S => N_hh - 2, :I => 2, :R => 0], (0.0, 6.0), [:β => 1.0]; seed = 3230)
+sol_d1 = solve(prob_d1, SellkeDiscrete(; dt = 1.0, contact = hh_pop, initial_infected = [1, 5]);
+               save_transmission_tree = true)
+tr_d1 = sol_d1.transmission_tree
+sec_idx = findall(k -> tr_d1.infection_time[k] > 0.0, eachindex(tr_d1.node_ids))
+println("Dirac(1.0) Households tree: ", length(sec_idx), " secondary cases, all have donor > 0: ",
+        all(k -> tr_d1.infector[k] > 0, sec_idx))
+
+# 2. SIRS reinfection capability contract
+rn_sirs = @sellke_network begin
+    β, S + I --> 2I
+    γ, I --> R
+    ω, R --> S
+end
+prob_sirs = SellkeProblem(rn_sirs, [:S => 14, :I => 2, :R => 0], (0.0, 12.0),
+                          [:β => 1.0, :γ => 0.35, :ω => 0.35]; seed = 3231)
+sol_sirs = solve(prob_sirs, SellkeDiscrete(; dt = 1.0, contact = Households([4,4,4,4]; β_global = 0.3, β_local = 1.0));
+                 save_transmission_tree = true)
+caps_sirs = episode_capabilities(sol_sirs)
+println("SIRS Households capabilities: has_reinfection=", caps_sirs.has_reinfection,
+        ", has_stable_entity_id=", caps_sirs.has_stable_entity_id)
+
+# 3. Explicit rejection of StatePulse and mismatched ContactIntervention fields
+for (label, fn) in [
+    ("StatePulse on Households",
+     () -> solve(prob_hh, SellkeDiscrete(; contact = hh_pop,
+                 interventions = [ScheduledIntervention(3.0, Pair{Symbol, Float64}[];
+                                                        state_pulses = [StatePulse(:transfer, :S, :R, 2, false)])]))),
+    ("edge_scale on Households",
+     () -> solve(prob_hh, SellkeDiscrete(; contact = hh_pop,
+                 contact_interventions = [ContactIntervention(3.0; edge_scale = 0.5)]))),
+    ("ContactIntervention on WellMixed",
+     () -> solve(prob_hh, SellkeDiscrete(; contact = WellMixed(),
+                 contact_interventions = [ContactIntervention(3.0; edge_scale = 0.5)]))),
+]
+    try
+        fn()
+    catch e
+        println("Rejected [", label, "]: ", first(split(sprint(showerror, e), '\n')))
+    end
+end
+```
+
+---
+
+## References
+
+- **Ball, F., Mollison, D. & Scalia-Tomba, G.** (1997). *Epidemics with two levels of mixing*. Ann. Appl. Probab. 7(1):46–89.
+- **Bootsma, M. C. J. & van Boven, M.** (2026). *Efficient exact simulation of non-Markovian epidemic models on networks via the Sellke construction*.
+- **Salmon, J. K., Moraes, M. A., Dror, R. O. & Shaw, D. E.** (2011). *Parallel random numbers: as easy as 1, 2, 3*. Proc. SC '11.
