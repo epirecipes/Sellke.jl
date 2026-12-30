@@ -849,4 +849,330 @@ using Sellke
         @test_throws ArgumentError Exp.simulate_adaptive_testing(A2 .* 0.4, [0.3, 0.3], [1], 0;
                                                                  budget = 0, policy = :bogus)
     end
+
+    # -----------------------------------------------------------------------
+    # 9. Extension 1: Multi-Stage Erlang ForwardSEIR & Exact SEIR RBPF
+    # -----------------------------------------------------------------------
+    @testset "12. Multi-stage Erlang ForwardSEIR & rbpf_seir_filter vs exact HMM" begin
+        for sym in (:StageTestObs, :ForwardSEIR, :RBPFSEIRResult,
+                    :rbpf_seir_filter, :exact_discrete_seir_hmm_filter,
+                    :correlated_rbpf_pmmh, :correlated_rbpf_pmmh_sir,
+                    :OnlineSMC2Surveillance, :smc2_parameter_posterior)
+            @test !(sym in names(Sellke))
+            @test sym in names(Exp)
+        end
+
+        # 12a. Reduction to SIR (n_E = 0, n_I = 1) matches exact_discrete_hmm_filter
+        P_loop = make_loopcase(0.45)
+        rec_loop = [0.35, 0.4, 0.45]
+        obs_sir = [
+            Exp.IndividualTestObs(1, 2, true;  sensitivity = 0.85, specificity = 0.95),
+            Exp.IndividualTestObs(2, 3, false; sensitivity = 0.85, specificity = 0.95),
+            Exp.IndividualTestObs(3, 3, true;  sensitivity = 0.85, specificity = 0.95),
+        ]
+        obs_seir0 = [Exp.StageTestObs(o.step, o.node, collect(o.likelihood)) for o in obs_sir]
+        hmm_sir = Exp.exact_discrete_hmm_filter(P_loop, rec_loop, [1], 3, obs_sir)
+        hmm_seir0 = Exp.exact_discrete_seir_hmm_filter(P_loop, zeros(3), rec_loop, [1], 3, obs_seir0;
+                                                       n_E = 0, n_I = 1)
+        @test isapprox(hmm_seir0.log_evidence, hmm_sir.log_evidence; atol = 1e-13)
+        @test maximum(abs.(hmm_seir0.S .- hmm_sir.S)) < 1e-13
+        @test maximum(abs.(hmm_seir0.I .- hmm_sir.I)) < 1e-13
+        @test maximum(abs.(hmm_seir0.R .- hmm_sir.R)) < 1e-13
+
+        # 12b. Full Erlang SEIR (n_E = 1, n_I = 2 => 5 stages: S, E1, I1, I2, R; 5^3 = 125 states)
+        pE = [0.6, 0.5, 0.7]
+        pI = [0.5, 0.4, 0.6]
+        prior_seir = [0.2 0.2 0.4 0.2 0.0;
+                      0.8 0.1 0.1 0.0 0.0;
+                      1.0 0.0 0.0 0.0 0.0]
+        obs_seir = [
+            Exp.StageTestObs(1, 2, true,  1, 2; sensitivity = 0.85, specificity = 0.95, target = :E_or_I),
+            Exp.StageTestObs(2, 3, true,  1, 2; sensitivity = 0.90, specificity = 0.95, target = :I),
+            Exp.StageTestObs(3, 1, true,  1, 2; sensitivity = 0.90, specificity = 0.95, target = :R),
+            Exp.StageTestObs(4, 2, false, 1, 2; sensitivity = 0.85, specificity = 0.95, positive_stages = [2, 3, 4]),
+        ]
+        hmm_s = Exp.exact_discrete_seir_hmm_filter(P_loop, pE, pI, Int[], 4, obs_seir;
+                                                   n_E = 1, n_I = 2, prior = prior_seir)
+        rb_s  = Exp.rbpf_seir_filter(P_loop, pE, pI, Int[], 4, obs_seir;
+                                     n_E = 1, n_I = 2, n_particles = 6000, seed = 1201,
+                                     prior = prior_seir)
+        @test abs(rb_s.log_evidence - hmm_s.log_evidence) < 0.08
+        @test maximum(abs.(rb_s.S .- hmm_s.S)) < 0.03
+        @test maximum(abs.(rb_s.E .- hmm_s.E)) < 0.03
+        @test maximum(abs.(rb_s.I .- hmm_s.I)) < 0.03
+        @test maximum(abs.(rb_s.R .- hmm_s.R)) < 0.03
+        @test maximum(abs.(rb_s.S .+ rb_s.E .+ rb_s.I .+ rb_s.R .- 1.0)) < 1e-12
+
+        # Unbiasedness of exp(log_evidence) across 40 seeds
+        evs = [exp(Exp.rbpf_seir_filter(P_loop, pE, pI, Int[], 4, obs_seir;
+                                        n_E = 1, n_I = 2, n_particles = 96,
+                                        seed = 1210 + s, prior = prior_seir).log_evidence)
+               for s in 1:40]
+        true_ev = exp(hmm_s.log_evidence)
+        @test abs(mean(evs) - true_ev) < 3.5 * (std(evs) / sqrt(length(evs)))
+
+        # Collapse & overflow guards
+        obs_imp = [Exp.StageTestObs(0, 1, false, 1, 2; sensitivity = 1.0, specificity = 1.0, target = :I)]
+        rb_imp = Exp.rbpf_seir_filter(P_loop, pE, pI, [1], 1, obs_imp; n_E = 1, n_I = 2, n_particles = 16)
+        @test rb_imp.log_evidence == -Inf
+        @test rb_imp.collapsed_at == 0
+        @test all(isnan, rb_imp.I)
+        @test_throws ArgumentError Exp.exact_discrete_seir_hmm_filter(zeros(30, 30), zeros(30), zeros(30), [1], 1,
+                                                                      Exp.StageTestObs[]; n_E = 1, n_I = 2)
+    end
+
+    # -----------------------------------------------------------------------
+    # 10. Extension 2: Correlated RBPF-PMMH (Deligiannidis, Doucet & Pitt 2018)
+    # -----------------------------------------------------------------------
+    @testset "13. Correlated RBPF-PMMH exact posterior & likelihood correlation" begin
+        A_tri = [0.0 1.0 1.0;
+                 1.0 0.0 1.0;
+                 1.0 1.0 0.0]
+        obs_pmmh = [
+            Exp.IndividualTestObs(1, 2, true;  sensitivity = 0.90, specificity = 0.95),
+            Exp.IndividualTestObs(1, 3, false; sensitivity = 0.90, specificity = 0.95),
+            Exp.IndividualTestObs(2, 3, true;  sensitivity = 0.90, specificity = 0.95),
+            Exp.IndividualTestObs(3, 2, true;  sensitivity = 0.90, specificity = 0.95, target = :R),
+        ]
+
+        # Exact 2D posterior mean on 49x49 grid
+        grid2 = collect(range(0.02, 0.98; length = 49))
+        lp2 = Matrix{Float64}(undef, length(grid2), length(grid2))
+        for (i, pe) in enumerate(grid2), (j, pr) in enumerate(grid2)
+            h = Exp.exact_discrete_hmm_filter(pe .* A_tri, fill(pr, 3), [1], 3, obs_pmmh)
+            lp2[i, j] = h.log_evidence + log(pe) + log(1.0 - pe) + log(pr) + log(1.0 - pr)
+        end
+        w2 = exp.(lp2 .- maximum(lp2)); w2 ./= sum(w2)
+        ex_pe = sum(grid2[i] * sum(@view w2[i, :]) for i in eachindex(grid2))
+        ex_pr = sum(grid2[j] * sum(@view w2[:, j]) for j in eachindex(grid2))
+
+        # 13a. Correlated PMMH (rho = 0.95) recovers exact 2D posterior cleanly
+        c_res = Exp.correlated_rbpf_pmmh_sir(A_tri, [1], 3, obs_pmmh;
+                                             rho = 0.95, p_edge_prior = (2.0, 2.0),
+                                             p_rec_prior = (2.0, 2.0),
+                                             init_p_edge = 0.4, init_p_rec = 0.4,
+                                             proposal_sd = [0.7, 0.7], n_iter = 2500, burnin = 500,
+                                             n_particles = 24, seed = 1301)
+        @test c_res.method === :correlated_rbpf
+        @test c_res.param_names == [:p_edge, :p_rec]
+        @test abs(c_res.posterior_mean[1] - ex_pe) < 0.04
+        @test abs(c_res.posterior_mean[2] - ex_pr) < 0.04
+
+        # 13b. Direct verification that Crank-Nicolson correlation reduces Var(Δ log L̂)
+        N_c = 16
+        A_c = zeros(Float64, N_c, N_c)
+        for i in 1:N_c
+            A_c[mod1(i + 1, N_c), i] = 1.0
+            A_c[mod1(i - 1, N_c), i] = 1.0
+        end
+        A_c[9, 1] = 1.0; A_c[1, 9] = 1.0
+        P_c = 0.4 .* A_c; rec_c = fill(0.3, N_c)
+        obs_c = [
+            Exp.IndividualTestObs(2, 2, true;  sensitivity = 0.9, specificity = 0.99),
+            Exp.IndividualTestObs(2, 9, true;  sensitivity = 0.9, specificity = 0.99),
+            Exp.IndividualTestObs(2, 5, false; sensitivity = 0.9, specificity = 0.99),
+            Exp.IndividualTestObs(4, 3, true;  sensitivity = 0.9, specificity = 0.99),
+            Exp.IndividualTestObs(4, 10, true; sensitivity = 0.9, specificity = 0.99),
+            Exp.IndividualTestObs(4, 16, false; sensitivity = 0.9, specificity = 0.99),
+        ]
+        # Measure correlation between ll(U) and ll(rho*U + sqrt(1-rho^2)*eps)
+        edge_map = Dict{Tuple{Int, Int}, Int}()
+        for j in 1:N_c, i in 1:N_c
+            A_c[i, j] > 0 && (edge_map[(i, j)] = length(edge_map) + 1)
+        end
+        by_step_c = Exp._sp_group_observations(obs_c, N_c, 4)
+        M_c = 24
+        D_c = 4 * (M_c * (N_c + length(edge_map)) + 1) + 1
+        rng_c = MersenneTwister(1302)
+        ρ = 0.96
+        l1 = Float64[]; l2 = Float64[]
+        for _ in 1:40
+            U1 = randn(rng_c, D_c)
+            U2 = ρ .* U1 .+ sqrt(1.0 - ρ^2) .* randn(rng_c, D_c)
+            r1 = Exp._sp_correlated_rbpf_eval(P_c, rec_c, [1], 4, by_step_c, edge_map, length(edge_map), M_c, 0.5, nothing, U1)
+            r2 = Exp._sp_correlated_rbpf_eval(P_c, rec_c, [1], 4, by_step_c, edge_map, length(edge_map), M_c, 0.5, nothing, U2)
+            if isfinite(r1.log_evidence) && isfinite(r2.log_evidence)
+                push!(l1, r1.log_evidence); push!(l2, r2.log_evidence)
+            end
+        end
+        @test length(l1) >= 35
+        @test cor(l1, l2) > 0.5
+        @test var(l2 .- l1) < var(l1) + var(l2)
+
+        # Validation guards
+        @test_throws ArgumentError Exp.correlated_rbpf_pmmh_sir(A_tri, [1], 3, obs_pmmh; rho = 1.0)
+        @test_throws ArgumentError Exp.correlated_rbpf_pmmh_sir(A_tri, [1], 3, obs_pmmh; rho = -0.1)
+    end
+
+    # -----------------------------------------------------------------------
+    # 11. Extension 3: Online SMC² Joint Parameter+State Learning & BALD
+    # -----------------------------------------------------------------------
+    @testset "14. OnlineSMC2Surveillance exact 2D posterior, evidence & BALD DPI" begin
+        A_tri = [0.0 1.0 1.0;
+                 1.0 0.0 1.0;
+                 1.0 1.0 0.0]
+        obs_by_step = [
+            Exp.IndividualTestObs[],
+            [Exp.IndividualTestObs(1, 2, true;  sensitivity = 0.90, specificity = 0.95),
+             Exp.IndividualTestObs(1, 3, false; sensitivity = 0.90, specificity = 0.95)],
+            [Exp.IndividualTestObs(2, 3, true;  sensitivity = 0.90, specificity = 0.95)],
+            [Exp.IndividualTestObs(3, 2, true;  sensitivity = 0.90, specificity = 0.95, target = :R)],
+        ]
+        all_obs = reduce(vcat, obs_by_step)
+
+        # Exact prior-integrated marginal likelihood & 2D posterior means via 50x50 grid
+        grid2 = collect(range(0.01, 0.99; length = 50))
+        dgrid = grid2[2] - grid2[1]
+        # Beta(2, 2) density = 6 * p * (1 - p)
+        unnorm = Matrix{Float64}(undef, length(grid2), length(grid2))
+        for (i, pe) in enumerate(grid2), (j, pr) in enumerate(grid2)
+            h = Exp.exact_discrete_hmm_filter(pe .* A_tri, fill(pr, 3), [1], 3, all_obs)
+            unnorm[i, j] = exp(h.log_evidence) * (6.0 * pe * (1.0 - pe)) * (6.0 * pr * (1.0 - pr))
+        end
+        Z_exact = sum(unnorm) * dgrid * dgrid
+        w2 = unnorm ./ sum(unnorm)
+        ex_pe = sum(grid2[i] * sum(@view w2[i, :]) for i in eachindex(grid2))
+        ex_pr = sum(grid2[j] * sum(@view w2[:, j]) for j in eachindex(grid2))
+
+        smc2 = Exp.OnlineSMC2Surveillance(A_tri, [1];
+                                          n_theta = 160, n_state = 32,
+                                          p_edge_prior = (2.0, 2.0), p_rec_prior = (2.0, 2.0),
+                                          ess_theta_threshold = 0.95,
+                                          rejuvenate_steps = 1, seed = 1401)
+        rng_s = MersenneTwister(1402)
+        for k in 0:3
+            k > 0 && Exp.step_predict!(smc2, rng_s)
+            Exp.assimilate_tests!(smc2, obs_by_step[k + 1], rng_s)
+        end
+        @test smc2.rejuvenation_count >= 1
+        @test smc2.rejuvenation_accepts >= 1
+        post = Exp.smc2_parameter_posterior(smc2)
+        @test post.param_names == [:p_edge, :p_rec]
+        @test abs(post.mean[1] - ex_pe) < 0.05
+        @test abs(post.mean[2] - ex_pr) < 0.05
+        @test abs(smc2.log_evidence - log(Z_exact)) < 0.12
+
+        # 14b. BALD Data-Processing Inequality: 0 <= param_info_gain <= info_gain <= entropy
+        sc = Exp.node_risk_scores(smc2; sensitivity = 0.90, specificity = 0.95, target = :I)
+        for i in 1:3
+            @test 0.0 <= sc.param_info_gain[i] <= sc.info_gain[i] + 1e-14
+            @test sc.info_gain[i] <= sc.entropy[i] + 1e-14
+        end
+        # Uninformative test => both info_gain and param_info_gain == 0
+        sc_u = Exp.node_risk_scores(smc2; sensitivity = 0.5, specificity = 0.5, target = :I)
+        @test maximum(abs, sc_u.info_gain) == 0.0
+        @test maximum(abs, sc_u.param_info_gain) == 0.0
+
+        # When all outer particles have identical θ, param_info_gain == 0 identically!
+        smc2_deg = Exp.OnlineSMC2Surveillance(A_tri, [1]; n_theta = 8, n_state = 16,
+                                              fixed_rec = 0.4, seed = 1403)
+        smc2_deg.thetas .= 0.0
+        for j in 1:8
+            smc2_deg.inners[j] = Exp.OnlineRBPFSurveillance(0.5 .* A_tri, fill(0.4, 3), [1]; n_particles = 16)
+        end
+        Exp.step_predict!(smc2_deg, MersenneTwister(1))
+        # All inner particles identical at step 1 because founder 1 is deterministic!
+        sc_deg = Exp.node_risk_scores(smc2_deg; sensitivity = 0.9, specificity = 0.95)
+        @test maximum(abs, sc_deg.param_info_gain) < 1e-14
+
+        # 14c. Active selection & isolation replay in OnlineSMC2Surveillance
+        picks = Exp.select_next_tests(smc2, 2; policy = :max_param_info_gain)
+        @test length(picks) == 2 && allunique(picks)
+        Exp.step_predict!(smc2, rng_s)
+        r_iso = Exp.assimilate_tests!(smc2, [Exp.IndividualTestObs(4, picks[1], true; sensitivity = 0.9, specificity = 0.95)],
+                                      rng_s; isolate_nodes = [picks[1]])
+        @test !r_iso.collapsed
+        @test smc2.isolated[picks[1]]
+        @test all(in_f -> in_f.isolated[picks[1]], smc2.inners)
+    end
+
+    @testset "15. Codex inference-extensions audit regressions (A1–A11)" begin
+        # A3: Unclipped logit-Beta initialization matches Beta(0.1, 1.0) tail (no point mass at 1e-6!)
+        smc_b = Exp.OnlineSMC2Surveillance([0.0 1.0; 1.0 0.0], [1];
+                                           n_theta = 400, n_state = 2,
+                                           p_edge_prior = (0.1, 1.0), fixed_rec = 0.5, seed = 1501)
+        pes = [_sp_sig for _sp_sig in (1.0 ./ (1.0 .+ exp.(-vec(smc_b.thetas[1, :]))))]
+        # Under Beta(0.1, 1), P(p < 1e-6) ≈ 0.251; unclipped draws have values strictly < 1e-6 and no atom at 1e-6
+        @test count(<(1e-6), pes) > 40
+        @test count(x -> abs(x - 1e-6) < 1e-12, pes) == 0
+
+        # A4: Duplicate-parameter grouping gives exact 0 BALD even after stochastic steps!
+        A_tri = [0.0 1.0 1.0; 1.0 0.0 1.0; 1.0 1.0 0.0]
+        smc_dup = Exp.OnlineSMC2Surveillance(A_tri, [1]; n_theta = 8, n_state = 8,
+                                             fixed_rec = 0.4, seed = 1502)
+        smc_dup.thetas .= 0.0
+        for j in 1:8
+            smc_dup.inners[j] = Exp.OnlineRBPFSurveillance(0.5 .* A_tri, fill(0.4, 3), [1]; n_particles = 8)
+        end
+        rng_dup = MersenneTwister(1503)
+        Exp.step_predict!(smc_dup, rng_dup)
+        Exp.step_predict!(smc_dup, rng_dup)  # stochastic step creating distinct noisy inner clouds
+        sc_dup = Exp.node_risk_scores(smc_dup; sensitivity = 0.9, specificity = 0.95)
+        @test maximum(abs, sc_dup.param_info_gain) == 0.0
+
+        # A5: exact_discrete_seir_hmm_filter preserves positive survival when p_inf rounds to 1.0
+        P_hi = [0.0 0.0 0.0; 0.0 0.0 0.0; 1.0 - 1e-9 1.0 - 1e-9 0.0]
+        obs_surv = [Exp.StageTestObs(1, 3, [1.0, 0.0, 0.0])]
+        hmm_hi = Exp.exact_discrete_seir_hmm_filter(P_hi, zeros(3), zeros(3), [1, 2], 1, obs_surv;
+                                                    n_E = 0, n_I = 1)
+        @test isfinite(hmm_hi.log_evidence)
+        @test isapprox(hmm_hi.log_evidence, 2 * log(1e-9); rtol = 1e-6)
+
+        # A6: 129-stage SEIR HMM works without Int8 overflow
+        hmm_129 = Exp.exact_discrete_seir_hmm_filter(zeros(1, 1), [0.0], [0.0], [1], 0,
+                                                     Exp.StageTestObs[]; n_E = 0, n_I = 127)
+        @test hmm_129.I[1, 1] == 1.0
+
+        # A7: Mutating caller's prior matrix after OnlineSMC2Surveillance construction does not affect snapshot
+        pr_mut = [0.5 0.5 0.0; 1.0 0.0 0.0]
+        smc_pr = Exp.OnlineSMC2Surveillance([0.0 1.0; 1.0 0.0], Int[]; n_theta = 4, n_state = 4,
+                                            prior = pr_mut, fixed_rec = 0.4, seed = 1504)
+        pr_mut[1, :] .= [-1.0, 2.0, 0.0]
+        @test smc_pr.prior[1, 1] == 0.5 && smc_pr.prior[1, 2] == 0.5
+
+        # A8 & A10: Collapse sets future step_log_evidence to NaN and keeps SMC² inner clocks/isolation aligned
+        obs_c0 = [Exp.StageTestObs(0, 1, false, 1, 1; sensitivity = 1.0, specificity = 1.0, target = :I)]
+        hmm_c = Exp.exact_discrete_seir_hmm_filter(make_loopcase(0.4), fill(0.5, 3), fill(0.5, 3),
+                                                   [1], 2, obs_c0; n_E = 1, n_I = 1)
+        @test hmm_c.step_log_evidence[1] == -Inf
+        @test all(isnan, hmm_c.step_log_evidence[2:3])
+        rb_c = Exp.rbpf_seir_filter(make_loopcase(0.4), fill(0.5, 3), fill(0.5, 3),
+                                    [1], 2, obs_c0; n_E = 1, n_I = 1, n_particles = 8)
+        @test rb_c.step_log_evidence[1] == -Inf
+        @test all(isnan, rb_c.step_log_evidence[2:3])
+
+        smc_c = Exp.OnlineSMC2Surveillance(A_tri, [1]; n_theta = 4, n_state = 4, fixed_rec = 0.4, seed = 1505)
+        rc0 = Exp.assimilate_tests!(smc_c, [Exp.IndividualTestObs(0, 1, false; sensitivity = 1.0, specificity = 1.0)],
+                                    MersenneTwister(1))
+        @test rc0.collapsed
+        Exp.step_predict!(smc_c, MersenneTwister(1))
+        Exp.assimilate_tests!(smc_c, Exp.IndividualTestObs[], MersenneTwister(1); isolate_nodes = [2])
+        @test all(in_f -> in_f.step == smc_c.step && in_f.isolated[2], smc_c.inners)
+
+        # A9: rejuvenate_steps = 0 separates resampled == true from rejuvenated == false
+        smc_nr = Exp.OnlineSMC2Surveillance(A_tri, [1]; n_theta = 8, n_state = 8,
+                                            ess_theta_threshold = 0.99, rejuvenate_steps = 0,
+                                            fixed_rec = 0.4, seed = 1506)
+        Exp.step_predict!(smc_nr, MersenneTwister(1))
+        r_nr = Exp.assimilate_tests!(smc_nr, [Exp.IndividualTestObs(1, 2, true; sensitivity = 0.95, specificity = 0.99)],
+                                     MersenneTwister(1))
+        @test r_nr.resampled
+        @test !r_nr.rejuvenated
+        @test smc_nr.resample_count == 1
+        @test smc_nr.rejuvenation_count == 0
+
+        # A2: Multiple assimilate_tests! calls at the same step record distinct batches
+        smc_b2 = Exp.OnlineSMC2Surveillance(A_tri, [1]; n_theta = 4, n_state = 8,
+                                            ess_theta_threshold = 0.0, fixed_rec = 0.4, seed = 1507)
+        Exp.step_predict!(smc_b2, MersenneTwister(1))
+        Exp.assimilate_tests!(smc_b2, [Exp.IndividualTestObs(1, 2, true; sensitivity = 0.9, specificity = 0.95)], MersenneTwister(1))
+        Exp.assimilate_tests!(smc_b2, [Exp.IndividualTestObs(1, 3, false; sensitivity = 0.9, specificity = 0.95)], MersenneTwister(1))
+        @test length(smc_b2.batch_history[2]) == 2
+
+        # A11: Mutated StageTestObs negative likelihood is rejected at filter entry
+        o_bad = Exp.StageTestObs(0, 1, [1.0, 1.0, 1.0])
+        o_bad.likelihood[1] = -0.5
+        @test_throws ArgumentError Exp.rbpf_seir_filter(zeros(1, 1), [0.0], [0.0], [1], 0, [o_bad]; n_E = 0, n_I = 1)
+        @test_throws ArgumentError Exp.exact_discrete_seir_hmm_filter(zeros(1, 1), [0.0], [0.0], [1], 0, [o_bad]; n_E = 0, n_I = 1)
+    end
 end

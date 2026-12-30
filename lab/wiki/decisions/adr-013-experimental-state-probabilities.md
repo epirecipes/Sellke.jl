@@ -93,6 +93,18 @@ Export:
 - `OnlineRBPFSurveillance` validates observations and isolation indices atomically before mutating state, normalizes marginal triples, guards ESS/entropy roundoff boundaries, and computes exact particle-wise expected immediate onward infections prevented (`downstream_risk`) accounting for both posterior dependence and competing infection sources via $O(M(N + |E|))$ prefix/suffix products.
 - `simulate_adaptive_testing` uses domain-separated RNG streams for truth, filter, and policy (eliminating hidden seed-collision leakage) and enforces exact $\mathcal{F}_k$-adapted isolation parity between ground truth and online filter.
 
+### 5. Inference Extensions: Multi-Stage Erlang SEIR, Correlated PMMH & Online SMC² (`src/state_probabilities_extensions.jl`)
+
+Export:
+- `StageTestObs`, `ForwardSEIR`, `RBPFSEIRResult`, `rbpf_seir_filter`, `exact_discrete_seir_hmm_filter`
+- `correlated_rbpf_pmmh`, `correlated_rbpf_pmmh_sir`
+- `OnlineSMC2Surveillance`, `smc2_parameter_posterior`
+
+**Contracts:**
+- `ForwardSEIR` / `rbpf_seir_filter` extend the exact conditional-product invariant to the $(2 + n_E + n_I)$-simplex (discrete-time Erlang/negative-binomial stage residence times), preserving relative internal infectious-stage ratios on non-empty offers, revalidating `StageTestObs` likelihood entries at filter entry, and using `Vector{Int}` state decoding + log-survival branching (`lsurv == 0.0` / `-Inf`) in `exact_discrete_seir_hmm_filter` (with `NaN` future `step_log_evidence` after collapse).
+- `correlated_rbpf_pmmh` / `correlated_rbpf_pmmh_sir` implement exact Deligiannidis–Doucet–Pitt (2018) Crank–Nicolson correlated PMMH over a fixed-dimension standard normal auxiliary vector $U \sim \mathcal{N}(0, I_D)$ aligned to a declared `support_mask`, with sorted systematic resampling preserving exact unbiasedness and detailed balance.
+- `OnlineSMC2Surveillance` implements online SMC² (Chopin, Jacob & Papaspiliopoulos 2013) with exact unclipped log-Gamma logit-Beta initialization, snapshotted initial priors, ordered batch-level replay history `(obs_batch, iso_batch)`, exact sequential leave-one-out (or fixed `rejuvenate_proposal_sd`) PMMH rejuvenation, separated `resampled`/`rejuvenated` diagnostics, post-collapse inner clock/isolation alignment, and duplicate-parameter-grouped BALD `param_info_gain` in `node_risk_scores(smc2)`.
+
 ## Verification & Audit Summary
 
 - **Independent mathematical audit (`codex` / `GPT-6.3 Astra`):** confirmed soundness of all core conditional-independence arguments, verified `find_ancestral_cutset` exhaustively across all 4,096 directed 4-node graphs, verified `sharkey_discrete_dmp` against the $3^N$ oracle to `5.55e-16`, and verified both cutset modes on mixed cyclic/forest/uncertain-prior graphs. All concrete numerical/edge-case findings (Kirkwood `valid_simplex` flagging, exact zero-denominator tree triple guard, `external_survival` validation & dense materialization, log-survival non-cancellation at `p = 1e-17`, zero-weight-proof systematic resampling, `collapsed_at` + `NaN` collapse rows, `NaN` single-replicate SEs, and `3^N` overflow guard) were fixed and covered by explicit regression tests in `test/test_state_probabilities_exp.jl`.

@@ -10,7 +10,7 @@ using DataStructures: BinaryMinHeap
 using Random
 using Roots
 using SciMLBase
-using SpecialFunctions: logbeta
+using SpecialFunctions: logbeta, erfc
 import ..Sellke: to_newick
 using ..Sellke: AbstractSellkeNoise, SellkeNoise, SplitSellkeNoise,
                 LineageAtom, LineageRule, parse_lineage_reaction, _lineage_rule_expr,
@@ -60,7 +60,12 @@ export LowRankMixing, lowrank_final_size,
        RBPFPMMHResult, rbpf_pmmh, rbpf_pmmh_sir,
        OnlineRBPFSurveillance, isolate_nodes!, step_predict!, assimilate_tests!,
        posterior_marginals, node_risk_scores, select_next_tests,
-       AdaptiveTestingResult, simulate_adaptive_testing
+       AdaptiveTestingResult, simulate_adaptive_testing,
+       # ADR-013 inference extensions: Erlang SEIR RBPF, Correlated PMMH & Online SMC²
+       StageTestObs, ForwardSEIR, RBPFSEIRResult,
+       rbpf_seir_filter, exact_discrete_seir_hmm_filter,
+       correlated_rbpf_pmmh, correlated_rbpf_pmmh_sir,
+       OnlineSMC2Surveillance, smc2_parameter_posterior
 
 # ---------------------------------------------------------------------------
 # 1. Low-Rank Separable Geometric Clocks (w_i' * H(t) >= Q_i in R^R)
@@ -411,5 +416,6 @@ include("marked_events.jl")
 include("solvers/marked_individual.jl")
 include("state_probabilities.jl")
 include("state_probabilities_followup.jl")
+include("state_probabilities_extensions.jl")
 
 end # module Experimental

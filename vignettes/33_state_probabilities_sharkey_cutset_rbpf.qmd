@@ -355,9 +355,93 @@ end
 
 ---
 
+## 7. Multi-Stage Erlang SEIR `ForwardSEIR` & `rbpf_seir_filter`
+
+Extending `ForwardSIR` from the 3-simplex $(S, I, R)$ to the $(2 + n_E + n_I)$-simplex $(S, E_1, \dots, E_{n_E}, I_1, \dots, I_{n_I}, R)$ yields discrete-time negative-binomial (Erlang analogue) latent and infectious residence times while preserving the exact conditional product law $\prod_i \pi_i(t)$. When an uncertain node emits a non-empty offer set, Bayes' rule conditions on $X_j \in \{I_1, \dots, I_{n_I}\}$ while keeping the internal infectious-stage ratios fully Rao–Blackwellized. Stage-specific diagnostic assays (`StageTestObs`: PCR detecting `:E_or_I`, rapid antigen detecting `:I`, serology detecting `:R`, or custom `positive_stages`) update each node in $O(n_E + n_I)$:
+
+```{julia}
+P_seir = [0.0 0.45 0.45;
+          0.45 0.0 0.45;
+          0.45 0.45 0.0]
+pE = [0.6, 0.5, 0.7]
+pI = [0.5, 0.4, 0.6]
+prior_seir = [0.2 0.2 0.4 0.2 0.0;
+              0.8 0.1 0.1 0.0 0.0;
+              1.0 0.0 0.0 0.0 0.0]
+obs_seir = [
+    Exp.StageTestObs(1, 2, true,  1, 2; sensitivity = 0.85, specificity = 0.95, target = :E_or_I),
+    Exp.StageTestObs(2, 3, true,  1, 2; sensitivity = 0.90, specificity = 0.95, target = :I),
+    Exp.StageTestObs(3, 1, true,  1, 2; sensitivity = 0.90, specificity = 0.95, target = :R),
+    Exp.StageTestObs(4, 2, false, 1, 2; sensitivity = 0.85, specificity = 0.95, positive_stages = [2, 3, 4]),
+]
+
+hmm_s = Exp.exact_discrete_seir_hmm_filter(P_seir, pE, pI, Int[], 4, obs_seir;
+                                           n_E = 1, n_I = 2, prior = prior_seir)
+rb_s  = Exp.rbpf_seir_filter(P_seir, pE, pI, Int[], 4, obs_seir;
+                             n_E = 1, n_I = 2, n_particles = 4000, seed = 3307,
+                             prior = prior_seir)
+
+println("5-stage SEIR (n_E=1, n_I=2; 5^3 = 125 exact HMM states) vs. rbpf_seir_filter:")
+@printf("  log_evidence : exact = %.4f, RBPF = %.4f (|diff| = %.4f)\n",
+        hmm_s.log_evidence, rb_s.log_evidence, abs(rb_s.log_evidence - hmm_s.log_evidence))
+@printf("  max |S_err| = %.4f, |E_err| = %.4f, |I_err| = %.4f, |R_err| = %.4f\n",
+        maximum(abs.(rb_s.S .- hmm_s.S)), maximum(abs.(rb_s.E .- hmm_s.E)),
+        maximum(abs.(rb_s.I .- hmm_s.I)), maximum(abs.(rb_s.R .- hmm_s.R)))
+```
+
+---
+
+## 8. Correlated RBPF-PMMH & Online SMC² with BALD Parameter Learning
+
+1. **Correlated RBPF-PMMH (`correlated_rbpf_pmmh_sir` — Deligiannidis, Doucet & Pitt 2018):** updates a fixed-dimensional standard normal auxiliary vector $U \sim \mathcal{N}(0, I_D)$ via a reversible Crank–Nicolson proposal $U^* = \rho U + \sqrt{1 - \rho^2}\,\varepsilon$ paired with sorted systematic resampling, maintaining exact detailed balance while coupling consecutive particle likelihood evaluations so fewer particles suffice.
+2. **Online SMC² (`OnlineSMC2Surveillance` — Chopin, Jacob & Papaspiliopoulos 2013):** tracks an outer cloud of parameter particles $(\theta^{(j)}, W_\theta^{(j)})$ (initialized from the exact unclipped logit-Beta prior), each owning an inner `OnlineRBPFSurveillance` state filter, with leave-one-out exact PMMH rejuvenation and BALD parameter information gain `param_info_gain` for active parameter learning:
+
+```{julia}
+# 8a. Correlated RBPF-PMMH (rho = 0.95, only M = 24 particles) vs exact 2D HMM posterior
+cpmmh = Exp.correlated_rbpf_pmmh_sir(A_tri, [1], 3, obs_pmmh;
+                                     rho = 0.95, p_edge_prior = (2.0, 2.0),
+                                     p_rec_prior = (2.0, 2.0),
+                                     init_p_edge = 0.4, init_p_rec = 0.4,
+                                     proposal_sd = [0.7, 0.7], n_iter = 2000, burnin = 400,
+                                     n_particles = 24, seed = 3308)
+println("Correlated RBPF-PMMH (rho=0.95, M=24) vs. exact 2D HMM posterior:")
+@printf("  p_edge : exact = %.4f, corr-PMMH = %.4f ± %.4f (accept = %.3f)\n",
+        ex_pe, cpmmh.posterior_mean[1], cpmmh.posterior_sd[1], cpmmh.accept_rate)
+@printf("  p_rec  : exact = %.4f, corr-PMMH = %.4f ± %.4f\n",
+        ex_pr, cpmmh.posterior_mean[2], cpmmh.posterior_sd[2])
+
+# 8b. Online SMC² learning (p_edge, p_rec) sequentially + BALD param_info_gain
+obs_seq = [
+    Exp.IndividualTestObs[],
+    obs_pmmh[1:2],
+    obs_pmmh[3:3],
+    obs_pmmh[4:4],
+]
+smc2 = Exp.OnlineSMC2Surveillance(A_tri, [1];
+                                  n_theta = 160, n_state = 32,
+                                  p_edge_prior = (2.0, 2.0), p_rec_prior = (2.0, 2.0),
+                                  ess_theta_threshold = 0.95, rejuvenate_steps = 1,
+                                  seed = 3309)
+rng_smc2 = MersenneTwister(3310)
+for k in 0:3
+    k > 0 && Exp.step_predict!(smc2, rng_smc2)
+    Exp.assimilate_tests!(smc2, obs_seq[k + 1], rng_smc2)
+end
+post_s = Exp.smc2_parameter_posterior(smc2)
+sc_s   = Exp.node_risk_scores(smc2; sensitivity = 0.90, specificity = 0.95)
+println("\nOnline SMC² (N_theta=160, N_state=32, rejuvenations=$(smc2.rejuvenation_count)):")
+@printf("  p_edge : exact = %.4f, SMC² = %.4f ± %.4f\n", ex_pe, post_s.mean[1], post_s.sd[1])
+@printf("  p_rec  : exact = %.4f, SMC² = %.4f ± %.4f\n", ex_pr, post_s.mean[2], post_s.sd[2])
+@printf("  BALD param_info_gain by node: %s (next test pick = %s)\n",
+        string(round.(sc_s.param_info_gain; digits = 4)),
+        string(Exp.select_next_tests(smc2, 1; policy = :max_param_info_gain)))
+```
+
+---
+
 ## Summary & Scope Notes
 
 - **Tree exactness vs. cyclic bias:** `sharkey_pair_ode` (continuous) and `sharkey_discrete_dmp` (discrete) are exact on undirected trees/polytrees; on cyclic networks, pair them with `sharkey_bias_audit` / `sharkey_ct_bias_audit` to quantify closure error.
 - **Cutset Rao–Blackwellization:** `cutset_dmp_estimate` eliminates all sampling variance on acyclic downstream subgraphs (and runs in 1 deterministic pass on trees) while remaining strictly unbiased on arbitrary directed or bidirectional networks.
-- **Exact RBPF surveillance, PMMH & adaptive testing:** `rbpf_filter` assimilates per-node diagnostic tests (including repeated same-node tests and rare-event edge probabilities down to `1e-17`) with unbiased fixed-design marginal likelihoods $\exp(\texttt{log\_evidence})$, powering exact pseudo-marginal MCMC (`rbpf_pmmh_sir`) and closed-loop risk-guided surveillance (`OnlineRBPFSurveillance`, `simulate_adaptive_testing`).
-- **Namespace:** all symbols live in `Sellke.Experimental` (ADR-013) and target finite-network Markovian SIR prototypes without altering core `Sellke` APIs.
+- **Exact RBPF surveillance, Erlang SEIR, PMMH, Correlated PMMH & Online SMC²:** `rbpf_filter` and `rbpf_seir_filter` assimilate per-node diagnostic tests (including multi-stage assays and rare-event edge probabilities down to `1e-17`) with unbiased fixed-design marginal likelihoods $\exp(\texttt{log\_evidence})$, powering exact PMMH (`rbpf_pmmh_sir`), Crank–Nicolson correlated PMMH (`correlated_rbpf_pmmh_sir`), closed-loop adaptive surveillance (`OnlineRBPFSurveillance`, `simulate_adaptive_testing`), and online joint parameter+state SMC² (`OnlineSMC2Surveillance`).
+- **Namespace:** all symbols live in `Sellke.Experimental` (ADR-013) without altering core `Sellke` APIs.

@@ -285,7 +285,7 @@ const VIGNETTE_PARTS = [
                 33,
                 "33_state_probabilities_sharkey_cutset_rbpf",
                 "Individual State-Probability Solvers, Cutset Message Passing & Exact RBPF",
-                "`Sellke.Experimental`: Sharkey (2008) `sharkey_node_ode` / `sharkey_pair_ode` (with Kirkwood `triangle_closure` & `valid_simplex`), `sharkey_discrete_dmp`, `sharkey_bias_audit` / `sharkey_ct_bias_audit`, sparse `ForwardSIR` / `CTForwardSIR`, exact ancestral-cutset `find_ancestral_cutset` & `cutset_dmp_estimate` (`:forward` & `:state`), exact individual-surveillance `rbpf_filter` vs. `bootstrap_sir_filter` & `exact_discrete_hmm_filter`, exact `rbpf_pmmh_sir` parameter inference, and closed-loop `OnlineRBPFSurveillance` / `simulate_adaptive_testing`",
+                "`Sellke.Experimental`: Sharkey (2008) `sharkey_node_ode` / `sharkey_pair_ode` (with Kirkwood `triangle_closure` & `valid_simplex`), `sharkey_discrete_dmp`, `sharkey_bias_audit` / `sharkey_ct_bias_audit`, sparse `ForwardSIR` / `CTForwardSIR`, exact ancestral-cutset `find_ancestral_cutset` & `cutset_dmp_estimate` (`:forward` & `:state`), exact individual-surveillance `rbpf_filter` & multi-stage `rbpf_seir_filter` vs. `exact_discrete_hmm_filter`, exact `rbpf_pmmh_sir` & Crank–Nicolson `correlated_rbpf_pmmh_sir`, closed-loop `OnlineRBPFSurveillance` / `simulate_adaptive_testing`, and `OnlineSMC2Surveillance` with BALD `param_info_gain`",
                 "3, 14, 27, 28",
             ),
         ],
