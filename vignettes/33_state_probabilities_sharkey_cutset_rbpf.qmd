@@ -1,0 +1,281 @@
+---
+title: "33. Individual State-Probability Solvers, Cutset Message Passing & Exact RBPF"
+subtitle: "Sharkey (2008) node/pair closures and discrete dynamic message passing, ForwardSIR & CTForwardSIR probability-valued agents, exact Ancestral-Cutset Rao–Blackwellized Message Passing, and exact Rao–Blackwellized particle filtering for individual diagnostic surveillance (Sellke.Experimental / ADR-013)"
+engine: julia
+---
+
+## Overview
+
+Traditional epidemic Monte Carlo tracks binary indicators $X_i(t) \in \{S, I, R\}$ for each individual. On structured contact networks and under individual-level diagnostic testing, binary trajectories suffer from high Monte Carlo variance and rapid particle-weight collapse. `Sellke.Experimental` (ADR-013) prototypes three tightly connected **individual state-probability** approaches that bridge deterministic moment closures and exact stochastic simulation:
+
+1. **Sharkey (2008) Deterministic Individual-Level Closures & Cycle-Closure Bias Auditing (`sharkey_node_ode`, `sharkey_pair_ode`, `sharkey_discrete_node`, `sharkey_discrete_dmp`, `sharkey_bias_audit`, `sharkey_ct_bias_audit`):**
+   - Continuous-time node-level (NIMFA) and Sharkey (2008) $O(N + |E|)$ pair-level ODEs (exact on undirected trees/polytrees; optional Kirkwood triangle closure with `valid_simplex` consistency flagging).
+   - Discrete-time Dynamic Message Passing (`sharkey_discrete_dmp`), exact to machine precision on arbitrary multi-step trees with uncertain initial priors and cancellation-free rare-event log-survival arithmetic.
+   - Paired bias audits quantifying exact cycle-closure bias against unbiased stochastic estimators.
+2. **Forward Rao–Blackwell Agents & Exact Ancestral-Cutset Message Passing (`ForwardSIR`, `CTForwardSIR`, `find_ancestral_cutset`, `cutset_dmp_estimate`):**
+   - Sparse discrete `ForwardSIR` and `BinaryMinHeap`-scheduled continuous-time `CTForwardSIR` (Wonham/Zakai filter PDMPs maintaining an exact conditional product law $\prod_i \pi_i(t)$).
+   - **Ancestral-Cutset Rao–Blackwellized DMP:** partitions any network $V = C \sqcup F$ into an ancestrally closed cycle cutset $C$ and an undirected downstream forest $F$ (`P[C, F] == 0`), solving trees deterministically in 1 pass with **zero variance** and restricting Monte Carlo sampling strictly to cyclic cores while solving all downstream forest nodes analytically via exact DMP.
+3. **Exact Rao–Blackwellized Particle Filtering for Individual Surveillance (`IndividualTestObs`, `rbpf_filter`, `bootstrap_sir_filter`, `exact_discrete_hmm_filter`):**
+   - Assimilates imperfect per-node PCR (`target = :I`), serology (`target = :R`), ever-infected (`target = :IR`), or general `(L_S, L_I, L_R)` observations in $O(1)$ per observation via exact Bayes' rule inside each `ForwardSIR` particle, preserving exact conditional-product invariance, delivering an unbiased marginal likelihood estimator $\mathbb{E}[\exp(\texttt{log\_evidence})] = p(y_{0:K})$, and maintaining higher ESS and tighter log-evidence variance than standard bootstrap particle filtering.
+
+---
+
+## 1. Sharkey (2008) Continuous-Time Closures vs. Exact CTMC Oracle
+
+On an undirected tree, Sharkey's pair-level closure uses the exact conditional-independence identity $\langle X_i S_j Z_k \rangle = \langle X_i S_j \rangle \langle S_j Z_k \rangle / \langle S_j \rangle$ and matches the full $3^N$ CTMC oracle (`build_network_sir_ctmc_oracle`) to RK4 integration tolerance, whereas first-order node closure (NIMFA) systematically overestimates infection. On a cyclic triangle, pair closure and Kirkwood triangle closure substantially reduce node-closure error, while `sharkey_ct_bias_audit` quantifies the remaining closure discrepancy against `CTForwardSIR`:
+
+```{julia}
+using Sellke, Statistics, Random, Printf
+const Exp = Sellke.Experimental
+
+function ctmc_marginals(W, γ, founders, times)
+    oracle = build_network_sir_ctmc_oracle(W, γ, founders)
+    N = size(W, 1)
+    S = zeros(length(times), N)
+    I = zeros(length(times), N)
+    R = zeros(length(times), N)
+    for (ti, t) in enumerate(times)
+        p = t == 0.0 ?
+            [idx == oracle.initial_index ? 1.0 : 0.0 for idx in 1:length(oracle.states)] :
+            ctmc_transient(oracle, t)
+        for (idx, prob) in enumerate(p)
+            prob == 0.0 && continue
+            st = oracle.states[idx]
+            for i in 1:N
+                if st[i] == 0
+                    S[ti, i] += prob
+                elseif st[i] == 1
+                    I[ti, i] += prob
+                else
+                    R[ti, i] += prob
+                end
+            end
+        end
+    end
+    return (S = S, I = I, R = R)
+end
+
+ts = [0.0, 0.5, 1.0, 2.0, 3.5]
+
+# 1a. 3-node bidirectional path (tree): pair ODE is exact!
+W_path = [0.0 0.7 0.0;
+          0.9 0.0 0.6;
+          0.0 0.8 0.0]
+γ_path = [0.4, 0.5, 0.3]
+ex_path = ctmc_marginals(W_path, γ_path, [1], ts)
+nd_path = Exp.sharkey_node_ode(W_path, γ_path, [1], (0.0, 3.5); dt = 0.005, saveat = ts)
+pr_path = Exp.sharkey_pair_ode(W_path, γ_path, [1], (0.0, 3.5); dt = 0.005, saveat = ts)
+
+@printf("3-node tree     | max |S_err|: node = %.4f, pair = %.2e (valid_simplex=%s)\n",
+        maximum(abs.(nd_path.S .- ex_path.S)),
+        maximum(abs.(pr_path.S .- ex_path.S)),
+        string(pr_path.valid_simplex))
+
+# 1b. 3-node cyclic triangle: node vs pair vs Kirkwood triangle closure + CTForwardSIR audit
+W_tri = [0.0 0.8 0.8;
+         0.8 0.0 0.8;
+         0.8 0.8 0.0]
+γ_tri = [0.5, 0.5, 0.5]
+ex_tri = ctmc_marginals(W_tri, γ_tri, [1], ts)
+nd_tri = Exp.sharkey_node_ode(W_tri, γ_tri, [1], (0.0, 3.5); dt = 0.005, saveat = ts)
+pr_tri = Exp.sharkey_pair_ode(W_tri, γ_tri, [1], (0.0, 3.5); dt = 0.005, saveat = ts)
+kw_tri = Exp.sharkey_pair_ode(W_tri, γ_tri, [1], (0.0, 3.5); dt = 0.005, saveat = ts,
+                              triangle_closure = true)
+
+@printf("3-node triangle | max |S_err|: node = %.4f, pair = %.4f, pair+Kirkwood = %.4f\n",
+        maximum(abs.(nd_tri.S .- ex_tri.S)),
+        maximum(abs.(pr_tri.S .- ex_tri.S)),
+        maximum(abs.(kw_tri.S .- ex_tri.S)))
+
+audit_ct = Exp.sharkey_ct_bias_audit(W_tri, γ_tri, [1], [1.0, 3.5];
+                                     closure = :pair, replicates = 4000, seed = 3301)
+@printf("CT bias audit (pair, t=3.5, node 2): est bias = %+.4f ± %.4f (true = %+.4f)\n",
+        audit_ct.bias_S[2, 2], audit_ct.se_S[2, 2],
+        ex_tri.S[end, 2] - pr_tri.S[end, 2])
+```
+
+Note that Kirkwood triangle closure is an approximate moment closure and does not enforce global probability-simplex consistency on every graph; `SharkeySolution.valid_simplex` flags any negative entry automatically so users can fall back to `triangle_closure = false` or unbiased `ct_forward_sir_estimate`.
+
+---
+
+## 2. Discrete-Time Dynamic Message Passing & Exact Tree Solution
+
+For synchronous discrete-time SIR with arbitrary per-step recovery probabilities $r_j \in [0, 1]$ and independent uncertain initial priors, naive node closure (`sharkey_discrete_node`) is biased even on trees whenever $r_j < 1$ because an individual's infectious status is positively correlated across consecutive steps. Discrete DMP (`sharkey_discrete_dmp`) tracks exact cavity no-message probabilities $\theta_{j \to i}(t)$ and matches the brute-force $3^N$ oracle to machine precision:
+
+```{julia}
+P_tree = zeros(Float64, 5, 5)
+P_tree[2, 1] = 0.6; P_tree[1, 2] = 0.5
+P_tree[3, 2] = 0.5; P_tree[2, 3] = 0.4
+P_tree[4, 2] = 0.7; P_tree[2, 4] = 0.3
+P_tree[5, 4] = 0.55; P_tree[4, 5] = 0.45
+rec_tree = [0.3, 0.4, 0.5, 0.35, 0.45]
+prior_tree = [0.2 0.7 0.1; 0.8 0.2 0.0; 1.0 0.0 0.0; 0.9 0.1 0.0; 1.0 0.0 0.0]
+
+ex_t  = Exp.exact_discrete_sir_states(P_tree, rec_tree, Int[], 6; prior = prior_tree)
+dmp_t = Exp.sharkey_discrete_dmp(P_tree, rec_tree, Int[], 6; prior = prior_tree)
+nd_t  = Exp.sharkey_discrete_node(P_tree, rec_tree, Int[], 6; prior = prior_tree)
+
+@printf("5-node multi-step tree | max |S_err|: discrete node = %.4f, discrete DMP = %.2e\n",
+        maximum(abs.(nd_t.S .- ex_t.S)), maximum(abs.(dmp_t.S .- ex_t.S)))
+
+# Cutset-DMP detects the empty cutset automatically and solves in 1 deterministic pass!
+cs_t = Exp.cutset_dmp_estimate(P_tree, rec_tree, Int[], 6; prior = prior_tree, replicates = 2000)
+@printf("cutset_dmp_estimate on tree: cutset=%s, replicates_used=%d, max SE=%.1e\n",
+        string(cs_t.cutset), cs_t.replicates_used, maximum(cs_t.se_S))
+```
+
+---
+
+## 3. ForwardSIR vs. Exact Ancestral-Cutset Rao–Blackwellized Message Passing
+
+When a contact graph contains cycles, `find_ancestral_cutset` partitions $V = C \sqcup F$ such that $G[F]$ is an undirected forest with no edges back into $C$ (`P[C, F] == 0`). `cutset_dmp_estimate` samples only the autonomous cutset $C$ and runs exact deterministic DMP across $F$:
+
+1. **Diamond DAG (`1 -> 2 -> {3, 4} -> 5`, $P = 0.5, r = 1$):** automatic partition `C = [1, 2]`, `F = [3, 4, 5]`. Exact sink probability $I_5(3) = 7/32 = 0.21875$, whereas deterministic DMP ignores the shared ancestor `2` and exhibits positive cycle bias. Both `cutset_mode = :forward` and `cutset_mode = :state` are strictly unbiased, with `:state` keeping $2 \to \{3, 4\}$ transmissions analytically Rao–Blackwellized inside `Q_ext`.
+2. **Cyclic core feeding a 15-node binary tree ($N = 18$):** `C = [1, 2, 3]` (the cyclic triangle), `F = 4:18` (the entire downstream tree). `cutset_mode = :forward` retains `ForwardSIR` variance reduction inside the cyclic core while eliminating all Monte Carlo sampling noise inside the 15-node downstream tree!
+
+```{julia}
+# 3a. Diamond (N = 5, exact I_5(3) = 7/32 = 0.21875)
+P_dia = zeros(Float64, 5, 5)
+P_dia[2, 1] = 0.5; P_dia[3, 2] = 0.5; P_dia[4, 2] = 0.5
+P_dia[5, 3] = 0.5; P_dia[5, 4] = 0.5
+M_dia = 4000
+
+dmp_d = Exp.sharkey_discrete_dmp(P_dia, ones(5), [1], 3)
+r_p   = Exp.plain_discrete_sir_estimate(P_dia, ones(5), [1], 3; replicates = M_dia, seed = 3302)
+r_f   = Exp.forward_sir_estimate(P_dia, ones(5), [1], 3; replicates = M_dia, seed = 3302)
+r_cf  = Exp.cutset_dmp_estimate(P_dia, ones(5), [1], 3; cutset_mode = :forward, replicates = M_dia, seed = 3302)
+r_cs  = Exp.cutset_dmp_estimate(P_dia, ones(5), [1], 3; cutset_mode = :state,   replicates = M_dia, seed = 3302)
+
+vp = r_p.se_I[4, 5]^2 * M_dia
+vf = r_f.se_I[4, 5]^2 * M_dia
+vcf = r_cf.se_I[4, 5]^2 * M_dia
+vcs = r_cs.se_I[4, 5]^2 * M_dia
+
+println("Diamond sink I_5(3) (exact = 0.21875, deterministic DMP = $(round(dmp_d.I[4, 5]; digits=5))):")
+@printf("  Plain MC       : %.5f  (per-rep Var = %.5f, 1.00x)\n", r_p.I[4, 5], vp)
+@printf("  ForwardSIR     : %.5f  (per-rep Var = %.5f, %.2fx VRF)\n", r_f.I[4, 5], vf, vp / vf)
+@printf("  Cutset(:fwd)   : %.5f  (per-rep Var = %.5f, %.2fx VRF, C=%s)\n", r_cf.I[4, 5], vcf, vp / vcf, string(r_cf.cutset))
+@printf("  Cutset(:state) : %.5f  (per-rep Var = %.5f, %.2fx VRF, C=%s)\n", r_cs.I[4, 5], vcs, vp / vcs, string(r_cs.cutset))
+
+# 3b. Cyclic triangle core (1-3) feeding 15-node binary tree (4-18)
+N_hyb = 18
+P_hyb = zeros(Float64, N_hyb, N_hyb)
+P_hyb[2, 1] = 0.45; P_hyb[1, 2] = 0.45
+P_hyb[3, 2] = 0.45; P_hyb[2, 3] = 0.45
+P_hyb[1, 3] = 0.45; P_hyb[3, 1] = 0.45
+P_hyb[4, 3] = 0.55
+for k in 1:7
+    u = k + 3
+    c1 = 2k + 3; c2 = 2k + 4
+    c1 <= N_hyb && (P_hyb[c1, u] = 0.55)
+    c2 <= N_hyb && (P_hyb[c2, u] = 0.55)
+end
+rec_hyb = fill(0.4, N_hyb)
+M_hyb = 2000
+
+hp = Exp.plain_discrete_sir_estimate(P_hyb, rec_hyb, [1], 7; replicates = M_hyb, seed = 3303)
+hf = Exp.forward_sir_estimate(P_hyb, rec_hyb, [1], 7; replicates = M_hyb, seed = 3303)
+hc = Exp.cutset_dmp_estimate(P_hyb, rec_hyb, [1], 7; cutset_mode = :forward, replicates = M_hyb, seed = 3303)
+
+vl_p = mean(hp.se_S[8, 11:18] .^ 2) * M_hyb
+vl_f = mean(hf.se_S[8, 11:18] .^ 2) * M_hyb
+vl_c = mean(hc.se_S[8, 11:18] .^ 2) * M_hyb
+println("\nCyclic core (1:3) + 15-node binary tree (4:18), leaf susceptibility S(7):")
+@printf("  Partition      : cutset = %s, |forest| = %d\n", string(hc.cutset), length(hc.forest))
+@printf("  Plain MC       : mean per-rep Var = %.5f\n", vl_p)
+@printf("  ForwardSIR     : mean per-rep Var = %.5f (%.2fx VRF vs plain)\n", vl_f, vl_p / vl_f)
+@printf("  Cutset(:fwd)   : mean per-rep Var = %.5f (%.2fx vs plain, %.2fx vs ForwardSIR)\n",
+        vl_c, vl_p / vl_c, vl_f / vl_c)
+```
+
+---
+
+## 4. Exact Rao–Blackwellized Particle Filter (`rbpf_filter`) for Individual Testing
+
+Because each `ForwardSIR` particle maintains an exact product distribution $\prod_i \pi_i^{(m)}(t)$, assimilating individual-level diagnostic tests $(i, y_i)$ preserves the exact product structure in $O(1)$ per test and yields exact incremental particle log-weights $\sum_i \log Z_i^{(m)}$.
+
+First verify `rbpf_filter` against the brute-force $3^N$ exact HMM filter (`exact_discrete_hmm_filter`) on a cyclic 3-node triangle with mixed PCR (`target = :I`) and ever-infected (`target = :IR`) assays, then benchmark against `bootstrap_sir_filter` on a 24-node ring + chords network under 30 high-specificity surveillance tests:
+
+```{julia}
+# 4a. Exact 3^N HMM parity on bidirectional triangle
+P_loop = [0.0 0.45 0.45;
+          0.45 0.0 0.45;
+          0.45 0.45 0.0]
+rec_loop = [0.35, 0.4, 0.45]
+obs_loop = [
+    Exp.IndividualTestObs(1, 2, true;  sensitivity = 0.85, specificity = 0.95, target = :I),
+    Exp.IndividualTestObs(2, 3, false; sensitivity = 0.85, specificity = 0.95, target = :I),
+    Exp.IndividualTestObs(3, 3, true;  sensitivity = 0.85, specificity = 0.95, target = :I),
+    Exp.IndividualTestObs(4, 1, true;  sensitivity = 0.90, specificity = 0.95, target = :IR),
+]
+
+hmm = Exp.exact_discrete_hmm_filter(P_loop, rec_loop, [1], 4, obs_loop)
+rb  = Exp.rbpf_filter(P_loop, rec_loop, [1], 4, obs_loop; n_particles = 2000, seed = 3304)
+
+@printf("3-node cyclic HMM vs RBPF (M=2000):\n")
+@printf("  log_evidence : exact = %.4f, RBPF = %.4f (|diff| = %.4f)\n",
+        hmm.log_evidence, rb.log_evidence, abs(rb.log_evidence - hmm.log_evidence))
+@printf("  max posterior |I_err| = %.4f, |S_err| = %.4f\n",
+        maximum(abs.(rb.I .- hmm.I)), maximum(abs.(rb.S .- hmm.S)))
+
+# 4b. 24-node ring + 2 long-range chords under 30 high-specificity tests (10 nodes x 3 steps)
+N_big = 24
+P_big = zeros(Float64, N_big, N_big)
+for i in 1:N_big
+    P_big[mod1(i + 1, N_big), i] = 0.4
+    P_big[mod1(i - 1, N_big), i] = 0.4
+end
+P_big[13, 1] = 0.35; P_big[1, 13] = 0.35
+P_big[19, 7] = 0.35; P_big[7, 19] = 0.35
+rec_big = fill(0.3, N_big)
+
+rng_sim = MersenneTwister(999)
+x_true = zeros(Int8, N_big); x_true[1] = 1
+obs_big = Exp.IndividualTestObs[]
+test_nodes = [2, 3, 4, 12, 13, 14, 18, 19, 23, 24]
+for k in 1:6
+    xn = copy(x_true)
+    for i in 1:N_big
+        if x_true[i] == 0
+            surv = 1.0
+            for j in 1:N_big
+                x_true[j] == 1 && P_big[i, j] > 0.0 && (surv *= (1.0 - P_big[i, j]))
+            end
+            surv < 1.0 && rand(rng_sim) >= surv && (xn[i] = 1)
+        elseif x_true[i] == 1 && rand(rng_sim) < rec_big[i]
+            xn[i] = 2
+        end
+    end
+    copyto!(x_true, xn)
+    if k in (2, 4, 6)
+        for nd in test_nodes
+            pos = x_true[nd] == 1 ? (rand(rng_sim) < 0.90) : (rand(rng_sim) < 0.01)
+            push!(obs_big, Exp.IndividualTestObs(k, nd, pos; sensitivity = 0.90, specificity = 0.99))
+        end
+    end
+end
+
+rb_les = Float64[]; bs_les = Float64[]
+rb_ess = Float64[]; bs_ess = Float64[]
+for s in 1:16
+    r_rb = Exp.rbpf_filter(P_big, rec_big, [1], 6, obs_big; n_particles = 128, seed = 600 + s)
+    r_bs = Exp.bootstrap_sir_filter(P_big, rec_big, [1], 6, obs_big; n_particles = 128, seed = 600 + s)
+    push!(rb_les, r_rb.log_evidence); push!(rb_ess, minimum(r_rb.ess))
+    push!(bs_les, r_bs.log_evidence); push!(bs_ess, minimum(r_bs.ess))
+end
+
+println("\n24-node ring + chords (M=128 particles, 30 tests, 16 seeds):")
+@printf("  Bootstrap PF : mean min-ESS = %5.2f, logZ = %.3f ± %.3f (SD)\n",
+        mean(bs_ess), mean(bs_les), std(bs_les))
+@printf("  Exact RBPF   : mean min-ESS = %5.2f, logZ = %.3f ± %.3f (SD)  (%.1fx lower Var)\n",
+        mean(rb_ess), mean(rb_les), std(rb_les), (std(bs_les) / std(rb_les))^2)
+```
+
+---
+
+## Summary & Scope Notes
+
+- **Tree exactness vs. cyclic bias:** `sharkey_pair_ode` (continuous) and `sharkey_discrete_dmp` (discrete) are exact on undirected trees/polytrees; on cyclic networks, pair them with `sharkey_bias_audit` / `sharkey_ct_bias_audit` to quantify closure error.
+- **Cutset Rao–Blackwellization:** `cutset_dmp_estimate` eliminates all sampling variance on acyclic downstream subgraphs (and runs in 1 deterministic pass on trees) while remaining strictly unbiased on arbitrary directed or bidirectional networks.
+- **Exact RBPF surveillance:** `rbpf_filter` assimilates per-node diagnostic tests (including repeated same-node tests and rare-event edge probabilities down to `1e-17`) with unbiased marginal likelihoods $\exp(\texttt{log\_evidence})$ and explicit particle-collapse reporting (`collapsed_at` and `NaN` posterior rows).
+- **Namespace:** all symbols live in `Sellke.Experimental` (ADR-013) and target finite-network Markovian SIR prototypes without altering core `Sellke` APIs.

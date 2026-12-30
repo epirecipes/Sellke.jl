@@ -68,6 +68,7 @@ const ALL_TEST_FILES = [
     "test_discrete_branching.jl",
     "test_discrete_s4.jl",
     "test_discrete_structured_s5.jl",
+    "test_state_probabilities_exp.jl",
 ]
 
 selected = isempty(ARGS) ? ALL_TEST_FILES : ARGS

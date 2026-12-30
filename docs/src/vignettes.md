@@ -1,6 +1,6 @@
 # Vignettes
 
-The vignettes are 32 executable Quarto documents (Julia engine) in the `vignettes/` directory of the repository, organized into nine parts. They are rendered by the Documentation workflow and bundled into this site; the links below open the rendered HTML pages. To render them locally:
+The vignettes are 33 executable Quarto documents (Julia engine) in the `vignettes/` directory of the repository, organized into nine parts. They are rendered by the Documentation workflow and bundled into this site; the links below open the rendered HTML pages. To render them locally:
 
 ```sh
 cd vignettes
@@ -94,14 +94,15 @@ End-to-end continuous-time operational outbreak modeling combining non-Markovian
 | 29 | [State-Triggered & Mass Asymptomatic Testing Control in Structured Settings](vignettes/29_mass_asymptomatic_testing_and_control.html) *(Builds on: 4, 6–7, 12, 21)* | Non-Markovian presymptomatic/asymptomatic facility outbreaks (`@branch`), scheduled vs. state-triggered mass testing & isolation (`@interventions`), frequency vs. sensitivity vs. turnaround delay, `MultiLayer` nested cell-and-wing cohorting, imperfect `PrevalenceSurvey` screening |
 | 30 | [Marked Population Processes & ReMASTER-Style Lineage Syntax](vignettes/30_marked_populations_and_remaster_lineages.html) *(Builds on: 4, 6, 24)* | ReMASTER-style `:tag` & `:(p1, p2)` parent–child lineage rules in `@sellke_network` and `Sellke.Experimental.@marked_rules`, multi-catalyst `TransmissionTree` disambiguation, `stratify` lineage lifting, `MarkedPopulationProblem` (`MarkedHeapSolver` vs. `MarkedScanSolver`, `QuadraticRampHazard`), lineage-keyed coupling (`LineageKey`), clonal ultrametric `to_newick` & biparental `pedigree_summary` |
 
-### Part IX: Discrete-Time Control, Decision Oracles & Structured Interventions
+### Part IX: Discrete-Time Control, Decision Oracles & State-Probability Solvers
 
-Action-indexed exact DTMC oracles, multi-day epoch composition, incidence-augmented kernels, Bellman transition-reward moments, Catalyst staged discrete model moments, and scheduled parameter/channel control on structured discrete populations with exact household transmission trees.
+Action-indexed exact DTMC oracles, multi-day epoch composition, incidence-augmented kernels, Bellman transition-reward moments, Catalyst staged discrete model moments, scheduled parameter/channel control on structured discrete populations with exact household transmission trees, and experimental individual state-probability closures, cutset message passing, and exact RBPF surveillance.
 
 | # | Vignette | Core Capabilities Covered |
 |--:|---|---|
 | 31 | [Action-Indexed Discrete Oracles, Transition-Reward Moments & Staged Model Fluctuations](vignettes/31_discrete_oracles_rewards_and_moments.html) *(Builds on: 27, 28)* | `ActionIndexedDiscreteOracle`, `compose_epoch_kernel`, `AugmentedDiscreteOracle` (`:step` & `:epoch` + `reset_epoch_incidence`), cancellation-free Sobel DP `discrete_transition_reward_moments` & `discrete_transition_reward_covariance`, `discrete_path_reward_moments`, Catalyst `discrete_model_moments` (staged SEIRD & score-variance decomposition), integration with `start_discrete`/`fork_state` & `allocate_first_reports` |
 | 32 | [Structured Discrete-Time Control, Channel Interventions & Household Transmission Trees](vignettes/32_structured_discrete_control_and_households.html) *(Builds on: 6, 12, 27, 31)* | `structured_discrete_capabilities`, scheduled `ScheduledIntervention` / `@interventions` & channel-specific `ContactIntervention` (`edge_scale`, `β_global`, `β_local`, `layer_scales`) across `NetworkContact`, `SpatialKernel`, `MultiLayer`, and `Households`, exact cause-conditioned `Households` `TransmissionTree`, `episode_capabilities`/`each_episode`, and keyed `mark_first_report` surveillance |
+| 33 | [Individual State-Probability Solvers, Cutset Message Passing & Exact RBPF](vignettes/33_state_probabilities_sharkey_cutset_rbpf.html) *(Builds on: 3, 14, 27, 28)* | `Sellke.Experimental`: Sharkey (2008) `sharkey_node_ode` / `sharkey_pair_ode` (with Kirkwood `triangle_closure` & `valid_simplex`), `sharkey_discrete_dmp`, `sharkey_bias_audit` / `sharkey_ct_bias_audit`, sparse `ForwardSIR` / `CTForwardSIR`, exact ancestral-cutset `find_ancestral_cutset` & `cutset_dmp_estimate` (`:forward` & `:state`), and exact individual-surveillance `rbpf_filter` vs. `bootstrap_sir_filter` & `exact_discrete_hmm_filter` |
 
 
 ## Scope & Feature Maturity
@@ -113,7 +114,7 @@ Action-indexed exact DTMC oracles, multi-day epoch composition, incidence-augmen
 | Continuous waning (`SellkeWaning`), low-rank mixing (`LowRankContact`, `build_epn`), Volterra FLLN/FCLT | 9, 13, 18 | Validated individual-based solvers and mean-field/Gaussian scaling limits on their documented model classes (acyclic DAGs for FCLT; finite-step `dt`/`dt_max` numerical discretization) |
 | Coupling, Sobol' GSA, expectation gradients, cavity, rare-event IS | 14, 19–23 | Unbiased score (autonomous Markov), auxiliary-path, cavity, and RB-IS estimators plus `O(h²)`-biased coupled FD and non-Markov FD score on supported model families; see each vignette for scope guards |
 | Non-centered, centered & ASIS Sellke MCMC / SMC | 25, 26, 28 | Research-grade inference workflows; `centered_da_mcmc` & `asis_sellke_mcmc` target single-driven-class closed Markovian models (`SellkeOrderStat`), while `ncp_elliptical_slice`, `ncp_smc` & `discrete_episode_mcmc` target closed homogeneous models mapped onto threshold, dwell & branch lanes (with strict runtime lane enforcement) |
-| `Sellke.Experimental` (`LowRankMixing`, `DSASpec`, `MarkedPopulationProblem`, `@marked_rules`) | 13, 24, 30 | Prototype, mean-field, and continuous-mark population modules (clearly namespaced under `Sellke.Experimental`) |
+| `Sellke.Experimental` (`LowRankMixing`, `DSASpec`, `MarkedPopulationProblem`, `@marked_rules`, Sharkey closures, `ForwardSIR`/`CTForwardSIR`, `cutset_dmp_estimate`, `rbpf_filter`) | 13, 24, 30, 33 | Prototype, mean-field, continuous-mark, and individual state-probability modules (clearly namespaced under `Sellke.Experimental`) |
 
 ## Which Engine or Method Should I Use?
 

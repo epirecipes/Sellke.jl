@@ -7,6 +7,7 @@ module Experimental
 
 using Distributions
 using DataStructures: BinaryMinHeap
+using Random
 using Roots
 using SciMLBase
 import ..Sellke: to_newick
@@ -41,7 +42,19 @@ export LowRankMixing, lowrank_final_size,
        MarkedRule, MarkedRuleSet, @marked_rules,
        MarkedPopulationProblem, SupportReport, supports,
        MarkedPopulationSolution,
-       to_newick, offspring_counts, pedigree_summary
+       to_newick, offspring_counts, pedigree_summary,
+       # State-probability solvers, Sharkey closures, Cutset-DMP & RBPF
+       SharkeySolution,
+       sharkey_node_ode, sharkey_pair_ode,
+       sharkey_discrete_node, sharkey_discrete_dmp,
+       sharkey_bias_audit, sharkey_ct_bias_audit,
+       ForwardSIR, CTForwardSIR,
+       state_probabilities, advance_state!, advance_ct_to!,
+       forward_sir_estimate, ct_forward_sir_estimate, plain_discrete_sir_estimate,
+       find_ancestral_cutset, cutset_dmp_estimate,
+       IndividualTestObs, RBPFResult,
+       rbpf_filter, bootstrap_sir_filter,
+       exact_discrete_sir_states, exact_discrete_hmm_filter
 
 # ---------------------------------------------------------------------------
 # 1. Low-Rank Separable Geometric Clocks (w_i' * H(t) >= Q_i in R^R)
@@ -390,5 +403,6 @@ end
 
 include("marked_events.jl")
 include("solvers/marked_individual.jl")
+include("state_probabilities.jl")
 
 end # module Experimental

@@ -264,8 +264,8 @@ const VIGNETTE_PARTS = [
     ),
     VignettePart(
         "Part IX",
-        "Discrete-Time Control, Decision Oracles & Structured Interventions",
-        "Action-indexed exact DTMC oracles, multi-day epoch composition, incidence-augmented kernels, Bellman transition-reward moments, Catalyst staged discrete model moments, and scheduled parameter/channel control on structured discrete populations with exact household transmission trees.",
+        "Discrete-Time Control, Decision Oracles & State-Probability Solvers",
+        "Action-indexed exact DTMC oracles, multi-day epoch composition, incidence-augmented kernels, Bellman transition-reward moments, Catalyst staged discrete model moments, scheduled parameter/channel control on structured discrete populations with exact household transmission trees, and experimental individual state-probability closures, cutset message passing, and exact RBPF surveillance.",
         [
             VignetteEntry(
                 31,
@@ -281,6 +281,13 @@ const VIGNETTE_PARTS = [
                 "`structured_discrete_capabilities`, scheduled `ScheduledIntervention` / `@interventions` & channel-specific `ContactIntervention` (`edge_scale`, `β_global`, `β_local`, `layer_scales`) across `NetworkContact`, `SpatialKernel`, `MultiLayer`, and `Households`, exact cause-conditioned `Households` `TransmissionTree`, `episode_capabilities`/`each_episode`, and keyed `mark_first_report` surveillance",
                 "6, 12, 27, 31",
             ),
+            VignetteEntry(
+                33,
+                "33_state_probabilities_sharkey_cutset_rbpf",
+                "Individual State-Probability Solvers, Cutset Message Passing & Exact RBPF",
+                "`Sellke.Experimental`: Sharkey (2008) `sharkey_node_ode` / `sharkey_pair_ode` (with Kirkwood `triangle_closure` & `valid_simplex`), `sharkey_discrete_dmp`, `sharkey_bias_audit` / `sharkey_ct_bias_audit`, sparse `ForwardSIR` / `CTForwardSIR`, exact ancestral-cutset `find_ancestral_cutset` & `cutset_dmp_estimate` (`:forward` & `:state`), and exact individual-surveillance `rbpf_filter` vs. `bootstrap_sir_filter` & `exact_discrete_hmm_filter`",
+                "3, 14, 27, 28",
+            ),
         ],
     ),
 ]
@@ -295,7 +302,7 @@ const MATURITY_TABLE = """
 | Continuous waning (`SellkeWaning`), low-rank mixing (`LowRankContact`, `build_epn`), Volterra FLLN/FCLT | 9, 13, 18 | Validated individual-based solvers and mean-field/Gaussian scaling limits on their documented model classes (acyclic DAGs for FCLT; finite-step `dt`/`dt_max` numerical discretization) |
 | Coupling, Sobol' GSA, expectation gradients, cavity, rare-event IS | 14, 19–23 | Unbiased score (autonomous Markov), auxiliary-path, cavity, and RB-IS estimators plus `O(h²)`-biased coupled FD and non-Markov FD score on supported model families; see each vignette for scope guards |
 | Non-centered, centered & ASIS Sellke MCMC / SMC | 25, 26, 28 | Research-grade inference workflows; `centered_da_mcmc` & `asis_sellke_mcmc` target single-driven-class closed Markovian models (`SellkeOrderStat`), while `ncp_elliptical_slice`, `ncp_smc` & `discrete_episode_mcmc` target closed homogeneous models mapped onto threshold, dwell & branch lanes (with strict runtime lane enforcement) |
-| `Sellke.Experimental` (`LowRankMixing`, `DSASpec`, `MarkedPopulationProblem`, `@marked_rules`) | 13, 24, 30 | Prototype, mean-field, and continuous-mark population modules (clearly namespaced under `Sellke.Experimental`) |
+| `Sellke.Experimental` (`LowRankMixing`, `DSASpec`, `MarkedPopulationProblem`, `@marked_rules`, Sharkey closures, `ForwardSIR`/`CTForwardSIR`, `cutset_dmp_estimate`, `rbpf_filter`) | 13, 24, 30, 33 | Prototype, mean-field, continuous-mark, and individual state-probability modules (clearly namespaced under `Sellke.Experimental`) |
 
 ## Which Engine or Method Should I Use?
 
