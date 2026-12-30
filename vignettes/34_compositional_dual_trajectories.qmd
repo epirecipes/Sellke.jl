@@ -1,0 +1,266 @@
+---
+title: "34. Compositional Dual Trajectories: True States, Stateful Surveillance & Closed-Loop Control"
+subtitle: "Factoring outbreak-surveillance-control loops into open latent epidemic machines, stateful observation queues, and strictly F_k^obs-adapted belief/control machines with keyed surveillance counterfactuals and parallel metapopulation wiring (Sellke.Experimental / ADR-014)"
+engine: julia
+---
+
+## Overview
+
+Outbreak response rarely acts directly on the true latent state $X_k$ of an epidemic. Instead, policy decisions and targeted testing act on a **parallel observed trajectory** $(O_k, Y_k, B_k)$ produced through imperfect ascertainment, reporting lags, lab turnaround queues, and online Bayesian filtering.
+
+`Sellke.Experimental` (ADR-014) factors any closed-loop outbreak simulation into three independently swappable synchronous Moore machines wired by `run_dual_trajectory`:
+
+1. **`AbstractEpidemicMachine`** ($X_k, A_k, \omega_{\text{epi}} \mapsto X_{k+1}$):
+   - `SellkeDiscreteMachine` (wrapping core `SellkeDiscrete` / `start_discrete` / `schedule_effect!` on keyed `SellkeNoise` with exact event-ledger infection incidence),
+   - `CoupledPopulationsMachine` (synchronous parallel wiring of open `LocalSIRPop` Moore machines with zero algebraic loops),
+   - `NetworkSIRMachine` (individual-level discrete network SIR with node isolation and `:edge_scale` / `:hazard_scale` control).
+2. **`AbstractObservationChannel`** ($O_{k-1}, X_k, U_k, \omega_{\text{obs}} \mapsto (O_k, Y_k)$):
+   - `DelayedCaseChannel` (ascertainment + pending-report delay queue with decoupled ascertainment/delay RNG substreams),
+   - `IndividualTestingChannel` (imperfect per-node diagnostic tests with lab `turnaround_delay >= 0`).
+3. **`AbstractBeliefController`** ($B_{k-1}, Y_k, \omega_{\text{ctrl}} \mapsto (B_k, U_k, A_k)$):
+   - Strictly $\mathcal{F}_k^{\text{obs}}$-adapted (never sees $X_k$ or the epidemic machine): `NoControlController`, `ObservedThresholdController`, `DelayedTriageController`, `RBPFTestIsolateController`, and `SMC2TestIsolateController`.
+
+Because the three components receive domain-separated RNG streams (`epi_seed`, `obs_seed`, `ctrl_seed`), **`compare_surveillance_counterfactuals`** evaluates alternative reporting lags, testing budgets, or belief controllers on the **exact same underlying keyed outbreaks**.
+
+---
+
+## 1. True vs. Observed Trajectories on Core `SellkeDiscrete` (and SIRS Waning)
+
+`SellkeDiscreteMachine` wraps core `SellkeDiscrete` directly and records both the true latent compartment trajectory and the parallel delayed case-reporting trajectory. Under an observed-case trigger (`ObservedThresholdController`), the closed-loop trajectory matches a post-hoc core `ScheduledIntervention` replay **bit-for-bit**, and because incidence is tracked directly from the reaction-firing event ledger (`state.ev_rxs`), waning immunity (`R -> S`) in SIRS models never masks true infections:
+
+```{julia}
+using Sellke, Catalyst, Distributions, Random, Statistics, Printf
+const Exp = Sellke.Experimental
+
+# 1a. Closed-loop reactive control triggered strictly by delayed observed cases
+sir = @sellke_network begin
+    β / N, S + I --> 2I
+    γ, I --> R
+end
+N_pop = 200
+prob = SellkeProblem(sir, [:S => 195, :I => 5, :R => 0], (0.0, 25.0),
+                     [:β => 0.55, :γ => 0.15, :N => Float64(N_pop)];
+                     equivalence = :counts)
+alg = SellkeDiscrete(; dt = 1.0)
+
+epi = Exp.SellkeDiscreteMachine(prob, alg; epi_seed = 4202, mutable_params = [:β])
+obs = Exp.DelayedCaseChannel(; report_prob = 0.5, delay_weights = [0.1, 0.4, 0.5])
+ctrl = Exp.ObservedThresholdController(; trigger_threshold = 4,
+                                       window = 2,
+                                       on_trigger_action = :β => ScaleEffect(0.3))
+tr = Exp.run_dual_trajectory(epi, obs, ctrl, 25;
+                             epi_seed = 4202, obs_seed = 4202, ctrl_seed = 4202)
+
+k_trig = tr.belief_states[end].trigger_steps[1]
+alg_replay = SellkeDiscrete(; dt = 1.0,
+                            interventions = [ScheduledIntervention(Float64(k_trig), [:β => 0.3 * 0.55])])
+sol_replay = solve(prob, alg_replay; noise = SellkeNoise(4202, 1), saveat = 0.0:1.0:25.0)
+exact_match = all(k -> tr.true_states[k + 1].counts == Int.(sol_replay.u[k + 1]), 0:25)
+
+@printf("Reactive trigger fired on day %d (2-day rolling observed = %d)\n",
+        k_trig, tr.belief_states[k_trig + 1].rolling_observed)
+@printf("Bit-for-bit parity with core ScheduledIntervention replay: %s\n", string(exact_match))
+@printf("Queue conservation: reported (%d) + pending (%d) == ascertained (%d)\n",
+        tr.obs_states[end].cumulative_reported,
+        tr.obs_states[end].pending_in_queue,
+        tr.obs_states[end].cumulative_ascertained)
+
+# 1b. SIRS waning: event-ledger incidence vs. naive susceptible difference
+sirs = @sellke_network begin
+    β / N, S + I --> 2I
+    γ, I --> R
+    ω, R --> S
+end
+prob_sirs = SellkeProblem(sirs, [:S => 100, :I => 20, :R => 80], (0.0, 15.0),
+                          [:β => 0.65, :γ => 0.20, :ω => 0.12, :N => 200.0];
+                          equivalence = :counts)
+epi_sirs = Exp.SellkeDiscreteMachine(prob_sirs, alg; epi_seed = 4299)
+tr_sirs = Exp.run_dual_trajectory(epi_sirs,
+                                  Exp.DelayedCaseChannel(; report_prob = 1.0),
+                                  Exp.NoControlController(), 15;
+                                  epi_seed = 4299, obs_seed = 4299, ctrl_seed = 4299)
+true_inc_total = sum(st.new_infections for st in tr_sirs.true_states)
+naive_s_drop = max(0, 100 - tr_sirs.true_states[end].counts[1])
+@printf("SIRS over 15 days: exact event-ledger infections = %d (naive S0 - S_end = %d)\n",
+        true_inc_total, naive_s_drop)
+```
+
+---
+
+## 2. Keyed Surveillance Counterfactuals: Quantifying the Cost of Reporting Delay
+
+Because `SellkeDiscreteMachine` consumes keyed Philox4x64 draws (`SellkeNoise(s, 1)`) and `DelayedCaseChannel` decouples ascertainment draws from reporting-lag draws, `compare_surveillance_counterfactuals` isolates the exact causal impact of reporting lag on outbreak size with dramatically reduced paired standard errors:
+
+```{julia}
+N_cf = 250
+prob_cf = SellkeProblem(sir, [:S => 244, :I => 6, :R => 0], (0.0, 30.0),
+                        [:β => 0.60, :γ => 0.15, :N => Float64(N_cf)];
+                        equivalence = :counts)
+make_epi = s -> Exp.SellkeDiscreteMachine(prob_cf, alg; epi_seed = s, mutable_params = [:β])
+
+scenarios = [
+    :no_control => (
+        s -> Exp.DelayedCaseChannel(; report_prob = 0.5, delay_weights = [1.0]),
+        s -> Exp.NoControlController(),
+    ),
+    :delayed_5d => (
+        s -> Exp.DelayedCaseChannel(; report_prob = 0.5, delay_weights = [0.0, 0.0, 0.0, 0.2, 0.4, 0.4]),
+        s -> Exp.ObservedThresholdController(; trigger_threshold = 5, window = 2,
+                                             on_trigger_action = :β => ScaleEffect(0.25)),
+    ),
+    :instant_0d => (
+        s -> Exp.DelayedCaseChannel(; report_prob = 0.5, delay_weights = [1.0]),
+        s -> Exp.ObservedThresholdController(; trigger_threshold = 5, window = 2,
+                                             on_trigger_action = :β => ScaleEffect(0.25)),
+    ),
+]
+
+cmp = Exp.compare_surveillance_counterfactuals(
+    make_epi, scenarios, 30,
+    tr -> Float64(N_cf - tr.true_states[end].counts[1]);
+    replicates = 50, base_seed = 5100)
+
+println("Keyed CRN Surveillance Counterfactuals (50 paired outbreaks, N = 250):")
+for (j, nm) in enumerate(cmp.names)
+    @printf("  %-11s | mean final size = %6.2f ± %4.2f | Δ vs no_control = %+6.2f ± %4.2f (r = %.2f)\n",
+            string(nm), cmp.means[j], cmp.ses[j],
+            cmp.diff_vs_first[j], cmp.se_diff_vs_first[j], cmp.paired_corr[j])
+end
+```
+
+---
+
+## 3. Synchronous Parallel Wiring of Open Populations (`CoupledPopulationsMachine`)
+
+`CoupledPopulationsMachine` wires $L$ open `LocalSIRPop` Moore machines in parallel through a mixing matrix `B`: at each step, every population first exposes its beginning-of-step infectious prevalence $I_b / N_b$, the wiring diagram computes synchronous hazards $h_a = \Delta t \sum_b B_{ab} (I_b / N_b)$, and every population commits its local Binomial updates without algebraic loops. Here we verify Monte Carlo law parity against an independent monolithic two-group chain-binomial reference:
+
+```{julia}
+B_mix = [0.45 0.15;
+         0.20 0.35]
+γA, γB = 0.20, 0.25
+SA0, IA0, SB0, IB0 = 28, 2, 30, 0
+K_cp = 8
+M_cp = 2500
+
+wired_A = zeros(Float64, M_cp); wired_B = zeros(Float64, M_cp)
+for r in 1:M_cp
+    m = Exp.CoupledPopulationsMachine([Exp.LocalSIRPop(SA0, IA0, 0, γA),
+                                       Exp.LocalSIRPop(SB0, IB0, 0, γB)], B_mix)
+    tr = Exp.run_dual_trajectory(m, Exp.DelayedCaseChannel(; report_prob = 1.0),
+                                 Exp.NoControlController(), K_cp;
+                                 epi_seed = 6000 + r, obs_seed = 1, ctrl_seed = 1)
+    st = tr.true_states[end]
+    wired_A[r] = SA0 - st.S[1]
+    wired_B[r] = SB0 - st.S[2]
+end
+
+rng_ref = MersenneTwister(6999)
+mono_A = zeros(Float64, M_cp); mono_B = zeros(Float64, M_cp)
+p_rec_A = -expm1(-γA); p_rec_B = -expm1(-γB)
+for r in 1:M_cp
+    sA, iA = SA0, IA0; sB, iB = SB0, IB0
+    for _ in 1:K_cp
+        hA = B_mix[1, 1] * (iA / 30) + B_mix[1, 2] * (iB / 30)
+        hB = B_mix[2, 1] * (iA / 30) + B_mix[2, 2] * (iB / 30)
+        nIA = sA > 0 ? rand(rng_ref, Binomial(sA, -expm1(-hA))) : 0
+        nRA = iA > 0 ? rand(rng_ref, Binomial(iA, p_rec_A)) : 0
+        nIB = sB > 0 ? rand(rng_ref, Binomial(sB, -expm1(-hB))) : 0
+        nRB = iB > 0 ? rand(rng_ref, Binomial(iB, p_rec_B)) : 0
+        sA -= nIA; iA += nIA - nRA
+        sB -= nIB; iB += nIB - nRB
+    end
+    mono_A[r] = SA0 - sA
+    mono_B[r] = SB0 - sB
+end
+
+@printf("Pop A mean infections: wired = %.3f vs monolithic = %.3f\n", mean(wired_A), mean(mono_A))
+@printf("Pop B mean infections: wired = %.3f vs monolithic = %.3f\n", mean(wired_B), mean(mono_B))
+```
+
+---
+
+## 4. Composable Network Testing, Lab Turnaround Delays & Online RBPF / SMC² Controllers
+
+The exact same `NetworkSIRMachine` plugs interchangeably into:
+- `IndividualTestingChannel(; turnaround_delay = 2)` + `DelayedTriageController` (measuring the cost of 2-day lab turnaround),
+- `IndividualTestingChannel(; turnaround_delay = 0)` + `RBPFTestIsolateController` (`:max_downstream_risk` active surveillance from ADR-013), and
+- `IndividualTestingChannel(; turnaround_delay = 0)` + `SMC2TestIsolateController` (`:max_param_info_gain` joint online state + parameter posterior tracking):
+
+```{julia}
+N_net = 14
+A_net = zeros(Float64, N_net, N_net)
+for i in 1:(N_net - 1)
+    A_net[i + 1, i] = 1.0; A_net[i, i + 1] = 1.0
+end
+A_net[4, 1] = 1.0; A_net[1, 4] = 1.0
+A_net[10, 6] = 1.0; A_net[6, 10] = 1.0
+P_net = 0.45 .* A_net
+rec_net = fill(0.22, N_net)
+
+# 4a. Keyed network counterfactual: no control vs 2-day turnaround vs instant triage vs RBPF risk-guided isolation
+make_net = s -> Exp.NetworkSIRMachine(P_net, rec_net, [1]; init_seed = s)
+net_scenarios = [
+    :no_control => (
+        s -> Exp.IndividualTestingChannel(; sensitivity = 0.9, specificity = 0.99, turnaround_delay = 0),
+        s -> Exp.NoControlController(),
+    ),
+    :triage_2d_lag => (
+        s -> Exp.IndividualTestingChannel(; sensitivity = 0.9, specificity = 0.99, turnaround_delay = 2),
+        s -> Exp.DelayedTriageController(N_net; budget = 2, test_steps = 1:8),
+    ),
+    :triage_0d_lag => (
+        s -> Exp.IndividualTestingChannel(; sensitivity = 0.9, specificity = 0.99, turnaround_delay = 0),
+        s -> Exp.DelayedTriageController(N_net; budget = 2, test_steps = 1:8),
+    ),
+    :rbpf_risk_0d => (
+        s -> Exp.IndividualTestingChannel(; sensitivity = 0.9, specificity = 0.99, turnaround_delay = 0),
+        s -> Exp.RBPFTestIsolateController(P_net, rec_net, [1];
+                                           budget = 2, policy = :max_downstream_risk,
+                                           sensitivity = 0.9, specificity = 0.99,
+                                           test_steps = 1:8, n_particles = 64),
+    ),
+]
+
+net_cmp = Exp.compare_surveillance_counterfactuals(
+    make_net, net_scenarios, 8,
+    tr -> Float64(N_net - tr.true_states[end].counts.S);
+    replicates = 25, base_seed = 7100)
+
+println("Network Surveillance Counterfactuals (25 paired outbreaks, N = 14):")
+for (j, nm) in enumerate(net_cmp.names)
+    @printf("  %-14s | mean ever-infected = %5.2f ± %4.2f | Δ vs no_control = %+5.2f ± %4.2f\n",
+            string(nm), net_cmp.means[j], net_cmp.ses[j],
+            net_cmp.diff_vs_first[j], net_cmp.se_diff_vs_first[j])
+end
+
+# 4b. Joint true-state + online parameter posterior trajectory via SMC2TestIsolateController
+epi_s2 = Exp.NetworkSIRMachine(P_net, rec_net, [1]; init_seed = 7501)
+obs_s2 = Exp.IndividualTestingChannel(; sensitivity = 0.9, specificity = 0.99, turnaround_delay = 0)
+ctrl_s2 = Exp.SMC2TestIsolateController(A_net, [1];
+                                        budget = 2, policy = :max_param_info_gain,
+                                        p_edge_prior = (2.0, 2.0), p_rec_prior = (2.0, 2.0),
+                                        sensitivity = 0.9, specificity = 0.99,
+                                        test_steps = 1:6, n_theta = 40, n_state = 20,
+                                        init_seed = 7502)
+tr_s2 = Exp.run_dual_trajectory(epi_s2, obs_s2, ctrl_s2, 6;
+                                epi_seed = 7501, obs_seed = 7502, ctrl_seed = 7503)
+
+println("\nOnline SMC² Dual Trajectory (true (S, I, R) vs filtered posterior (p_edge, p_rec)):")
+for k in [0, 2, 4, 6]
+    tc = tr_s2.true_states[k + 1].counts
+    bs = tr_s2.belief_states[k + 1]
+    @printf("  step %d | true (S=%2d, I=%2d, R=%2d) | E[p_edge]=%.3f±%.3f, E[p_rec]=%.3f±%.3f | isolated=%d\n",
+            k, tc.S, tc.I, tc.R,
+            bs.param_mean[1], bs.param_sd[1], bs.param_mean[2], bs.param_sd[2],
+            count(bs.isolated))
+end
+```
+
+---
+
+## Scope & Design Notes
+
+- **Namespace:** All ADR-014 types and functions live strictly in `Sellke.Experimental`; core `Sellke` exports are unchanged.
+- **Structural non-leakage:** `run_dual_trajectory` never exposes latent `X_k` or the epidemic machine to any `AbstractBeliefController`, ensuring every closed-loop policy is strictly $\mathcal{F}_k^{\text{obs}}$-adapted.
+- **Compatibility guards:** `run_dual_trajectory` rejects `turnaround_delay > 0` for step-$k$ online RBPF/SMC² controllers upfront (use `DelayedTriageController` for delayed lab queues, or extend to fixed-lag smoothing/replay) and validates assay consistency unless `allow_misspecified_assay = true` is explicitly set.
+- **Exact incidence on general models:** `SellkeDiscreteMachine` counts reaction firings directly from `state.ev_rxs` (`save_events = true`), avoiding the susceptible-difference pitfall under waning immunity or demography.

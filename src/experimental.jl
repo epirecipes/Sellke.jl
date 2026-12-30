@@ -13,6 +13,9 @@ using SciMLBase
 using SpecialFunctions: logbeta, erfc
 import ..Sellke: to_newick
 using ..Sellke: AbstractSellkeNoise, SellkeNoise, SplitSellkeNoise,
+                SellkeProblem, SellkeDiscrete, DiscreteSimulationState,
+                ScheduledIntervention, InterventionAtom, AbstractInterventionEffect, SetEffect,
+                start_discrete, advance_to!, schedule_effect!,
                 LineageAtom, LineageRule, parse_lineage_reaction, _lineage_rule_expr,
                 _escape_newick_label, _write_newick_bl!, _write_newick_host!,
                 LANE_Q_IND, LANE_DWELL,
@@ -65,7 +68,17 @@ export LowRankMixing, lowrank_final_size,
        StageTestObs, ForwardSEIR, RBPFSEIRResult,
        rbpf_seir_filter, exact_discrete_seir_hmm_filter,
        correlated_rbpf_pmmh, correlated_rbpf_pmmh_sir,
-       OnlineSMC2Surveillance, smc2_parameter_posterior
+       OnlineSMC2Surveillance, smc2_parameter_posterior,
+       # ADR-014: Compositional dual trajectories (true + observed/belief open machines)
+       AbstractEpidemicMachine, AbstractObservationChannel, AbstractBeliefController,
+       DualTrajectory,
+       read_true_state, step_epidemic!, read_obs_state, observe_step!,
+       predict_belief!, choose_test_action, assimilate_and_control!, read_belief_state,
+       SellkeDiscreteMachine, NetworkSIRMachine, LocalSIRPop, CoupledPopulationsMachine,
+       DelayedCaseChannel, IndividualTestingChannel,
+       NoControlController, ObservedThresholdController, DelayedTriageController,
+       RBPFTestIsolateController, SMC2TestIsolateController,
+       run_dual_trajectory, compare_surveillance_counterfactuals
 
 # ---------------------------------------------------------------------------
 # 1. Low-Rank Separable Geometric Clocks (w_i' * H(t) >= Q_i in R^R)
@@ -417,5 +430,6 @@ include("solvers/marked_individual.jl")
 include("state_probabilities.jl")
 include("state_probabilities_followup.jl")
 include("state_probabilities_extensions.jl")
+include("dual_trajectories.jl")
 
 end # module Experimental

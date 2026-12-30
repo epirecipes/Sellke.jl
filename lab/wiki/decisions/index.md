@@ -17,3 +17,4 @@ Numbered design decisions recording the context, options evaluated, final frozen
 - [ADR-011: Discrete Surveillance Contracts, Episode Views, Keyed First-Report Marks & Checkpointed Branching (`S0`–`S3`)](adr-011-discrete-surveillance-and-branching.md)
 - [ADR-012: Action-Indexed Discrete Oracles, Reward Moments & Structured Discrete Control (`S4`–`S5`)](adr-012-discrete-oracles-and-structured-control.md)
 - [ADR-013: Individual State-Probability Solvers, Cutset Rao–Blackwellized Message Passing & Exact RBPF in `Sellke.Experimental`](adr-013-experimental-state-probabilities.md)
+- [ADR-014: Compositional Dual Trajectories (Open Epidemic Machines, Stateful Observation Channels & Belief/Control Feedback) in `Sellke.Experimental`](adr-014-compositional-dual-trajectories.md)
