@@ -80,6 +80,19 @@ Export:
 - Complete particle collapse (`lse == -Inf`) records `collapsed_at = k`, sets `log_evidence = -Inf`, and marks posterior rows from step `k` onward as `NaN` (matching `exact_discrete_hmm_filter`).
 - Exact $3^N$ oracles use overflow-safe checked exponentiation (`_sp_checked_pow3`) so large `N` (e.g., `N = 40`) throws a clean `ArgumentError` instead of wrapping `Int64`.
 
+### 4. Follow-Ups: Exact RBPF-PMMH & Online Adaptive Targeted Testing (`src/state_probabilities_followup.jl`)
+
+Export:
+- `RBPFPMMHResult`, `rbpf_pmmh`, `rbpf_pmmh_sir`
+- `OnlineRBPFSurveillance`, `isolate_nodes!`, `step_predict!`, `assimilate_tests!`, `posterior_marginals`, `node_risk_scores`, `select_next_tests`
+- `AdaptiveTestingResult`, `simulate_adaptive_testing`
+
+**Contracts:**
+- `rbpf_pmmh` / `rbpf_pmmh_sir` implement exact Andrieu–Roberts (2009) pseudo-marginal Metropolis–Hastings using independent `UInt64` particle seeds per proposal, retaining incumbent `log_evidence` on rejection, exact logit-Beta Jacobians on `(0, 1)`, validated fixed-length finite `transform` outputs (`param_names` matched to `d_out`), and post-burnin `min_ess` tracking.
+- `advance_state!(st::ForwardSIR, rng; isolated)` enforces exact two-way isolation (`DimensionMismatch` guard on mask length), preserving the exact physical marginal law and conditional product invariance even when unisolated uncertain sources emit ghost offers toward isolated neighbors.
+- `OnlineRBPFSurveillance` validates observations and isolation indices atomically before mutating state, normalizes marginal triples, guards ESS/entropy roundoff boundaries, and computes exact particle-wise expected immediate onward infections prevented (`downstream_risk`) accounting for both posterior dependence and competing infection sources via $O(M(N + |E|))$ prefix/suffix products.
+- `simulate_adaptive_testing` uses domain-separated RNG streams for truth, filter, and policy (eliminating hidden seed-collision leakage) and enforces exact $\mathcal{F}_k$-adapted isolation parity between ground truth and online filter.
+
 ## Verification & Audit Summary
 
 - **Independent mathematical audit (`codex` / `GPT-6.3 Astra`):** confirmed soundness of all core conditional-independence arguments, verified `find_ancestral_cutset` exhaustively across all 4,096 directed 4-node graphs, verified `sharkey_discrete_dmp` against the $3^N$ oracle to `5.55e-16`, and verified both cutset modes on mixed cyclic/forest/uncertain-prior graphs. All concrete numerical/edge-case findings (Kirkwood `valid_simplex` flagging, exact zero-denominator tree triple guard, `external_survival` validation & dense materialization, log-survival non-cancellation at `p = 1e-17`, zero-weight-proof systematic resampling, `collapsed_at` + `NaN` collapse rows, `NaN` single-replicate SEs, and `3^N` overflow guard) were fixed and covered by explicit regression tests in `test/test_state_probabilities_exp.jl`.

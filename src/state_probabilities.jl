@@ -1161,12 +1161,20 @@ end
 end
 
 """
-    advance_state!(st::ForwardSIR, rng::AbstractRNG = Random.default_rng()) -> ForwardSIR
+    advance_state!(st::ForwardSIR, rng::AbstractRNG = Random.default_rng();
+                   isolated::Union{Nothing, BitVector} = nothing) -> ForwardSIR
 
 Advance `st` by one exact Rao–Blackwellized discrete-time SIR step in place.
+If `isolated` is provided, any node `j` with `isolated[j] == true` neither
+transmits nor receives new infections during this step (while still undergoing
+normal recovery if infectious).
 """
-function advance_state!(st::ForwardSIR, rng::AbstractRNG = Random.default_rng())::ForwardSIR
+function advance_state!(st::ForwardSIR, rng::AbstractRNG = Random.default_rng();
+                        isolated::Union{Nothing, BitVector} = nothing)::ForwardSIR
     N = st.N
+    if isolated !== nothing && length(isolated) != N
+        throw(DimensionMismatch("isolated mask has length $(length(isolated)); expected $N."))
+    end
     hit = st._hit
     log_pressure = st._log_pressure
     s_t = st._s_tilde
@@ -1180,6 +1188,7 @@ function advance_state!(st::ForwardSIR, rng::AbstractRNG = Random.default_rng())
     copyto!(r_t, st.r)
 
     @inbounds for j in 1:N
+        isolated !== nothing && isolated[j] && continue
         aj = st.a[j]
         aj <= 0.0 && continue
         nbrs = st.out_nbrs[j]
@@ -1215,8 +1224,9 @@ function advance_state!(st::ForwardSIR, rng::AbstractRNG = Random.default_rng())
     end
 
     @inbounds for i in 1:N
-        ei = hit[i] ? 0.0 : exp(log_pressure[i])
-        one_minus_ei = hit[i] ? 1.0 : _sp_one_minus_exp(log_pressure[i])
+        is_iso = isolated !== nothing && isolated[i]
+        ei = is_iso ? 1.0 : (hit[i] ? 0.0 : exp(log_pressure[i]))
+        one_minus_ei = is_iso ? 0.0 : (hit[i] ? 1.0 : _sp_one_minus_exp(log_pressure[i]))
         si = s_t[i]
         ai = a_t[i]
         ri = r_t[i]
@@ -2394,7 +2404,7 @@ function rbpf_filter(P::AbstractMatrix{<:Real},
     total_le = 0.0
     collapsed_at::Union{Nothing, Int} = nothing
 
-    rng = MersenneTwister(Int(seed))
+    rng = MersenneTwister(seed)
 
     for k in 0:Ki
         if k > 0
@@ -2522,7 +2532,7 @@ function bootstrap_sir_filter(P::AbstractMatrix{<:Real},
     s0, a0, _ = _sp_build_prior(N, founders, prior)
     adj = _sp_sparse_adj(Pf)
 
-    rng = MersenneTwister(Int(seed))
+    rng = MersenneTwister(seed)
     states = Matrix{Int8}(undef, N, M)
     nxt_states = Matrix{Int8}(undef, N, M)
     @inbounds for m in 1:M, i in 1:N

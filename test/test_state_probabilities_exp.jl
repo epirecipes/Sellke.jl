@@ -520,4 +520,333 @@ using Sellke
             @test all(isnan, rb_col.S[(rb_col.collapsed_at + 1):end, :])
         end
     end
+
+    # -----------------------------------------------------------------------
+    # 7. Follow-Up 1: Exact RBPF Pseudo-Marginal MH (`rbpf_pmmh`, `rbpf_pmmh_sir`)
+    # -----------------------------------------------------------------------
+    @testset "9. Exact RBPF PMMH vs 3^N exact HMM posterior" begin
+        # Namespace isolation
+        for sym in (:RBPFPMMHResult, :rbpf_pmmh, :rbpf_pmmh_sir,
+                    :OnlineRBPFSurveillance, :isolate_nodes!, :step_predict!,
+                    :assimilate_tests!, :posterior_marginals, :node_risk_scores,
+                    :select_next_tests, :AdaptiveTestingResult, :simulate_adaptive_testing)
+            @test !(sym in names(Sellke))
+            @test sym in names(Exp)
+        end
+
+        # 9a. Exact 1D posterior check on cyclic triangle (fixed rec = 0.4, Beta(2, 2) prior on p_edge)
+        A_tri = [0.0 1.0 1.0;
+                 1.0 0.0 1.0;
+                 1.0 1.0 0.0]
+        obs_pmmh = [
+            Exp.IndividualTestObs(1, 2, true;  sensitivity = 0.90, specificity = 0.95),
+            Exp.IndividualTestObs(1, 3, false; sensitivity = 0.90, specificity = 0.95),
+            Exp.IndividualTestObs(2, 3, true;  sensitivity = 0.90, specificity = 0.95),
+            Exp.IndividualTestObs(3, 2, true;  sensitivity = 0.90, specificity = 0.95, target = :R),
+        ]
+
+        # Compute exact 1D posterior mean & SD on fine grid via exact_discrete_hmm_filter
+        grid = collect(range(0.005, 0.995; length = 199))
+        log_post = Float64[]
+        for pe in grid
+            hmm = Exp.exact_discrete_hmm_filter(pe .* A_tri, fill(0.4, 3), [1], 3, obs_pmmh)
+            # Beta(2, 2) log-density up to constant: log(pe) + log(1 - pe)
+            push!(log_post, hmm.log_evidence + log(pe) + log(1.0 - pe))
+        end
+        m_lp = maximum(log_post)
+        w_grid = exp.(log_post .- m_lp)
+        w_grid ./= sum(w_grid)
+        exact_mean = sum(grid .* w_grid)
+        exact_sd   = sqrt(sum(((grid .- exact_mean) .^ 2) .* w_grid))
+
+        res_1d = Exp.rbpf_pmmh_sir(A_tri, [1], 3, obs_pmmh;
+                                   p_edge_prior = (2.0, 2.0), fixed_rec = 0.4,
+                                   init_p_edge = 0.4, proposal_sd = 0.8,
+                                   n_iter = 2500, burnin = 500, n_particles = 48,
+                                   seed = 901)
+        @test res_1d.method === :rbpf
+        @test res_1d.param_names == [:p_edge]
+        @test size(res_1d.samples) == (2000, 1)
+        @test 0.15 < res_1d.accept_rate < 0.85
+        @test abs(res_1d.posterior_mean[1] - exact_mean) < 0.03
+        @test abs(res_1d.posterior_sd[1]   - exact_sd)   < 0.03
+
+        # 9b. Exact 2D posterior check (p_edge, p_rec) on bidirectional triangle vs 2D HMM grid
+        grid2 = collect(range(0.02, 0.98; length = 49))
+        lp2 = Matrix{Float64}(undef, length(grid2), length(grid2))
+        for (i, pe) in enumerate(grid2), (j, pr) in enumerate(grid2)
+            hmm = Exp.exact_discrete_hmm_filter(pe .* A_tri, fill(pr, 3), [1], 3, obs_pmmh)
+            lp2[i, j] = hmm.log_evidence + log(pe) + log(1.0 - pe) + log(pr) + log(1.0 - pr)
+        end
+        w2 = exp.(lp2 .- maximum(lp2))
+        w2 ./= sum(w2)
+        ex_pe = sum(grid2[i] * sum(@view w2[i, :]) for i in eachindex(grid2))
+        ex_pr = sum(grid2[j] * sum(@view w2[:, j]) for j in eachindex(grid2))
+
+        res_2d = Exp.rbpf_pmmh_sir(A_tri, [1], 3, obs_pmmh;
+                                   p_edge_prior = (2.0, 2.0), p_rec_prior = (2.0, 2.0),
+                                   init_p_edge = 0.4, init_p_rec = 0.4,
+                                   proposal_sd = [0.7, 0.7], n_iter = 2500, burnin = 500,
+                                   n_particles = 48, seed = 902)
+        @test res_2d.param_names == [:p_edge, :p_rec]
+        @test size(res_2d.samples) == (2000, 2)
+        @test abs(res_2d.posterior_mean[1] - ex_pe) < 0.04
+        @test abs(res_2d.posterior_mean[2] - ex_pr) < 0.04
+
+        # 9c. Bootstrap PMMH comparator runs cleanly and preserves API
+        res_bs = Exp.rbpf_pmmh_sir(A_tri, [1], 3, obs_pmmh;
+                                   p_edge_prior = (2.0, 2.0), fixed_rec = 0.4,
+                                   n_iter = 100, burnin = 20, n_particles = 32,
+                                   filter_method = :bootstrap, seed = 903)
+        @test res_bs.method === :bootstrap
+        @test all(x -> 0.0 < x < 1.0, res_bs.samples)
+
+        # Validation guards
+        @test_throws ArgumentError Exp.rbpf_pmmh_sir(A_tri, [1], 3, obs_pmmh; init_p_edge = 1.0)
+        @test_throws ArgumentError Exp.rbpf_pmmh_sir(A_tri, [1], 3, obs_pmmh; p_edge_prior = (0.0, 1.0))
+        @test_throws ArgumentError Exp.rbpf_pmmh_sir(A_tri, [1], 3, obs_pmmh; filter_method = :invalid)
+    end
+
+    # -----------------------------------------------------------------------
+    # 8. Follow-Up 2: Online Adaptive Targeted Testing & Risk-Guided Control
+    # -----------------------------------------------------------------------
+    @testset "10. OnlineRBPFSurveillance, exact two-way isolation & risk scores" begin
+        # 10a. Exact parity of OnlineRBPFSurveillance (without isolation) vs rbpf_filter
+        P_loop = make_loopcase(0.45)
+        rec_loop = [0.35, 0.4, 0.45]
+        obs_by_step = [
+            Exp.IndividualTestObs[],
+            [Exp.IndividualTestObs(1, 2, true; sensitivity = 0.85, specificity = 0.95)],
+            [Exp.IndividualTestObs(2, 3, false; sensitivity = 0.85, specificity = 0.95)],
+            [Exp.IndividualTestObs(3, 3, true; sensitivity = 0.85, specificity = 0.95)],
+        ]
+        all_obs = reduce(vcat, obs_by_step)
+        hmm = Exp.exact_discrete_hmm_filter(P_loop, rec_loop, [1], 3, all_obs)
+
+        filt = Exp.OnlineRBPFSurveillance(P_loop, rec_loop, [1]; n_particles = 3000)
+        rng_on = MersenneTwister(1001)
+        for k in 0:3
+            k > 0 && Exp.step_predict!(filt, rng_on)
+            Exp.assimilate_tests!(filt, obs_by_step[k + 1], rng_on)
+        end
+        marg = Exp.posterior_marginals(filt)
+        @test abs(filt.log_evidence - hmm.log_evidence) < 0.05
+        @test maximum(abs.(marg.S .- hmm.S[end, :])) < 0.03
+        @test maximum(abs.(marg.I .- hmm.I[end, :])) < 0.03
+
+        # 10b. Exact two-way isolation verification:
+        #      On bidirectional triangle with node 2 isolated after step 1,
+        #      isolated ForwardSIR / OnlineRBPFSurveillance matches exact 3^N HMM
+        #      with P_iso (zeroing row 2 and col 2 after step 1)!
+        P_iso = copy(P_loop)
+        P_iso[2, :] .= 0.0
+        P_iso[:, 2] .= 0.0
+        # Exact step 0 -> 1 under P_loop, observe node 2 positive at step 1, then
+        # isolate node 2 and step 1 -> 2 -> 3 under P_iso, observing node 3 at step 3!
+        obs_s1 = [Exp.IndividualTestObs(1, 2, true; sensitivity = 0.85, specificity = 0.95)]
+        obs_s3 = [Exp.IndividualTestObs(3, 3, true; sensitivity = 0.85, specificity = 0.95)]
+
+        # Exact brute-force 3^3 HMM with time-varying isolation after step 1
+        pow3 = [1, 3, 9]
+        adj_full = Exp._sp_sparse_adj(P_loop)
+        adj_iso  = Exp._sp_sparse_adj(P_iso)
+        p_cur = zeros(Float64, 27); p_cur[1 + 1] = 1.0  # state (1, 0, 0) = node 1 I
+        p_nxt = zeros(Float64, 27)
+        x_buf = Vector{Int8}(undef, 3)
+        # Step 1 (full P_loop) + obs_s1
+        Exp._sp_exact_discrete_step!(p_nxt, p_cur, adj_full.in_nbrs, adj_full.in_vals, rec_loop, pow3, 3)
+        p_cur, p_nxt = p_nxt, p_cur
+        Z1 = 0.0
+        for idx in 1:27
+            p_cur[idx] == 0.0 && continue
+            Exp._sp_decode_state!(x_buf, idx, 3)
+            p_cur[idx] *= obs_s1[1].likelihood[Int(x_buf[2]) + 1]
+            Z1 += p_cur[idx]
+        end
+        p_cur ./= Z1
+        # Steps 2 and 3 (isolated P_iso) + obs_s3
+        for _ in 2:3
+            Exp._sp_exact_discrete_step!(p_nxt, p_cur, adj_iso.in_nbrs, adj_iso.in_vals, rec_loop, pow3, 3)
+            p_cur, p_nxt = p_nxt, p_cur
+        end
+        Z3 = 0.0
+        for idx in 1:27
+            p_cur[idx] == 0.0 && continue
+            Exp._sp_decode_state!(x_buf, idx, 3)
+            p_cur[idx] *= obs_s3[1].likelihood[Int(x_buf[3]) + 1]
+            Z3 += p_cur[idx]
+        end
+        p_cur ./= Z3
+        ex_le_iso = log(Z1) + log(Z3)
+        ex_S = zeros(1, 3); ex_I = zeros(1, 3); ex_R = zeros(1, 3)
+        Exp._sp_marginalize_joint!(ex_S, ex_I, ex_R, 1, p_cur, 3)
+
+        # OnlineRBPFSurveillance with isolate_nodes = [2] at step 1
+        filt_iso = Exp.OnlineRBPFSurveillance(P_loop, rec_loop, [1]; n_particles = 4000)
+        rng_iso = MersenneTwister(1002)
+        Exp.step_predict!(filt_iso, rng_iso)
+        Exp.assimilate_tests!(filt_iso, obs_s1, rng_iso; isolate_nodes = [2])
+        @test filt_iso.isolated[2] && !filt_iso.isolated[1] && !filt_iso.isolated[3]
+        Exp.step_predict!(filt_iso, rng_iso)
+        Exp.step_predict!(filt_iso, rng_iso)
+        Exp.assimilate_tests!(filt_iso, obs_s3, rng_iso)
+        m_iso = Exp.posterior_marginals(filt_iso)
+        @test abs(filt_iso.log_evidence - ex_le_iso) < 0.05
+        @test maximum(abs.(m_iso.S .- vec(ex_S))) < 0.03
+        @test maximum(abs.(m_iso.I .- vec(ex_I))) < 0.03
+        @test maximum(abs.(m_iso.R .- vec(ex_R))) < 0.03
+
+        # 10c. Exact mutual information & acquisition metric identities
+        #      For a perfect test (sens=1, spec=1, target=:I), MI == h_2(p_I)!
+        P_star = zeros(Float64, 4, 4)
+        P_star[2, 1] = 0.5; P_star[3, 1] = 0.2; P_star[4, 2] = 0.8
+        filt_sc = Exp.OnlineRBPFSurveillance(P_star, fill(0.3, 4), [1]; n_particles = 32)
+        Exp.step_predict!(filt_sc, MersenneTwister(7))
+        sc_perf = Exp.node_risk_scores(filt_sc; sensitivity = 1.0, specificity = 1.0, target = :I)
+        for i in 1:4
+            pi = sc_perf.I[i]
+            h2 = (pi <= 0 || pi >= 1) ? 0.0 : -(pi * log(pi) + (1 - pi) * log1p(-pi))
+            @test isapprox(sc_perf.info_gain[i], h2; atol = 1e-13)
+            @test sc_perf.entropy[i] >= sc_perf.info_gain[i] - 1e-14
+        end
+        # Uninformative test (sens + spec == 1) has ZERO mutual information!
+        sc_uninf = Exp.node_risk_scores(filt_sc; sensitivity = 0.5, specificity = 0.5, target = :I)
+        @test maximum(abs, sc_uninf.info_gain) < 1e-14
+
+        # Node 2 has p_I = 0.5 and high outgoing edge to susceptible node 4 => highest info_gain & downstream_risk!
+        @test Exp.select_next_tests(filt_sc, 1; policy = :max_info_gain) == [2]
+        @test Exp.select_next_tests(filt_sc, 1; policy = :max_downstream_risk) == [2]
+        @test Exp.select_next_tests(filt_sc, 1; policy = :max_prob_I) == [1]
+
+        # 10d. Closed-loop adaptive testing outperforms random testing in TP detection & outbreak control
+        N_ad = 20
+        P_ad = zeros(Float64, N_ad, N_ad)
+        for i in 1:(N_ad - 1)
+            P_ad[i + 1, i] = 0.5
+            P_ad[i, i + 1] = 0.5
+        end
+        # Hub shortcut from 1 -> 2, 3, 4 -> 5..12
+        P_ad[3, 1] = 0.45; P_ad[4, 2] = 0.45; P_ad[6, 3] = 0.45
+        rec_ad = fill(0.25, N_ad)
+
+        tp_rand = Float64[]; tp_risk = Float64[]; tp_mi = Float64[]
+        sec_rand = Float64[]; sec_risk = Float64[]
+        brier_rand = Float64[]; brier_mi = Float64[]
+        for s in 1:12
+            r_rnd = Exp.simulate_adaptive_testing(P_ad, rec_ad, [1], 8;
+                                                  budget = 2, policy = :random,
+                                                  isolate_positive = true, n_particles = 64,
+                                                  truth_seed = 2000 + s, filter_seed = 3000 + s,
+                                                  policy_seed = 4000 + s)
+            r_rsk = Exp.simulate_adaptive_testing(P_ad, rec_ad, [1], 8;
+                                                  budget = 2, policy = :max_downstream_risk,
+                                                  isolate_positive = true, n_particles = 64,
+                                                  truth_seed = 2000 + s, filter_seed = 3000 + s,
+                                                  policy_seed = 4000 + s)
+            r_mi  = Exp.simulate_adaptive_testing(P_ad, rec_ad, [1], 8;
+                                                  budget = 2, policy = :max_info_gain,
+                                                  isolate_positive = false, n_particles = 64,
+                                                  truth_seed = 2000 + s, filter_seed = 3000 + s,
+                                                  policy_seed = 4000 + s)
+            r_rnd_noiso = Exp.simulate_adaptive_testing(P_ad, rec_ad, [1], 8;
+                                                        budget = 2, policy = :random,
+                                                        isolate_positive = false, n_particles = 64,
+                                                        truth_seed = 2000 + s, filter_seed = 3000 + s,
+                                                        policy_seed = 4000 + s)
+            push!(tp_rand, r_rnd_noiso.true_positives)
+            push!(tp_mi, r_mi.true_positives)
+            push!(tp_risk, r_rsk.true_positives)
+            push!(sec_rand, r_rnd.secondary_cases)
+            push!(sec_risk, r_rsk.secondary_cases)
+            push!(brier_rand, r_rnd_noiso.mean_brier_I)
+            push!(brier_mi, r_mi.mean_brier_I)
+        end
+        # Targeted policies find strictly more true positives, lower Brier score, and reduce outbreak size!
+        @test mean(tp_mi) > mean(tp_rand)
+        @test mean(brier_mi) < mean(brier_rand)
+        @test mean(sec_risk) < mean(sec_rand)
+
+        # Validation guards
+        @test_throws ArgumentError Exp.select_next_tests(filt_sc, -1)
+        @test_throws ArgumentError Exp.select_next_tests(filt_sc, 1; policy = :bogus)
+        @test_throws ArgumentError Exp.assimilate_tests!(filt_sc, [Exp.IndividualTestObs(99, 1, true)])
+    end
+
+    @testset "11. Codex follow-up audit regressions" begin
+        # 11a. Exact competing-sources downstream_risk (both deterministic & partial)
+        P_comp = [0.0 0.0 0.0;
+                  0.0 0.0 0.0;
+                  1.0 1.0 0.0]
+        f_comp = Exp.OnlineRBPFSurveillance(P_comp, zeros(3), [1, 2]; n_particles = 8)
+        sc_comp = Exp.node_risk_scores(f_comp)
+        @test sc_comp.downstream_risk == [0.0, 0.0, 0.0]
+
+        P_part = [0.0 0.0 0.0;
+                  0.0 0.0 0.0;
+                  0.6 0.5 0.0]
+        f_part = Exp.OnlineRBPFSurveillance(P_part, zeros(3), [1, 2]; n_particles = 8)
+        sc_part = Exp.node_risk_scores(f_part)
+        # Exact prevented infections: D_1 = 0.6 * (1 - 0.5) = 0.3, D_2 = 0.5 * (1 - 0.6) = 0.2
+        @test isapprox(sc_part.downstream_risk[1], 0.3; atol = 1e-14)
+        @test isapprox(sc_part.downstream_risk[2], 0.2; atol = 1e-14)
+        @test sc_part.downstream_risk[3] == 0.0
+
+        # 11b. Correlated particle posterior: (I, I) w.p. 0.5 and (S, S) w.p. 0.5 => D_1 == 0
+        f_corr = Exp.OnlineRBPFSurveillance([0.0 0.0; 0.8 0.0], zeros(2), Int[]; n_particles = 2)
+        f_corr.particles[1].s .= [0.0, 0.0]; f_corr.particles[1].a .= [1.0, 1.0]; f_corr.particles[1].r .= [0.0, 0.0]
+        f_corr.particles[2].s .= [1.0, 1.0]; f_corr.particles[2].a .= [0.0, 0.0]; f_corr.particles[2].r .= [0.0, 0.0]
+        @test Exp.node_risk_scores(f_corr).downstream_risk == [0.0, 0.0]
+
+        # 11c. Non-negative entropy for 100 equally-weighted deterministic particles & no spurious ESS=M resampling
+        f_100 = Exp.OnlineRBPFSurveillance(make_loopcase(0.4), fill(0.3, 3), [1];
+                                           n_particles = 100, ess_threshold = 1.0)
+        sc_100 = Exp.node_risk_scores(f_100)
+        @test all(>=(0.0), sc_100.entropy)
+        r_empty = Exp.assimilate_tests!(f_100, Exp.IndividualTestObs[], MersenneTwister(1))
+        @test !r_empty.resampled
+
+        # 11d. Atomicity of isolate_nodes! and assimilate_tests! on invalid node index
+        f_atom = Exp.OnlineRBPFSurveillance(make_loopcase(0.4), fill(0.3, 3), [1]; n_particles = 16)
+        Exp.step_predict!(f_atom, MersenneTwister(1))
+        @test_throws BoundsError Exp.isolate_nodes!(f_atom, [2, 99])
+        @test !any(f_atom.isolated)
+        obs_ok = [Exp.IndividualTestObs(1, 2, true; sensitivity = 0.9, specificity = 0.95)]
+        @test_throws BoundsError Exp.assimilate_tests!(f_atom, obs_ok, MersenneTwister(1); isolate_nodes = [2, 99])
+        @test !any(f_atom.isolated)
+        @test f_atom.log_evidence == 0.0
+
+        # 11e. Unchecked isolation mask dimension guard on advance_state!
+        st_f = Exp.ForwardSIR(make_loopcase(0.4), fill(0.3, 3), [1])
+        @test_throws DimensionMismatch Exp.advance_state!(st_f, MersenneTwister(1); isolated = falses(2))
+
+        # 11f. Domain-separated RNG streams prevent truth-filter leakage even when truth_seed == filter_seed
+        P_leak = [0.0 0.0 0.0; 0.0 0.0 0.0; 1.0 0.0 0.0]
+        pr_leak = [0.5 0.5 0.0; 0.25 0.75 0.0; 1.0 0.0 0.0]
+        tp_same = 0; sel_n1 = 0
+        for s in 1:200
+            r = Exp.simulate_adaptive_testing(P_leak, zeros(3), Int[], 1;
+                                              budget = 1, policy = :max_prob_I,
+                                              sensitivity = 1.0, specificity = 1.0,
+                                              test_steps = [1], n_particles = 1,
+                                              prior = pr_leak,
+                                              truth_seed = s, filter_seed = s, policy_seed = s)
+            if r.tested_by_step[2] == [1]
+                sel_n1 += 1
+                tp_same += r.true_positives
+            end
+        end
+        @test sel_n1 > 40
+        @test tp_same > 15  # unbiased ~50% TP rate, NOT 0!
+
+        # 11g. PMMH transform dimension / param_names validation & simulate_adaptive_testing upfront policy check
+        A2 = [0.0 1.0; 1.0 0.0]
+        obs2 = [Exp.IndividualTestObs(1, 2, true; sensitivity = 0.9, specificity = 0.95)]
+        @test_throws ArgumentError Exp.rbpf_pmmh(
+            θ -> (0.5 .* A2, fill(0.3, 2)),
+            θ -> 0.0, [0.0], [1], 1, obs2;
+            transform = θ -> [θ[1], 1.0], param_names = [:only_one], n_iter = 5, burnin = 1
+        )
+        @test_throws ArgumentError Exp.simulate_adaptive_testing(A2 .* 0.4, [0.3, 0.3], [1], 0;
+                                                                 budget = 0, policy = :bogus)
+    end
 end
