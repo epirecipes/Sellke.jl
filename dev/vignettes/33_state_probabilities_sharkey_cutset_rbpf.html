@@ -2292,6 +2292,10 @@ window.Quarto = {
   <li><a href="#discrete-time-dynamic-message-passing-exact-tree-solution" id="toc-discrete-time-dynamic-message-passing-exact-tree-solution" class="nav-link" data-scroll-target="#discrete-time-dynamic-message-passing-exact-tree-solution">2. Discrete-Time Dynamic Message Passing &amp; Exact Tree Solution</a></li>
   <li><a href="#forwardsir-vs.-exact-ancestral-cutset-raoblackwellized-message-passing" id="toc-forwardsir-vs.-exact-ancestral-cutset-raoblackwellized-message-passing" class="nav-link" data-scroll-target="#forwardsir-vs.-exact-ancestral-cutset-raoblackwellized-message-passing">3. ForwardSIR vs. Exact Ancestral-Cutset Rao–Blackwellized Message Passing</a></li>
   <li><a href="#exact-raoblackwellized-particle-filter-rbpf_filter-for-individual-testing" id="toc-exact-raoblackwellized-particle-filter-rbpf_filter-for-individual-testing" class="nav-link" data-scroll-target="#exact-raoblackwellized-particle-filter-rbpf_filter-for-individual-testing">4. Exact Rao–Blackwellized Particle Filter (<code>rbpf_filter</code>) for Individual Testing</a></li>
+  <li><a href="#exact-pseudo-marginal-metropolishastings-rbpf_pmmh_sir" id="toc-exact-pseudo-marginal-metropolishastings-rbpf_pmmh_sir" class="nav-link" data-scroll-target="#exact-pseudo-marginal-metropolishastings-rbpf_pmmh_sir">5. Exact Pseudo-Marginal Metropolis–Hastings (<code>rbpf_pmmh_sir</code>)</a></li>
+  <li><a href="#online-adaptive-targeted-testing-closed-loop-isolation" id="toc-online-adaptive-targeted-testing-closed-loop-isolation" class="nav-link" data-scroll-target="#online-adaptive-targeted-testing-closed-loop-isolation">6. Online Adaptive Targeted Testing &amp; Closed-Loop Isolation</a></li>
+  <li><a href="#multi-stage-erlang-seir-forwardseir-rbpf_seir_filter" id="toc-multi-stage-erlang-seir-forwardseir-rbpf_seir_filter" class="nav-link" data-scroll-target="#multi-stage-erlang-seir-forwardseir-rbpf_seir_filter">7. Multi-Stage Erlang SEIR <code>ForwardSEIR</code> &amp; <code>rbpf_seir_filter</code></a></li>
+  <li><a href="#correlated-rbpf-pmmh-online-smc²-with-bald-parameter-learning" id="toc-correlated-rbpf-pmmh-online-smc²-with-bald-parameter-learning" class="nav-link" data-scroll-target="#correlated-rbpf-pmmh-online-smc²-with-bald-parameter-learning">8. Correlated RBPF-PMMH &amp; Online SMC² with BALD Parameter Learning</a></li>
   <li><a href="#summary-scope-notes" id="toc-summary-scope-notes" class="nav-link" data-scroll-target="#summary-scope-notes">Summary &amp; Scope Notes</a></li>
   </ul>
 </nav>
@@ -2615,13 +2619,198 @@ Cyclic core (1:3) + 15-node binary tree (4:18), leaf susceptibility S(7):
 </div>
 <hr>
 </section>
+<section id="exact-pseudo-marginal-metropolishastings-rbpf_pmmh_sir" class="level2">
+<h2 class="anchored" data-anchor-id="exact-pseudo-marginal-metropolishastings-rbpf_pmmh_sir">5. Exact Pseudo-Marginal Metropolis–Hastings (<code>rbpf_pmmh_sir</code>)</h2>
+<p>Because <code>exp(rbpf_filter(...).log_evidence)</code> is an <strong>unbiased</strong> estimator of the marginal observation likelihood <span class="math inline">p(y_{0:K} \mid \theta)</span>, plugging it directly into Pseudo-Marginal Metropolis–Hastings (Andrieu &amp; Roberts 2009) targets the <strong>exact</strong> Bayesian posterior <span class="math inline">p(\theta \mid y_{0:K}) \propto p(\theta)\,p(y_{0:K} \mid \theta)</span> without any likelihood approximation.</p>
+<p>Below we infer both <code>(p_edge, p_rec)</code> on a cyclic 3-node network under <code>Beta(2, 2)</code> priors (using exact logit-Beta Jacobians) and compare the PMMH posterior directly against exact 2D numerical quadrature over <code>exact_discrete_hmm_filter</code>:</p>
+<div id="10" class="cell" data-execution_count="1">
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb9"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb9-1"><a href="#cb9-1" aria-hidden="true" tabindex="-1"></a>A_tri <span class="op">=</span> [<span class="fl">0.0</span> <span class="fl">1.0</span> <span class="fl">1.0</span>;</span>
+<span id="cb9-2"><a href="#cb9-2" aria-hidden="true" tabindex="-1"></a>         <span class="fl">1.0</span> <span class="fl">0.0</span> <span class="fl">1.0</span>;</span>
+<span id="cb9-3"><a href="#cb9-3" aria-hidden="true" tabindex="-1"></a>         <span class="fl">1.0</span> <span class="fl">1.0</span> <span class="fl">0.0</span>]</span>
+<span id="cb9-4"><a href="#cb9-4" aria-hidden="true" tabindex="-1"></a>obs_pmmh <span class="op">=</span> [</span>
+<span id="cb9-5"><a href="#cb9-5" aria-hidden="true" tabindex="-1"></a>    Exp.<span class="fu">IndividualTestObs</span>(<span class="fl">1</span>, <span class="fl">2</span>, <span class="cn">true</span>;  sensitivity <span class="op">=</span> <span class="fl">0.90</span>, specificity <span class="op">=</span> <span class="fl">0.95</span>),</span>
+<span id="cb9-6"><a href="#cb9-6" aria-hidden="true" tabindex="-1"></a>    Exp.<span class="fu">IndividualTestObs</span>(<span class="fl">1</span>, <span class="fl">3</span>, <span class="cn">false</span>; sensitivity <span class="op">=</span> <span class="fl">0.90</span>, specificity <span class="op">=</span> <span class="fl">0.95</span>),</span>
+<span id="cb9-7"><a href="#cb9-7" aria-hidden="true" tabindex="-1"></a>    Exp.<span class="fu">IndividualTestObs</span>(<span class="fl">2</span>, <span class="fl">3</span>, <span class="cn">true</span>;  sensitivity <span class="op">=</span> <span class="fl">0.90</span>, specificity <span class="op">=</span> <span class="fl">0.95</span>),</span>
+<span id="cb9-8"><a href="#cb9-8" aria-hidden="true" tabindex="-1"></a>    Exp.<span class="fu">IndividualTestObs</span>(<span class="fl">3</span>, <span class="fl">2</span>, <span class="cn">true</span>;  sensitivity <span class="op">=</span> <span class="fl">0.90</span>, specificity <span class="op">=</span> <span class="fl">0.95</span>, target <span class="op">=</span> <span class="op">:</span>R),</span>
+<span id="cb9-9"><a href="#cb9-9" aria-hidden="true" tabindex="-1"></a>]</span>
+<span id="cb9-10"><a href="#cb9-10" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb9-11"><a href="#cb9-11" aria-hidden="true" tabindex="-1"></a><span class="co"># Exact 2D posterior via brute-force 3^3 HMM oracle on a 49x49 grid</span></span>
+<span id="cb9-12"><a href="#cb9-12" aria-hidden="true" tabindex="-1"></a>grid2 <span class="op">=</span> <span class="fu">collect</span>(<span class="fu">range</span>(<span class="fl">0.02</span>, <span class="fl">0.98</span>; length <span class="op">=</span> <span class="fl">49</span>))</span>
+<span id="cb9-13"><a href="#cb9-13" aria-hidden="true" tabindex="-1"></a>lp2 <span class="op">=</span> <span class="fu">Matrix</span><span class="dt">{Float64}</span>(<span class="cn">undef</span>, <span class="fu">length</span>(grid2), <span class="fu">length</span>(grid2))</span>
+<span id="cb9-14"><a href="#cb9-14" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> (i, pe) <span class="kw">in</span> <span class="fu">enumerate</span>(grid2), (j, pr) <span class="kw">in</span> <span class="fu">enumerate</span>(grid2)</span>
+<span id="cb9-15"><a href="#cb9-15" aria-hidden="true" tabindex="-1"></a>    h <span class="op">=</span> Exp.<span class="fu">exact_discrete_hmm_filter</span>(pe <span class="op">.*</span> A_tri, <span class="fu">fill</span>(pr, <span class="fl">3</span>), [<span class="fl">1</span>], <span class="fl">3</span>, obs_pmmh)</span>
+<span id="cb9-16"><a href="#cb9-16" aria-hidden="true" tabindex="-1"></a>    lp2[i, j] <span class="op">=</span> h.log_evidence <span class="op">+</span> <span class="fu">log</span>(pe) <span class="op">+</span> <span class="fu">log</span>(<span class="fl">1.0</span> <span class="op">-</span> pe) <span class="op">+</span> <span class="fu">log</span>(pr) <span class="op">+</span> <span class="fu">log</span>(<span class="fl">1.0</span> <span class="op">-</span> pr)</span>
+<span id="cb9-17"><a href="#cb9-17" aria-hidden="true" tabindex="-1"></a><span class="cf">end</span></span>
+<span id="cb9-18"><a href="#cb9-18" aria-hidden="true" tabindex="-1"></a>w2 <span class="op">=</span> <span class="fu">exp</span>.(lp2 <span class="op">.-</span> <span class="fu">maximum</span>(lp2)); w2 <span class="op">./=</span> <span class="fu">sum</span>(w2)</span>
+<span id="cb9-19"><a href="#cb9-19" aria-hidden="true" tabindex="-1"></a>ex_pe <span class="op">=</span> <span class="fu">sum</span>(grid2[i] <span class="op">*</span> <span class="fu">sum</span>(<span class="pp">@view</span> w2[i, <span class="op">:</span>]) <span class="cf">for</span> i <span class="kw">in</span> <span class="fu">eachindex</span>(grid2))</span>
+<span id="cb9-20"><a href="#cb9-20" aria-hidden="true" tabindex="-1"></a>ex_pr <span class="op">=</span> <span class="fu">sum</span>(grid2[j] <span class="op">*</span> <span class="fu">sum</span>(<span class="pp">@view</span> w2[<span class="op">:</span>, j]) <span class="cf">for</span> j <span class="kw">in</span> <span class="fu">eachindex</span>(grid2))</span>
+<span id="cb9-21"><a href="#cb9-21" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb9-22"><a href="#cb9-22" aria-hidden="true" tabindex="-1"></a>pmmh <span class="op">=</span> Exp.<span class="fu">rbpf_pmmh_sir</span>(A_tri, [<span class="fl">1</span>], <span class="fl">3</span>, obs_pmmh;</span>
+<span id="cb9-23"><a href="#cb9-23" aria-hidden="true" tabindex="-1"></a>                         p_edge_prior <span class="op">=</span> (<span class="fl">2.0</span>, <span class="fl">2.0</span>), p_rec_prior <span class="op">=</span> (<span class="fl">2.0</span>, <span class="fl">2.0</span>),</span>
+<span id="cb9-24"><a href="#cb9-24" aria-hidden="true" tabindex="-1"></a>                         init_p_edge <span class="op">=</span> <span class="fl">0.4</span>, init_p_rec <span class="op">=</span> <span class="fl">0.4</span>,</span>
+<span id="cb9-25"><a href="#cb9-25" aria-hidden="true" tabindex="-1"></a>                         proposal_sd <span class="op">=</span> [<span class="fl">0.7</span>, <span class="fl">0.7</span>], n_iter <span class="op">=</span> <span class="fl">2000</span>, burnin <span class="op">=</span> <span class="fl">400</span>,</span>
+<span id="cb9-26"><a href="#cb9-26" aria-hidden="true" tabindex="-1"></a>                         n_particles <span class="op">=</span> <span class="fl">48</span>, seed <span class="op">=</span> <span class="fl">3305</span>)</span>
+<span id="cb9-27"><a href="#cb9-27" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb9-28"><a href="#cb9-28" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Exact 2D HMM posterior vs. RBPF-PMMH (1,600 post-burnin draws):&quot;</span>)</span>
+<span id="cb9-29"><a href="#cb9-29" aria-hidden="true" tabindex="-1"></a><span class="pp">@printf</span>(<span class="st">&quot;  p_edge : exact mean = %.4f, PMMH = %.4f ± %.4f (SD)</span><span class="sc">\n</span><span class="st">&quot;</span>,</span>
+<span id="cb9-30"><a href="#cb9-30" aria-hidden="true" tabindex="-1"></a>        ex_pe, pmmh.posterior_mean[<span class="fl">1</span>], pmmh.posterior_sd[<span class="fl">1</span>])</span>
+<span id="cb9-31"><a href="#cb9-31" aria-hidden="true" tabindex="-1"></a><span class="pp">@printf</span>(<span class="st">&quot;  p_rec  : exact mean = %.4f, PMMH = %.4f ± %.4f (SD)</span><span class="sc">\n</span><span class="st">&quot;</span>,</span>
+<span id="cb9-32"><a href="#cb9-32" aria-hidden="true" tabindex="-1"></a>        ex_pr, pmmh.posterior_mean[<span class="fl">2</span>], pmmh.posterior_sd[<span class="fl">2</span>])</span>
+<span id="cb9-33"><a href="#cb9-33" aria-hidden="true" tabindex="-1"></a><span class="pp">@printf</span>(<span class="st">&quot;  acceptance rate = %.3f, min retained particle ESS = %.1f</span><span class="sc">\n</span><span class="st">&quot;</span>,</span>
+<span id="cb9-34"><a href="#cb9-34" aria-hidden="true" tabindex="-1"></a>        pmmh.accept_rate, pmmh.min_ess)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<div class="cell-output cell-output-stdout">
+<pre><code>Exact 2D HMM posterior vs. RBPF-PMMH (1,600 post-burnin draws):
+  p_edge : exact mean = 0.5660, PMMH = 0.5730 ± 0.1851 (SD)
+  p_rec  : exact mean = 0.5439, PMMH = 0.5553 ± 0.2118 (SD)
+  acceptance rate = 0.616, min retained particle ESS = 10.2</code></pre>
+</div>
+</div>
+<hr>
+</section>
+<section id="online-adaptive-targeted-testing-closed-loop-isolation" class="level2">
+<h2 class="anchored" data-anchor-id="online-adaptive-targeted-testing-closed-loop-isolation">6. Online Adaptive Targeted Testing &amp; Closed-Loop Isolation</h2>
+<p><code>OnlineRBPFSurveillance</code> turns the exact product-factorized RBPF into a real-time sequential surveillance controller. At every step <code>k</code>, <code>node_risk_scores</code> evaluates per-node posterior infection probabilities, Shannon state entropy <span class="math inline">H(\pi_i)</span>, exact binary-test mutual information <span class="math inline">I(X_i; Y_i \mid y_{0:k})</span>, and exact particle-posterior expected immediate onward infections prevented by isolating node <span class="math inline">i</span> (accounting for both posterior correlation and competing infection sources):</p>
+<p><span class="math display">D_i = \sum_{m=1}^M W_m \, a_i^{(m)} \sum_{u \notin D,\, u \ne i} P_{ui}\, s_u^{(m)} \prod_{j \notin D,\, j \ne i} \bigl(1 - P_{uj} a_j^{(m)}\bigr).</span></p>
+<p><code>simulate_adaptive_testing</code> benchmarks closed-loop test-and-isolate policies (<code>:random</code>, <code>:max_info_gain</code>, <code>:max_downstream_risk</code>) using domain-separated truth/filter/policy random streams and exact <span class="math inline">\mathcal{F}_k</span>-adapted two-way isolation:</p>
+<div id="12" class="cell" data-execution_count="1">
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb11"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb11-1"><a href="#cb11-1" aria-hidden="true" tabindex="-1"></a>N_ad <span class="op">=</span> <span class="fl">20</span></span>
+<span id="cb11-2"><a href="#cb11-2" aria-hidden="true" tabindex="-1"></a>P_ad <span class="op">=</span> <span class="fu">zeros</span>(<span class="dt">Float64</span>, N_ad, N_ad)</span>
+<span id="cb11-3"><a href="#cb11-3" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> i <span class="kw">in</span> <span class="fl">1</span><span class="op">:</span>(N_ad <span class="op">-</span> <span class="fl">1</span>)</span>
+<span id="cb11-4"><a href="#cb11-4" aria-hidden="true" tabindex="-1"></a>    P_ad[i <span class="op">+</span> <span class="fl">1</span>, i] <span class="op">=</span> <span class="fl">0.5</span>; P_ad[i, i <span class="op">+</span> <span class="fl">1</span>] <span class="op">=</span> <span class="fl">0.5</span></span>
+<span id="cb11-5"><a href="#cb11-5" aria-hidden="true" tabindex="-1"></a><span class="cf">end</span></span>
+<span id="cb11-6"><a href="#cb11-6" aria-hidden="true" tabindex="-1"></a>P_ad[<span class="fl">3</span>, <span class="fl">1</span>] <span class="op">=</span> <span class="fl">0.45</span>; P_ad[<span class="fl">4</span>, <span class="fl">2</span>] <span class="op">=</span> <span class="fl">0.45</span>; P_ad[<span class="fl">6</span>, <span class="fl">3</span>] <span class="op">=</span> <span class="fl">0.45</span></span>
+<span id="cb11-7"><a href="#cb11-7" aria-hidden="true" tabindex="-1"></a>rec_ad <span class="op">=</span> <span class="fu">fill</span>(<span class="fl">0.25</span>, N_ad)</span>
+<span id="cb11-8"><a href="#cb11-8" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb11-9"><a href="#cb11-9" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Closed-loop adaptive test-and-isolate (N=20, budget=2/step, K=8, 12 seeds):&quot;</span>)</span>
+<span id="cb11-10"><a href="#cb11-10" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> pol <span class="kw">in</span> (<span class="op">:</span>random, <span class="op">:</span>max_prob_I, <span class="op">:</span>max_info_gain, <span class="op">:</span>max_downstream_risk)</span>
+<span id="cb11-11"><a href="#cb11-11" aria-hidden="true" tabindex="-1"></a>    tps <span class="op">=</span> <span class="dt">Float64</span>[]; secs <span class="op">=</span> <span class="dt">Float64</span>[]; briers <span class="op">=</span> <span class="dt">Float64</span>[]</span>
+<span id="cb11-12"><a href="#cb11-12" aria-hidden="true" tabindex="-1"></a>    <span class="cf">for</span> s <span class="kw">in</span> <span class="fl">1</span><span class="op">:</span><span class="fl">12</span></span>
+<span id="cb11-13"><a href="#cb11-13" aria-hidden="true" tabindex="-1"></a>        res <span class="op">=</span> Exp.<span class="fu">simulate_adaptive_testing</span>(P_ad, rec_ad, [<span class="fl">1</span>], <span class="fl">8</span>;</span>
+<span id="cb11-14"><a href="#cb11-14" aria-hidden="true" tabindex="-1"></a>                                            budget <span class="op">=</span> <span class="fl">2</span>, policy <span class="op">=</span> pol,</span>
+<span id="cb11-15"><a href="#cb11-15" aria-hidden="true" tabindex="-1"></a>                                            isolate_positive <span class="op">=</span> <span class="cn">true</span>, n_particles <span class="op">=</span> <span class="fl">64</span>,</span>
+<span id="cb11-16"><a href="#cb11-16" aria-hidden="true" tabindex="-1"></a>                                            truth_seed <span class="op">=</span> <span class="fl">2000</span> <span class="op">+</span> s, filter_seed <span class="op">=</span> <span class="fl">3000</span> <span class="op">+</span> s,</span>
+<span id="cb11-17"><a href="#cb11-17" aria-hidden="true" tabindex="-1"></a>                                            policy_seed <span class="op">=</span> <span class="fl">4000</span> <span class="op">+</span> s)</span>
+<span id="cb11-18"><a href="#cb11-18" aria-hidden="true" tabindex="-1"></a>        <span class="fu">push!</span>(tps, res.true_positives)</span>
+<span id="cb11-19"><a href="#cb11-19" aria-hidden="true" tabindex="-1"></a>        <span class="fu">push!</span>(secs, res.secondary_cases)</span>
+<span id="cb11-20"><a href="#cb11-20" aria-hidden="true" tabindex="-1"></a>        <span class="fu">push!</span>(briers, res.mean_brier_I)</span>
+<span id="cb11-21"><a href="#cb11-21" aria-hidden="true" tabindex="-1"></a>    <span class="cf">end</span></span>
+<span id="cb11-22"><a href="#cb11-22" aria-hidden="true" tabindex="-1"></a>    <span class="pp">@printf</span>(<span class="st">&quot;  %-20s | mean TP = %4.2f | mean secondary cases = %5.2f | mean Brier(I) = %.4f</span><span class="sc">\n</span><span class="st">&quot;</span>,</span>
+<span id="cb11-23"><a href="#cb11-23" aria-hidden="true" tabindex="-1"></a>            <span class="fu">string</span>(pol), <span class="fu">mean</span>(tps), <span class="fu">mean</span>(secs), <span class="fu">mean</span>(briers))</span>
+<span id="cb11-24"><a href="#cb11-24" aria-hidden="true" tabindex="-1"></a><span class="cf">end</span></span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<div class="cell-output cell-output-stdout">
+<pre><code>Closed-loop adaptive test-and-isolate (N=20, budget=2/step, K=8, 12 seeds):
+  random               | mean TP = 1.25 | mean secondary cases =  2.67 | mean Brier(I) = 0.0358
+  max_prob_I           | mean TP = 1.75 | mean secondary cases =  1.67 | mean Brier(I) = 0.0145
+  max_info_gain        | mean TP = 1.42 | mean secondary cases =  1.17 | mean Brier(I) = 0.0168
+  max_downstream_risk  | mean TP = 1.33 | mean secondary cases =  1.17 | mean Brier(I) = 0.0137</code></pre>
+</div>
+</div>
+<hr>
+</section>
+<section id="multi-stage-erlang-seir-forwardseir-rbpf_seir_filter" class="level2">
+<h2 class="anchored" data-anchor-id="multi-stage-erlang-seir-forwardseir-rbpf_seir_filter">7. Multi-Stage Erlang SEIR <code>ForwardSEIR</code> &amp; <code>rbpf_seir_filter</code></h2>
+<p>Extending <code>ForwardSIR</code> from the 3-simplex <span class="math inline">(S, I, R)</span> to the <span class="math inline">(2 + n_E + n_I)</span>-simplex <span class="math inline">(S, E_1, \dots, E_{n_E}, I_1, \dots, I_{n_I}, R)</span> yields discrete-time negative-binomial (Erlang analogue) latent and infectious residence times while preserving the exact conditional product law <span class="math inline">\prod_i \pi_i(t)</span>. When an uncertain node emits a non-empty offer set, Bayes’ rule conditions on <span class="math inline">X_j \in \{I_1, \dots, I_{n_I}\}</span> while keeping the internal infectious-stage ratios fully Rao–Blackwellized. Stage-specific diagnostic assays (<code>StageTestObs</code>: PCR detecting <code>:E_or_I</code>, rapid antigen detecting <code>:I</code>, serology detecting <code>:R</code>, or custom <code>positive_stages</code>) update each node in <span class="math inline">O(n_E + n_I)</span>:</p>
+<div id="14" class="cell" data-execution_count="1">
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb13"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb13-1"><a href="#cb13-1" aria-hidden="true" tabindex="-1"></a>P_seir <span class="op">=</span> [<span class="fl">0.0</span> <span class="fl">0.45</span> <span class="fl">0.45</span>;</span>
+<span id="cb13-2"><a href="#cb13-2" aria-hidden="true" tabindex="-1"></a>          <span class="fl">0.45</span> <span class="fl">0.0</span> <span class="fl">0.45</span>;</span>
+<span id="cb13-3"><a href="#cb13-3" aria-hidden="true" tabindex="-1"></a>          <span class="fl">0.45</span> <span class="fl">0.45</span> <span class="fl">0.0</span>]</span>
+<span id="cb13-4"><a href="#cb13-4" aria-hidden="true" tabindex="-1"></a>pE <span class="op">=</span> [<span class="fl">0.6</span>, <span class="fl">0.5</span>, <span class="fl">0.7</span>]</span>
+<span id="cb13-5"><a href="#cb13-5" aria-hidden="true" tabindex="-1"></a>pI <span class="op">=</span> [<span class="fl">0.5</span>, <span class="fl">0.4</span>, <span class="fl">0.6</span>]</span>
+<span id="cb13-6"><a href="#cb13-6" aria-hidden="true" tabindex="-1"></a>prior_seir <span class="op">=</span> [<span class="fl">0.2</span> <span class="fl">0.2</span> <span class="fl">0.4</span> <span class="fl">0.2</span> <span class="fl">0.0</span>;</span>
+<span id="cb13-7"><a href="#cb13-7" aria-hidden="true" tabindex="-1"></a>              <span class="fl">0.8</span> <span class="fl">0.1</span> <span class="fl">0.1</span> <span class="fl">0.0</span> <span class="fl">0.0</span>;</span>
+<span id="cb13-8"><a href="#cb13-8" aria-hidden="true" tabindex="-1"></a>              <span class="fl">1.0</span> <span class="fl">0.0</span> <span class="fl">0.0</span> <span class="fl">0.0</span> <span class="fl">0.0</span>]</span>
+<span id="cb13-9"><a href="#cb13-9" aria-hidden="true" tabindex="-1"></a>obs_seir <span class="op">=</span> [</span>
+<span id="cb13-10"><a href="#cb13-10" aria-hidden="true" tabindex="-1"></a>    Exp.<span class="fu">StageTestObs</span>(<span class="fl">1</span>, <span class="fl">2</span>, <span class="cn">true</span>,  <span class="fl">1</span>, <span class="fl">2</span>; sensitivity <span class="op">=</span> <span class="fl">0.85</span>, specificity <span class="op">=</span> <span class="fl">0.95</span>, target <span class="op">=</span> <span class="op">:</span>E_or_I),</span>
+<span id="cb13-11"><a href="#cb13-11" aria-hidden="true" tabindex="-1"></a>    Exp.<span class="fu">StageTestObs</span>(<span class="fl">2</span>, <span class="fl">3</span>, <span class="cn">true</span>,  <span class="fl">1</span>, <span class="fl">2</span>; sensitivity <span class="op">=</span> <span class="fl">0.90</span>, specificity <span class="op">=</span> <span class="fl">0.95</span>, target <span class="op">=</span> <span class="op">:</span>I),</span>
+<span id="cb13-12"><a href="#cb13-12" aria-hidden="true" tabindex="-1"></a>    Exp.<span class="fu">StageTestObs</span>(<span class="fl">3</span>, <span class="fl">1</span>, <span class="cn">true</span>,  <span class="fl">1</span>, <span class="fl">2</span>; sensitivity <span class="op">=</span> <span class="fl">0.90</span>, specificity <span class="op">=</span> <span class="fl">0.95</span>, target <span class="op">=</span> <span class="op">:</span>R),</span>
+<span id="cb13-13"><a href="#cb13-13" aria-hidden="true" tabindex="-1"></a>    Exp.<span class="fu">StageTestObs</span>(<span class="fl">4</span>, <span class="fl">2</span>, <span class="cn">false</span>, <span class="fl">1</span>, <span class="fl">2</span>; sensitivity <span class="op">=</span> <span class="fl">0.85</span>, specificity <span class="op">=</span> <span class="fl">0.95</span>, positive_stages <span class="op">=</span> [<span class="fl">2</span>, <span class="fl">3</span>, <span class="fl">4</span>]),</span>
+<span id="cb13-14"><a href="#cb13-14" aria-hidden="true" tabindex="-1"></a>]</span>
+<span id="cb13-15"><a href="#cb13-15" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb13-16"><a href="#cb13-16" aria-hidden="true" tabindex="-1"></a>hmm_s <span class="op">=</span> Exp.<span class="fu">exact_discrete_seir_hmm_filter</span>(P_seir, pE, pI, <span class="dt">Int</span>[], <span class="fl">4</span>, obs_seir;</span>
+<span id="cb13-17"><a href="#cb13-17" aria-hidden="true" tabindex="-1"></a>                                           n_E <span class="op">=</span> <span class="fl">1</span>, n_I <span class="op">=</span> <span class="fl">2</span>, prior <span class="op">=</span> prior_seir)</span>
+<span id="cb13-18"><a href="#cb13-18" aria-hidden="true" tabindex="-1"></a>rb_s  <span class="op">=</span> Exp.<span class="fu">rbpf_seir_filter</span>(P_seir, pE, pI, <span class="dt">Int</span>[], <span class="fl">4</span>, obs_seir;</span>
+<span id="cb13-19"><a href="#cb13-19" aria-hidden="true" tabindex="-1"></a>                             n_E <span class="op">=</span> <span class="fl">1</span>, n_I <span class="op">=</span> <span class="fl">2</span>, n_particles <span class="op">=</span> <span class="fl">4000</span>, seed <span class="op">=</span> <span class="fl">3307</span>,</span>
+<span id="cb13-20"><a href="#cb13-20" aria-hidden="true" tabindex="-1"></a>                             prior <span class="op">=</span> prior_seir)</span>
+<span id="cb13-21"><a href="#cb13-21" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb13-22"><a href="#cb13-22" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;5-stage SEIR (n_E=1, n_I=2; 5^3 = 125 exact HMM states) vs. rbpf_seir_filter:&quot;</span>)</span>
+<span id="cb13-23"><a href="#cb13-23" aria-hidden="true" tabindex="-1"></a><span class="pp">@printf</span>(<span class="st">&quot;  log_evidence : exact = %.4f, RBPF = %.4f (|diff| = %.4f)</span><span class="sc">\n</span><span class="st">&quot;</span>,</span>
+<span id="cb13-24"><a href="#cb13-24" aria-hidden="true" tabindex="-1"></a>        hmm_s.log_evidence, rb_s.log_evidence, <span class="fu">abs</span>(rb_s.log_evidence <span class="op">-</span> hmm_s.log_evidence))</span>
+<span id="cb13-25"><a href="#cb13-25" aria-hidden="true" tabindex="-1"></a><span class="pp">@printf</span>(<span class="st">&quot;  max |S_err| = %.4f, |E_err| = %.4f, |I_err| = %.4f, |R_err| = %.4f</span><span class="sc">\n</span><span class="st">&quot;</span>,</span>
+<span id="cb13-26"><a href="#cb13-26" aria-hidden="true" tabindex="-1"></a>        <span class="fu">maximum</span>(<span class="fu">abs</span>.(rb_s.S <span class="op">.-</span> hmm_s.S)), <span class="fu">maximum</span>(<span class="fu">abs</span>.(rb_s.E <span class="op">.-</span> hmm_s.E)),</span>
+<span id="cb13-27"><a href="#cb13-27" aria-hidden="true" tabindex="-1"></a>        <span class="fu">maximum</span>(<span class="fu">abs</span>.(rb_s.I <span class="op">.-</span> hmm_s.I)), <span class="fu">maximum</span>(<span class="fu">abs</span>.(rb_s.R <span class="op">.-</span> hmm_s.R)))</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<div class="cell-output cell-output-stdout">
+<pre><code>5-stage SEIR (n_E=1, n_I=2; 5^3 = 125 exact HMM states) vs. rbpf_seir_filter:
+  log_evidence : exact = -3.9254, RBPF = -3.9371 (|diff| = 0.0117)
+  max |S_err| = 0.0065, |E_err| = 0.0095, |I_err| = 0.0071, |R_err| = 0.0097</code></pre>
+</div>
+</div>
+<hr>
+</section>
+<section id="correlated-rbpf-pmmh-online-smc²-with-bald-parameter-learning" class="level2">
+<h2 class="anchored" data-anchor-id="correlated-rbpf-pmmh-online-smc²-with-bald-parameter-learning">8. Correlated RBPF-PMMH &amp; Online SMC² with BALD Parameter Learning</h2>
+<ol type="1">
+<li><strong>Correlated RBPF-PMMH (<code>correlated_rbpf_pmmh_sir</code> — Deligiannidis, Doucet &amp; Pitt 2018):</strong> updates a fixed-dimensional standard normal auxiliary vector <span class="math inline">U \sim \mathcal{N}(0, I_D)</span> via a reversible Crank–Nicolson proposal <span class="math inline">U^* = \rho U + \sqrt{1 - \rho^2}\,\varepsilon</span> paired with sorted systematic resampling, maintaining exact detailed balance while coupling consecutive particle likelihood evaluations so fewer particles suffice.</li>
+<li><strong>Online SMC² (<code>OnlineSMC2Surveillance</code> — Chopin, Jacob &amp; Papaspiliopoulos 2013):</strong> tracks an outer cloud of parameter particles <span class="math inline">(\theta^{(j)}, W_\theta^{(j)})</span> (initialized from the exact unclipped logit-Beta prior), each owning an inner <code>OnlineRBPFSurveillance</code> state filter, with leave-one-out exact PMMH rejuvenation and BALD parameter information gain <code>param_info_gain</code> for active parameter learning:</li>
+</ol>
+<div id="16" class="cell" data-execution_count="1">
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb15"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb15-1"><a href="#cb15-1" aria-hidden="true" tabindex="-1"></a><span class="co"># 8a. Correlated RBPF-PMMH (rho = 0.95, only M = 24 particles) vs exact 2D HMM posterior</span></span>
+<span id="cb15-2"><a href="#cb15-2" aria-hidden="true" tabindex="-1"></a>cpmmh <span class="op">=</span> Exp.<span class="fu">correlated_rbpf_pmmh_sir</span>(A_tri, [<span class="fl">1</span>], <span class="fl">3</span>, obs_pmmh;</span>
+<span id="cb15-3"><a href="#cb15-3" aria-hidden="true" tabindex="-1"></a>                                     rho <span class="op">=</span> <span class="fl">0.95</span>, p_edge_prior <span class="op">=</span> (<span class="fl">2.0</span>, <span class="fl">2.0</span>),</span>
+<span id="cb15-4"><a href="#cb15-4" aria-hidden="true" tabindex="-1"></a>                                     p_rec_prior <span class="op">=</span> (<span class="fl">2.0</span>, <span class="fl">2.0</span>),</span>
+<span id="cb15-5"><a href="#cb15-5" aria-hidden="true" tabindex="-1"></a>                                     init_p_edge <span class="op">=</span> <span class="fl">0.4</span>, init_p_rec <span class="op">=</span> <span class="fl">0.4</span>,</span>
+<span id="cb15-6"><a href="#cb15-6" aria-hidden="true" tabindex="-1"></a>                                     proposal_sd <span class="op">=</span> [<span class="fl">0.7</span>, <span class="fl">0.7</span>], n_iter <span class="op">=</span> <span class="fl">2000</span>, burnin <span class="op">=</span> <span class="fl">400</span>,</span>
+<span id="cb15-7"><a href="#cb15-7" aria-hidden="true" tabindex="-1"></a>                                     n_particles <span class="op">=</span> <span class="fl">24</span>, seed <span class="op">=</span> <span class="fl">3308</span>)</span>
+<span id="cb15-8"><a href="#cb15-8" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;Correlated RBPF-PMMH (rho=0.95, M=24) vs. exact 2D HMM posterior:&quot;</span>)</span>
+<span id="cb15-9"><a href="#cb15-9" aria-hidden="true" tabindex="-1"></a><span class="pp">@printf</span>(<span class="st">&quot;  p_edge : exact = %.4f, corr-PMMH = %.4f ± %.4f (accept = %.3f)</span><span class="sc">\n</span><span class="st">&quot;</span>,</span>
+<span id="cb15-10"><a href="#cb15-10" aria-hidden="true" tabindex="-1"></a>        ex_pe, cpmmh.posterior_mean[<span class="fl">1</span>], cpmmh.posterior_sd[<span class="fl">1</span>], cpmmh.accept_rate)</span>
+<span id="cb15-11"><a href="#cb15-11" aria-hidden="true" tabindex="-1"></a><span class="pp">@printf</span>(<span class="st">&quot;  p_rec  : exact = %.4f, corr-PMMH = %.4f ± %.4f</span><span class="sc">\n</span><span class="st">&quot;</span>,</span>
+<span id="cb15-12"><a href="#cb15-12" aria-hidden="true" tabindex="-1"></a>        ex_pr, cpmmh.posterior_mean[<span class="fl">2</span>], cpmmh.posterior_sd[<span class="fl">2</span>])</span>
+<span id="cb15-13"><a href="#cb15-13" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb15-14"><a href="#cb15-14" aria-hidden="true" tabindex="-1"></a><span class="co"># 8b. Online SMC² learning (p_edge, p_rec) sequentially + BALD param_info_gain</span></span>
+<span id="cb15-15"><a href="#cb15-15" aria-hidden="true" tabindex="-1"></a>obs_seq <span class="op">=</span> [</span>
+<span id="cb15-16"><a href="#cb15-16" aria-hidden="true" tabindex="-1"></a>    Exp.IndividualTestObs[],</span>
+<span id="cb15-17"><a href="#cb15-17" aria-hidden="true" tabindex="-1"></a>    obs_pmmh[<span class="fl">1</span><span class="op">:</span><span class="fl">2</span>],</span>
+<span id="cb15-18"><a href="#cb15-18" aria-hidden="true" tabindex="-1"></a>    obs_pmmh[<span class="fl">3</span><span class="op">:</span><span class="fl">3</span>],</span>
+<span id="cb15-19"><a href="#cb15-19" aria-hidden="true" tabindex="-1"></a>    obs_pmmh[<span class="fl">4</span><span class="op">:</span><span class="fl">4</span>],</span>
+<span id="cb15-20"><a href="#cb15-20" aria-hidden="true" tabindex="-1"></a>]</span>
+<span id="cb15-21"><a href="#cb15-21" aria-hidden="true" tabindex="-1"></a>smc2 <span class="op">=</span> Exp.<span class="fu">OnlineSMC2Surveillance</span>(A_tri, [<span class="fl">1</span>];</span>
+<span id="cb15-22"><a href="#cb15-22" aria-hidden="true" tabindex="-1"></a>                                  n_theta <span class="op">=</span> <span class="fl">160</span>, n_state <span class="op">=</span> <span class="fl">32</span>,</span>
+<span id="cb15-23"><a href="#cb15-23" aria-hidden="true" tabindex="-1"></a>                                  p_edge_prior <span class="op">=</span> (<span class="fl">2.0</span>, <span class="fl">2.0</span>), p_rec_prior <span class="op">=</span> (<span class="fl">2.0</span>, <span class="fl">2.0</span>),</span>
+<span id="cb15-24"><a href="#cb15-24" aria-hidden="true" tabindex="-1"></a>                                  ess_theta_threshold <span class="op">=</span> <span class="fl">0.95</span>, rejuvenate_steps <span class="op">=</span> <span class="fl">1</span>,</span>
+<span id="cb15-25"><a href="#cb15-25" aria-hidden="true" tabindex="-1"></a>                                  seed <span class="op">=</span> <span class="fl">3309</span>)</span>
+<span id="cb15-26"><a href="#cb15-26" aria-hidden="true" tabindex="-1"></a>rng_smc2 <span class="op">=</span> <span class="fu">MersenneTwister</span>(<span class="fl">3310</span>)</span>
+<span id="cb15-27"><a href="#cb15-27" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> k <span class="kw">in</span> <span class="fl">0</span><span class="op">:</span><span class="fl">3</span></span>
+<span id="cb15-28"><a href="#cb15-28" aria-hidden="true" tabindex="-1"></a>    k <span class="op">&gt;</span> <span class="fl">0</span> <span class="op">&amp;&amp;</span> Exp.<span class="fu">step_predict!</span>(smc2, rng_smc2)</span>
+<span id="cb15-29"><a href="#cb15-29" aria-hidden="true" tabindex="-1"></a>    Exp.<span class="fu">assimilate_tests!</span>(smc2, obs_seq[k <span class="op">+</span> <span class="fl">1</span>], rng_smc2)</span>
+<span id="cb15-30"><a href="#cb15-30" aria-hidden="true" tabindex="-1"></a><span class="cf">end</span></span>
+<span id="cb15-31"><a href="#cb15-31" aria-hidden="true" tabindex="-1"></a>post_s <span class="op">=</span> Exp.<span class="fu">smc2_parameter_posterior</span>(smc2)</span>
+<span id="cb15-32"><a href="#cb15-32" aria-hidden="true" tabindex="-1"></a>sc_s   <span class="op">=</span> Exp.<span class="fu">node_risk_scores</span>(smc2; sensitivity <span class="op">=</span> <span class="fl">0.90</span>, specificity <span class="op">=</span> <span class="fl">0.95</span>)</span>
+<span id="cb15-33"><a href="#cb15-33" aria-hidden="true" tabindex="-1"></a><span class="fu">println</span>(<span class="st">&quot;</span><span class="sc">\n</span><span class="st">Online SMC² (N_theta=160, N_state=32, rejuvenations=</span><span class="sc">$</span>(smc2.rejuvenation_count)<span class="st">):&quot;</span>)</span>
+<span id="cb15-34"><a href="#cb15-34" aria-hidden="true" tabindex="-1"></a><span class="pp">@printf</span>(<span class="st">&quot;  p_edge : exact = %.4f, SMC² = %.4f ± %.4f</span><span class="sc">\n</span><span class="st">&quot;</span>, ex_pe, post_s.mean[<span class="fl">1</span>], post_s.sd[<span class="fl">1</span>])</span>
+<span id="cb15-35"><a href="#cb15-35" aria-hidden="true" tabindex="-1"></a><span class="pp">@printf</span>(<span class="st">&quot;  p_rec  : exact = %.4f, SMC² = %.4f ± %.4f</span><span class="sc">\n</span><span class="st">&quot;</span>, ex_pr, post_s.mean[<span class="fl">2</span>], post_s.sd[<span class="fl">2</span>])</span>
+<span id="cb15-36"><a href="#cb15-36" aria-hidden="true" tabindex="-1"></a><span class="pp">@printf</span>(<span class="st">&quot;  BALD param_info_gain by node: %s (next test pick = %s)</span><span class="sc">\n</span><span class="st">&quot;</span>,</span>
+<span id="cb15-37"><a href="#cb15-37" aria-hidden="true" tabindex="-1"></a>        <span class="fu">string</span>(<span class="fu">round</span>.(sc_s.param_info_gain; digits <span class="op">=</span> <span class="fl">4</span>)),</span>
+<span id="cb15-38"><a href="#cb15-38" aria-hidden="true" tabindex="-1"></a>        <span class="fu">string</span>(Exp.<span class="fu">select_next_tests</span>(smc2, <span class="fl">1</span>; policy <span class="op">=</span> <span class="op">:</span>max_param_info_gain)))</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<div class="cell-output cell-output-stdout">
+<pre><code>Correlated RBPF-PMMH (rho=0.95, M=24) vs. exact 2D HMM posterior:
+  p_edge : exact = 0.5660, corr-PMMH = 0.5558 ± 0.1735 (accept = 0.629)
+  p_rec  : exact = 0.5439, corr-PMMH = 0.5828 ± 0.1935
+
+Online SMC² (N_theta=160, N_state=32, rejuvenations=2):
+  p_edge : exact = 0.5660, SMC² = 0.5782 ± 0.1835
+  p_rec  : exact = 0.5439, SMC² = 0.5236 ± 0.1943
+  BALD param_info_gain by node: [0.0633, 0.0038, 0.0577] (next test pick = [1])</code></pre>
+</div>
+</div>
+<hr>
+</section>
 <section id="summary-scope-notes" class="level2">
 <h2 class="anchored" data-anchor-id="summary-scope-notes">Summary &amp; Scope Notes</h2>
 <ul>
 <li><strong>Tree exactness vs. cyclic bias:</strong> <code>sharkey_pair_ode</code> (continuous) and <code>sharkey_discrete_dmp</code> (discrete) are exact on undirected trees/polytrees; on cyclic networks, pair them with <code>sharkey_bias_audit</code> / <code>sharkey_ct_bias_audit</code> to quantify closure error.</li>
 <li><strong>Cutset Rao–Blackwellization:</strong> <code>cutset_dmp_estimate</code> eliminates all sampling variance on acyclic downstream subgraphs (and runs in 1 deterministic pass on trees) while remaining strictly unbiased on arbitrary directed or bidirectional networks.</li>
-<li><strong>Exact RBPF surveillance:</strong> <code>rbpf_filter</code> assimilates per-node diagnostic tests (including repeated same-node tests and rare-event edge probabilities down to <code>1e-17</code>) with unbiased marginal likelihoods <span class="math inline">\exp(\texttt{log\_evidence})</span> and explicit particle-collapse reporting (<code>collapsed_at</code> and <code>NaN</code> posterior rows).</li>
-<li><strong>Namespace:</strong> all symbols live in <code>Sellke.Experimental</code> (ADR-013) and target finite-network Markovian SIR prototypes without altering core <code>Sellke</code> APIs.</li>
+<li><strong>Exact RBPF surveillance, Erlang SEIR, PMMH, Correlated PMMH &amp; Online SMC²:</strong> <code>rbpf_filter</code> and <code>rbpf_seir_filter</code> assimilate per-node diagnostic tests (including multi-stage assays and rare-event edge probabilities down to <code>1e-17</code>) with unbiased fixed-design marginal likelihoods <span class="math inline">\exp(\texttt{log\_evidence})</span>, powering exact PMMH (<code>rbpf_pmmh_sir</code>), Crank–Nicolson correlated PMMH (<code>correlated_rbpf_pmmh_sir</code>), closed-loop adaptive surveillance (<code>OnlineRBPFSurveillance</code>, <code>simulate_adaptive_testing</code>), and online joint parameter+state SMC² (<code>OnlineSMC2Surveillance</code>).</li>
+<li><strong>Namespace:</strong> all symbols live in <code>Sellke.Experimental</code> (ADR-013) without altering core <code>Sellke</code> APIs.</li>
 </ul>
 </section>
 
