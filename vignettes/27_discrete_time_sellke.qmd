@@ -1,16 +1,16 @@
 ---
-title: "27. Discrete-Time Sellke Simulation"
-subtitle: "Reed–Frost chain-binomial models, discrete renewal, open populations, networks, and continuous-time coupling"
+title: "27. Discrete-Time Epidemics with the Same Sellke Model"
+subtitle: "Run exact Reed–Frost chain-binomial, daily-step renewal, open-population, and network outbreaks without rewriting your continuous-time model"
 ---
 
 ## Overview
 
-The continuous-time Sellke construction has an **exact discrete-time analogue** implemented by `SellkeDiscrete`. At each discrete step $t_k = t_0 + k\,\Delta t$, cumulative infection pressure advances by the per-step log-escape hazard $\Delta\Lambda_k = -\ln q_k \ge 0$, and every susceptible $i$ whose threshold $Q_i \sim \mathrm{Exp}(1)$ falls in $(\Lambda_{k-1}, \Lambda_k]$ becomes infected synchronously at $t_{k+1}$.
+Many surveillance datasets and policy decisions operate on discrete days or weeks rather than continuous time. With `Sellke.jl`, you do **not** need a separate discrete simulator: passing `SellkeDiscrete` to the exact same `SellkeProblem` runs an exact discrete-time Sellke model. At each step $t_k = t_0 + k\,\Delta t$, cumulative infection pressure increases by $\Delta\Lambda_k = -\ln q_k \ge 0$, and every susceptible whose threshold $Q_i \sim \mathrm{Exp}(1)$ lies in $(\Lambda_{k-1}, \Lambda_k]$ becomes infected synchronously at $t_{k+1}$.
 
-Unlike Euler–Maruyama or tau-leaping approximations, **populations can never go negative** under either parameterization:
+Unlike Euler–Maruyama or tau-leaping approximations, **counts can never go negative** under either of its two modes:
 
-- `hazard_mode = :exp_survival` *(default)*: maps nonnegative Catalyst hazard rates $h(u, t)$ through the exact survival probability $p_{\text{step}} = 1 - \exp(-h(u, t)\,\Delta t) \in [0, 1)$ and converges to continuous-time `SellkeIndividual()` as $\Delta t \to 0$ (pathwise for closed models without births, and in distribution when open-population Poisson births are present).
-- `hazard_mode = :probability`: interprets reaction parameters directly as per-contact or per-step probabilities $p \in [0, 1]$ (Reed–Frost escape probability $q_k = (1 - p)^{I_k}$), validating $p \in [0, 1]$ and handling deterministic $p = 1$ cleanly.
+- `hazard_mode = :exp_survival` *(default)*: converts continuous rates $h(u, t)$ into exact step probabilities $p_{\text{step}} = 1 - \exp(-h(u, t)\,\Delta t) \in [0, 1)$, converging directly to continuous-time `SellkeIndividual()` as $\Delta t \to 0$.
+- `hazard_mode = :probability`: treats parameters directly as per-contact or per-step probabilities $p \in [0, 1]$ (classic Reed–Frost escape probability $q_k = (1 - p)^{I_k}$), including exact handling of $p = 1$.
 
 ## 1. Exact Reed–Frost Chain-Binomial & Pathwise `final_size` Identity
 
@@ -154,7 +154,7 @@ println("Discrete households final infected: ", 196 - sol_hh[:S][end], " / 196")
 ## Scope & Caveats
 
 - **Native synchronous semantics vs. sampled CTMC:** `SellkeDiscrete` uses synchronous beginning-of-step frozen hazards (newly infected individuals do not transmit in the same step, and recover in the same step only if assigned a zero-duration `Dirac(0.0)` / zero-valued discrete dwell, which is drained immediately at the step boundary), matching Reed–Frost and chain-binomial models natively. An exact continuous-time CTMC sampled on the same grid has kernel $e^{\Delta Q}$ with $O(\Delta)$ global weak discrepancy from the synchronous discrete kernel.
-- **Mutually exclusive competing exits:** For mutually exclusive probability rows $(p_1, \dots, p_M)$ with $p_\bullet = \sum_j p_j \le 1$, use total-exit hazard $-\log(1 - p_\bullet)$ with categorical destination mark $p_j / p_\bullet$ (`discrete_competing_exit`, Vignette 28) rather than naive independent $-\log(1 - p_j)$ clocks.
+- **Mutually exclusive competing exits:** For mutually exclusive exit probabilities $(p_1, \dots, p_M)$ with $p_\bullet = \sum_j p_j \le 1$, use total-exit hazard $-\log(1 - p_\bullet)$ paired with destination probability $p_j / p_\bullet$ (`discrete_competing_exit`, Vignette 28) rather than racing naive independent $-\log(1 - p_j)$ clocks.
 
 ## References
 

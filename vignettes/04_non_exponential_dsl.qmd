@@ -1,17 +1,17 @@
 ---
-title: "4. Non-Exponential Passage Times & `@sellke_network`"
-subtitle: "Gamma, Weibull, LogNormal, and Dirac dwells, `@branch` vs. `CompetingRisks`, and `[misc]` metadata"
+title: "4. Realistic Non-Exponential Waiting Times (`@sellke_network`)"
+subtitle: "Use Gamma, Weibull, LogNormal, or fixed infectious periods and branching outcomes without adding artificial sub-stages"
 engine: julia
 ---
 
-## Extending Catalyst.jl Without Breaking Compatibility
+## Moving Beyond Memoryless Waiting Times
 
-Standard Markov compartmental models assume exponentially distributed residence times, which imply unrealistic memoryless infectious periods (mode at $0$, coefficient of variation $1$). The Sellke construction accommodates **arbitrary positive dwell-time distributions** without exploding the state space into Erlang sub-stages.
+Standard Markov compartmental models assume exponential waiting times, which force infectious periods to peak at zero and have high variance (coefficient of variation $1$). Because `Sellke.jl` tracks individual clocks directly, you can specify **any positive waiting-time distribution** without splitting compartments into chains of artificial sub-stages—while still producing a standard `Catalyst.ReactionSystem` that works across the rest of the package.
 
-`Sellke.jl` provides two ways to specify non-exponential passage times, both producing a genuine `Catalyst.ReactionSystem`:
+`Sellke.jl` offers two ways to write non-exponential models:
 
-1. **`@sellke_network`:** A strict superset of `Catalyst.@reaction_network` supporting `~ Dist`, `@branch`, heterogeneity metadata, and `@infectivity` kernels.
-2. **Zero-macro `[misc = (dwell = ...)]`:** Standard Catalyst reaction metadata supporting `:exponential`, `:gamma`, `:weibull`, `:lognormal`, and `:fixed`.
+1. **`@sellke_network`:** Extends `Catalyst.@reaction_network` with `~ Dist` waiting times, `@branch` multi-outcome routing, individual heterogeneity, and time-varying infectivity curves.
+2. **Standard Catalyst metadata (`[misc = (dwell = ...)]`):** Attach `:exponential`, `:gamma`, `:weibull`, `:lognormal`, or `:fixed` directly to reactions inside a plain `@reaction_network`.
 
 ## Non-Exponential SEIR with `@sellke_network`
 
@@ -39,7 +39,7 @@ rep = classify(seir, p)
 println(rep)
 ```
 
-Notice that `seir` is still **Level 1 (`:final_size`)**! Its lowered Catalyst rates form a **moment-and-routing-matched Markovian surrogate** ($q = 1 / \mathbb{E}[D]$), so downstream Catalyst tools (ODEs, `ReproductiveNumbers.jl`) get the exact mean sojourn and exact $R_0$:
+Notice that `seir` still qualifies for time-free final-size calculations (`:final_size`, Level 1). Under the hood, `Sellke.jl` also gives the underlying `Catalyst` model mean-matched Markov rates ($q = 1 / \mathbb{E}[D]$), so downstream tools that inspect the reaction network (such as ODEs or $R_0$ calculators) automatically see the exact mean waiting time and exact $R_0$:
 
 ```{julia}
 cp = compile_propensities(rep.structural.adapted, p)

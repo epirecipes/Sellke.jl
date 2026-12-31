@@ -1,21 +1,21 @@
 ---
-title: "30. Marked Population Processes & ReMASTER-Style Lineage Syntax"
-subtitle: "Declarative :tag and :(p1, p2) parent-child lineage rules in @sellke_network and Sellke.Experimental.@marked_rules, multi-catalyst TransmissionTree disambiguation, stratification lifting, integrated-clock MarkedHeapSolver vs. MarkedScanSolver, lineage-keyed coupling, and clonal Newick / biparental pedigree diagnostics"
+title: "30. Individual Lineages, Continuous Traits & Pedigrees"
+subtitle: "Track who-begat-whom lineages directly in reaction rules—from pathogen transmission trees to evolving continuous-trait populations"
 engine: julia
 ---
 
 ## Overview
 
-Chemical reaction notation such as `S + I --> 2I` or `X --> 2X` specifies stoichiometric count changes, but leaves **individual parent–child lineage identity** implicit:
+Standard reaction notation such as `S + I --> 2I` or `X --> 2X` tells you how counts change, but leaves **parent–child lineage identity** ambiguous:
 
-1. In compartmental epidemic models, heuristic donor inference breaks down whenever two active species appear in the same reaction (for example, `S + I + M --> 2I + M` where `M` is an autonomous catalytic modifier rather than a pathogen donor).
-2. In continuous-time **marked population processes**—where each individual carries a continuous trait or genome $z_i$ and experiences time-inhomogeneous selection—the simulator must distinguish **parent continuation** (the parent keeps its identity and active Sellke clocks) from **offspring creation** (the child receives fresh clocks and a derived lineage key), as well as **biparental pedigrees** linking each child to two parents.
+1. In epidemic models, guessing who transmitted becomes impossible when two active species appear in the same reaction (for example, `S + I + M --> 2I + M`, where `M` is an environmental or behavioural modifier rather than a pathogen host).
+2. In continuous-trait population models—where each individual carries a phenotype or genome $z_i$ under time-varying selection—the simulator must know which individual continues as the parent (keeping its identity and active clocks) and which is the newborn offspring, as well as how to link a child to two parents in biparental pedigrees.
 
-Inspired by Tim Vaughan's **ReMASTER** syntax for BEAST 2, `Sellke.jl` extends `@sellke_network` (and introduces `@marked_rules` in `Sellke.Experimental`) with native `:tag` and `:(p1, p2)` parent–child annotations (ADR-009 & ADR-010). This vignette walks through both sides of the design:
+Inspired by Tim Vaughan's **ReMASTER** syntax for BEAST 2, `Sellke.jl` supports declarative `:tag` and `:(p1, p2)` parent–child annotations directly inside `@sellke_network` and `@marked_rules`, keeping lineage tracking, stratification, and coupled counterfactuals inside one unified framework:
 
-- **Part 1:** ReMASTER `:tag` lineage rules in `@sellke_network`, multi-catalyst `TransmissionTree` disambiguation in `SellkeIndividual`, and automatic `LineageRule` lifting across `stratify(...)`.
-- **Part 2:** Continuous-mark clonal population processes under a moving quadratic optimum (`QuadraticRampHazard` + `LinearCrowdingRate`), declarative `@marked_rules`, empirical event-by-event parity between `MarkedHeapSolver` and `MarkedScanSolver` on separable examples, and clonal Newick export (`extant_only = false` and ultrametric `extant_only = true`).
-- **Part 3:** Lineage-keyed counterfactual coupling (`LineageKey` + `SellkeNoise`) and biparental pedigree DAGs (`X:p1 + X:p2 --> X:p1 + X:p2 + X:(p1, p2)`).
+- **Part 1:** `:tag` lineage rules in `@sellke_network`, unambiguous `TransmissionTree` recording with multiple catalysts, and automatic lifting across `stratify(...)`.
+- **Part 2:** Continuous-trait clonal populations under a moving selection optimum (`QuadraticRampHazard` + `LinearCrowdingRate`), exact event-by-event parity between heap and scan solvers, and dated/ultrametric Newick tree export.
+- **Part 3:** Lineage-keyed counterfactual coupling (`LineageKey` + `SellkeNoise`) and biparental pedigrees (`X:p1 + X:p2 --> X:p1 + X:p2 + X:(p1, p2)`).
 
 ---
 
@@ -139,15 +139,15 @@ println("Cross-stratum transmissions recorded: ",
 
 ---
 
-## 2. Marked Populations with `@marked_rules` & Integrated Clocks (`Sellke.Experimental`)
+## 2. Continuous-Trait Populations with `@marked_rules` & Integrated Clocks
 
-`Sellke.Experimental.MarkedPopulationProblem` simulates continuous-time populations of individuals carrying arbitrary marks (e.g., continuous phenotypes $z_i \in \mathbb{R}$) with three Sellke/Anderson integrated clocks per individual:
+`MarkedPopulationProblem` simulates continuous-time populations where each individual carries an arbitrary trait or mark (such as a continuous phenotype $z_i \in \mathbb{R}$) governed by three integrated clocks per individual:
 
-1. **Per-individual birth clock** (piecewise-constant via `birth_rate` between events, scheduled actions, and optional `hazard_knots_fn` breakpoints, or continuous time-varying via the integrated `birth_hazard` interface; refreshed after each parent-retaining birth),
-2. **Integrated intrinsic mortality clock** $\int_{t_0}^{t} h(z_i, s)\,\mathrm{d}s$ (solved via extended-exponent completed-square integrals with $O(\log K + K_{\text{active}})$ optimum-segment traversal and safeguarded Newton/ordered-bit-bisection inversion, using compensated 106-bit relative arithmetic on constant segments and escalating to adaptive-precision `BigFloat` + symmetric exact `Rational{BigInt}` boundary tie-breaking on multi-segment, shifted-scale, near-endpoint, and near-stationary regimes), and
-3. **Shared scalar crowding clock** $C(t) = \int_{t_0}^{t} c(N(s), s)\,\mathrm{d}s$ (piecewise-constant via `crowding_rate` or continuous time-varying via `crowding_integral`, so newborns never inherit pre-birth crowding pressure).
+1. **Per-individual birth clock** (constant or time-varying via `birth_rate` / `birth_hazard`, refreshed after each parent-retaining birth),
+2. **Integrated intrinsic mortality clock** $\int_{t_0}^{t} h(z_i, s)\,\mathrm{d}s$ (solved accurately across piecewise-linear environmental ramps with automatic high-precision fallback in near-stationary or boundary regimes), and
+3. **Shared population crowding clock** $C(t) = \int_{t_0}^{t} c(N(s), s)\,\mathrm{d}s$ (so newborns never inherit crowding pressure accumulated before they were born).
 
-**Complexity note:** For separable problems (`clock_structure = SeparableClock()`), individual priority-queue operations in `MarkedHeapSolver` cost $O(\log H)$ where $H$ is the stored heap size (bounded by $O(N)$ after periodic compaction, though scheduled culls can temporarily leave stale entries until popped or compacted), queue-only capture of a frozen simultaneous tie batch of size $B$ costs $O(B \log H)$ (excluding stale-entry cleanup, deferred compaction, and per-event callback preparation), and `QuadraticRampHazard` traverses active optimum segments in $O(\log K + K_{\text{active}})$ ($O(1)$ per linear segment). When `hazard_knots_fn` is provided, both solvers enumerate all $K_u$ user knots at each selection step ($O(K_u)$ per step, i.e., $O(K_u^2)$ across $K_u$ fixed user knots). End-to-end per-event cost additionally includes detached living-population snapshots constructed for user callbacks (`offspring_mark`, `mate_selector`, censuses: $O(S_{\text{alloc}})$ per callback snapshot across allocated slots $S_{\text{alloc}}$ plus mark-copy cost, i.e., $\Omega(B S_{\text{alloc}})$ for a batch of $B$ birth opportunities), canonical candidate sorting for mating or culls ($O(N \log N)$), and deferred periodic heap compaction ($O(S_{\text{alloc}} + N)$ via bottom-up heapification). Arbitrary user closures default safely to `GeneralClock()` (`MarkedScanSolver`, whose slot traversal is $O(S_{\text{alloc}})$ per step before adding hazard evaluations, $O(K_u)$ user-knot enumeration, and any tied-batch sorting) unless `SeparableClock()` is certified explicitly; built-in primitives (`ConstantBirthRate`, `LinearCrowdingRate`, `ZeroCrowdingRate`, `ConstantHazard`, `QuadraticRampHazard`) select `SeparableClock()` automatically only when `hazard_knots_fn === nothing`.
+**Solver selection:** For separable problems (`SeparableClock()`, chosen automatically for built-in primitives like `ConstantBirthRate`, `LinearCrowdingRate`, `ZeroCrowdingRate`, `ConstantHazard`, and `QuadraticRampHazard` when no custom user knots are supplied), `MarkedHeapSolver` updates individual event times via a binary heap in $O(\log H)$ per queue update. Arbitrary user-supplied rate closures default safely to `GeneralClock()` (`MarkedScanSolver`), which scans active individuals directly unless `SeparableClock()` is declared explicitly.
 
 Using `@marked_rules`, we declare a clonal quantitative-genetics birth–death process under a moving stabilizing optimum $\theta(t) = v \min(t, t_{\text{stop}})$:
 
@@ -425,6 +425,6 @@ println("Expected DAG guard    : ", dag_guard_msg)
 
 ## Scope & Guarantees
 
-- **`@sellke_network` / `@sellke_component` `:tag` lineage rules (production core):** Supported on unidirectional forward arrows across plain reactions, `~ Dist`, `[threshold = ...]`, `@flow`, `@branch`, `@for`, `with_sellke`, `stratify`, and `complete(sellke_extend(c1, c2))` on `@sellke_component` systems.
-- **`Sellke.Experimental` (`@marked_rules`, `MarkedPopulationProblem`, `MarkedHeapSolver`, `MarkedScanSolver`):** Namespaced under `Sellke.Experimental` while the continuous-mark quantitative-genetics ecosystem matures; certified on `SellkeNoise` and `SplitSellkeNoise` (`supports(prob, alg)` checks solver/clock compatibility before solving).
+- **`:tag` lineage rules in `@sellke_network` / `@sellke_component`:** Supported on unidirectional forward arrows across plain reactions, `~ Dist`, `[threshold = ...]`, `@flow`, `@branch`, `@for`, `with_sellke`, `stratify`, and `complete(sellke_extend(c1, c2))`.
+- **Marked continuous-trait populations (`@marked_rules`, `MarkedPopulationProblem`, `MarkedHeapSolver`, `MarkedScanSolver`):** Certified on `SellkeNoise` and `SplitSellkeNoise`; call `supports(prob, alg)` to verify solver/clock compatibility before solving.
 - **Prior art:** ReMASTER-style `:tag` parent–child lineage notation follows Vaughan (2024, *Bioinformatics* / BEAST 2 ReMASTER); integrated Sellke/Anderson clocks follow Sellke (1983) and Anderson (2007).

@@ -1,22 +1,20 @@
 ---
-title: "11. Ecological Resilience Hybrid ABMs: Continuous Physiology, Exogenous Forcing & Resource Feedback"
-subtitle: "Applying Sellke integrated hazards beyond infectious disease: continuous energy/stress ODEs (@flow), genotype-by-environment mortality hazards, exact exogenous survival gradients, heatwave @interventions, and stochastic shared-resource feedback"
+title: "11. Beyond Epidemics: Ecological Resilience & Resource-Feedback Models"
+subtitle: "Apply the exact same Sellke hybrid framework to physiological stress, heatwave survival, and coupled ecological resources"
 ---
 
 ## Overview
 
-A Sellke integrated-hazard process is not limited to infectious disease transmission: any agent undergoing discrete state transitions (mortality, migration, dispersal, cell differentiation, or component failure) in response to accumulated continuous hazards fits the exact same representation.
+Integrated-hazard simulation is not restricted to infectious diseases: any system where individuals undergo discrete jumps (death, dispersal, maturation, or component failure) driven by continuous rates works inside the exact same `Sellke.jl` framework.
 
-This vignette builds a heterogeneous ecological resilience hybrid agent-based model in `Sellke.jl`:
+This vignette builds an ecological survival model where organisms carry continuous physiological energy $e(t)$ and stress $s(t)$ driven by an environment $E(t)$:
+$$\dot{e} = f_{\mathrm{intake}}(E) - f_{\mathrm{expenditure}}(e), \qquad \dot{s} = g(E) - \kappa s,$$
+and face genotype-specific mortality hazards
+$$\lambda_{i,\mathrm{death}}(t) = w_i \exp\!\big(\alpha + \gamma_E E(t) + \eta_s s(t) - \eta_e e(t)\big).$$
 
-- Organisms carry continuous physiological energy $e(t)$ and stress $s(t)$ driven by an environmental forcing $E(t)$:
-  $$\dot{e} = f_{\mathrm{intake}}(E) - f_{\mathrm{expenditure}}(e), \qquad \dot{s} = g(E) - \kappa s,$$
-  and experience mortality hazard
-  $$\lambda_{i,\mathrm{death}}(t) = w_i \exp\!\big(\alpha + \gamma_E E(t) + \eta_s s(t) - \eta_e e(t)\big),$$
-  where $w_i = \exp(\beta z_i)$ represents a genetically associated stress-tolerance phenotype.
-- We contrast two regimes:
-  1. **Prescribed exogenous environment $E(t)$:** Conditional individual survival $S_i(T) = e^{-H_i(T)}$ and its parameter sensitivity $\partial_\theta S_i(T) = -e^{-H_i(T)} \partial_\theta H_i(T)$ are deterministic—computed via high-accuracy midpoint integration of the physiology/hazard ODEs and verified against `SellkeHybrid` stochastic trajectories and coupled heatwave `@interventions`.
-  2. **Endogenous shared resource feedback** ($\dot{R} = r R (1 - R/K) - c \cdot N_{\mathrm{alive}}(t) \cdot R$): Because resource depletion couples all living organisms through stochastic survival counts $N_{\mathrm{alive}}(t)$, a naive deterministic mean-field closure diverges from the true stochastic hybrid ABM (`ContinuousFlow` + `SellkeHybrid`).
+Using one model syntax (`@sellke_network` + `@flow` + `@interventions`), we contrast two regimes:
+1. **External environment $E(t)$:** Each individual's survival probability $S_i(T) = e^{-H_i(T)}$ and parameter sensitivity are deterministic, giving an exact benchmark for `SellkeHybrid` and paired heatwave counterfactuals (`compare_interventions`).
+2. **Shared-resource feedback** ($\dot{R} = r R (1 - R/K) - c \cdot N_{\mathrm{alive}}(t) \cdot R$): Because stochastic deaths relieve grazing pressure on the shared resource, a naive deterministic mean-field approximation becomes biased in small populations—whereas `SellkeHybrid` simulates the coupled continuous–discrete process exactly.
 
 ---
 

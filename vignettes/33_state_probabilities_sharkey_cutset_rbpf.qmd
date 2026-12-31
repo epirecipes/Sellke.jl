@@ -1,22 +1,22 @@
 ---
-title: "33. Individual State-Probability Solvers, Cutset Message Passing & Exact RBPF"
-subtitle: "Sharkey (2008) node/pair closures and discrete dynamic message passing, ForwardSIR & CTForwardSIR probability-valued agents, exact Ancestral-Cutset Rao–Blackwellized Message Passing, and exact Rao–Blackwellized particle filtering for individual diagnostic surveillance (Sellke.Experimental / ADR-013)"
+title: "33. Individual Infection Probabilities, Cutset Message Passing & Network Particle Filtering"
+subtitle: "Bridge fast deterministic network closures and exact Bayesian individual-level surveillance on the same contact network"
 engine: julia
 ---
 
 ## Overview
 
-Traditional epidemic Monte Carlo tracks binary indicators $X_i(t) \in \{S, I, R\}$ for each individual. On structured contact networks and under individual-level diagnostic testing, binary trajectories suffer from high Monte Carlo variance and rapid particle-weight collapse. `Sellke.Experimental` (ADR-013) prototypes three tightly connected **individual state-probability** approaches that bridge deterministic moment closures and exact stochastic simulation:
+Standard individual-based Monte Carlo tracks binary states $X_i(t) \in \{S, I, R\}$ for each person. On contact networks—especially when you want to assimilate diagnostic tests from individual hosts—binary particle simulations can be noisy and lose effective sample size rapidly. `Sellke.jl` brings three closely connected **individual state-probability** methods into one shared network interface:
 
-1. **Sharkey (2008) Deterministic Individual-Level Closures & Cycle-Closure Bias Auditing (`sharkey_node_ode`, `sharkey_pair_ode`, `sharkey_discrete_node`, `sharkey_discrete_dmp`, `sharkey_bias_audit`, `sharkey_ct_bias_audit`):**
-   - Continuous-time node-level (NIMFA) and Sharkey (2008) $O(N + |E|)$ pair-level ODEs (exact on undirected trees/polytrees; optional Kirkwood triangle closure with `valid_simplex` consistency flagging).
-   - Discrete-time Dynamic Message Passing (`sharkey_discrete_dmp`), exact to machine precision on arbitrary multi-step trees with uncertain initial priors and cancellation-free rare-event log-survival arithmetic.
-   - Paired bias audits quantifying exact cycle-closure bias against unbiased stochastic estimators.
-2. **Forward Rao–Blackwell Agents & Exact Ancestral-Cutset Message Passing (`ForwardSIR`, `CTForwardSIR`, `find_ancestral_cutset`, `cutset_dmp_estimate`):**
-   - Sparse discrete `ForwardSIR` and `BinaryMinHeap`-scheduled continuous-time `CTForwardSIR` (Wonham/Zakai filter PDMPs maintaining an exact conditional product law $\prod_i \pi_i(t)$).
-   - **Ancestral-Cutset Rao–Blackwellized DMP:** partitions any network $V = C \sqcup F$ into an ancestrally closed cycle cutset $C$ and an undirected downstream forest $F$ (`P[C, F] == 0`), solving trees deterministically in 1 pass with **zero variance** and restricting Monte Carlo sampling strictly to cyclic cores while solving all downstream forest nodes analytically via exact DMP.
-3. **Exact Rao–Blackwellized Particle Filtering for Individual Surveillance (`IndividualTestObs`, `rbpf_filter`, `bootstrap_sir_filter`, `exact_discrete_hmm_filter`):**
-   - Assimilates imperfect per-node PCR (`target = :I`), serology (`target = :R`), ever-infected (`target = :IR`), or general `(L_S, L_I, L_R)` observations in $O(1)$ per observation via exact Bayes' rule inside each `ForwardSIR` particle, preserving exact conditional-product invariance, delivering an unbiased marginal likelihood estimator $\mathbb{E}[\exp(\texttt{log\_evidence})] = p(y_{0:K})$, and maintaining higher ESS and tighter log-evidence variance than standard bootstrap particle filtering.
+1. **Fast deterministic network closures & bias checks (`sharkey_node_ode`, `sharkey_pair_ode`, `sharkey_discrete_node`, `sharkey_discrete_dmp`, `sharkey_bias_audit`, `sharkey_ct_bias_audit`):**
+   - Continuous-time node-level (NIMFA) and Sharkey (2008) pair-level ODEs (exact on trees, with optional Kirkwood triangle closure and automatic probability-simplex checks).
+   - Discrete-time Dynamic Message Passing (`sharkey_discrete_dmp`), exact to machine precision on multi-step trees even for very rare transmission probabilities.
+   - Built-in bias audits that measure exact closure error on loopy graphs against unbiased stochastic estimates.
+2. **Probability-valued agents & exact hybrid cutset message passing (`ForwardSIR`, `CTForwardSIR`, `find_ancestral_cutset`, `cutset_dmp_estimate`):**
+   - Tracks an exact conditional product of individual state probabilities $\prod_i \pi_i(t)$ across arbitrary cyclic networks in both discrete and continuous time.
+   - **Ancestral-Cutset Message Passing:** splits any network $V = C \sqcup F$ into a cyclic core $C$ and an acyclic downstream forest $F$, solving trees deterministically in 1 pass with **zero variance** and restricting Monte Carlo sampling strictly to cyclic loops while solving downstream branches analytically.
+3. **Exact Rao–Blackwellized Particle Filtering for individual diagnostic tests (`IndividualTestObs`, `rbpf_filter`, `rbpf_seir_filter`, `rbpf_pmmh_sir`, `correlated_rbpf_pmmh_sir`, `OnlineSMC2Surveillance`):**
+   - Updates individual probabilities from imperfect PCR (`target = :I`), serology (`target = :R`), or ever-infected (`target = :IR`) tests in $O(1)$ time per test, delivering unbiased marginal likelihoods, higher effective sample size than standard bootstrap particle filters, exact parameter inference, and online adaptive testing.
 
 ---
 
@@ -441,7 +441,6 @@ println("\nOnline SMC² (N_theta=160, N_state=32, rejuvenations=$(smc2.rejuvenat
 
 ## Summary & Scope Notes
 
-- **Tree exactness vs. cyclic bias:** `sharkey_pair_ode` (continuous) and `sharkey_discrete_dmp` (discrete) are exact on undirected trees/polytrees; on cyclic networks, pair them with `sharkey_bias_audit` / `sharkey_ct_bias_audit` to quantify closure error.
-- **Cutset Rao–Blackwellization:** `cutset_dmp_estimate` eliminates all sampling variance on acyclic downstream subgraphs (and runs in 1 deterministic pass on trees) while remaining strictly unbiased on arbitrary directed or bidirectional networks.
-- **Exact RBPF surveillance, Erlang SEIR, PMMH, Correlated PMMH & Online SMC²:** `rbpf_filter` and `rbpf_seir_filter` assimilate per-node diagnostic tests (including multi-stage assays and rare-event edge probabilities down to `1e-17`) with unbiased fixed-design marginal likelihoods $\exp(\texttt{log\_evidence})$, powering exact PMMH (`rbpf_pmmh_sir`), Crank–Nicolson correlated PMMH (`correlated_rbpf_pmmh_sir`), closed-loop adaptive surveillance (`OnlineRBPFSurveillance`, `simulate_adaptive_testing`), and online joint parameter+state SMC² (`OnlineSMC2Surveillance`).
-- **Namespace:** all symbols live in `Sellke.Experimental` (ADR-013) without altering core `Sellke` APIs.
+- **Tree exactness vs. cyclic bias:** `sharkey_pair_ode` (continuous) and `sharkey_discrete_dmp` (discrete) are exact on undirected trees; on cyclic networks, pair them with `sharkey_bias_audit` / `sharkey_ct_bias_audit` to measure closure error directly.
+- **Cutset message passing:** `cutset_dmp_estimate` removes all Monte Carlo variance on acyclic downstream branches (solving trees in 1 deterministic pass) while staying strictly unbiased on arbitrary directed or bidirectional networks.
+- **Exact individual surveillance & parameter learning:** `rbpf_filter` and `rbpf_seir_filter` assimilate individual diagnostic tests with unbiased marginal likelihoods $\exp(\texttt{log\_evidence})$, powering exact PMMH (`rbpf_pmmh_sir`), correlated PMMH (`correlated_rbpf_pmmh_sir`), closed-loop adaptive testing (`OnlineRBPFSurveillance`, `simulate_adaptive_testing`), and online joint state-and-parameter learning (`OnlineSMC2Surveillance`).

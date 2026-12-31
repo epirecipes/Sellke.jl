@@ -1,18 +1,20 @@
 ---
-title: "25. Non-Centered Sellke Bayesian Inference from Partially Observed Outbreaks"
-subtitle: "Gaussian Sellke reparameterization (GaussianSellkeNoise), tuning-free Elliptical Slice Sampling (ncp_elliptical_slice), and adaptively tempered SMC with marginal evidence (ncp_smc) for partially observed & delayed non-Markovian surveillance data"
+title: "25. Bayesian Inference from Noisy, Delayed Case Counts"
+subtitle: "Fit non-exponential Sellke models directly to under-reported surveillance data using tuning-free MCMC and Sequential Monte Carlo"
 ---
 
 ## Overview
 
-In data-augmented MCMC (DA-MCMC) for partially observed stochastic epidemics, **centered** parameterizations (proposing transmission rate $\beta$ while holding infection times $\mathbf{T}$ fixed) mix poorly because $\beta$ and $\mathbf{T}$ are tightly coupled. Under the **Non-Centered Sellke Parameterization (NCP)** (**Neal & Roberts 2005; Xiang & Neal 2014**), we instead fix a standard Gaussian latent tape $\mathbf{z} \sim \mathcal{N}(0, I_D)$, map it through the exact probability integral transform $U_d = \Phi(z_d)$ via `GaussianSellkeNoise`, and evaluate the observation model on the deterministic Sellke trajectory $X(t; \theta, \mathbf{z})$:
+Fitting a stochastic epidemic model to real surveillance data—which is usually aggregated into multi-day bins, under-reported, overdispersed, and delayed—is notoriously hard when latent infection times $\mathbf{T}$ are tightly correlated with transmission rate $\beta$.
+
+With `Sellke.jl`, the same `SellkeProblem` and `AbstractObservationModel` you use for simulation plug directly into **Non-Centered Sellke Bayesian inference** (Neal & Roberts 2005; Xiang & Neal 2014). Instead of proposing event times directly, we place a standard Gaussian prior on the latent noise vector $\mathbf{z} \sim \mathcal{N}(0, I_D)$, map it into uniform Sellke draws $U_d = \Phi(z_d)$ via `GaussianSellkeNoise`, and score the resulting trajectory $X(t; \theta, \mathbf{z})$ against the observed case counts:
 
 $$p(\theta, \mathbf{z} \mid y_{\mathrm{obs}}) \propto p(\theta)\,\mathcal{N}(\mathbf{z}; 0, I_D)\,p\big(y_{\mathrm{obs}} \mid X(\theta, \mathbf{z})\big).$$
 
-`Sellke.jl` provides two full Bayesian inference engines that plug directly into `AbstractObservationModel` (`BinomialReporting`, `PoissonReporting`, `NegativeBinomialReporting`, `PrevalenceSurvey`, `DelayedReporting`):
+Two built-in samplers handle this directly:
 
-1. **`ncp_elliptical_slice`:** Alternates tuning-free **Murray–Adams–MacKay (2010) Elliptical Slice Sampling** over the entire latent trajectory $\mathbf{z}$ with adaptive non-centered parameter updates on $\theta$ (holding $\mathbf{z}$ fixed).
-2. **`ncp_smc`:** Adaptively tempered Sequential Monte Carlo (Del Moral, Doucet & Jasra 2006; Zhou, Johansen & Aston 2016) annealing from prior ($\gamma = 0$) to posterior ($\gamma = 1$), producing both posterior samples and a consistent log marginal likelihood estimate $\log \widehat{Z}$ (under adaptive tempering, $\widehat{Z}$ is consistent rather than strictly unbiased, and $\log \widehat{Z}$ carries downward Jensen bias that shrinks with particle count) for Bayesian model comparison.
+1. **`ncp_elliptical_slice`:** Alternates tuning-free **Elliptical Slice Sampling** (Murray, Adams & MacKay 2010) on the latent noise $\mathbf{z}$ with adaptive parameter updates on $\theta$.
+2. **`ncp_smc`:** Adaptively tempered Sequential Monte Carlo (Del Moral, Doucet & Jasra 2006; Zhou, Johansen & Aston 2016) that bridges smoothly from prior to posterior and returns a marginal likelihood estimate $\log \widehat{Z}$ for Bayesian model comparison (for instance, comparing Exponential vs. Gamma infectious periods on the exact same data).
 
 ---
 

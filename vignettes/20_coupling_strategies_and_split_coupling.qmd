@@ -1,22 +1,22 @@
 ---
-title: "20. Coupling Strategies: Order-Statistic, Individual & Anderson Split Coupling"
-subtitle: "Comparing independent runs, pathwise monotone order-statistic coupling, entity-keyed individual coupling, and Anderson (2012) split-coupled Poisson clocks across monotone, pulse, and non-monotone seasonal interventions"
+title: "20. Comparing Coupling Strategies for Intervention Contrasts"
+subtitle: "Choose between order-statistic, individual-keyed, and split-coupled Poisson clocks—and know when common random numbers stop helping"
 ---
 
 ## Overview
 
-When estimating an intervention contrast $\Delta = \mathbb{E}[Y(\text{alt}) - Y(\text{base})]$, **any** valid coupling preserves the marginal distribution of each scenario, yet different couplings can yield dramatically different Monte Carlo variances:
+When estimating the effect of an intervention $\Delta = \mathbb{E}[Y(\text{alt}) - Y(\text{base})]$, **any** valid pairing of baseline and intervention simulations gives the right average, yet the choice of coupling can change the Monte Carlo variance by an order of magnitude:
 
 $$\mathrm{Var}(\widehat{\Delta}) = \frac{1}{M}\Big(\mathrm{Var}(Y_{\text{base}}) + \mathrm{Var}(Y_{\text{alt}}) - 2\,\mathrm{Cov}(Y_{\text{base}}, Y_{\text{alt}})\Big), \qquad \mathrm{VRF} = \frac{\mathrm{Var}(Y_{\text{base}}) + \mathrm{Var}(Y_{\text{alt}})}{\mathrm{Var}(Y_{\text{alt}} - Y_{\text{base}})}.$$
 
-This vignette benchmarks **four coupling schemes** directly in `Sellke.jl` (`compare_couplings`, `simulate_split_coupled`):
+Because `Sellke.jl` runs multiple coupling methods on the exact same `SellkeProblem` (`compare_couplings`, `simulate_split_coupled`), you can benchmark all four side by side instead of guessing:
 
-1. **Independent (`:independent`):** reference baseline ($\mathrm{Corr} \approx 0$, $\mathrm{VRF} \approx 1$).
-2. **Order-Statistic Sellke (`:order_stat`):** shares Rényi order-statistic spacings (`SellkeOrderStat`), yielding pathwise monotone (comonotonic order-statistic) coupling for well-mixed single-strain models.
-3. **Entity-Keyed Individual Sellke (`:individual`):** shares personal thresholds and dwells keyed by `(entity_id, visit_idx)` (`SellkeIndividual` / `SellkeHybrid`), essential for heterogeneous, network, and `StatePulse` models.
-4. **Anderson (2012) Split-Coupled CTMC (`:split`):** drives shared reaction channels at common rate $\min(a_j(x), b_j(y))$ and unmatched residuals at $(a_j - b_j)_+$, $(b_j - a_j)_+$ (`simulate_split_coupled`).
+1. **Independent (`:independent`):** Unpaired baseline ($\mathrm{Corr} \approx 0$, $\mathrm{VRF} \approx 1$).
+2. **Order-statistic Sellke (`:order_stat`):** Shares ordered threshold spacings (`SellkeOrderStat`), guaranteeing pathwise monotonicity for well-mixed single-strain models.
+3. **Individual-keyed Sellke (`:individual`):** Shares each person's threshold and waiting time by identity (`SellkeIndividual` / `SellkeHybrid`), essential for heterogeneous populations, networks, and vaccination pulses.
+4. **Anderson (2012) split-coupled clocks (`:split`):** Runs shared reaction channels at common rate $\min(a_j(x), b_j(y))$ and residual channels at $(a_j - b_j)_+$, $(b_j - a_j)_+$ (`simulate_split_coupled`).
 
-Crucially, we also examine a **non-monotone seasonal-rebound scenario** where shifting wave timing erodes common-random-number correlation (potentially down to $\mathrm{VRF} \approx 1$ or $< 1$), illustrating why empirical VRF reporting is mandatory rather than assuming common randomness always helps!
+We also test a **seasonal rebound** scenario where shifting wave timing erodes (or reverses) paired correlation—showing why you should always check the empirical Variance Reduction Factor (VRF) rather than assuming shared seeds always reduce variance.
 
 ---
 

@@ -1,23 +1,23 @@
 ---
-title: "10. Continuous Hazards, Interventions, Renewal & PDMPs"
-subtitle: "Seasonal forcing, ScheduledIntervention, @infectivity kernels, ContinuousFlow, and five hazard inverters"
+title: "10. Time-Varying Hazards, Interventions, Renewal & Coupled ODEs"
+subtitle: "Handle seasonal forcing, scheduled policy shifts, viral-load curves, and continuous ODE variables with one hybrid solver interface"
 engine: julia
 ---
 
-## Continuous-Time Hazard Inversion (`SellkeHybrid` / `SellkeRenewal`)
+## Handling Rates That Change Continuously Between Jumps
 
-When hazards vary continuously between discrete jumps—due to seasonal forcing $\beta(t)$, age-of-infection renewal kernels $\beta(\tau)$, or coupled continuous ODE dynamics $dx_c/dt = F(x_c, x_d, t)$—finding the next infection time requires inverting the cumulative hazard equation:
+When infection rates change smoothly between discrete events—because of seasonal forcing $\beta(t)$, age-of-infection viral-load curves $\beta(\tau)$, or coupled continuous ODE variables $dx_c/dt = F(x_c, x_d, t)$—finding the next event time means solving for the time $t$ when the accumulated hazard hits the next waiting threshold:
 $$\int_{t_k}^{t} h_g(x_c(s), x_d, s)\,ds = \Delta \Lambda_g.$$
 
-`SellkeHybrid(inversion; continuous_flow, interventions)` provides **five exact inversion backends** sharing one unified API:
+Instead of making you switch packages for each special case, `SellkeHybrid(inversion; continuous_flow, interventions)` provides **five exact hazard-inversion methods** behind one common interface:
 
-| Inverter | Strengths & Contract |
+| Method | When to Use It |
 |---|---|
-| `CalendarTimeInversion()` | Default reference: augmented 5th-order DOPRI5 (or any `OrdinaryDiffEq` algorithm via `SellkeOrdinaryDiffEqExt`), safeguarded root refinement; handles zero-rate plateaus and `:coupled` replay. |
-| `AnalyticInversion(cum_h)` | Exact user-supplied closed-form cumulative hazard integral $\Lambda(t_1, t_2)$. |
-| `QuadratureInversion()` | Adaptive quadrature (`QuadGK.quadgk` via `SellkeQuadGKExt`) + bracketing root-finder; strictly $x_c$-free hazards. |
-| `CHVInversion(phantom_rate=...)` | Veltz (2015) Change-of-Variable ODE with mandatory horizon cutoff; `:counts`-law backend. |
-| `ThinningInversion(upper_bound)` | Lewis–Shedler rejection sampling with enforced candidate-point bound checking. |
+| `CalendarTimeInversion()` | Default reference: integrates hazards with 5th-order Runge–Kutta (or any `OrdinaryDiffEq` solver) and root-finding; handles zero-rate plateaus and exact shared-noise coupling. |
+| `AnalyticInversion(cum_h)` | Fastest when you know the closed-form integral $\Lambda(t_1, t_2)$ of the hazard. |
+| `QuadratureInversion()` | Adaptive numerical integration (`QuadGK`) when hazards depend on time $t$ but not on continuous ODE states $x_c$. |
+| `CHVInversion(phantom_rate=...)` | Change-of-variable method (Veltz 2015) that evolves time as an ODE state; useful for fast count-only hybrid runs. |
+| `ThinningInversion(upper_bound)` | Lewis–Shedler rejection sampling when a simple upper bound on the hazard is available. |
 
 ## Seasonal Forcing: Comparing Inverters Pathwise
 

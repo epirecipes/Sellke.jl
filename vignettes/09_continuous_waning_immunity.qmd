@@ -1,17 +1,17 @@
 ---
-title: "9. Continuous Waning Immunity, Immune Boosting & Repeat-Infection Dynamics"
-subtitle: "Individual-based Sellke epidemics with age-since-recovery susceptibility curves (@susceptibility), stochastic waning speeds, repeat-infection boosting, and exact Forien–Pang–Pardoux–Zotsa-Ngoufack (2025) PDE limits & endemic equilibria"
+title: "9. Continuous Waning Immunity, Immune Boosting & Reinfection"
+subtitle: "Model gradual post-recovery susceptibility curves, immune boosting, and exact large-population endemic limits in one model"
 ---
 
 ## Overview
 
-Classical compartmental SIRS models assume that immunity disappears instantaneously at a single random jump `R --> S`. In reality, neutralizing antibodies and protection against reinfection wane **continuously** as a function of time $a = t - T_i^{\mathrm{rec}}$ since recovery (or vaccination), often with an initial refractory period, partial permanent immunity, individual-level heterogeneity in waning speed, and boosting across repeated infections.
+Simple SIRS models assume that immunity disappears all at once in a single random jump `R --> S`. In reality, protection against reinfection wanes **gradually** with time $a = t - T_i^{\mathrm{rec}}$ since recovery or vaccination—often with a refractory window of strong protection, partial permanent immunity, host-to-host differences in waning speed, and immune boosting after repeated infections.
 
-Following **Forien, Pang, Pardoux & Zotsa-Ngoufack (*Ann. Appl. Probab.* 2025)** and **Forien & Pardoux (2026)**, `Sellke.jl` models continuous waning immunity directly inside the Sellke construction:
+Following **Forien, Pang, Pardoux & Zotsa-Ngoufack (*Ann. Appl. Probab.* 2025)** and **Forien & Pardoux (2026)**, `Sellke.jl` builds continuous waning directly into the same `@sellke_network` framework:
 
-- Each recovered individual $i$ (with infection count $m_i \ge 1$) has instantaneous susceptibility $\sigma_i(t) = b^{m_i - 1}\sigma\big(\omega_i (t - T_i^{\mathrm{rec}})\big)$ and accumulates personal reinfection hazard
+- Each recovered individual $i$ (with infection count $m_i \ge 1$) has susceptibility $\sigma_i(t) = b^{m_i - 1}\sigma\big(\omega_i (t - T_i^{\mathrm{rec}})\big)$ and becomes reinfected when their accumulated reinfection hazard reaches their personal threshold:
   $$A_i(t) = \int_{T_i^{\mathrm{rec}}}^t \sigma_i(s)\,\lambda_{\mathrm{FOI}}(s)\,ds \ge Q_i^{\mathrm{reinf}} \sim \mathrm{Exp}(1).$$
-- Declared ergonomically via `@susceptibility R(a) = ...` inside `@sellke_network` (the exact dual to `@infectivity I(τ) = ...`), and solved via `SellkeWaning()`, `simulate_waning`, `waning_flln` (deterministic age-structured PDE/Volterra FLLN), and `waning_endemic_equilibrium` (exact scalar endemic threshold & prevalence).
+- You declare the waning curve once with `@susceptibility R(a) = ...` (the mirror image of `@infectivity I(τ) = ...`), and then use the same specification for individual-level stochastic simulation (`SellkeWaning()` / `simulate_waning`), large-population deterministic limits (`waning_flln`), and exact endemic equilibrium calculations (`waning_endemic_equilibrium`).
 
 ---
 

@@ -1,22 +1,22 @@
 ---
-title: "35. Lag-Aware RBPF & Online SMC² Under Delayed, Corrupted Surveillance Streams"
-subtitle: "Exact fixed-lag rewind-and-replay Rao–Blackwellized filtering, zero-reweight-bias online SMC², stochastic lab turnaround delays, specimen dropout, and real-time posterior-threshold isolation (Sellke.Experimental / ADR-014)"
+title: "35. Real-Time Bayesian Surveillance Under Delayed & Dropped Lab Tests"
+subtitle: "Keep individual infection probabilities and parameter estimates exact when lab results arrive late, out of order, or go missing"
 engine: julia
 ---
 
 ## Overview
 
-In Vignette 34, `IndividualTestingChannel` introduced lab turnaround delays (`turnaround_delay > 0`), while `RBPFTestIsolateController` and `SMC2TestIsolateController` operated under zero-lag immediate testing. Real hospital and outbreak surveillance systems face three simultaneous channel corruptions:
+In real hospitals and outbreak responses, diagnostic results rarely come back immediately. Instead, testing pipelines face three simultaneous complications:
 
-1. **Fixed or stochastic lab turnaround delays** (`delay_weights` over lags $0, \dots, d_{\max}$), causing results collected at earlier steps $s \le k$ to arrive out of order at release step $k$.
-2. **Missing-completely-at-random (MCAR) specimen loss** (`drop_prob`), where a fraction of swabs fail QC or never return.
-3. **Causal intervention lag:** isolating a host upon receiving a delayed positive result at step $k$ only blocks transmission on $k \to k + 1$ and later — *never* retroactively during $s \to k$ when the host was still unisolated!
+1. **Fixed or variable lab turnaround delays** (`delay_weights` over lags $0, \dots, d_{\max}$), so swabs collected on earlier days $s \le k$ arrive out of order on day $k$.
+2. **Missing specimens** (`drop_prob`), where a fraction of swabs fail quality control or never return (missing completely at random).
+3. **Real-time intervention timing:** isolating a patient when a delayed positive arrives on day $k$ only blocks transmission from day $k$ onward—*never* retroactively on days $s \dots k - 1$ while they were still unisolated.
 
-`Sellke.Experimental` closes this loop with two exact lag-aware Bayesian engines wired directly into `DualTrajectory`:
+Plugging directly into the `DualTrajectory` loop from Vignette 34, `Sellke.jl` handles all three complications exactly:
 
-- **`LagAwareRBPF`:** Maintains a monotonically advancing committed `OnlineRBPFSurveillance` anchor at finalized step $t_0 = k - d_{\max}$ plus an exact $O(d_{\max})$ lookahead replay over $(t_0, k]$ that assimilates every test at its true collection step $s$ while applying historical isolations strictly at their true execution steps $t \to t + 1$.
-- **`LagAwareSMC2`:** Advances a committed `OnlineSMC2Surveillance` backbone monotonically one finalized step at a time (preserving exact Chopin–Jacob–Papaspiliopoulos incremental likelihoods and PMMH rejuvenation with **zero ratio-of-estimators bias**), while scoring early-arrived results inside the open lookahead window $(t_0, k]$ via exact non-mutating importance reweighting.
-- **Enhanced `RBPFTestIsolateController` & `SMC2TestIsolateController`:** Accept `max_delay >= 0`, `exclude_pending = true` ($\mathcal{F}_{k-1}^{\text{obs}}$-adapted pending-swab deduplication with automatic expiration after `max_delay`), and `isolation_policy ∈ (:positive_on_release, :posterior_threshold, :none)`.
+- **`LagAwareRBPF`:** Keeps a finalized anchor filter at step $t_0 = k - d_{\max}$ and replays only the short open window $(t_0, k]$ ($O(d_{\max})$ cost), scoring every test at its true swab day $s$ while applying isolations strictly on the day $t \to t + 1$ they actually happened.
+- **`LagAwareSMC2`:** Updates parameter weights on a finalized `OnlineSMC2Surveillance` backbone one closed day at a time (avoiding ratio-of-estimators bias while keeping PMMH rejuvenation exact), and incorporates early-arrived tests in $(t_0, k]$ via non-mutating lookahead importance weights.
+- **Lag-aware controllers (`RBPFTestIsolateController` & `SMC2TestIsolateController`):** Pass `max_delay >= 0`, `exclude_pending = true` (avoid re-swabbing hosts who already have a swab in the lab, auto-expiring dropped swabs after `max_delay`), and `isolation_policy ∈ (:positive_on_release, :posterior_threshold, :none)`.
 
 ---
 
@@ -175,7 +175,7 @@ Wiring `IndividualTestingChannel(; delay_weights = [0.2, 0.5, 0.3], drop_prob = 
 1. `:no_control`: open-loop baseline,
 2. `:delayed_triage`: random swabbing + isolate positives on release (`DelayedTriageController`),
 3. `:rbpf_pos_release`: lag-aware RBPF (`max_delay = 2`, `exclude_pending = true`, `:max_downstream_risk`) isolating positives on release,
-4. `:rbpf_post_thresh`: lag-aware RBPF (`:posterior_threshold`, $\tau_{\text{iso}} = 0.55$) avoiding wasted isolation of already-recovered delayed positives while proactively isolating high-risk contacts,
+4. `:rbpf_post_thresh`: lag-aware RBPF (`:posterior_threshold`, $\tau_{\text{iso}} = 0.45$) avoiding wasted isolation of already-recovered delayed positives while proactively isolating high-risk contacts,
 5. `:smc2_risk`: lag-aware SMC² learning `(p_edge, p_rec)` online while targeting high-risk nodes!
 
 ```{julia}

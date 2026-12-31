@@ -1,21 +1,21 @@
 ---
-title: "7. Competing-Clock Extensions & Stochastic Nisbet–Gurney Models"
-subtitle: "Mean/SD helpers, enabling-time dwells `~ Dist(t)`, mid-flight quantile-carry interventions, differentiable non-Markovian path likelihoods, and Type-2/Type-3/Type-5 physiological-delay population models"
+title: "7. Time-Dependent Waiting Times, Mid-Flight Treatments & Ecological Delay Models"
+subtitle: "Change stage durations over time or mid-outbreak, evaluate exact path likelihoods, and simulate physiological delays without delay differential equations"
 ---
 
 ## Overview
 
-This vignette demonstrates two complementary groups of advanced non-Markovian modeling capabilities in `Sellke.jl`:
+In many outbreaks and ecological populations, how long an individual stays in a stage is not fixed once and for all: faster testing can shorten isolation midway through an outbreak, antiviral treatment can speed recovery for people who are *already* infected, or juvenile development can speed up or slow down as food supply fluctuates. Because `Sellke.jl` tracks individual integrated clocks directly, all of these extensions work inside the same model framework:
 
-1. **Competing-clock extensions** (inspired by `CompetingClocks.jl` and `AlgebraicABMs.jl`):
-   - Epidemiological mean/SD and mean/CV distribution constructors (`gamma_mean_cv`, `gamma_mean_sd`, `weibull_mean_sd`, `weibull_mean_cv`, `lognormal_mean_sd`, `lognormal_mean_cv`).
-   - Enabling-time-dependent autonomous dwells (`~ Dist(t)` evaluated at compartment entry time).
-   - Mid-flight autonomous dwell interventions via exact quantile-carry (`ScheduledIntervention(...; carry_autonomous = true)`).
-   - Exact individual-labelled non-Markovian path log-likelihood (`loglikelihood_sellke_path`) supporting generic `Real` / dual numbers for exact score gradients $\nabla_\theta \ell(\theta)$.
-2. **Stochastic Nisbet & Gurney (1983) / Gurney, Nisbet & Lawton (1983) delay population models** (reproducing and extending the models in `slwu89/stochastic_ng`):
-   - **Model 1 — Nicholson's Blowflies (Type-2 fixed delay):** density-dependent oviposition + fixed juvenile maturation delay competing against stage mortality.
-   - **Model 2 — Larval Competition (Type-3 delay):** quadratic density-dependent larval mortality $\alpha L^2$ competing directly against fixed larval maturation `[threshold = Dirac(tau)]`.
-   - **Model 3 — Damselfly Model (Type-5 state-dependent physiological delay):** coupled food ODE `ContinuousFlow` driving physiological development rate $g(f) = \varepsilon A_{\max} \frac{f}{K_f + f}$ up to maturation mass $m$ via `[threshold = Dirac(m)]` — solved with **zero DDEs** under **both `CalendarTimeInversion()` and `CHVInversion()`** — plus the **Blythe, Nisbet & Gurney (1984)** distributed-maturation extension (`[threshold = gamma_mean_cv(m, 0.3)]`).
+1. **Practical waiting-time tools:**
+   - Specify waiting times directly by mean and SD or CV (`gamma_mean_cv`, `weibull_mean_sd`, `lognormal_mean_sd`, etc.) instead of raw shape/scale parameters.
+   - Allow waiting-time distributions to depend on entry time (`~ Dist(t)`).
+   - Adjust waiting times for *already-active* individuals mid-outbreak (`carry_autonomous = true`) by preserving each individual's conditional survival quantile.
+   - Evaluate exact continuous-time path log-likelihoods (`loglikelihood_sellke_path`) for arbitrary non-exponential models.
+2. **Classic Nisbet–Gurney ecological delay models without delay differential equations (DDEs):**
+   - **Nicholson's Blowflies:** fixed juvenile maturation delay competing against stage mortality.
+   - **Larval Competition:** quadratic density-dependent larval mortality competing against fixed maturation.
+   - **Damselfly Physiological Development:** a continuous food ODE drives development rate until accumulated growth reaches a maturation threshold $m$—solved directly with both `CalendarTimeInversion()` and `CHVInversion()`, and generalized to random individual maturation thresholds (`gamma_mean_cv(m, 0.3)`).
 
 ---
 
@@ -58,7 +58,7 @@ sol_td = solve(prob_td, SellkeIndividual(); save_events = true)
 println("Final state (S, I, R) = ", sol_td.u[end], " in ", sol_td.n_events, " events")
 ```
 
-Notice that `explain(prob_td)` automatically identifies the enabling-time-dependent dwell and disqualifies Level-1 time-free final size, routing cleanly to `SellkeIndividual()`.
+Notice that `explain(prob_td)` automatically identifies the enabling-time-dependent dwell and disqualifies time-free final-size mode, routing cleanly to `SellkeIndividual()`.
 
 ---
 

@@ -1,18 +1,18 @@
 ---
-title: "29. State-Triggered & Mass Asymptomatic Testing Control in Structured Settings"
-subtitle: "Non-Markovian presymptomatic/asymptomatic facility outbreaks, MultiLayer cell-and-wing contact structure, scheduled vs. outbreak-triggered testing & isolation (@interventions), imperfect test sensitivity & turnaround delay, and Sellke-coupled policy evaluation"
+title: "29. Mass Asymptomatic Testing & Outbreak Control in Facilities"
+subtitle: "Combine non-exponential natural history, multi-layer facility contacts, timed testing campaigns, and reactive triggers in one workflow"
 ---
 
 ## Overview
 
-Containing an infectious disease outbreak inside a semi-closed congregate facility—such as a prison, care home, or hospital ward—depends critically on the interplay between **presymptomatic/asymptomatic transmission**, **testing frequency**, **assay sensitivity**, **turnaround delay**, and **contact structure** (cf. Brooks et al. 2026, *medRxiv* `10.64898/2026.03.13.26348273`).
+Containing an outbreak inside a congregate setting—such as a care home, prison, or hospital ward—depends on the interplay between **presymptomatic and asymptomatic spread**, **testing frequency**, **assay sensitivity**, **lab turnaround delay**, and **contact structure** (cf. Brooks et al. 2026).
 
-This vignette combines `Sellke.jl`'s core building blocks to build an end-to-end operational outbreak control study:
+This vignette shows how `Sellke.jl`'s core pieces work together in a single end-to-end outbreak control study—without exporting models between separate tools:
 
-1. **Non-Markovian branching natural history (`@sellke_network` + `@branch`):** exposed hosts (`E`) progress with `Gamma` latency to either **asymptomatic (`Ia`)** or **presymptomatic (`Ip`) $\to$ symptomatic (`Is`)** infectious stages with distinct infectiousness and `Weibull`/`Gamma` durations.
-2. **Structured congregate setting (`MultiLayer` + `SellkeNetwork`):** 128 residents organized into 32 four-person residential cells strictly nested inside 4 thirty-two-person housing wings, plus shared facility mixing—demonstrating structured outbreak containment.
-3. **Time-inhomogeneous mass asymptomatic testing (`@interventions`):** pulsed mass screening rounds moving detected infectious cases to isolation (`Q`) with `carry_autonomous = true` (so already-infectious hosts are screened when each window opens and screening stops when the window closes), comparing **weekly** vs. **twice-weekly** screening across assay sensitivity and turnaround delay.
-4. **State-triggered outbreak response:** evaluating a reactive trigger policy (launching rapid mass testing + movement restrictions once symptomatic prevalence reaches `Is >= 2`) with Sellke-coupled counterfactuals (`SellkeNoise`) and imperfect surveillance (`PrevalenceSurvey`).
+1. **Realistic disease progression (`@sellke_network` + `@branch`):** exposed hosts (`E`) progress with `Gamma` latency into either **asymptomatic (`Ia`)** or **presymptomatic (`Ip`) $\to$ symptomatic (`Is`)** stages with `Gamma` and `Weibull` durations.
+2. **Facility contact structure (`MultiLayer` + `SellkeNetwork`):** 128 residents grouped into 32 four-person cells nested inside 4 thirty-two-person wings, plus shared facility mixing.
+3. **Scheduled mass screening (`@interventions`):** pulsed testing rounds that move detected cases to isolation (`Q`) using mid-flight clock updates (`carry_autonomous = true`), comparing weekly vs. twice-weekly testing across sensitivity and turnaround delay.
+4. **Outbreak-triggered response:** launching rapid testing and movement restrictions automatically once symptomatic cases reach `Is >= 2`, evaluated on paired outbreaks (`SellkeNoise`) with imperfect surveillance (`PrevalenceSurvey`).
 
 ---
 

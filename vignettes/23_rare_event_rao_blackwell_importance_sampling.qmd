@@ -1,20 +1,18 @@
 ---
-title: "23. Rao–Blackwellized Rare-Event Sellke Importance Sampling"
-subtitle: "Exact nonnegative log-space order-statistic DP, joint Cramér–Chernoff saddlepoint Esscher dwell tilting, stopping-time Rényi IS, and parameter-space exceedance Rao–Blackwellization"
+title: "23. Estimating Very Rare Outbreak & Spillover Probabilities"
+subtitle: "Compute tail probabilities down to 10⁻¹⁰ in seconds from the same Sellke model without running millions of brute-force simulations"
 ---
 
 ## Overview
 
-Estimating rare epidemic tail probabilities $p = \mathbb{P}(Z \ge k)$ — such as stuttering-chain outbreaks when $R_0 < 1$, zoonotic spillover breakthroughs, or post-intervention escapes where $p \in [10^{-12}, 10^{-4}]$ — requires $O(1/p)$ samples under plain Monte Carlo. `Sellke.jl` stacks **four complementary variance-reduction layers**:
+When an infection is subcritical ($R_0 < 1$) or well controlled, large stuttering chains or spillover breakthroughs are rare ($p = \mathbb{P}(Z \ge k) \in [10^{-12}, 10^{-4}]$). Estimating $p$ by brute-force simulation requires roughly $1/p$ runs—often millions or billions of simulations.
 
-1. **Exact Analytic Threshold Rao–Blackwellization (`rb_order_stat_logprob` / `rb_order_stat_prob`):** Given cumulative hazards $H_1 \le \dots \le H_k$ determined solely by the first $I_0 + k - 1$ dwell times $\boldsymbol{\tau}$, Sellke's exact final-size theorem states
-   $$\mathbb{P}(Z \ge k \mid \boldsymbol{\tau}) = \mathbb{P}\!\big(Q_{(1)} \le H_1, \dots, Q_{(k)} \le H_k\big).$$
-   A strictly nonnegative log-space Binomial interval DP directly in hazard increments $\Delta H_j = H_j - H_{j-1}$ evaluates this probability **exactly without alternating-sign cancellation** down to $10^{-300}$ — eliminating 100% of Monte Carlo variance from all $S_0$ thresholds.
-2. **Joint Cramér–Chernoff Saddlepoint Dwell Tilting (`method = :rb_esscher`):** Because threshold RB already absorbs the threshold deviation, the asymptotically efficient conditional dwell tilt is NOT $R_0(\theta) = 1$, but the joint Cramér–Chernoff saddlepoint (cf. Siegmund 1976; Bucklew 2004):
-   $$\frac{\mu^*}{\mu_0} = \frac{\alpha_{\mathrm{eff}} + 1}{\alpha_{\mathrm{eff}} + R_{\mathrm{eff}}}, \qquad \alpha_{\mathrm{eff}} = \frac{\mu_0^2}{\mathrm{Var}(\tau)},$$
-   which is an exact exponential Esscher tilt for `Exponential` ($\alpha = 1$) and `Gamma(α, θ)`, uses moment-matched scale/location importance tilting for `Weibull` and `LogNormal` (where `LogNormal` lacks a finite MGF so tilting shifts the log-scale location), and naturally vanishes ($\mu^* = \mu_0$) for deterministic `Dirac` dwells (evaluated **exactly in 1 step with zero SE**!).
-3. **Stopping-Time Order-Statistic IS (`method = :stopping_is`):** Tilts Rényi spacings $D_m \sim \mathrm{Exp}(\lambda)$ up to stopping time $m = k$ and applies 1-step lookahead RB on the final $k$-th crossing (eliminating weight variance on that final crossing).
-4. **Parameter-Space RB (`rare_event_exceedance_posterior`):** Integrates out an uncertain transmission rate $\beta \sim \pi(\beta)$ analytically via $\bar{F}_\pi(\beta_{\mathrm{crit}})$.
+Because `Sellke.jl` separates individual resistance thresholds from infectious periods, it stacks **four variance-reduction layers** directly on top of the same `SellkeProblem`:
+
+1. **Exact analytic integration over all thresholds (`rb_order_stat_logprob` / `rb_order_stat_prob`):** Given the first $I_0 + k - 1$ infectious periods $\boldsymbol{\tau}$, the conditional exceedance probability $\mathbb{P}(Z \ge k \mid \boldsymbol{\tau}) = \mathbb{P}(Q_{(1)} \le H_1, \dots, Q_{(k)} \le H_k)$ is computed *exactly* in log space via a strictly positive dynamic program—eliminating 100% of threshold sampling noise down to $10^{-300}$.
+2. **Optimal infectious-period tilting (`method = :rb_esscher`):** Shifts the sampled infectious-period distribution toward the most likely rare-event path (the joint Cramér–Chernoff saddlepoint; exact Esscher tilt for `Exponential`/`Gamma`, scale/location tilting for `Weibull`/`LogNormal`, and exact 1-step zero-noise evaluation for `Dirac` durations).
+3. **Stopping-time importance sampling (`method = :stopping_is`):** Tilts ordered threshold spacings only until $k$ infections occur, with an analytic 1-step lookahead on the final crossing.
+4. **Analytic integration over parameter uncertainty (`rare_event_exceedance_posterior`):** Integrates out an uncertain transmission rate $\beta \sim \pi(\beta)$ analytically on each realization via $\bar{F}_\pi(\beta_{\mathrm{crit}})$.
 
 ---
 

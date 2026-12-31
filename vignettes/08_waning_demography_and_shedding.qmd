@@ -1,14 +1,14 @@
 ---
 title: "8. Waning Immunity, Demography & Environmental Shedding"
-subtitle: "Level-2 endemic dynamics, event-count rebasing, and the proved shed-species Level-1 extension"
+subtitle: "Run long-term endemic outbreaks, nonlinear saturation, and environmental transmission in the same framework"
 engine: julia
 ---
 
-## Beyond Closed-Epidemic Level 1: Endemic SIRS & Demography
+## Beyond Single-Wave Outbreaks: Endemic SIRS & Demography
 
-Once recovered individuals can re-enter the susceptible pool (SIRS, $R \to S$), or births/deaths replenish susceptibles ($\varnothing \to S$, $S \to \varnothing$), the epidemic is no longer monotone-closed and requires **Level-2 trajectory simulation** (`SellkeIndividual` or `SellkeOrderStat`).
+Once recovered people can lose immunity and become susceptible again (SIRS, $R \to S$), or births and deaths continuously replenish susceptibles, the outbreak no longer ends in a single closed wave. `Sellke.jl` handles these long-running endemic models automatically by switching from time-free final-size shortcuts to full trajectory simulation (`SellkeIndividual` or `SellkeOrderStat`) without changing how you write the model.
 
-In long-running endemic simulations, cumulative hazard $\Lambda(t)$ grows without bound. `SellkeIndividual` prevents catastrophic floating-point cancellation by performing **deterministic event-count rebasing** (`rebase_interval`), shifting $\Lambda \leftarrow 0$ and subtracting $\Lambda$ from every waiting threshold every $K$ events.
+Over very long horizons, cumulative infection pressure $\Lambda(t)$ keeps growing. To prevent floating-point precision loss, `SellkeIndividual` periodically resets $\Lambda \leftarrow 0$ and shifts every waiting threshold by the same amount every `rebase_interval` events—an exact arithmetic shift that leaves every event time unchanged.
 
 ```{julia}
 using Catalyst
@@ -51,13 +51,13 @@ sol_cap = solve(prob_cap, SellkeIndividual())
 println("Final susceptible count under saturating treatment capacity: S = ", sol_cap[:S][end])
 ```
 
-## Proved Environmental Shed-Species Level-1 Extension
+## Exact Time-Free Final Size for Environmental Shedding
 
 Consider an environmentally transmitted pathogen: infected hosts shed pathogen particles $W$ into the environment at rate $\rho$, particles decay at constant rate $\delta$, and susceptibles are infected at rate $\beta_W W / N$:
 
 $$I \xrightarrow{\rho} I + W, \qquad W \xrightarrow{\delta} \varnothing, \qquad S + W \xrightarrow{\beta_W / N} I + W, \qquad I \xrightarrow{\gamma} R.$$
 
-By default, `classify` conservatively assigns `:trajectory` because $W$ is created catalytically. Passing `allow_shed_species = true` (for homogeneous shedders without `[infectivity]` heterogeneity) invokes `Sellke.jl`'s **exact symbolic shed-species reduction**: each case with infectious duration $\tau_j$ sheds $K_j \sim \mathrm{Poisson}(\rho \tau_j)$ environmental particles whose total lifetime is $L_j \sim \mathrm{Gamma}(K_j, 1/\delta)$, recovering **exact finite-$N$ Level-1 `final_size`**!
+By default, `classify` conservatively uses full trajectory simulation because $W$ is produced continuously while hosts are infected. When shedders are homogeneous, passing `allow_shed_species = true` unlocks an exact shortcut: each infected host with duration $\tau_j$ sheds $K_j \sim \mathrm{Poisson}(\rho \tau_j)$ environmental particles whose combined lifetime is $L_j \sim \mathrm{Gamma}(K_j, 1/\delta)$, recovering the **exact** time-free `final_size` distribution without simulating individual particles!
 
 ```{julia}
 rn_shed = @reaction_network begin

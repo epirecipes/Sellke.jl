@@ -1,21 +1,23 @@
 ---
-title: "17. Laplace-Transform Susceptibility, Frailty, Network PGFs & Renewal Calculus"
-subtitle: "Replacing exp(-H) with L_A(H): exact closures for heterogeneous frailty, vaccination architectures, configuration-model degree PGFs, correlated (A, B) traits, Bernstein multi-hit diagnostics, and non-Markovian renewal dynamics"
+title: "17. Heterogeneous Susceptibility, Vaccines & Renewal Curves via Laplace Transforms"
+subtitle: "Compute herd immunity, vaccine impact, correlated risk groups, and multi-hit thresholds with one unified survival-curve calculus"
 ---
 
 ## Overview
 
-In the homogeneous Sellke (1983) construction, an individual escapes cumulative hazard $H(t)$ with probability $e^{-H(t)}$. When individuals carry heterogeneous nonnegative susceptibility frailty $A_i \sim \mu_A$ (House 2014; Izyumtseva et al. 2026), the marginal survival probability is the **Laplace–Stieltjes transform** of $\mu_A$:
+In a homogeneous Sellke epidemic, a susceptible person avoids infection up to cumulative hazard $H(t)$ with probability $e^{-H(t)}$. When individuals differ in susceptibility $A_i \sim \mu_A$, the fraction still susceptible is simply the **Laplace transform** of the susceptibility distribution (House 2014; Izyumtseva et al. 2026):
 
 $$\frac{S(t)}{S_0} = \mathbb{E}\big[e^{-A H(t)}\big] = \mathcal{L}_A\!\big(H(t)\big), \qquad h_{\mathrm{eff}}(H) = -\frac{d}{dH}\ln \mathcal{L}_A(H) = \mathbb{E}[A \mid T > t].$$
 
-Because $-h_{\mathrm{eff}}'(H) = \mathrm{Var}(A \mid T > t) \ge 0$, high-susceptibility individuals are infected and depleted first—recovering classical power-law and heterogeneous SIR reductions (Novozhilov 2008; Britton, Ball & Trapman 2020; Izyumtseva et al. 2026). Conversely, relaxing the exponential threshold itself to a general tolerance distribution $Q_i \sim F_Q$ (Streftaris & Gibson 2012) allows **increasing** effective hazard (multi-hit or cumulative-damage infection) that cannot be represented as any static frailty mixture. Replacing $e^{-H}$ with $\mathcal{L}_A(H)$ (and its bivariate generalization $\Phi(H) = \mathbb{E}[B e^{-A H}]$) brings five established results under one unified API:
+Because the most susceptible people are infected first ($-h_{\mathrm{eff}}'(H) = \mathrm{Var}(A \mid T > t) \ge 0$), susceptibility variation naturally lowers the herd-immunity threshold. Conversely, if resistance requires multiple cumulative exposures (`MultiHitThreshold`), the effective hazard *rises* with $H$—a behavior no static susceptibility mixture can produce.
 
-1. **Exact low-dimensional closures** for infinite-dimensional susceptibility heterogeneity (`GammaFrailty`, `InverseGaussianFrailty`, `TweedieFrailty`; Novozhilov 2008; Izyumtseva et al. 2026) and vaccination models (`AllOrNothingVaccine`, `LeakyVaccine`) without discretizing into $K$ risk strata.
-2. **Network degree PGFs & annealed degree-as-frailty (`DegreePGF`):** a degree probability generating function $G_D(\theta) = \mathbb{E}[\theta^D]$ evaluated at $\theta = e^{-H}$ is literally $\mathcal{L}_D(H)$ (representing the annealed degree-as-frailty approximation when passed to `laplace_final_size`), while `excess_degree_pgf` exposes the excess-degree PGF $G_1(e^{-H}) = e^H (-\mathcal{L}_D'(H))/\mathbb{E}[D]$ needed for exact configuration-model bond percolation (Kenah & Robins 2007; Miller 2011).
-3. **Correlated susceptibility–infectivity traits (`BivariateTraitLaplace`):** quantifying $R_0$ amplification via $\mathbb{E}[AB] = \mathbb{E}[A]\mathbb{E}[B] + \mathrm{Cov}(A, B)$ and exact final-size / ODE closures (House 2014; Ball 2026).
-4. **Bernstein’s theorem (`is_completely_monotone`, `diagnose_frailty_vs_multihit`):** distinguishing static frailty (completely monotone $\bar{F}$, decreasing $h_{\mathrm{eff}}$) from cumulative dose-response / multi-hit non-exponential tolerance (`MultiHitThreshold`, increasing $h_{\mathrm{eff}}$; Streftaris & Gibson 2012).
-5. **Non-Markovian Laplace–Sellke renewal (`laplace_renewal_trajectory`) & dual dwell Laplace transforms (`dwell_laplace`, `branching_extinction_prob`, `euler_lotka_r`).**
+Inside `Sellke.jl`, swapping $e^{-H}$ for a susceptibility map $\mathcal{L}_A(H)$ unifies five classic epidemiological tools under one API:
+
+1. **Continuous susceptibility & vaccines without risk bins:** exact low-dimensional closures for `GammaFrailty`, `InverseGaussianFrailty`, `TweedieFrailty`, `AllOrNothingVaccine`, and `LeakyVaccine`.
+2. **Network degree distributions (`DegreePGF`):** evaluates a degree generating function $G_0(e^{-H}) = \mathcal{L}_D(H)$ alongside the excess-degree generating function `excess_degree_pgf` ($G_1$) used in configuration-model network models.
+3. **Correlated susceptibility and infectivity (`BivariateTraitLaplace`):** captures $R_0$ amplification from high-contact core groups via $\mathbb{E}[AB] = \mathbb{E}[A]\mathbb{E}[B] + \mathrm{Cov}(A, B)$.
+4. **Testing heterogeneity vs. cumulative dose-response (`diagnose_frailty_vs_multihit`):** uses Bernstein's theorem (complete monotonicity) to distinguish static susceptibility variation from multi-hit infection thresholds.
+5. **Non-exponential renewal trajectories (`laplace_renewal_trajectory`) & early-outbreak quantities (`dwell_laplace`, `branching_extinction_prob`, `euler_lotka_r`).**
 
 ---
 

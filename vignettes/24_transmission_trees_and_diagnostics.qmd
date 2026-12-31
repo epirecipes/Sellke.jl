@@ -1,14 +1,18 @@
 ---
-title: "24. Transmission Trees, Diagnostics & Dynamic Survival Analysis"
-subtitle: "O(log I) Fenwick infector attribution, Newick / Phylodynamics export, right-censored Sellke residuals, exact CTMC log-likelihoods, and mean-field Dynamic Survival Analysis (DSASpec)"
+title: "24. Transmission Trees, Goodness-of-Fit Diagnostics & Survival Likelihoods"
+subtitle: "Record who-infected-whom trees without perturbing simulations, export dated phylogenies, check model fit, and evaluate survival likelihoods"
 engine: julia
 ---
 
-## Cause-Conditioned `TransmissionTree` Attribution
+## Why Record Trees and Diagnostics in the Same Framework?
 
-Passing `save_transmission_tree = true` to `SellkeIndividual` (or `SellkeNetwork` on `NetworkContact`, `MultiLayer`, or `SpatialKernel` graphs; `Households` does not record trees) records the full individual transmission genealogy using a dynamic $O(\log I)$ Fenwick tree keyed on a dedicated Philox4x64 lane (`LANE_DONOR`). Because `LANE_DONOR` is completely isolated from threshold and dwell lanes, turning tree recording on or off leaves the epidemic trajectory **bit-for-bit invariant**.
+Once you simulate an outbreak, you often want to inspect the transmission chain, export a dated tree for phylodynamic analysis, or evaluate likelihoods and goodness-of-fit diagnostics on the realized events. `Sellke.jl` attaches all of these directly to the same `SellkeSolution`.
 
-In heterogeneous infectivity models, donor sampling automatically performs **size-biased attribution** proportional to each active infective's weight $\iota_j$:
+## Recording Who Infected Whom (`TransmissionTree`)
+
+Passing `save_transmission_tree = true` to `SellkeIndividual` (or `SellkeNetwork` on `NetworkContact`, `MultiLayer`, or `SpatialKernel` graphs; `Households` uses two-level aggregate hazards) records the full transmission tree in $O(\log I)$ per infection using a dedicated random lane (`LANE_DONOR`). Because that lane is completely separate from infection thresholds and waiting times, toggling tree recording leaves the epidemic trajectory **bit-for-bit identical**.
+
+When infectiousness varies across hosts, donor sampling automatically weights active infectives proportionally to their individual infectivity $\iota_j$:
 
 ```{julia}
 using Catalyst
@@ -93,12 +97,12 @@ ll_net   = loglikelihood_jump_path(sol_sir; net_jump = true)
 println("Exact CTMC jump-path log-likelihood: ", round(ll_exact; digits = 4))
 ```
 
-## Mean-Field Dynamic Survival Analysis (`Sellke.Experimental.DSASpec`)
+## Mean-Field Dynamic Survival Analysis (`DSASpec`)
 
 In the large-population limit (KhudaBukhsh et al. 2020; Di Lauro et al. 2022), the Sellke susceptible survival probability $S(t) = P(Q_i > \Lambda(t))$ solves the deterministic ODE
 $$\frac{dS}{dt} = -\beta S I, \qquad \frac{dI}{dt} = \beta S I - \gamma I, \qquad S(0) = 1,\; I(0) = \rho = \frac{I_0}{S_0}.$$
 
-Given a sample of observed infection times $0 < t_1 \le \dots \le t_k \le T_{\mathrm{obs}}$ from a large stochastic SIR epidemic, `Sellke.Experimental.dsa_loglikelihood` evaluates the conditional individual-level density likelihood $\ell_{\mathrm{DSA}}(\beta, \gamma, \rho) = \sum_{i=1}^k \log\!\big(-\dot{S}(t_i) / (1 - S(T_{\mathrm{obs}}))\big)$:
+Given observed infection times $0 < t_1 \le \dots \le t_k \le T_{\mathrm{obs}}$ from a large stochastic SIR epidemic, `dsa_loglikelihood` evaluates the conditional individual-level survival log-likelihood $\ell_{\mathrm{DSA}}(\beta, \gamma, \rho) = \sum_{i=1}^k \log\!\big(-\dot{S}(t_i) / (1 - S(T_{\mathrm{obs}}))\big)$:
 
 ```{julia}
 const SellkeExp = Sellke.Experimental

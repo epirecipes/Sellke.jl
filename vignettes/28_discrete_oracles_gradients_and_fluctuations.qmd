@@ -1,17 +1,17 @@
 ---
-title: "28. Discrete-Time Sellke Oracles, Weak Derivatives, Empirical-Process Bounds & Episode MCMC"
-subtitle: "Exact finite-state DTMC sensitivity recursion, single-episode boundary & local weak-derivative gradients, persistent-threshold vs. stepwise-uniform coupling, Massart (1990) DKW bands, discrete Gaussian fluctuation covariance, and native discrete episode non-centered MCMC"
+title: "28. Discrete-Time Exact Checks, Unbiased Gradients & Inference"
+subtitle: "Verify discrete simulations against exact transition matrices, compute low-variance discrete gradients, bound finite-sample error, and run discrete MCMC"
 ---
 
 ## Overview
 
-In discrete-time epidemic models (`SellkeDiscrete`, Vignette 27), every event time is integer-valued and piecewise constant in model parameters $\theta$, so naive automatic differentiation of discrete counts or infection days returns zero almost everywhere. Building on the discrete-time epidemic and empirical-process literature (Ball 2019; Massart 1990; McVinish & Pollett 2012; Bootsma & van Boven 2026; Neill et al. 2026; Montes-Olivas et al. 2026), `Sellke.jl` provides native discrete-time oracles, unbiased gradient estimators, finite-sample empirical-process diagnostics, and episode-based non-centered MCMC:
+In discrete-time epidemic models (`SellkeDiscrete`, Vignette 27), infection days and case counts are integer-valued step functions, so naive differentiation with respect to parameters $\theta$ returns zero almost everywhere. `Sellke.jl` equips discrete-time models with the same exact verification, gradient, diagnostic, and Bayesian inference toolkit available in continuous time:
 
-1. **Exact Discrete Finite-State Transition-Matrix & Sensitivity Oracle (`build_discrete_sir_oracle`, `discrete_oracle_propagate`):** propagates exact synchronous binomial distributions $\mu_K = \mu_0 P^K$ and exact sensitivities $\dot{\mu}_{k+1} = \dot{\mu}_k P + \mu_k \dot{P}$.
-2. **Exact Discrete Stochastic Differentiation (`discrete_boundary_gradient`, `discrete_score_gradient`, `discrete_weak_derivative_gradient`):** contrasts single-episode boundary differentiation $\nabla J = \sum p_k^* \nabla L_k + \sum e^{-H_k}\nabla H_k(L_k - L_{k+1})$, complete-path Binomial score gradients, and strictly unbiased **Local Weak Derivatives** using the exact Binomial weak-derivative identity $\partial_p \mathrm{Bin}(S, p) = S(\mathrm{Bin}(S-1, p) + 1 - \mathrm{Bin}(S-1, p))$.
-3. **Mutually Exclusive Competing Exits (`discrete_competing_exit`) & Persistent vs. Stepwise Coupling:** demonstrates why total-exit hazard $h = -\log(1 - p_\bullet)$ + categorical mark $p_j/p_\bullet$ is exact whereas naive independent clocks $-\log(1 - p_j)$ fail, and contrasts persistent Sellke thresholds with time-indexed stepwise uniforms.
-4. **Hazard-Indexed Empirical-Process Diagnostics (`discrete_dkw_band`, `verify_discrete_dkw_coverage`, `discrete_fluctuation_covariance`):** verifies Massart’s (1990) exact finite-$N$ uniform bound $\Pr(\sup_k |S_k^n / n - e^{-H_k^n}| > \epsilon) \le 2 e^{-2 n \epsilon^2}$ even under endogenous epidemic feedback, and benchmarks the exact discrete fluctuation covariance recursion $\Sigma_{k+1} = DF(x_k)\Sigma_k DF(x_k)^\top + V(x_k)$ against finite-$N$ simulations.
-5. **Discrete Network SIR Cavity (`discrete_network_sir_cavity`) & Native Discrete Episode Non-Centered MCMC (`discrete_episode_mcmc`, `draw_truncated_exp`).**
+1. **Exact finite-state discrete oracle (`build_discrete_sir_oracle`, `discrete_oracle_propagate`):** propagates exact synchronous Binomial distributions $\mu_K = \mu_0 P^K$ and exact parameter derivatives $\dot{\mu}_{k+1} = \dot{\mu}_k P + \mu_k \dot{P}$.
+2. **Unbiased discrete parameter gradients (`discrete_boundary_gradient`, `discrete_score_gradient`, `discrete_weak_derivative_gradient`):** compares single-episode boundary differentiation, complete-path Binomial score gradients, and low-variance **Local Weak Derivatives** built on the exact Binomial identity $\partial_p \mathrm{Bin}(S, p) = S(\mathrm{Bin}(S-1, p) + 1 - \mathrm{Bin}(S-1, p))$.
+3. **Mutually exclusive exits (`discrete_competing_exit`) & threshold coupling:** shows why total-exit hazard $h = -\log(1 - p_\bullet)$ plus destination draw $p_j/p_\bullet$ is exact (while racing independent clocks is biased), and why persistent Sellke thresholds beat stepwise day-by-day uniforms when comparing shifted exposure schedules.
+4. **Finite-sample confidence bands & Gaussian fluctuations (`discrete_dkw_band`, `verify_discrete_dkw_coverage`, `discrete_fluctuation_covariance`):** checks Massart's (1990) exact finite-$N$ uniform survival band even under endogenous epidemic feedback, alongside the exact large-$N$ fluctuation covariance recursion $\Sigma_{k+1} = DF(x_k)\Sigma_k DF(x_k)^\top + V(x_k)$.
+5. **Discrete network cavity probabilities (`discrete_network_sir_cavity`) & native discrete non-centered MCMC (`discrete_episode_mcmc`, `draw_truncated_exp`).**
 
 ---
 
@@ -70,7 +70,7 @@ println("Single-episode boundary gradient: exact = ", round(bg.gradient; digits 
 ## 2. Mutually Exclusive Competing Exits & Persistent vs. Stepwise Coupling
 
 Verify two subtle discrete-time principles:
-1. For mutually exclusive probabilities $(p_1, p_2) = (0.2, 0.3)$, `discrete_competing_exit` uses total exit hazard $h = -\log(1 - 0.5)$ + categorical mark $(0.4, 0.6)$ to recover exact `(0.50, 0.20, 0.30)`, whereas racing naive independent clocks $-\log(1 - 0.2)$ and $-\log(1 - 0.3)$ gives the wrong stay probability $0.8 \times 0.7 = 0.56$!
+1. For mutually exclusive probabilities $(p_1, p_2) = (0.2, 0.3)$, `discrete_competing_exit` uses total exit hazard $h = -\log(1 - 0.5)$ plus destination weights $(0.4, 0.6)$ to recover exact `(0.50, 0.20, 0.30)`, whereas racing naive independent clocks $-\log(1 - 0.2)$ and $-\log(1 - 0.3)$ gives the wrong stay probability $0.8 \times 0.7 = 0.56$!
 2. Under two shifted 2-day exposure profiles $p^A = (0.45, 0.15)$ vs. $p^B = (0.15, 0.35)$ (cumulative hazards $H_A = 0.760$, $H_B = 0.593$; overall infection probabilities $0.5325$ vs. $0.4475$), **persistent Sellke thresholds** induce maximal monotone coupling across days ($\mathrm{Var}(Y_A - Y_B) = 0.0778$), whereas **time-indexed stepwise uniforms** (shared day-by-day across $A$ and $B$) lose cross-day monotonicity ($\mathrm{Var}(Y_A - Y_B) = 0.2978$, theoretical $\mathrm{VRF} = 3.83\times$; independent draws yield $0.4962$)!
 
 ```{julia}

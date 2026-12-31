@@ -1,26 +1,26 @@
 ---
-title: "34. Compositional Dual Trajectories: True States, Stateful Surveillance & Closed-Loop Control"
-subtitle: "Factoring outbreak-surveillance-control loops into open latent epidemic machines, stateful observation queues, and strictly F_k^obs-adapted belief/control machines with keyed surveillance counterfactuals and parallel metapopulation wiring (Sellke.Experimental / ADR-014)"
+title: "34. Coupled True & Observed Outbreak Trajectories (Closed-Loop Surveillance)"
+subtitle: "Separate the true epidemic, noisy delayed reporting queues, and policy/testing controllers so you can swap surveillance designs on identical outbreaks"
 engine: julia
 ---
 
 ## Overview
 
-Outbreak response rarely acts directly on the true latent state $X_k$ of an epidemic. Instead, policy decisions and targeted testing act on a **parallel observed trajectory** $(O_k, Y_k, B_k)$ produced through imperfect ascertainment, reporting lags, lab turnaround queues, and online Bayesian filtering.
+Outbreak response rarely acts on the true hidden state $X_k$ of an epidemic. Instead, policy triggers and targeted testing act on a **parallel observed trajectory** $(O_k, Y_k, B_k)$ shaped by under-reporting, reporting delays, lab queues, and online Bayesian belief updates.
 
-`Sellke.Experimental` (ADR-014) factors any closed-loop outbreak simulation into three independently swappable synchronous Moore machines wired by `run_dual_trajectory`:
+`Sellke.jl` separates any closed-loop outbreak simulation into three cleanly swappable synchronized components wired together by `run_dual_trajectory`:
 
-1. **`AbstractEpidemicMachine`** ($X_k, A_k, \omega_{\text{epi}} \mapsto X_{k+1}$):
-   - `SellkeDiscreteMachine` (wrapping core `SellkeDiscrete` / `start_discrete` / `schedule_effect!` on keyed `SellkeNoise` with exact event-ledger infection incidence),
-   - `CoupledPopulationsMachine` (synchronous parallel wiring of open `LocalSIRPop` Moore machines with zero algebraic loops),
-   - `NetworkSIRMachine` (individual-level discrete network SIR with node isolation and `:edge_scale` / `:hazard_scale` control).
-2. **`AbstractObservationChannel`** ($O_{k-1}, X_k, U_k, \omega_{\text{obs}} \mapsto (O_k, Y_k)$):
-   - `DelayedCaseChannel` (ascertainment + pending-report delay queue with decoupled ascertainment/delay RNG substreams),
-   - `IndividualTestingChannel` (imperfect per-node diagnostic tests with lab `turnaround_delay >= 0`).
-3. **`AbstractBeliefController`** ($B_{k-1}, Y_k, \omega_{\text{ctrl}} \mapsto (B_k, U_k, A_k)$):
-   - Strictly $\mathcal{F}_k^{\text{obs}}$-adapted (never sees $X_k$ or the epidemic machine): `NoControlController`, `ObservedThresholdController`, `DelayedTriageController`, `RBPFTestIsolateController`, and `SMC2TestIsolateController`.
+1. **The latent epidemic (`AbstractEpidemicMachine`):** advances the true epidemic state $X_k \to X_{k+1}$ under applied interventions $A_k$:
+   - `SellkeDiscreteMachine` (wraps core `SellkeDiscrete` on keyed `SellkeNoise`, tracking exact infection counts from reaction firings so waning immunity never hides new cases),
+   - `CoupledPopulationsMachine` (connects multiple `LocalSIRPop` subpopulations synchronously through a mixing matrix),
+   - `NetworkSIRMachine` (individual-level discrete network SIR with node isolation and transmission scaling).
+2. **The observation channel (`AbstractObservationChannel`):** turns true states $X_k$ and testing choices $U_k$ into noisy, delayed observations $Y_k$ while maintaining pending report or lab queues $O_k$:
+   - `DelayedCaseChannel` (under-reporting + pending-report delay queue with decoupled ascertainment and delay random streams),
+   - `IndividualTestingChannel` (imperfect per-node diagnostic tests with lab turnaround queues).
+3. **The belief & control policy (`AbstractBeliefController`):** sees **only** the observations $Y_k$ (never the true state $X_k$!) and chooses tests $U_k$ and interventions $A_k$:
+   - `NoControlController`, `ObservedThresholdController`, `DelayedTriageController`, `RBPFTestIsolateController`, and `SMC2TestIsolateController`.
 
-Because the three components receive domain-separated RNG streams (`epi_seed`, `obs_seed`, `ctrl_seed`), **`compare_surveillance_counterfactuals`** evaluates alternative reporting lags, testing budgets, or belief controllers on the **exact same underlying keyed outbreaks**.
+Because the epidemic, observation channel, and controller use separate random streams (`epi_seed`, `obs_seed`, `ctrl_seed`), **`compare_surveillance_counterfactuals`** evaluates alternative reporting lags, testing budgets, or controllers on the **exact same underlying outbreaks**.
 
 ---
 
@@ -130,9 +130,9 @@ end
 
 ---
 
-## 3. Synchronous Parallel Wiring of Open Populations (`CoupledPopulationsMachine`)
+## 3. Synchronous Coupling of Subpopulations (`CoupledPopulationsMachine`)
 
-`CoupledPopulationsMachine` wires $L$ open `LocalSIRPop` Moore machines in parallel through a mixing matrix `B`: at each step, every population first exposes its beginning-of-step infectious prevalence $I_b / N_b$, the wiring diagram computes synchronous hazards $h_a = \Delta t \sum_b B_{ab} (I_b / N_b)$, and every population commits its local Binomial updates without algebraic loops. Here we verify Monte Carlo law parity against an independent monolithic two-group chain-binomial reference:
+`CoupledPopulationsMachine` connects $L$ local `LocalSIRPop` populations in parallel through a mixing matrix `B`: at each step, every population exposes its beginning-of-step infectious prevalence $I_b / N_b$, the shared mixing matrix computes synchronized hazards $h_a = \Delta t \sum_b B_{ab} (I_b / N_b)$, and every population commits its Binomial updates simultaneously with zero feedback ordering bugs. Here we verify Monte Carlo parity against an independent monolithic two-group chain-binomial reference:
 
 ```{julia}
 B_mix = [0.45 0.15;
@@ -179,12 +179,12 @@ end
 
 ---
 
-## 4. Composable Network Testing, Lab Turnaround Delays & Online RBPF / SMC² Controllers
+## 4. Swappable Network Testing, Lab Delays & Online Bayesian Controllers
 
 The exact same `NetworkSIRMachine` plugs interchangeably into:
-- `IndividualTestingChannel(; turnaround_delay = 2)` + `DelayedTriageController` (measuring the cost of 2-day lab turnaround),
-- `IndividualTestingChannel(; turnaround_delay = 0)` + `RBPFTestIsolateController` (`:max_downstream_risk` active surveillance from ADR-013), and
-- `IndividualTestingChannel(; turnaround_delay = 0)` + `SMC2TestIsolateController` (`:max_param_info_gain` joint online state + parameter posterior tracking):
+- `IndividualTestingChannel(; turnaround_delay = 2)` + `DelayedTriageController` (measuring the cost of a 2-day lab turnaround),
+- `IndividualTestingChannel(; turnaround_delay = 0)` + `RBPFTestIsolateController` (`:max_downstream_risk` active surveillance from Vignette 33), and
+- `IndividualTestingChannel(; turnaround_delay = 0)` + `SMC2TestIsolateController` (`:max_param_info_gain` joint online state and parameter tracking):
 
 ```{julia}
 N_net = 14
@@ -260,7 +260,6 @@ end
 
 ## Scope & Design Notes
 
-- **Namespace:** All ADR-014 types and functions live strictly in `Sellke.Experimental`; core `Sellke` exports are unchanged.
-- **Structural non-leakage:** `run_dual_trajectory` never exposes latent `X_k` or the epidemic machine to any `AbstractBeliefController`, ensuring every closed-loop policy is strictly $\mathcal{F}_k^{\text{obs}}$-adapted.
-- **Compatibility guards:** `run_dual_trajectory` rejects `turnaround_delay > 0` for step-$k$ online RBPF/SMC² controllers upfront (use `DelayedTriageController` for delayed lab queues, or extend to fixed-lag smoothing/replay) and validates assay consistency unless `allow_misspecified_assay = true` is explicitly set.
-- **Exact incidence on general models:** `SellkeDiscreteMachine` counts reaction firings directly from `state.ev_rxs` (`save_events = true`), avoiding the susceptible-difference pitfall under waning immunity or demography.
+- **No peeking at hidden truth:** `run_dual_trajectory` never passes true latent states `X_k` or the epidemic object to any controller, guaranteeing every closed-loop policy depends strictly on past and current observations ($\mathcal{F}_k^{\text{obs}}$).
+- **Compatibility guards:** `run_dual_trajectory` validates population sizes, checks that the controller's `max_delay` covers the testing channel's maximum turnaround delay (see Vignette 35 for lag-aware Bayesian filtering when `turnaround_delay > 0`), and enforces assay consistency unless `allow_misspecified_assay = true` is explicitly set.
+- **Exact incidence under waning or demography:** `SellkeDiscreteMachine` counts infection events directly from `state.ev_rxs`, so waning immunity (`R -> S`) or births never hide true infections.

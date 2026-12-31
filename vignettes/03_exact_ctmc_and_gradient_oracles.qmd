@@ -1,16 +1,16 @@
 ---
-title: "3. Exact Small-Population Distributional & Gradient Oracles"
-subtitle: "Independent finite-state CTMC enumeration, matrix exponential vs. uniformization, absorbing-chain & Ball (1986) final-size oracles, and exact block-exponential parameter sensitivities"
+title: "3. Exact Small-Population Checks & Parameter Sensitivities"
+subtitle: "Verify stochastic simulations against exact probability distributions, final sizes, and parameter derivatives—using the same model"
 ---
 
 ## Overview
 
-Validating stochastic epidemic simulators—and especially stochastic gradient estimators—against *other* noisy Monte Carlo runs risks circular confirmation or masking small systematic bias behind sampling noise. `Sellke.jl` provides an independent finite-state continuous-time Markov chain (CTMC) oracle suite (`ExactCTMCOracle`) that enumerates reachable discrete states directly from reaction stoichiometry and propensities without calling any Sellke solver:
+Checking one stochastic simulator against another noisy simulation can hide subtle bugs behind sampling noise. `Sellke.jl` includes an independent exact Markov-chain solver (`ExactCTMCOracle`) that enumerates every reachable state directly from your reaction network without calling any Sellke simulation engine. You can use the exact same `SellkeProblem` to obtain zero-noise ground truth for:
 
-1. **Exact transient distributions (`ctmc_transient`):** computes $p(t) = p(0)^\top e^{t Q}$ via both dense matrix exponential (`:expm`) and exact uniformization (`:uniformization`) with a Poisson tail bound.
-2. **Exact absorbing-chain final-size distributions & sensitivities (`ctmc_absorption`):** solves $-Q_{TT} B = Q_{TA}$ and $\partial_\theta B = -Q_{TT}^{-1}(\partial_\theta Q_{TT}\, B + \partial_\theta Q_{TA})$ directly (never relying on an arbitrary finite horizon $T$).
-3. **Exact non-Markovian final-size oracles (`ball_final_size_exact`):** high-precision `BigFloat` **Ball (1986)** triangular linear solver for arbitrary `Exponential`, `Gamma`, `Erlang`, and `Dirac` infectious periods.
-4. **Exact block-exponential parameter sensitivities (`ctmc_sensitivity`):** evaluates $[p(t), \partial_\theta p(t)] = [p(0), 0] \exp\!\left(t \begin{bmatrix} Q & Q_k \\ 0 & Q \end{bmatrix}\right)$ for both count-state CTMCs (`build_ctmc_oracle`) and labelled network SIR configurations in $\{S,I,R\}^N$ (`build_network_sir_ctmc_oracle`).
+1. **Exact state probabilities at any time $t$ (`ctmc_transient`):** computes $p(t) = p(0)^\top e^{t Q}$ using either a dense matrix exponential (`:expm`) or exact uniformization (`:uniformization`).
+2. **Exact final-size distributions and derivatives (`ctmc_absorption`):** solves the absorbing-state linear system directly ($-Q_{TT} B = Q_{TA}$), avoiding any truncation at an arbitrary end time $T$.
+3. **Exact non-exponential final sizes (`ball_final_size_exact`):** high-precision (`BigFloat`) Ball (1986) solver for `Exponential`, `Gamma`, `Erlang`, and fixed (`Dirac`) infectious periods.
+4. **Exact parameter sensitivities (`ctmc_sensitivity`):** computes exact derivatives $\partial_\theta \mathbb{E}[f(X(t))]$ via a block matrix exponential for both well-mixed count models (`build_ctmc_oracle`) and small contact networks (`build_network_sir_ctmc_oracle`).
 
 ---
 

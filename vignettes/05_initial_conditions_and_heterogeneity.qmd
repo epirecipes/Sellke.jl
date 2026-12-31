@@ -1,14 +1,14 @@
 ---
-title: "5. Initial Conditions, Multi-Type Mixing & Heterogeneity"
-subtitle: "Non-fresh outbreak initialization, WAIFW age classes, and individual-level susceptibility/infectivity"
+title: "5. Initial Conditions, Multi-Group Mixing & Individual Variation"
+subtitle: "Start mid-outbreak cleanly, model age-structured mixing, and add continuous susceptibility and superspreading in the same framework"
 engine: julia
 ---
 
-## Why Initial Ages Matter for Non-Exponential Models
+## Why Initial Ages Matter When Waiting Times Are Not Exponential
 
-When simulating an **ongoing epidemic** with peaked or deterministic infectious periods (e.g., $\mathrm{Dirac}(\tau)$ or $\mathrm{Gamma}(5, \dots)$), starting a large cohort of $I_0$ initial infectives at age $0$ (`:fresh`) creates artificial cohort synchronization—all $I_0$ founders recover together.
+If you start a simulation **in the middle of an ongoing outbreak** and infectious periods are peaked or fixed (such as $\mathrm{Dirac}(\tau)$ or $\mathrm{Gamma}(5, \dots)$), starting all $I_0$ initial cases at age $0$ (`:fresh`) creates an artificial wave where everyone recovers at the same time.
 
-`Sellke.jl` supports five exact initial-condition policies, using tail-safe conditional residual sampling $\mathrm{invlogccdf}(D, \log \bar{F}_D(a) - E) - a$:
+`Sellke.jl` handles this directly through five exact initial-condition options, drawing each founder's remaining infectious time conditional on their starting age $a$:
 
 | Policy | Meaning |
 |---|---|
@@ -48,9 +48,9 @@ end
 
 Notice how `InitialHistory` (where founders have only $1.5$ days of infectiousness remaining) and `:equilibrium` (mean residual $3.0$ days) produce noticeably smaller epidemics than `:fresh` ($6.0$ days), while `GrowthAge(0.25)` tilts initial ages younger (closer to newly infected cases in a growing wave)!
 
-## Multi-Type Populations (WAIFW Mixing Matrices)
+## Multi-Group Populations (Age-Structured Mixing)
 
-Multi-type models (e.g., children $S_1, I_1$ and adults $S_2, I_2$ with asymmetric assortative contact matrix $B$) classify directly as **Level 1 (`:final_size`)** whenever transmission is linear in infectious counts and routing is rank-1 within each susceptible class:
+Multi-group models (such as children $S_1, I_1$ and adults $S_2, I_2$ connected by a Who-Acquires-Infection-From-Whom contact matrix $B$) still qualify for exact time-free final-size calculations (`final_size`) whenever transmission is linear in infectious counts and routing is consistent within each susceptible group:
 
 ```{julia}
 two_age = @sellke_network begin
@@ -72,9 +72,9 @@ println("Two-age final sizes: children Z1 = $(fs_2.final_size[:S1])/95, adults Z
 println("Class pressures    : Λ1 = $(round(fs_2.total_pressure[:S1]; digits=3)), Λ2 = $(round(fs_2.total_pressure[:S2]; digits=3))")
 ```
 
-## Individual-Level Susceptibility & Superspreading Heterogeneity
+## Individual-Level Susceptibility & Superspreading
 
-Continuous individual heterogeneity ($\alpha_i$ susceptibility multiplier on $S$, $\iota_j$ infectivity multiplier on $I$) is declared directly on `@species` metadata in `@sellke_network`. Under `SellkeNoise`, Level-1 `final_size` and Level-2 `SellkeIndividual` remain **pathwise identical**:
+Continuous individual variation—giving each susceptible a susceptibility multiplier $\alpha_i$ and each infective a transmission multiplier $\iota_j$—is declared directly on `@species` in `@sellke_network`. Under shared `SellkeNoise`, time-free `final_size` and full-trajectory `SellkeIndividual` still agree pathwise without discretizing individuals into arbitrary risk bins:
 
 ```{julia}
 het_sir = @sellke_network begin

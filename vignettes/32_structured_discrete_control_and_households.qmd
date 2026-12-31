@@ -1,25 +1,25 @@
 ---
-title: "32. Structured Discrete-Time Control, Channel Interventions & Household Transmission Trees"
-subtitle: "Explicit structured capability contracts, scheduled parameter and channel-specific ContactIntervention control across NetworkContact, SpatialKernel, MultiLayer, and Households, exact cause-conditioned household transmission trees, episode extraction, and keyed counterfactual surveillance"
+title: "32. Targeted Interventions & Household Trees in Structured Discrete Populations"
+subtitle: "Shut schools, reduce community mixing, or speed isolation on networks, multi-layer communities, and households—with exact household transmission trees"
 engine: julia
 ---
 
 ## Overview
 
-Real-world epidemic interventions rarely act uniformly across all contacts: school closures shut one mixing layer while households remain open, community lockdowns reduce global mixing without stopping within-household transmission, and rapid isolation shortens infectious durations mid-outbreak. `Sellke.jl` extends discrete-time structured simulation (`SellkeDiscrete`) with explicit capability gating, scheduled parameter & channel-specific contact interventions, and exact two-level `Households` transmission trees (ADR-012 / S5):
+Real-world epidemic interventions rarely hit every contact equally: school closures shut one mixing layer while homes stay open, community lockdowns reduce between-household spread without stopping transmission inside the home, and faster isolation shortens infectious periods mid-outbreak. `Sellke.jl` brings all of these targeted controls directly into discrete-time structured simulation (`SellkeDiscrete`):
 
-1. **Explicit Capability Matrix (`structured_discrete_capabilities`):** every contact structure (`WellMixed`, `NetworkContact`, `SpatialKernel`, `MultiLayer`, `Households`) reports exactly which intervention types, identity guarantees, and outputs it supports—explicitly separating positive donor trees from negative/uninfected exposure rosters (`supports_negative_contacts == false`).
-2. **Scheduled Parameter & Channel Control (`ScheduledIntervention`, `@interventions`, `ContactIntervention`):**
-   - Model parameters (`:β`, `:γ`, etc., including mid-flight dwell carry `carry_autonomous = true`) work across all four structured contact engines in both `:exp_survival` and `:probability` modes.
-   - Channel-specific `ContactIntervention`s target `edge_scale` (`NetworkContact` / `SpatialKernel`), `β_global` & `β_local` (`Households`), and `β_global` & `layer_scales` (`MultiLayer`).
-   - Unsupported combinations (`StatePulse`s on structured contacts, mismatched contact fields, generalized `[threshold = Dist]` clocks) remain strictly rejected with clear `ArgumentError`s.
-3. **Exact Cause-Conditioned `Households` Transmission Trees & Episodes (`save_transmission_tree = true`, `episode_capabilities`, `each_episode`):** two-level `Households` in `SellkeDiscrete` attributes local vs. global donors on `LANE_DONOR` with zero perturbation to infection counts or times, integrates seamlessly with `each_episode(sol)` (`has_stable_entity_id == true` without reinfection), and feeds directly into keyed surveillance marking (`mark_first_report`).
+1. **Clear capability checks (`structured_discrete_capabilities`):** every contact structure (`WellMixed`, `NetworkContact`, `SpatialKernel`, `MultiLayer`, `Households`) reports exactly which interventions, identity guarantees, and outputs it supports—explicitly noting that a transmission tree records positive links only (`supports_negative_contacts == false`).
+2. **Scheduled parameter and channel-specific control (`ScheduledIntervention`, `@interventions`, `ContactIntervention`):**
+   - Model parameter changes (`:β`, `:γ`, including mid-flight dwell rescaling `carry_autonomous = true`) work across all four structured contact types.
+   - Channel-specific `ContactIntervention`s scale `edge_scale` (`NetworkContact` / `SpatialKernel`), `β_global` & `β_local` (`Households`), and `β_global` & `layer_scales` (`MultiLayer`).
+   - Unsupported combinations fail immediately with clear error messages instead of silently doing the wrong thing.
+3. **Exact household transmission trees & episode tracking (`save_transmission_tree = true`, `each_episode`, `mark_first_report`):** two-level `Households` in `SellkeDiscrete` attributes within-household vs. community donors on a dedicated random lane (`LANE_DONOR`) without altering infection counts or times, extracts individual episodes cleanly, and pipes directly into keyed delayed surveillance reporting.
 
 ---
 
-## 1. Querying the Structured Discrete Capability Matrix
+## 1. Checking What Each Contact Structure Supports
 
-Before launching a structured control experiment, inspect `structured_discrete_capabilities` across all five contact structures to see exact support boundaries and allowed `ContactIntervention` keywords:
+Before setting up a structured control comparison, inspect `structured_discrete_capabilities` across all five contact structures to see exact support boundaries and allowed `ContactIntervention` keywords:
 
 ```{julia}
 using Sellke, Catalyst, Distributions, Random, SciMLBase, Statistics
@@ -251,7 +251,7 @@ println("  Days 1–6  (pre-lockdown, β_glob=0.25) : ",
 println("  Days 7–25 (lockdown,     β_glob=0.02) : ",
         round(100 * post_in / max(1, post_in + post_out); digits = 1), "% within-household")
 
-# Pipe stable-identity household episodes directly into keyed first-report surveillance (S2)
+# Pipe stable-identity household episodes directly into keyed first-report surveillance
 marks = [mark_first_report(sol_tree.noise, round(Int, ep.entry_time), 0.70, [0.3, 0.5, 0.2];
                            entity_id = ep.entity_id, cutoff = 25, method = :two_draw)
          for ep in eps if ep.origin === :transmission]

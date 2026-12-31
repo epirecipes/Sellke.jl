@@ -1,19 +1,19 @@
 ---
-title: "31. Action-Indexed Discrete Oracles, Transition-Reward Moments & Staged Model Fluctuations"
-subtitle: "Action-indexed exact DTMC oracles on a common state space, multi-day epoch composition with chain-rule sensitivities, incidence-augmented (S, I, R, C) kernels, cancellation-free Sobel Law-of-Total-Variance reward DP, cross-time incidence covariances, and Catalyst discrete linear-noise moment extraction"
+title: "31. Exact Discrete Decision Oracles, Policy Losses & Staged Moments"
+subtitle: "Evaluate multi-day control schedules, exact loss means and variances, cross-day incidence covariances, and staged-model fluctuations in one place"
 engine: julia
 ---
 
 ## Overview
 
-Vignettes 27 and 28 introduced `SellkeDiscrete` alongside the single-regime finite-state synchronous binomial SIR oracle (`build_discrete_sir_oracle`) and the 3-state SIR fluctuation covariance recursion (`discrete_fluctuation_covariance`). Adaptive surveillance and sequential epidemic decision problems require four additional exact, reusable mathematical primitives (ADR-012 / S4):
+When evaluating sequential outbreak policies—such as switching between baseline, moderate restrictions, lockdown, and rapid isolation across review days—you often want **exact**, noise-free reference numbers for small populations alongside fast large-population moment equations for staged models. `Sellke.jl` builds both directly on the same discrete-time epidemic framework from Vignettes 27–28:
 
-1. **Action-indexed exact DTMC oracles & multi-day epoch composition** (`build_action_indexed_sir_oracle`, `compose_epoch_kernel`): build one `ExactDiscreteOracle` per admissible intervention action on a **strictly shared** $(S, I, R)$ state ordering and compose chronological multi-day epochs $P_{\text{epoch}} = P_{a_1} \cdots P_{a_m}$ with exact chain-rule parameter sensitivities.
-2. **Incidence-augmented joint kernels** (`build_incidence_augmented_sir_oracle`, `reset_epoch_incidence`, `discrete_augmented_propagate`): propagate the exact joint distribution of $(S_k, I_k, R_k, C_k)$—tracking either single-step incidence (`mode = :step`) or multi-day cumulative epoch incidence (`mode = :epoch`)—whenever observations or rewards depend on intermediate incidence rather than endpoints alone.
-3. **Exact cumulative transition-reward moments, cross-covariances & sensitivities** (`discrete_transition_reward_moments`, `discrete_transition_reward_covariance`, `discrete_path_reward_moments`): compute exact $\mathbb{E}[W]$, $\mathrm{Var}(W)$, $\mathrm{Cov}(W_1, W_2)$, and analytical gradients $\partial_\theta \mathbb{E}[W]$, $\partial_\theta \mathrm{Var}(W)$ via Sobel's (1982) cancellation-free Law-of-Total-Variance backward dynamic program, validated directly against independent path enumeration.
-4. **Catalyst/Sellke discrete linear-noise moment extraction** (`discrete_model_moments`): extract the deterministic discrete mean-field trajectory $x_{k+1} = F(x_k)$, exact symbolic Jacobians $DF(x_k)$, conditional Multinomial competing-exit reaction innovation covariances $R_k$ evaluated along $x_k$, Gaussian linear-noise state covariances $\Sigma_{k+1} = DF(x_k)\Sigma_k DF(x_k)^\top + V_k$, and martingale vs. endogenous-feedback score variances directly from arbitrary autonomous geometric or staged Catalyst models (e.g., Erlang SEIR with competing recovery/mortality exits, in both `:exp_survival` and `:probability` modes).
+1. **Action-indexed exact discrete oracles (`build_action_indexed_sir_oracle`, `compose_epoch_kernel`):** builds one exact transition matrix per control action on a shared $(S, I, R)$ state ordering and composes multi-day schedules $P_{\text{epoch}} = P_{a_1} \cdots P_{a_m}$ with exact chain-rule parameter sensitivities.
+2. **Incidence-augmented kernels (`build_incidence_augmented_sir_oracle`, `reset_epoch_incidence`, `discrete_augmented_propagate`):** tracks the exact joint distribution of $(S_k, I_k, R_k, C_k)$—either daily new infections (`mode = :step`) or multi-day cumulative epoch infections (`mode = :epoch`)—whenever observations or policy costs depend on intermediate incidence.
+3. **Exact policy-loss moments and cross-day covariances (`discrete_transition_reward_moments`, `discrete_transition_reward_covariance`, `discrete_path_reward_moments`):** computes exact $\mathbb{E}[W]$, $\mathrm{Var}(W)$, $\mathrm{Cov}(W_1, W_2)$, and analytical parameter gradients via Sobel's (1982) cancellation-free backward dynamic program, verified against brute-force path enumeration.
+4. **Staged discrete linear-noise moments (`discrete_model_moments`):** extracts deterministic mean curves, exact symbolic Jacobians, competing-exit innovation covariances, and Gaussian fluctuation covariances directly from multi-stage `@sellke_network` models (such as Erlang SEIR with competing recovery and mortality).
 
-These exact primitives build on classical chain-binomial Markov chains (Bailey 1957; Ball 2019), Bellman variance recursions (Sobel 1982; Puterman 1994), and discrete linear-noise approximations (McVinish & Pollett 2012), while keeping `Sellke.jl` completely decoupled from downstream inference or decision packages.
+These tools build on chain-binomial Markov chains (Bailey 1957; Ball 2019), Bellman variance recursions (Sobel 1982; Puterman 1994), and discrete linear-noise approximations (McVinish & Pollett 2012), while keeping everything inside `Sellke.jl` without external decision-theory dependencies.
 
 ---
 
@@ -285,9 +285,9 @@ end
 
 ---
 
-## 5. End-to-End Integration: Exact Oracles + Checkpointed Branching + Cohort Reporting (S0–S4)
+## 5. Putting It Together: Exact Oracles, Checkpointed Branching & Delayed Reporting
 
-Finally, we connect the S4 exact oracle directly to S3 checkpointed branching (`start_discrete`, `checkpoint`, `fork_state`, `schedule_effect!`) and S2 keyed cohort reporting (`allocate_first_reports`, `aggregate_report_totals`), showing how a shared epidemic past branches cleanly under alternative policies and feeds a delayed surveillance stream:
+Finally, we connect the exact oracle directly to checkpointed policy branching (`start_discrete`, `checkpoint`, `fork_state`, `schedule_effect!`) and keyed cohort reporting (`allocate_first_reports`, `aggregate_report_totals`), showing how a shared outbreak history branches cleanly under competing policies and feeds a delayed surveillance stream:
 
 ```{julia}
 prob_small = SellkeProblem(rn_sir, [:S => S0, :I => I0, :R => 0], (0.0, 4.0),
@@ -325,7 +325,7 @@ println("  Baseline  : MC = ", round(mean(cases_base); digits = 3), " ± ", roun
 println("  Lockdown@2: MC = ", round(mean(cases_lock); digits = 3), " ± ", round(std(cases_lock)/sqrt(M_br); digits = 3),
         "  (exact = ", round(ex_lock; digits = 3), ")")
 
-# Feed one cohort incidence trajectory through keyed Multinomial delayed reporting (S2)
+# Feed one cohort incidence trajectory through keyed Multinomial delayed reporting
 sol_ex = solve(prob_seird, alg_d; saveat = 0.0:1.0:14.0)
 daily_C = [sol_ex.u[k][1] - sol_ex.u[k + 1][1] for k in 1:14]
 allocs = [allocate_first_reports(sol_ex.noise, k, daily_C[k], 0.65, [0.25, 0.50, 0.25]; cutoff = 14) for k in 1:14]

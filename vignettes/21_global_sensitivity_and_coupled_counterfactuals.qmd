@@ -1,19 +1,21 @@
 ---
-title: "21. Epistemic–Aleatoric Global Sensitivity Analysis & Coupled Counterfactuals"
-subtitle: "Zero-allocation per-lane Philox mixing (SplitSellkeNoise), Pick-Freeze Janon/Jansen Sobol' decomposition across parameters and stochastic mechanisms, prospective intervention coupling, and residual-audited retrospective counterfactuals"
+title: "21. Global Sensitivity Analysis & Coupled Policy Counterfactuals"
+subtitle: "Separate parameter uncertainty from intrinsic outbreak randomness and compare policies on the exact same simulated outbreaks"
 ---
 
 ## Overview
 
-In standard Gillespie/SSA simulators, perturbing a parameter or intervention desynchronizes the single RNG stream, turning global sensitivity analysis and counterfactual estimation into noisy Monte Carlo exercises. Because `Sellke.jl` keys every random primitive deterministically by `(seed, replicate, lane, entity_id, visit_idx)`, any `SellkeProblem` is an explicit deterministic map:
+When an outbreak projection has wide uncertainty, decision makers need to know *why*: is the spread driven by **uncertain biological parameters** (reducible with better data) or by **intrinsic randomness** in who gets infected and how long they stay infectious (irreducible even with perfect parameter estimates)?
+
+Because `Sellke.jl` assigns every random draw to a named, deterministic lane (`SplitSellkeNoise`), any `SellkeProblem` acts as an explicit function of both parameters and separate noise channels:
 
 $$Y = f\big(\theta,\; \mathbf{U}_{\mathrm{thresholds}},\; \mathbf{U}_{\mathrm{dwell}},\; \mathbf{U}_{\mathrm{branch}},\; \mathbf{U}_{\mathrm{het\_sus}},\; \mathbf{U}_{\mathrm{het\_inf}},\; \mathbf{U}_{\mathrm{pulse}}\big).$$
 
-This vignette demonstrates three capabilities unlocked by `SplitSellkeNoise` (`mix_noise`):
+On the exact same model, this unlocks three practical analyses:
 
-1. **Per-Lane Epistemic–Aleatoric Sobol’ Decomposition (`sellke_sobol`):** Extending variance-based global sensitivity analysis for stochastic simulators (Sobol' 1993; Jansen 1999; Janon et al. 2014; Le Maître, Knio & Moraes 2015; Hart, Alexanderian & Gremaud 2017; Kouye et al. 2024) to Sellke noise lanes, separates total output variance into epistemic parameter uncertainty ($\mathrm{Var}_\theta(\mathbb{E}[Y \mid \theta])$), total aleatoric stochasticity ($\mathbb{E}_\theta[\mathrm{Var}(Y \mid \theta)]$), and *individual stochastic mechanisms* (`:thresholds`, `:dwell`, `:branch`, `:het_sus`, `:het_inf`) with bootstrap 95% confidence intervals.
-2. **Prospective Coupled Counterfactuals (`compare_interventions`):** Evaluates paired `@interventions` under shared `SellkeNoise` seeds (cf. Anderson 2012; Bootsma & van Boven 2026) and reports paired normal-approximation CIs, correlation, and empirical Variance Reduction Factor (VRF).
-3. **History-Conditioned Policy Contrasts (`retrospective_counterfactual`):** Motivated by historical outbreak intervention analyses (Cook et al. 2008; Neri et al. 2014), audits realized Sellke thresholds via `sellke_residuals`, reconstructs exact state counts and active infective ages at `t_intervene` into an `InitialHistory`, and runs Sellke-coupled post-`t_intervene` continuations comparing baseline vs. alternative policies.
+1. **Parameter vs. Stochasticity Sobol' Decomposition (`sellke_sobol`):** Splits total output variance into parameter uncertainty ($\mathrm{Var}_\theta(\mathbb{E}[Y \mid \theta])$), overall stochasticity ($\mathbb{E}_\theta[\mathrm{Var}(Y \mid \theta)]$), and *individual random mechanisms* (`:thresholds`, `:dwell`, `:branch`, `:het_sus`, `:het_inf`) with bootstrap 95% confidence intervals.
+2. **Prospective Coupled Counterfactuals (`compare_interventions`):** Evaluates alternative `@interventions` on paired outbreaks and reports paired confidence intervals, correlation, and the empirical Variance Reduction Factor (VRF).
+3. **History-Conditioned Policy Contrasts (`retrospective_counterfactual`):** Given an observed outbreak up to day `t_intervene`, audits realized Sellke thresholds (`sellke_residuals`), reconstructs the exact ages of currently infected individuals (`InitialHistory`), and runs coupled forward continuations comparing baseline vs. alternative interventions from `t_intervene` onward.
 
 ---
 

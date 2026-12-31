@@ -1,12 +1,19 @@
 ---
-title: "12. Structured Populations: Networks, Households & Space"
-subtitle: "Bootsma & van Boven (2026) indexed-heap SellkeNetwork, Graphs.jl, two-level Households, MultiLayer, and SpatialKernel"
+title: "12. Structured Populations: Contact Networks, Households & Space"
+subtitle: "Run the same non-exponential reaction network on graphs, households, multi-layer workplaces, and spatial kernels"
 engine: julia
 ---
 
-## Exact Event-Driven Network Sellke (`SellkeNetwork`)
+## One Disease Model Across Four Contact Structures
 
-In structured populations, each susceptible individual $i$ experiences a **personalized** infection hazard $\lambda_i(t)$ determined by their currently infectious neighbours. `SellkeNetwork(contact)` implements the event-driven network Sellke algorithm of Bootsma & van Boven (2026) using an indexed min-heap (`MutableBinaryMinHeap`), lazily advancing each node's accumulated pressure only when its local hazard changes—supporting **non-exponential infectious periods**, **SIRS re-entry**, and **`TransmissionTree`** recording (for `NetworkContact`, `MultiLayer`, and `SpatialKernel` graphs; `Households` uses two-level aggregate hazards)!
+In structured populations, each susceptible individual $i$ experiences their own infection hazard $\lambda_i(t)$ based on who is currently infectious around them. With `Sellke.jl`, you write the disease progression (`@sellke_network`) once and swap in any contact structure through `SellkeNetwork(contact)`:
+
+- **`NetworkContact(g)`:** Any `Graphs.jl` contact network.
+- **`Households(...)`:** Two-level within-household plus community mixing that scales to thousands of households without building an $N \times N$ graph.
+- **`MultiLayer(...)`:** Overlapping settings such as households, schools, and workplaces.
+- **`SpatialKernel(...)`:** Distance-weighted transmission across continuous 2D/3D coordinates.
+
+Under the hood, `SellkeNetwork` uses the event-driven indexed-heap algorithm of Bootsma & van Boven (2026), lazily updating each individual's accumulated infection pressure only when their local hazard changes—supporting non-exponential infectious periods, SIRS reinfection, and `TransmissionTree` recording.
 
 ## Contact Networks via `Graphs.jl`
 

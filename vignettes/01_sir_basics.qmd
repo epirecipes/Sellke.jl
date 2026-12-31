@@ -1,20 +1,24 @@
 ---
 title: "1. The SIR Model & Sellke Basics"
-subtitle: "First stochastic epidemic simulations with Catalyst.jl and Sellke.jl"
+subtitle: "Write one reaction-network model and run both exact final-size calculations and full outbreak trajectories"
 engine: julia
 ---
+
+## Why Start Here?
+
+With `Sellke.jl`, you write an epidemic model once—using standard `Catalyst.jl` reaction syntax—and then use that same model for fast final-size summaries, full time-course simulations, and paired parameter comparisons. Because every solver shares the same underlying random thresholds and infectious periods, you can compare parameter values on the exact same simulated outbreak.
 
 ## The Sellke Construction in Brief
 
 In a standard stochastic SIR epidemic with $n$ initial susceptibles, $m$ initial infectives ($N = n + m$), transmission rate $\beta$, and recovery rate $\gamma$:
 
-1. Each initially susceptible individual $i \in \{1, \dots, n\}$ is assigned an independent unit-exponential **infection resistance threshold** $Q_i \sim \mathrm{Exp}(1)$.
-2. Each infected individual $j$ draws an **infectious period** $T_j \sim \mathrm{Exp}(\gamma)$ (or any non-negative distribution in generalized Sellke models).
-3. The **cumulative infection pressure** (force of infection integrated over time) is
+1. Each initially susceptible individual $i \in \{1, \dots, n\}$ receives an independent unit-exponential **infection resistance threshold** $Q_i \sim \mathrm{Exp}(1)$.
+2. Each infected individual $j$ draws an **infectious period** $T_j \sim \mathrm{Exp}(\gamma)$ (or any non-negative distribution in later vignettes).
+3. The **cumulative infection pressure** (total force of infection accumulated up to time $t$) is
    $$\Lambda(t) = \int_0^t \frac{\beta}{N} I(s)\,ds.$$
 4. Susceptible $i$ becomes infected at the exact time $t$ when $\Lambda(t)$ first reaches $Q_i$.
 
-`Sellke.jl` compiles supported integer-stoichiometry `Catalyst.ReactionSystem`s directly into this representation while staying fully compatible with `SciMLBase.jl`.
+`Sellke.jl` compiles standard `Catalyst.ReactionSystem` models directly into this representation while staying compatible with `SciMLBase.jl`.
 
 ## Defining a Standard Catalyst SIR Model
 
@@ -36,7 +40,7 @@ p  = [:β => 0.45, :γ => 0.2, :N => Float64(N)]  # R0 = β / γ = 2.25
 
 ## Time-Free Exact Final Size (`final_size`)
 
-When you only need the **final epidemic size** $Z$ and **total epidemic severity** $\int_0^\infty I(t)\,dt$, you do not need to simulate event times at all. `final_size` runs the lazy $O(Z)$ Rényi order-statistic least-closure algorithm (`SellkeFinalSize()`):
+When you only need the **final outbreak size** $Z$ and **total infection-days** (severity $\int_0^\infty I(t)\,dt$), you do not need to simulate event times at all. `final_size` runs a fast $O(Z)$ algorithm (`SellkeFinalSize()`) whose runtime depends only on the number of people infected, not the total population size:
 
 ```{julia}
 noise = SellkeNoise(42, 1)
@@ -87,7 +91,7 @@ println("Grid times: ", sol_grid.t)
 println("S on grid : ", sol_grid[:S])
 ```
 
-Modifying parameters or initial conditions uses `SciMLBase.remake` (which automatically re-runs Pass-2 parametric classification):
+Modifying parameters or initial conditions uses `SciMLBase.remake`, which automatically re-checks the model's structure for the new parameter values:
 
 ```{julia}
 prob_high = remake(prob; p = [:β => 0.70, :γ => 0.2, :N => Float64(N)])

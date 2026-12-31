@@ -1,16 +1,18 @@
 ---
-title: "18. Non-Markovian Fluid & Diffusion Limits: Volterra FLLN & Stochastic Volterra FCLT"
-subtitle: "Exact multi-compartment Kermack–McKendrick renewal FLLN (to_volterra_flln) and Gaussian Stochastic Volterra Integral Equation FCLT fluctuation bands (to_volterra_fclt) for non-exponential & @infectivity models without Erlang approximations"
+title: "18. Large-Population Mean Curves & Fluctuation Bands for Non-Exponential Models"
+subtitle: "Derive deterministic renewal curves and Gaussian uncertainty bands directly from your @sellke_network without artificial Erlang stages"
 ---
 
 ## Overview
 
-For Markovian models, large-$N$ fluid and fluctuation limits are ordinary and stochastic differential equations (`to_ode_problem`, `to_sde_problem`). For **non-Markovian** epidemics with arbitrary passage times (`Gamma`, `Weibull`, `LogNormal`, `Dirac`), `@branch` routing, or age-of-infection `@infectivity` kernels, **Pang & Pardoux (2022)** and **Forien, Pang & Pardoux (2022–2025)** proved that:
+For standard Markov models, large-population averages follow ODEs and random fluctuations follow SDEs. When waiting times are non-exponential (`Gamma`, `Weibull`, `LogNormal`, `Dirac`), or when models include `@branch` routing and age-of-infection `@infectivity` curves, ordinary differential equations only work if you approximate waiting times with chains of Erlang sub-stages.
 
-1. **Functional Law of Large Numbers (`to_volterra_flln`):** The large-$N$ trajectory converges to a deterministic multi-compartment **Volterra / Kermack–McKendrick renewal system** (eliminating Erlang phase-type approximation error; only numerical quadrature step `dt` remains).
-2. **Functional Central Limit Theorem (`to_volterra_fclt`):** In count coordinates (where $\bar{u}(t) = N \bar{x}(t)$ is the count-scaled FLLN), the fluctuation process $\hat{U}^N(t) = N^{-1/2}(U^N(t) - \bar{u}(t))$ converges to a **Gaussian-driven Stochastic Volterra Integral Equation (SVIE)** with two orthogonal noise sources:
-   - Poissonian infection-channel Brownian martingales, and
-   - Exact non-Markovian cohort survival covariance $\mathrm{Cov}(\mathbf{1}\{\tau > t\}, \mathbf{1}\{\tau > s\}) = \bar{F}(t \vee s)(1 - \bar{F}(t \wedge s))$, which vanishes identically for `Dirac` dwells and reduces to the linear-noise Gaussian diffusion (van Kampen / Kurtz FCLT) for `Exponential` dwells!
+Instead, `Sellke.jl` compiles your existing `SellkeProblem` directly into the exact non-Markovian scaling limits proved by **Pang & Pardoux (2022)** and **Forien, Pang & Pardoux (2022–2025)**:
+
+1. **Deterministic mean trajectory (`to_volterra_flln`):** Solves the multi-compartment Kermack–McKendrick renewal (Volterra) equations directly—with zero Erlang approximation error (only the numerical step size `dt`).
+2. **Gaussian fluctuation bands (`to_volterra_fclt`):** Computes the $O(N^{-1/2})$ random fluctuation envelope via a Stochastic Volterra Integral Equation (SVIE) that combines two exact noise sources:
+   - Random infection arrivals, and
+   - Cohort waiting-time survival covariance $\mathrm{Cov}(\mathbf{1}\{\tau > t\}, \mathbf{1}\{\tau > s\}) = \bar{F}(t \vee s)(1 - \bar{F}(t \wedge s))$, which automatically vanishes for fixed (`Dirac`) waiting times and reduces to the classical linear-noise SDE limit for `Exponential` waiting times.
 
 ---
 

@@ -1,17 +1,17 @@
 ---
-title: "6. High-Level DSL, Composable Interventions, Stratification & Observation Models"
-subtitle: "Indexed `@for` loops, `@flow` continuous states, `[bounds]` & `@observables`, categorical `@interventions` with state pulses, programmatic `stratify` + `lift_interventions`, and declarative surveillance observation models"
+title: "6. Structured Models, Interventions, Stratification & Surveillance Reporting"
+subtitle: "Build one clean epidemic model with groups, continuous feedback, timed interventions, and noisy reporting—without glue code"
 ---
 
 ## Overview
 
-This vignette showcases `Sellke.jl`'s high-level modeling layer—combining the best ergonomic patterns from `Catalyst.jl`, `ModelingToolkit.jl`, `CategoricalInterventions.jl`, and `ecorecipes` packages while preserving exact Sellke semantics underneath:
+Real outbreak models rarely stay a simple three-compartment SIR. Usually you need age or risk strata, timed policy changes, vaccination campaigns, behavioral feedback, and realistic reporting noise. Rather than stitching those pieces together across separate scripts, `Sellke.jl` lets you declare all of them in one coherent modeling layer while keeping exact Sellke simulation underneath:
 
-1. **Compact `@sellke_network` DSL v2:** compile-time `@for` indexed loops, `@description` metadata, parameter `[bounds = (lo, hi)]` validation, Catalyst `@observables` indexing (`sol[:I_tot]`), and unified `(rate, ~ Dist)` physiological-delay syntax.
-2. **Declarative `@flow` blocks:** write coupled `(xc, xd)` hybrid PDMPs (behavioral feedback, resource/food dynamics) directly inside `@sellke_network` without manual `ContinuousFlow` wiring or DDEs.
-3. **Composable categorical-style `@interventions`:** `scale_param`, `set_param`, `add_param`, `cap_param`, `floor_param`, plus instantaneous population pulses `transfer_pop` (mass vaccination / quarantine) and `pulse_pop` (importation)—with algebraic overlap conflict checking, automatic baseline restoration at span end, and `carry_autonomous = true` mid-flight dwell rescaling.
-4. **Programmatic `stratify` & `lift_interventions`:** lift standard `@sellke_network` models (including non-exponential dwells and `@branch` routing, with constant population denominators rather than `@flow`, `@susceptibility`, or `S + I + R` denominators) across age, risk, or spatial strata with numeric or symbolic mixing matrices, and transport base intervention programs automatically via `stratify_map`.
-5. **Declarative observation models:** separate latent epidemic trajectories from noisy surveillance (`BinomialReporting`, `PoissonReporting`, `NegativeBinomialReporting`, `PrevalenceSurvey`, `DelayedReporting`) with `observe` and AD-safe `observation_loglikelihood`.
+1. **Compact model syntax (`@sellke_network`):** compile-time `@for` loops over groups, `@description` notes, automatic parameter `[bounds = (lo, hi)]` checks, derived `@observables` (`sol[:I_tot]`), and `(rate, ~ Dist)` physiological-delay thresholds.
+2. **Coupled continuous variables (`@flow`):** add ODE state variables (such as behavioral caution or a shared resource) directly inside `@sellke_network` without writing custom hybrid callbacks.
+3. **Composable `@interventions`:** combine parameter changes (`scale_param`, `set_param`, `add_param`, `cap_param`, `floor_param`) with instantaneous population pulses (`transfer_pop` for vaccination/quarantine, `pulse_pop` for importation), complete with overlap conflict checks and automatic baseline restoration when a policy window ends.
+4. **Automatic `stratify` & `lift_interventions`:** expand a single-group model (including non-exponential waiting times and `@branch` routing) across age, risk, or spatial strata with a mixing matrix, and lift existing intervention programs onto the stratified model automatically.
+5. **Declarative surveillance models (`observe`, `observation_loglikelihood`):** keep the underlying epidemic cleanly separated from under-reporting, overdispersion, reporting delays, and survey noise (`BinomialReporting`, `PoissonReporting`, `NegativeBinomialReporting`, `PrevalenceSurvey`, `DelayedReporting`), with likelihoods ready for automatic differentiation.
 
 ---
 
@@ -107,12 +107,12 @@ println("Physiological maturation end state: L=$(sol_pd[:L][end]), A=$(sol_pd[:A
 
 ---
 
-## 3. Composable Categorical-Style `@interventions` & State Pulses
+## 3. Composable `@interventions` & Population Pulses
 
-`@interventions` builds an algebraic `InterventionProgram` where:
-- Overlapping `scale_param` spans compose multiplicatively (`0.5 * 0.8 = 0.4`), and baseline parameter values are restored automatically when spans end.
-- Conflicting absolute assignments (`set_param` vs. `set_param` with different values) or non-commuting `scale_param` + `add_param` overlaps raise `InterventionConflictError` unless `conflict_policy = :latest_wins` is explicitly requested.
-- Instantaneous population pulses (`transfer_pop` for vaccination/quarantine, `pulse_pop` for case importation) work in both `SellkeHybrid` and `SellkeDiscrete`.
+`@interventions` builds a reusable `InterventionProgram` where:
+- Overlapping `scale_param` windows multiply cleanly (`0.5 * 0.8 = 0.4`), and baseline parameter values return automatically when a window ends.
+- Conflicting rules (such as two overlapping `set_param` calls with different values, or overlapping `scale_param` and `add_param` changes whose order matters) raise `InterventionConflictError` unless you explicitly choose `conflict_policy = :latest_wins`.
+- Instantaneous population pulses (`transfer_pop` for vaccination/quarantine, `pulse_pop` for case importation) work in both continuous-time hybrid and discrete-time solvers.
 
 ```{julia}
 npi_lockdown = @interventions begin

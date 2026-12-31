@@ -1,15 +1,15 @@
 ---
-title: "13. Dynamic Low-Rank Graphon Mixing, Correlated Traits & Epidemic Percolation Networks"
-subtitle: "Exact O(R N log N) competing-channel simulation for dense rank-R separable networks (LowRankContact), correlated individual (A_i, B_i) traits vs. BivariateTraitLaplace, and directed Epidemic Percolation Networks (Kenah & Miller 2011)"
+title: "13. Fast Dense Networks, Correlated Traits & Percolation Graphs"
+subtitle: "Simulate large dense contact matrices quickly with low-rank mixing, correlated susceptibility and infectivity, and directed percolation networks"
 ---
 
 ## Overview
 
-Real contact populations rarely reduce to homogeneous mixing, yet simulating dense $N \times N$ contact matrices naively costs $O(N^2)$ per event. This vignette showcases three exact structural engines in `Sellke.jl`:
+Simulating a dense $N \times N$ contact matrix directly costs $O(N^2)$ work per event, which quickly becomes impractical for thousands of individuals. `Sellke.jl` provides three fast, exact alternatives inside the same Sellke framework:
 
-1. **Dynamic Rank-$R$ Separable / Graphon Mixing (`LowRankContact`, `simulate_lowrank`):** Exploiting the exact competing-channel identity $\exp(-\sum_{r=1}^R w_{ir} H_r(t)) = \prod_{r=1}^R \exp(-w_{ir} H_r(t))$, pre-sorting $R$ channel threshold lists reduces dense $N \times N$ activity-driven, stochastic-block, and graphon epidemics to **$O(R N \log N)$ total time** with arbitrary non-exponential infectious periods.
-2. **Correlated Individual $(A_i, B_i)$ Traits (`GaussianCopulaTraits`, `GammaLinearTraits`, `DiscreteTraitMixture`):** Finite-$N$ individual-level realizations of correlated susceptibility and infectivity (superspreading core groups, leaky vaccines reducing both acquisition and transmission), verified directly against the exact `BivariateTraitLaplace` scaling limit.
-3. **Directed Epidemic Percolation Networks (`build_epn`, `epn_component_summary`, `epn_ensemble_stats`):** Following **Kenah & Miller (2011)**, builds the exact directed transmission graph on `NetworkContact`, `Households`, and `MultiLayer` populations—preserving the outgoing-edge correlation induced by random infectious periods $\tau_j$—to compute node-level invasion probability (giant in-component) and final size (giant out-component) without simulating trajectories.
+1. **Low-Rank Separable Mixing (`LowRankContact`, `simulate_lowrank`):** When mixing is driven by a small number $R$ of activity or group factors (such as stochastic block models or activity-driven networks), splitting each host's hazard across $R$ competing channels reduces total runtime from $O(N^2)$ to **$O(R N \log N)$** while keeping arbitrary non-exponential infectious periods exact.
+2. **Correlated Susceptibility and Infectivity (`GaussianCopulaTraits`, `GammaLinearTraits`, `DiscreteTraitMixture`):** Simulate individual-level correlation between who gets infected easily and who transmits heavily (for example, high-contact core groups or leaky vaccines), and check finite-population simulations directly against the exact large-population limit (`BivariateTraitLaplace`).
+3. **Directed Epidemic Percolation Networks (`build_epn`, `epn_component_summary`, `epn_ensemble_stats`):** Following **Kenah & Miller (2011)**, build the directed transmission graph directly on `NetworkContact`, `Households`, and `MultiLayer` populations to separate **outbreak invasion probability** from **major-outbreak size** without simulating time courses.
 
 ---
 
@@ -45,9 +45,9 @@ println("Dense activity-driven graphon (N = $N_big): final_size = ", sol_big.fin
         ", peak I = ", maximum(sol_big.I), "  (runtime = $(elapsed_ms) ms)")
 ```
 
-### Comparison with Time-Free Geometric Hyperplane Clocks (`Sellke.Experimental.LowRankMixing`)
+### Comparison with Time-Free Hyperplane Final-Size Solvers (`LowRankMixing`)
 
-When only the **time-free final size** is needed on a rank-$R$ separable population ($w_{ir} \ge 0$), `Sellke.Experimental.LowRankMixing` evaluates the exact hyperplane crossing condition $w_i^\top H \ge Q_i$ directly without simulating event times:
+When only the **time-free final size** is needed on a rank-$R$ separable population ($w_{ir} \ge 0$), `LowRankMixing` evaluates the exact threshold condition $w_i^\top H \ge Q_i$ directly without simulating event times:
 
 ```{julia}
 const SellkeExp = Sellke.Experimental

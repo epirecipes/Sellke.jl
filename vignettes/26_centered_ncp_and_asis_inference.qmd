@@ -1,15 +1,15 @@
 ---
-title: "26. Centered vs. Non-Centered vs. Interwoven (ASIS) Inference Under Weak vs. Tight Surveillance Data"
-subtitle: "Comparing global non-centered Sellke ESS (ncp_elliptical_slice), centered DA-MCMC (centered_da_mcmc), and Yu–Meng (2011) Ancillarity–Sufficiency Interweaving (asis_sellke_mcmc) across noisy vs. tightly observed outbreaks"
+title: "26. Choosing an MCMC Parameterization: Noisy vs. Tight Surveillance Data"
+subtitle: "Compare non-centered, centered, and interwoven (ASIS) MCMC samplers on the exact same outbreak model and surveillance data"
 ---
 
 ## Overview
 
-A classic pitfall in Bayesian data augmentation for stochastic epidemics is assuming that **non-centered** parameterizations always outperform **centered** ones. As established by **Neal & Roberts (2005)**, **Papaspiliopoulos, Roberts & Sköld (2007)**, **Yu & Meng (2011)**, and the recent discrete non-centering / **Rippler** studies (Neill et al. 2026, *Statistics and Computing*, `arXiv:2504.11836`; Neill, Chapman & Jewell 2026, `arXiv:2602.10924`), mixing efficiency depends sharply on how strongly the surveillance data constrain the latent epidemic trajectory:
+No single MCMC parameterization is best for every surveillance dataset. As shown by **Neal & Roberts (2005)**, **Papaspiliopoulos, Roberts & Sköld (2007)**, **Yu & Meng (2011)**, and recent discrete non-centering studies (Neill et al. 2026), the right choice depends on how tightly your observations pin down the underlying outbreak:
 
-- **Weak / noisy surveillance data** (low reporting probability, strong overdispersion, coarse reporting bins): the likelihood $p(y_{\mathrm{obs}} \mid X(\theta, \mathbf{z}))$ is broad, so **non-centered** updates (`ncp_elliptical_slice`, holding the Gaussian Sellke tape $\mathbf{z}$ fixed) take large, well-mixing moves in $\theta$, whereas centered updates get dragged back by strong $\theta$–$X$ dependence.
-- **Tight / high-precision surveillance data** (high reporting coverage, fine time bins, narrow observation noise): holding a fixed Sellke tape $\mathbf{z}$ while proposing $\theta' \neq \theta$ shifts the entire trajectory $X(\theta', \mathbf{z})$ outside the razor-thin data corridor, causing global non-centered acceptance to collapse! Conversely, **centered DA-MCMC** (`centered_da_mcmc`, holding $X$ fixed and accepting via exact `loglikelihood_jump_path` + exact inverse-Sellke threshold reconstruction) maintains stable parameter acceptance because $p(y_{\mathrm{obs}} \mid X)$ does not change at all.
-- **Ancillarity–Sufficiency Interweaving (`asis_sellke_mcmc`; Yu & Meng 2011):** alternates both a centered $\theta \mid X$ step and a non-centered $\theta \mid \mathbf{z}$ step around every Elliptical Slice Sampling trajectory update—achieving robust mixing in **both** regimes while targeting the exact same posterior $p(\theta \mid y_{\mathrm{obs}})$!
+- **Sparse or noisy data** (low reporting rate, wide bins, high overdispersion): **non-centered updates** (`ncp_elliptical_slice`, holding the latent Sellke noise $\mathbf{z}$ fixed) take large, fast-mixing moves in $\theta$, while centered updates move sluggishly.
+- **Dense, high-precision data** (high reporting rate, narrow bins): holding $\mathbf{z}$ fixed while changing $\theta$ shifts the whole simulated trajectory out of the narrow high-likelihood corridor, causing non-centered acceptance to drop. **Centered DA-MCMC** (`centered_da_mcmc`, holding the outbreak path $X$ fixed and reconstructing the matching thresholds) keeps parameter acceptance healthy because the observation likelihood $p(y_{\mathrm{obs}} \mid X)$ stays unchanged.
+- **Best of both worlds (`asis_sellke_mcmc`; Yu & Meng 2011):** **Ancillarity–Sufficiency Interweaving (ASIS)** performs *both* a centered update and a non-centered update around every trajectory move—protecting mixing in both regimes while targeting the exact same posterior $p(\theta \mid y_{\mathrm{obs}})$. Because all three samplers run on one `SellkeProblem`, switching takes a single function call.
 
 ---
 

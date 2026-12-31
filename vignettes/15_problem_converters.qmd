@@ -1,23 +1,21 @@
 ---
-title: "15. Problem Converters & Ecosystem Interoperability"
-subtitle: "Inspecting convertible targets with `convertible_types`, exact Erlang expansion, `JumpProcesses.jl`, `ODEProblem`/`SDEProblem`, and O(1)-in-N chain-binomial `DiscreteProblem`"
+title: "15. Converting to Other SciML Solvers (`JumpProcesses`, ODEs & SDEs)"
+subtitle: "Write your model once in Sellke.jl and export it safely to JumpProcesses, ODEs, SDEs, or fast discrete solvers whenever they are faster"
 ---
 
 ## Overview
 
-The Sellke construction shines when you need **non-exponential passage times** (`Weibull`, `LogNormal`, `Dirac`), **exact Philox4x64 pathwise coupling**, **time-free $O(Z)$ final sizes**, **individual heterogeneity**, **age-of-infection `@infectivity` kernels**, **sparse contact networks / households**, or **transmission trees**.
-
-However, in several important regimes an alternative SciML representation can be faster:
+A key benefit of using one integrated framework is that you never get locked into a single solver. `Sellke.jl` excels when you need non-exponential waiting times, exact shared-noise coupling, time-free final sizes, individual heterogeneity, contact networks, or transmission trees—yet in some regimes another SciML solver is even faster:
 
 | Regime | Faster Target | Exactness |
 | :--- | :--- | :--- |
-| Well-mixed Markov CTMC full trajectories | `JumpProcesses.JumpProblem` (`SortingDirect`, `Direct`, `RSSA`) | **Exact** (`:counts` law) |
-| Integer-shape `Gamma(k, θ)` / `Erlang(k, θ)` dwells ($k \lesssim 8$) | `JumpProblem` (`expand_erlang = true`) | **Exact** linear-chain expansion |
-| Large-$N$ discrete-time well-mixed Markov / Reed–Frost ($N \sim 10^5\text{--}10^8$) | `SciMLBase.DiscreteProblem` + `SellkeChainBinomial()` | **Exact** match to `SellkeDiscrete` ($O(1)$ in $N$; `expand_erlang` is an $O(\Delta t)$ approximation) |
+| Well-mixed Markov CTMC full trajectories | `JumpProcesses.JumpProblem` (`SortingDirect`, `Direct`, `RSSA`) | **Exact** (aggregate counts) |
+| Integer-shape `Gamma(k, θ)` / `Erlang(k, θ)` waits ($k \lesssim 8$) | `JumpProblem` (`expand_erlang = true`) | **Exact** linear-chain expansion |
+| Large-$N$ well-mixed discrete-time / Reed–Frost ($N \sim 10^5\text{--}10^8$) | `SciMLBase.DiscreteProblem` + `SellkeChainBinomial()` | **Exact** match to `SellkeDiscrete` ($O(1)$ in $N$) |
 | Very large $N$ deterministic / diffusion limit | `ODEProblem` / `SDEProblem` | **Approximate** (mean-field / Langevin) |
-| Coupled continuous ODE + Markov jumps | `JumpProblem(prob; continuous_flow)` or `to_pdmp_problem` | **Exact** (`:counts` PDMP law) |
+| Coupled continuous ODE + Markov jumps | `JumpProblem(prob; continuous_flow)` or `to_pdmp_problem` | **Exact** (aggregate counts) |
 
-`Sellke.jl` provides **`convertible_types(prob)`** to inspect which conversions are mathematically valid for any `SellkeProblem`, along with strict guardrails so Sellke-only features are never silently dropped.
+Rather than guessing whether a conversion is valid, call **`convertible_types(prob)`**: `Sellke.jl` checks every target automatically and refuses to silently drop Sellke-only features.
 
 ## 1. Inspecting Eligibility with `convertible_types`
 

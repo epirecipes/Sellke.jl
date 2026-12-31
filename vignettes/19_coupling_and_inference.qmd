@@ -1,12 +1,17 @@
 ---
-title: "19. Philox4x64 Coupling, Counterfactuals & Bayesian Inference"
-subtitle: "Common random numbers, EnsembleProblem, exact beta_interval, and Rao–Blackwellised ABC"
+title: "19. Keyed Random Numbers, Paired Counterfactuals & Exact Final-Size Inference"
+subtitle: "Compare interventions on identical outbreaks, run thread-invariant ensembles, and infer transmission rates with zero ABC tolerance error"
 engine: julia
 ---
 
-## Keyed Counter-Based Noise (`SellkeNoise`)
+## Why Keyed Random Numbers (`SellkeNoise`) Change Everything
 
-Every native Sellke simulation in `Sellke.jl` draws from a zero-allocation, 384-bit **Philox4x64** counter-based PRNG keyed semantically by `(seed, replicate, lane, entity_id, sub_id, block_step)` (while auxiliary backends such as Anderson split coupling and aggregate `SellkeChainBinomial` use `Xoshiro`). Because each individual's infection threshold and dwell-time quantile are keyed by role and identity—not sequential RNG consumption order—two simulations with different parameters (or different engines!) stay tightly coupled even across parallel threads.
+In a typical stochastic simulator, changing a parameter changes the order in which random numbers are drawn, causing two runs with the same seed to drift apart completely. `Sellke.jl` instead uses a deterministic counter-based **Philox4x64** generator (`SellkeNoise`) keyed by each draw's semantic role—`(seed, replicate, lane, entity_id, sub_id, block_step)`—rather than sequential draw order (while auxiliary backends such as split coupling and aggregate `SellkeChainBinomial` use `Xoshiro`).
+
+As a result, one `SellkeProblem` automatically supports:
+- Tightly coupled counterfactual comparisons with dramatically smaller standard errors,
+- Thread-invariant parallel ensembles (`EnsembleSerial() == EnsembleThreads()` bit-for-bit), and
+- Exact closed-form Bayesian inference from final outbreak sizes (`beta_interval`, `rao_blackwell_posterior`).
 
 ## Monotone Counterfactuals & Variance Reduction
 

@@ -1,23 +1,23 @@
 ---
-title: "14. Exact Individual Cavity Marginalization & Network Message Passing"
-subtitle: "Pathwise SIR cavity identity, Rao–Blackwellized randomized-index cavity gradients, Karrer–Newman / Wilkinson–Sharkey dynamic message passing on trees vs. loops, and clamping vs. node-removal caveats"
+title: "14. Exact Cavity Probabilities & Network Message Passing"
+subtitle: "Reduce variance on network infection probabilities, compute unbiased network gradients, and see exactly when message passing is exact vs. biased"
 ---
 
 ## Overview
 
-In a network SIR epidemic where infected node $j$ exerts transmission hazard $W_{ij}$ on susceptible node $i$ and recovers at rate $\gamma_j$, the trajectory of all *other* nodes before node $i$'s infection does not depend on node $i$ at all. Clamping node $i$ to remain susceptible forever defines the **cavity trajectory** $X^{(-i)}$ and yields an **exact pathwise identity** (Karrer & Newman 2010; Wilkinson & Sharkey 2014):
+In a network SIR outbreak, everything that happens to the rest of the network *before* person $i$ is infected is completely unaffected by person $i$. Holding person $i$ permanently susceptible defines the **cavity trajectory** $X^{(-i)}$ and turns a noisy binary outcome (infected vs. not infected) into a smooth, exact survival probability (Karrer & Newman 2010; Wilkinson & Sharkey 2014):
 
 $$\{T_i \le T\} = \big\{Q_i \le H_i^{(-i)}(T)\big\}, \qquad \mathbb{P}(T_i \le T) = \mathbb{E}\!\Big[1 - e^{-H_i^{(-i)}(T)}\Big].$$
 
-Integrating out $Q_i \sim \mathrm{Exp}(1)$ analytically converts a discontinuous binary indicator $\mathbf{1}\{T_i \le T\}$ into a smooth, lower-variance conditional survival probability—and differentiating yields the **unbiased randomized-index cavity gradient estimator**:
+Integrating out person $i$'s resistance threshold $Q_i \sim \mathrm{Exp}(1)$ analytically lowers Monte Carlo variance and lets you differentiate individual infection probabilities cleanly without finite-difference bias:
 
 $$\frac{\partial}{\partial \theta}\mathbb{P}(T_i \le T) = \mathbb{E}\!\left[e^{-H_i^{(-i)}(T)} \frac{\partial H_i^{(-i)}(T)}{\partial \theta}\Big|_{\text{fixed path}} + \Big(1 - e^{-H_i^{(-i)}(T)} - b_i\Big) S^{(-i)}(\theta)\right].$$
 
-This vignette demonstrates:
-1. **100% pathwise verification** of $\{T_i \le T\} = \{Q_i \le H_i^{(-i)}(T)\}$ and Rao–Blackwell SE reduction (`network_sir_cavity_exact`).
-2. **Exact tree vs. loopy-graph comparison** between `network_sir_message_passing` (Karrer & Newman 2010; Wilkinson & Sharkey 2014), exact cavity marginalization, and the exact labelled CTMC oracle (`build_network_sir_ctmc_oracle`).
-3. **Unbiased randomized-index cavity gradients (`randomized_cavity_gradient`)** for both transmission ($\beta_{\text{scale}}$) and recovery ($\gamma_{\text{scale}}$), benchmarked against the exact block-exponential CTMC gradient oracle.
-4. **Why clamping a node susceptible $\neq$ removing the node** when transmission denominators depend on population size.
+Using the same network model and exact finite-state oracle inside `Sellke.jl`, this vignette shows:
+1. **Pathwise verification** of the cavity identity and its variance reduction (`network_sir_cavity_exact`).
+2. **Trees vs. loops:** why deterministic message passing (`network_sir_message_passing`) is exact on trees but forms an upper bound on loopy graphs, whereas exact cavity marginalization remains unbiased everywhere.
+3. **Unbiased network parameter gradients (`randomized_cavity_gradient`)** for transmission and recovery rates, checked against the exact CTMC oracle.
+4. **A subtle modeling pitfall:** why clamping a person susceptible is *not* the same as deleting them from a frequency-dependent denominator $N$.
 
 ---
 
