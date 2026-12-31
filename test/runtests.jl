@@ -70,6 +70,7 @@ const ALL_TEST_FILES = [
     "test_discrete_structured_s5.jl",
     "test_state_probabilities_exp.jl",
     "test_dual_trajectories_exp.jl",
+    "test_lag_aware_surveillance_exp.jl",
 ]
 
 selected = isempty(ARGS) ? ALL_TEST_FILES : ARGS

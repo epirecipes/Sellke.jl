@@ -75,9 +75,10 @@ export LowRankMixing, lowrank_final_size,
        read_true_state, step_epidemic!, read_obs_state, observe_step!,
        predict_belief!, choose_test_action, assimilate_and_control!, read_belief_state,
        SellkeDiscreteMachine, NetworkSIRMachine, LocalSIRPop, CoupledPopulationsMachine,
-       DelayedCaseChannel, IndividualTestingChannel,
+       DelayedCaseChannel, IndividualTestingChannel, max_turnaround_delay,
        NoControlController, ObservedThresholdController, DelayedTriageController,
        RBPFTestIsolateController, SMC2TestIsolateController,
+       LagAwareRBPF, LagAwareSMC2, commit_finalized!,
        run_dual_trajectory, compare_surveillance_counterfactuals
 
 # ---------------------------------------------------------------------------
@@ -430,6 +431,7 @@ include("solvers/marked_individual.jl")
 include("state_probabilities.jl")
 include("state_probabilities_followup.jl")
 include("state_probabilities_extensions.jl")
+include("lag_aware_surveillance.jl")
 include("dual_trajectories.jl")
 
 end # module Experimental

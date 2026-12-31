@@ -684,44 +684,89 @@ end
 
 """
     IndividualTestingChannel(; sensitivity = 0.9, specificity = 0.99,
-                             target = :I, turnaround_delay = 0)
+                             target = :I, turnaround_delay = 0,
+                             delay_weights = nothing, drop_prob = 0.0)
 
 Stateful individual diagnostic testing channel for `NetworkSIRMachine` with
-optional lab turnaround delay `turnaround_delay >= 0`.
+optional fixed or stochastic lab turnaround delay and independent specimen loss.
 
 - At step `k`, tests every node in `test_action::AbstractVector{<:Integer}`
   using the true state `true_snap.node_states[nd]` at collection step `k`.
-- If `turnaround_delay == 0`: releases `(collection_step = k, obs = IndividualTestObs(k, nd, pos; ...))`
-  immediately at step `k`.
-- If `turnaround_delay = d > 0`: enqueues collected specimens into a `d`-step
-  lab queue and releases results collected at step `k - d` during step `k`.
+- If `delay_weights === nothing`: fixed `turnaround_delay >= 0` (releases at `k + turnaround_delay`).
+- If `delay_weights !== nothing`: normalized lag probabilities over `0:(length(delay_weights) - 1)`
+  (must not be combined with `turnaround_delay > 0`).
+- If `drop_prob > 0`: independent Missing-Completely-At-Random (MCAR) specimen
+  dropout / inconclusive-test probability in `[0, 1]`. When `delay_weights !== nothing`
+  or `drop_prob > 0`, separate per-step sub-RNG streams decouple diagnostic assay
+  draws, dropout draws, and lag draws for sharp CRN counterfactuals.
+- Exact conservation invariant:
+  `tests_collected == results_released + pending_in_lab + specimens_dropped`.
 """
 mutable struct IndividualTestingChannel <: AbstractObservationChannel
     sensitivity::Float64
     specificity::Float64
     target::Symbol
     turnaround_delay::Int
+    delay_weights::Union{Nothing, Vector{Float64}}
+    drop_prob::Float64
     lab_queue::Vector{Vector{Tuple{IndividualTestObs, Bool}}}  # (obs, is_positive)
     tests_collected::Int
     results_released::Int
+    specimens_dropped::Int
     true_positives::Int
     false_positives::Int
     false_negatives::Int
     step::Int
+    has_observed::Bool
 end
 
 function IndividualTestingChannel(; sensitivity::Real = 0.9,
                                   specificity::Real = 0.99,
                                   target::Symbol = :I,
-                                  turnaround_delay::Integer = 0)
+                                  turnaround_delay::Integer = 0,
+                                  delay_weights = nothing,
+                                  drop_prob::Real = 0.0)
     se = Float64(sensitivity); sp = Float64(specificity)
     (isfinite(se) && 0.0 <= se <= 1.0 && isfinite(sp) && 0.0 <= sp <= 1.0) ||
         throw(ArgumentError("sensitivity and specificity must lie in [0, 1]."))
     _sp_test_pos_probs(se, sp, target)
     td = Int(turnaround_delay)
     td >= 0 || throw(ArgumentError("turnaround_delay must be >= 0; got $turnaround_delay."))
-    q = [Tuple{IndividualTestObs, Bool}[] for _ in 1:(td + 1)]
-    return IndividualTestingChannel(se, sp, target, td, q, 0, 0, 0, 0, 0, 0)
+    dp = Float64(drop_prob)
+    (isfinite(dp) && 0.0 <= dp <= 1.0) ||
+        throw(ArgumentError("drop_prob must lie in [0, 1]; got $drop_prob."))
+    dw = if delay_weights === nothing
+        nothing
+    else
+        td == 0 || throw(ArgumentError("Specify either turnaround_delay > 0 or delay_weights, not both."))
+        _dt_normalize_delay_weights(delay_weights)
+    end
+    q_len = dw === nothing ? (td + 1) : length(dw)
+    q = [Tuple{IndividualTestObs, Bool}[] for _ in 1:q_len]
+    return IndividualTestingChannel(se, sp, target, td, dw, dp, q, 0, 0, 0, 0, 0, 0, 0, false)
+end
+
+"""
+    max_turnaround_delay(ch::IndividualTestingChannel) -> Int
+
+Return the maximum strictly positive-probability specimen turnaround lag (in
+discrete steps) for `ch`, ignoring any trailing zero weights in `delay_weights`.
+"""
+function max_turnaround_delay(ch::IndividualTestingChannel)::Int
+    ch.delay_weights === nothing && return ch.turnaround_delay
+    idx = findlast(>(0.0), ch.delay_weights)
+    return idx === nothing ? 0 : (idx - 1)
+end
+
+function _dt_sample_categorical_lag(probs::Vector{Float64}, rng::AbstractRNG)::Int
+    u = rand(rng)
+    cdf = 0.0
+    L = length(probs)
+    @inbounds for ℓ in 1:(L - 1)
+        cdf += probs[ℓ]
+        u < cdf && return ℓ - 1
+    end
+    return L - 1
 end
 
 function read_obs_state(ch::IndividualTestingChannel)
@@ -730,6 +775,8 @@ function read_obs_state(ch::IndividualTestingChannel)
             tests_collected = ch.tests_collected,
             results_released = ch.results_released,
             pending_in_lab = pending,
+            specimens_dropped = ch.specimens_dropped,
+            max_delay = max_turnaround_delay(ch),
             true_positives = ch.true_positives,
             false_positives = ch.false_positives,
             false_negatives = ch.false_negatives)
@@ -737,6 +784,12 @@ end
 
 function observe_step!(ch::IndividualTestingChannel, true_snap, test_action, rng::AbstractRNG)
     k = Int(true_snap.step)
+    if ch.has_observed
+        k == ch.step + 1 ||
+            throw(ArgumentError("IndividualTestingChannel expects strictly sequential steps (got step $k after $(ch.step))."))
+    else
+        k >= 0 || throw(ArgumentError("IndividualTestingChannel requires step >= 0; got $k."))
+    end
     qS, qI, qR = _sp_test_pos_probs(ch.sensitivity, ch.specificity, ch.target)
     nodes = test_action === nothing ? Int[] : Int[Int(v) for v in test_action]
     x = true_snap.node_states
@@ -746,15 +799,28 @@ function observe_step!(ch::IndividualTestingChannel, true_snap, test_action, rng
     end
 
     ch.step = k
-    slot_in = ch.turnaround_delay + 1
+    ch.has_observed = true
+    # Unconditional per-step decoupled sub-RNG streams guarantee exact CRN
+    # coupling of diagnostic assay outcomes across any turnaround_delay,
+    # delay_weights, and drop_prob (including drop_prob == 0 vs > 0).
+    rng_assay = Random.Xoshiro(rand(rng, UInt64))
+    rng_drop  = Random.Xoshiro(rand(rng, UInt64))
+    rng_lag   = Random.Xoshiro(rand(rng, UInt64))
     for nd in nodes
         xi = x[nd]
         p_pos = xi == 0 ? qS : (xi == 1 ? qI : qR)
-        is_pos = rand(rng) < p_pos
+        is_pos = rand(rng_assay) < p_pos
+        is_dropped = ch.drop_prob > 0.0 && (rand(rng_drop) < ch.drop_prob)
+        lag = ch.delay_weights === nothing ? ch.turnaround_delay :
+              _dt_sample_categorical_lag(ch.delay_weights, rng_lag)
+        ch.tests_collected += 1
+        if is_dropped
+            ch.specimens_dropped += 1
+            continue
+        end
         is_tgt = (ch.target === :I && xi == 1) ||
                  (ch.target === :R && xi == 2) ||
                  (ch.target === :IR && xi != 0)
-        ch.tests_collected += 1
         if is_pos && is_tgt
             ch.true_positives += 1
         elseif is_pos && !is_tgt
@@ -766,7 +832,7 @@ function observe_step!(ch::IndividualTestingChannel, true_snap, test_action, rng
                                 sensitivity = ch.sensitivity,
                                 specificity = ch.specificity,
                                 target = ch.target)
-        push!(ch.lab_queue[slot_in], (obs, is_pos))
+        push!(ch.lab_queue[lag + 1], (obs, is_pos))
     end
 
     # Release ready batch at head of lab queue and shift queue forward
@@ -980,35 +1046,73 @@ function _dt_apply_assumed_assay(obs_y,
     ]
 end
 
+function _dt_expire_pending!(pending::Vector{Tuple{Int, Int}}, step::Int, max_delay::Int)
+    filter!(p -> (step - p[1]) <= max_delay, pending)
+    return pending
+end
+
+function _dt_release_pending!(pending::Vector{Tuple{Int, Int}}, obs_vec::AbstractVector{IndividualTestObs})
+    for o in obs_vec
+        idx = findfirst(p -> p[1] == o.step && p[2] == o.node, pending)
+        idx !== nothing && deleteat!(pending, idx)
+    end
+    return pending
+end
+
+function _dt_validate_isolation_policy(isolation_policy::Symbol, isolation_threshold::Real)::Float64
+    (isolation_policy === :positive_on_release ||
+     isolation_policy === :posterior_threshold ||
+     isolation_policy === :none) ||
+        throw(ArgumentError("isolation_policy must be :positive_on_release, :posterior_threshold, or :none; got :$isolation_policy."))
+    th = Float64(isolation_threshold)
+    (isfinite(th) && 0.0 <= th <= 1.0) ||
+        throw(ArgumentError("isolation_threshold must lie in [0, 1]; got $isolation_threshold."))
+    return th
+end
+
 """
     RBPFTestIsolateController(P, rec, founders; budget = 2,
                               policy = :max_downstream_risk,
                               sensitivity = 0.9, specificity = 0.99,
                               target = :I, isolate_positive = true,
+                              isolation_policy = :positive_on_release,
+                              isolation_threshold = 0.5,
+                              max_delay = 0, exclude_pending = false,
                               test_steps = nothing, n_particles = 128,
                               ess_threshold = 0.5, prior = nothing,
                               allow_misspecified_assay = false)
 
-Composable `AbstractBeliefController` wrapping `OnlineRBPFSurveillance` for
-real-time risk-guided adaptive testing and isolation (requires zero turnaround
-delay so `obs.step == filt.step`).
+Composable `AbstractBeliefController` wrapping `OnlineRBPFSurveillance` (when
+`max_delay == 0`) or `LagAwareRBPF` (when `max_delay > 0`) for real-time
+risk-guided adaptive testing and isolation under zero, fixed, or stochastic
+lab turnaround delays and specimen loss.
 
-By default (`allow_misspecified_assay = false`), `run_dual_trajectory` checks
-that `(sensitivity, specificity, target)` match `IndividualTestingChannel`. Set
-`allow_misspecified_assay = true` to run deliberate assay-misspecification
-experiments (both test selection and likelihood assimilation then use the
-controller's assumed assay parameters).
+- `max_delay >= 0`: maximum lab turnaround delay supported (must be `>= max_turnaround_delay(obs)`).
+- `exclude_pending`: when `true`, avoids re-testing nodes with in-flight lab
+  specimens (strictly `F_{k-1}^{obs}`-adapted, auto-expiring after `max_delay` steps).
+- `isolation_policy`:
+  - `:positive_on_release` (default): isolates `obs_y.positive_nodes` when `isolate_positive = true`.
+  - `:posterior_threshold`: isolates unisolated nodes whose current real-time
+    posterior infection probability `P(X_i(k) = I | F_k^{obs}) >= isolation_threshold`.
+  - `:none`: observational testing without isolation.
+- By default (`allow_misspecified_assay = false`), `run_dual_trajectory` checks
+  that `(sensitivity, specificity, target)` match `IndividualTestingChannel`.
 """
 mutable struct RBPFTestIsolateController <: AbstractBeliefController
-    filt::OnlineRBPFSurveillance
+    filt::Union{OnlineRBPFSurveillance, LagAwareRBPF}
     budget::Int
     policy::Symbol
     sensitivity::Float64
     specificity::Float64
     target::Symbol
     isolate_positive::Bool
+    isolation_policy::Symbol
+    isolation_threshold::Float64
+    max_delay::Int
+    exclude_pending::Bool
     allow_misspecified_assay::Bool
     test_steps::Union{Nothing, Set{Int}}
+    pending_swabs::Vector{Tuple{Int, Int}}
     last_ess::Float64
 end
 
@@ -1021,6 +1125,10 @@ function RBPFTestIsolateController(P::AbstractMatrix{<:Real},
                                    specificity::Real = 0.99,
                                    target::Symbol = :I,
                                    isolate_positive::Bool = true,
+                                   isolation_policy::Symbol = :positive_on_release,
+                                   isolation_threshold::Real = 0.5,
+                                   max_delay::Integer = 0,
+                                   exclude_pending::Bool = false,
                                    test_steps = nothing,
                                    n_particles::Integer = 128,
                                    ess_threshold::Real = 0.5,
@@ -1034,14 +1142,24 @@ function RBPFTestIsolateController(P::AbstractMatrix{<:Real},
     (isfinite(se) && 0.0 <= se <= 1.0 && isfinite(sp) && 0.0 <= sp <= 1.0) ||
         throw(ArgumentError("sensitivity and specificity must lie in [0, 1]."))
     _sp_test_pos_probs(se, sp, target)
+    th = _dt_validate_isolation_policy(isolation_policy, isolation_threshold)
+    md = Int(max_delay)
+    md >= 0 || throw(ArgumentError("max_delay must be >= 0; got $max_delay."))
     ts = test_steps === nothing ? nothing : Set{Int}(Int.(collect(test_steps)))
-    filt = OnlineRBPFSurveillance(P, rec, founders;
+    filt = md == 0 ?
+           OnlineRBPFSurveillance(P, rec, founders;
                                   n_particles = n_particles,
                                   ess_threshold = ess_threshold,
-                                  prior = prior)
+                                  prior = prior) :
+           LagAwareRBPF(P, rec, founders;
+                        max_delay = md,
+                        n_particles = n_particles,
+                        ess_threshold = ess_threshold,
+                        prior = prior)
     return RBPFTestIsolateController(filt, B, policy, se, sp, target,
-                                     isolate_positive, allow_misspecified_assay,
-                                     ts, Float64(n_particles))
+                                     isolate_positive, isolation_policy, th,
+                                     md, exclude_pending, allow_misspecified_assay,
+                                     ts, Tuple{Int, Int}[], Float64(n_particles))
 end
 
 function predict_belief!(ctrl::RBPFTestIsolateController, step::Int, prev_control_action, rng::AbstractRNG)
@@ -1053,34 +1171,83 @@ function choose_test_action(ctrl::RBPFTestIsolateController, step::Int, rng::Abs
     if ctrl.test_steps !== nothing && !(step in ctrl.test_steps)
         return Int[]
     end
-    return select_next_tests(ctrl.filt, ctrl.budget;
-                             policy = ctrl.policy,
-                             sensitivity = ctrl.sensitivity,
-                             specificity = ctrl.specificity,
-                             target = ctrl.target,
-                             exclude_isolated = ctrl.isolate_positive,
-                             rng = rng)
+    excl_iso = ctrl.isolation_policy === :posterior_threshold ||
+               (ctrl.isolation_policy === :positive_on_release && ctrl.isolate_positive)
+    elig = if ctrl.exclude_pending
+        _dt_expire_pending!(ctrl.pending_swabs, step, ctrl.max_delay)
+        pset = Set{Int}(nd for (_, nd) in ctrl.pending_swabs)
+        Int[i for i in 1:ctrl.filt.N if !(i in pset) && !(excl_iso && ctrl.filt.isolated[i])]
+    else
+        nothing
+    end
+    chosen = select_next_tests(ctrl.filt, ctrl.budget;
+                               policy = ctrl.policy,
+                               sensitivity = ctrl.sensitivity,
+                               specificity = ctrl.specificity,
+                               target = ctrl.target,
+                               eligible = elig,
+                               exclude_isolated = excl_iso,
+                               rng = rng)
+    if ctrl.exclude_pending && ctrl.max_delay > 0
+        for nd in chosen
+            push!(ctrl.pending_swabs, (step, nd))
+        end
+    end
+    return chosen
 end
 
 function assimilate_and_control!(ctrl::RBPFTestIsolateController, obs_y, step::Int, rng::AbstractRNG)
     obs_vec = ctrl.allow_misspecified_assay ?
               _dt_apply_assumed_assay(obs_y, ctrl.sensitivity, ctrl.specificity, ctrl.target) :
               obs_y.tests
-    pos = ctrl.isolate_positive ? obs_y.positive_nodes : Int[]
-    res = assimilate_tests!(ctrl.filt, obs_vec, rng; isolate_nodes = pos)
-    ctrl.last_ess = res.ess
-    return isempty(pos) ? nothing : (isolate_nodes = copy(pos),)
+    if ctrl.exclude_pending
+        _dt_release_pending!(ctrl.pending_swabs, obs_y.tests)
+        _dt_expire_pending!(ctrl.pending_swabs, step, ctrl.max_delay)
+    end
+    if ctrl.isolation_policy === :positive_on_release
+        pos = ctrl.isolate_positive ? obs_y.positive_nodes : Int[]
+        res = assimilate_tests!(ctrl.filt, obs_vec, rng; isolate_nodes = pos)
+        ctrl.filt isa LagAwareRBPF && commit_finalized!(ctrl.filt, rng)
+        ctrl.last_ess = ctrl.filt isa LagAwareRBPF ? ctrl.filt.last_ess : res.ess
+        return isempty(pos) ? nothing : (isolate_nodes = copy(pos),)
+    elseif ctrl.isolation_policy === :none
+        res = assimilate_tests!(ctrl.filt, obs_vec, rng; isolate_nodes = Int[])
+        ctrl.filt isa LagAwareRBPF && commit_finalized!(ctrl.filt, rng)
+        ctrl.last_ess = ctrl.filt isa LagAwareRBPF ? ctrl.filt.last_ess : res.ess
+        return nothing
+    else
+        # :posterior_threshold — evaluate real-time step-k posterior AFTER assimilating obs_y
+        res = assimilate_tests!(ctrl.filt, obs_vec, rng; isolate_nodes = Int[])
+        ctrl.filt isa LagAwareRBPF && commit_finalized!(ctrl.filt, rng)
+        ctrl.last_ess = ctrl.filt isa LagAwareRBPF ? ctrl.filt.last_ess : res.ess
+        is_collapsed = ctrl.filt isa LagAwareRBPF ? (ctrl.filt.live_filt.collapsed_at !== nothing) : res.collapsed
+        if is_collapsed
+            return nothing
+        end
+        marg = posterior_marginals(ctrl.filt)
+        iso_nodes = Int[i for i in 1:ctrl.filt.N if !ctrl.filt.isolated[i] && marg.I[i] >= ctrl.isolation_threshold]
+        if !isempty(iso_nodes)
+            isolate_nodes!(ctrl.filt, iso_nodes)
+            return (isolate_nodes = iso_nodes,)
+        end
+        return nothing
+    end
 end
 
 function read_belief_state(ctrl::RBPFTestIsolateController)
     m = posterior_marginals(ctrl.filt)
+    le = ctrl.filt isa LagAwareRBPF ? ctrl.filt.live_filt.log_evidence : ctrl.filt.log_evidence
+    ca = ctrl.filt isa LagAwareRBPF ? ctrl.filt.live_filt.collapsed_at : ctrl.filt.collapsed_at
+    cs = ctrl.filt isa LagAwareRBPF ? ctrl.filt.committed_step : ctrl.filt.step
     return (step = ctrl.filt.step,
+            committed_step = cs,
             S = m.S, I = m.I, R = m.R,
             ess = ctrl.last_ess,
             ess_before_resampling = ctrl.last_ess,
-            log_evidence = ctrl.filt.log_evidence,
+            log_evidence = le,
             isolated = copy(ctrl.filt.isolated),
-            collapsed_at = ctrl.filt.collapsed_at)
+            pending_swabs = length(ctrl.pending_swabs),
+            collapsed_at = ca)
 end
 
 """
@@ -1089,27 +1256,37 @@ end
                               p_edge_prior = (1.0, 1.0), p_rec_prior = (1.0, 1.0),
                               fixed_rec = nothing, sensitivity = 0.9,
                               specificity = 0.99, target = :I,
-                              isolate_positive = true, test_steps = nothing,
+                              isolate_positive = true,
+                              isolation_policy = :positive_on_release,
+                              isolation_threshold = 0.5,
+                              max_delay = 0, exclude_pending = false,
+                              test_steps = nothing,
                               n_theta = 64, n_state = 24,
                               ess_theta_threshold = 0.5, rejuvenate_steps = 1,
                               prior = nothing, init_seed = 1,
                               allow_misspecified_assay = false)
 
-Composable `AbstractBeliefController` wrapping `OnlineSMC2Surveillance` so
-`run_dual_trajectory` tracks BOTH posterior state trajectories AND online
-posterior parameter trajectories `(p_edge, p_rec)` under active surveillance
-(requires `turnaround_delay == 0`).
+Composable `AbstractBeliefController` wrapping `OnlineSMC2Surveillance` (when
+`max_delay == 0`) or `LagAwareSMC2` (when `max_delay > 0`) so
+`run_dual_trajectory` tracks BOTH real-time posterior state trajectories AND
+online posterior parameter trajectories `(p_edge, p_rec)` under active
+surveillance, including fixed or stochastic lab turnaround delays and specimen loss.
 """
 mutable struct SMC2TestIsolateController <: AbstractBeliefController
-    smc2::OnlineSMC2Surveillance
+    smc2::Union{OnlineSMC2Surveillance, LagAwareSMC2}
     budget::Int
     policy::Symbol
     sensitivity::Float64
     specificity::Float64
     target::Symbol
     isolate_positive::Bool
+    isolation_policy::Symbol
+    isolation_threshold::Float64
+    max_delay::Int
+    exclude_pending::Bool
     allow_misspecified_assay::Bool
     test_steps::Union{Nothing, Set{Int}}
+    pending_swabs::Vector{Tuple{Int, Int}}
     last_ess_theta::Float64
 end
 
@@ -1124,6 +1301,10 @@ function SMC2TestIsolateController(A::AbstractMatrix{<:Real},
                                    specificity::Real = 0.99,
                                    target::Symbol = :I,
                                    isolate_positive::Bool = true,
+                                   isolation_policy::Symbol = :positive_on_release,
+                                   isolation_threshold::Real = 0.5,
+                                   max_delay::Integer = 0,
+                                   exclude_pending::Bool = false,
                                    test_steps = nothing,
                                    n_theta::Integer = 64,
                                    n_state::Integer = 24,
@@ -1141,17 +1322,30 @@ function SMC2TestIsolateController(A::AbstractMatrix{<:Real},
     (isfinite(se) && 0.0 <= se <= 1.0 && isfinite(sp) && 0.0 <= sp <= 1.0) ||
         throw(ArgumentError("sensitivity and specificity must lie in [0, 1]."))
     _sp_test_pos_probs(se, sp, target)
+    th = _dt_validate_isolation_policy(isolation_policy, isolation_threshold)
+    md = Int(max_delay)
+    md >= 0 || throw(ArgumentError("max_delay must be >= 0; got $max_delay."))
     ts = test_steps === nothing ? nothing : Set{Int}(Int.(collect(test_steps)))
-    smc2 = OnlineSMC2Surveillance(A, founders;
+    smc2 = md == 0 ?
+           OnlineSMC2Surveillance(A, founders;
                                   n_theta = n_theta, n_state = n_state,
                                   p_edge_prior = p_edge_prior, p_rec_prior = p_rec_prior,
                                   fixed_rec = fixed_rec,
                                   ess_theta_threshold = ess_theta_threshold,
                                   rejuvenate_steps = rejuvenate_steps,
-                                  prior = prior, seed = init_seed)
+                                  prior = prior, seed = init_seed) :
+           LagAwareSMC2(A, founders;
+                        max_delay = md,
+                        n_theta = n_theta, n_state = n_state,
+                        p_edge_prior = p_edge_prior, p_rec_prior = p_rec_prior,
+                        fixed_rec = fixed_rec,
+                        ess_theta_threshold = ess_theta_threshold,
+                        rejuvenate_steps = rejuvenate_steps,
+                        prior = prior, seed = init_seed)
     return SMC2TestIsolateController(smc2, B, policy, se, sp, target,
-                                     isolate_positive, allow_misspecified_assay,
-                                     ts, Float64(n_theta))
+                                     isolate_positive, isolation_policy, th,
+                                     md, exclude_pending, allow_misspecified_assay,
+                                     ts, Tuple{Int, Int}[], Float64(n_theta))
 end
 
 function predict_belief!(ctrl::SMC2TestIsolateController, step::Int, prev_control_action, rng::AbstractRNG)
@@ -1163,38 +1357,86 @@ function choose_test_action(ctrl::SMC2TestIsolateController, step::Int, rng::Abs
     if ctrl.test_steps !== nothing && !(step in ctrl.test_steps)
         return Int[]
     end
-    return select_next_tests(ctrl.smc2, ctrl.budget;
-                             policy = ctrl.policy,
-                             sensitivity = ctrl.sensitivity,
-                             specificity = ctrl.specificity,
-                             target = ctrl.target,
-                             exclude_isolated = ctrl.isolate_positive,
-                             rng = rng)
+    excl_iso = ctrl.isolation_policy === :posterior_threshold ||
+               (ctrl.isolation_policy === :positive_on_release && ctrl.isolate_positive)
+    elig = if ctrl.exclude_pending
+        _dt_expire_pending!(ctrl.pending_swabs, step, ctrl.max_delay)
+        pset = Set{Int}(nd for (_, nd) in ctrl.pending_swabs)
+        Int[i for i in 1:ctrl.smc2.N if !(i in pset) && !(excl_iso && ctrl.smc2.isolated[i])]
+    else
+        nothing
+    end
+    chosen = select_next_tests(ctrl.smc2, ctrl.budget;
+                               policy = ctrl.policy,
+                               sensitivity = ctrl.sensitivity,
+                               specificity = ctrl.specificity,
+                               target = ctrl.target,
+                               eligible = elig,
+                               exclude_isolated = excl_iso,
+                               rng = rng)
+    if ctrl.exclude_pending && ctrl.max_delay > 0
+        for nd in chosen
+            push!(ctrl.pending_swabs, (step, nd))
+        end
+    end
+    return chosen
 end
 
 function assimilate_and_control!(ctrl::SMC2TestIsolateController, obs_y, step::Int, rng::AbstractRNG)
     obs_vec = ctrl.allow_misspecified_assay ?
               _dt_apply_assumed_assay(obs_y, ctrl.sensitivity, ctrl.specificity, ctrl.target) :
               obs_y.tests
-    pos = ctrl.isolate_positive ? obs_y.positive_nodes : Int[]
-    res = assimilate_tests!(ctrl.smc2, obs_vec, rng; isolate_nodes = pos)
-    ctrl.last_ess_theta = res.ess_theta
-    return isempty(pos) ? nothing : (isolate_nodes = copy(pos),)
+    if ctrl.exclude_pending
+        _dt_release_pending!(ctrl.pending_swabs, obs_y.tests)
+        _dt_expire_pending!(ctrl.pending_swabs, step, ctrl.max_delay)
+    end
+    if ctrl.isolation_policy === :positive_on_release
+        pos = ctrl.isolate_positive ? obs_y.positive_nodes : Int[]
+        res = assimilate_tests!(ctrl.smc2, obs_vec, rng; isolate_nodes = pos)
+        ctrl.smc2 isa LagAwareSMC2 && commit_finalized!(ctrl.smc2, rng)
+        ctrl.last_ess_theta = ctrl.smc2 isa LagAwareSMC2 ? ctrl.smc2.last_ess_theta : res.ess_theta
+        return isempty(pos) ? nothing : (isolate_nodes = copy(pos),)
+    elseif ctrl.isolation_policy === :none
+        res = assimilate_tests!(ctrl.smc2, obs_vec, rng; isolate_nodes = Int[])
+        ctrl.smc2 isa LagAwareSMC2 && commit_finalized!(ctrl.smc2, rng)
+        ctrl.last_ess_theta = ctrl.smc2 isa LagAwareSMC2 ? ctrl.smc2.last_ess_theta : res.ess_theta
+        return nothing
+    else
+        res = assimilate_tests!(ctrl.smc2, obs_vec, rng; isolate_nodes = Int[])
+        ctrl.smc2 isa LagAwareSMC2 && commit_finalized!(ctrl.smc2, rng)
+        ctrl.last_ess_theta = ctrl.smc2 isa LagAwareSMC2 ? ctrl.smc2.last_ess_theta : res.ess_theta
+        is_collapsed = ctrl.smc2 isa LagAwareSMC2 ? (ctrl.smc2.live_collapsed_at !== nothing) : res.collapsed
+        if is_collapsed
+            return nothing
+        end
+        marg = posterior_marginals(ctrl.smc2)
+        iso_nodes = Int[i for i in 1:ctrl.smc2.N if !ctrl.smc2.isolated[i] && marg.I[i] >= ctrl.isolation_threshold]
+        if !isempty(iso_nodes)
+            isolate_nodes!(ctrl.smc2, iso_nodes)
+            return (isolate_nodes = iso_nodes,)
+        end
+        return nothing
+    end
 end
 
 function read_belief_state(ctrl::SMC2TestIsolateController)
     m = posterior_marginals(ctrl.smc2)
     p = smc2_parameter_posterior(ctrl.smc2)
+    le = ctrl.smc2 isa LagAwareSMC2 ? ctrl.smc2.live_log_evidence : ctrl.smc2.log_evidence
+    ca = ctrl.smc2 isa LagAwareSMC2 ? ctrl.smc2.live_collapsed_at : ctrl.smc2.collapsed_at
+    cs = ctrl.smc2 isa LagAwareSMC2 ? ctrl.smc2.committed_step : ctrl.smc2.step
     return (step = ctrl.smc2.step,
+            committed_step = cs,
             S = m.S, I = m.I, R = m.R,
             param_names = p.param_names,
             param_mean = p.mean,
             param_sd = p.sd,
             ess_theta = ctrl.last_ess_theta,
             ess_theta_before_resampling = ctrl.last_ess_theta,
-            log_evidence = ctrl.smc2.log_evidence,
+            log_evidence = le,
             isolated = copy(ctrl.smc2.isolated),
-            collapsed_at = ctrl.smc2.collapsed_at)
+            pending_swabs = length(ctrl.pending_swabs),
+            collapsed_at = ca)
 end
 
 # ---------------------------------------------------------------------------
@@ -1206,8 +1448,9 @@ function _dt_validate_composition(epi::AbstractEpidemicMachine,
                                   ctrl::AbstractBeliefController)
     if ctrl isa RBPFTestIsolateController || ctrl isa SMC2TestIsolateController
         if obs isa IndividualTestingChannel
-            if obs.turnaround_delay > 0
-                throw(ArgumentError("$(typeof(ctrl)) requires turnaround_delay == 0 (got turnaround_delay = $(obs.turnaround_delay)); online step-k assimilation assumes zero lab turnaround. Use DelayedTriageController for turnaround_delay > 0."))
+            obs_md = max_turnaround_delay(obs)
+            if ctrl.max_delay < obs_md
+                throw(ArgumentError("$(typeof(ctrl)) has max_delay = $(ctrl.max_delay) < channel max turnaround delay $obs_md; pass `max_delay = $obs_md` (or larger) to the controller, or use DelayedTriageController."))
             end
             if !ctrl.allow_misspecified_assay &&
                (obs.sensitivity != ctrl.sensitivity ||

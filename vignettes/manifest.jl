@@ -295,6 +295,13 @@ const VIGNETTE_PARTS = [
                 "`Sellke.Experimental`: three-machine open wiring (`AbstractEpidemicMachine`, `AbstractObservationChannel`, `AbstractBeliefController`, `DualTrajectory`, `run_dual_trajectory`), exact event-ledger `SellkeDiscreteMachine` (bit-for-bit core replay & SIRS waning incidence), keyed CRN `compare_surveillance_counterfactuals`, synchronous parallel `LocalSIRPop` / `CoupledPopulationsMachine`, `DelayedCaseChannel`, `IndividualTestingChannel` (lab turnaround delay), `ObservedThresholdController`, `DelayedTriageController`, `RBPFTestIsolateController`, and `SMC2TestIsolateController`",
                 "6, 21, 27, 33",
             ),
+            VignetteEntry(
+                35,
+                "35_lag_aware_rbpf_smc2_surveillance",
+                "Lag-Aware RBPF & Online SMC² Under Delayed, Corrupted Surveillance Streams",
+                "`Sellke.Experimental`: exact fixed-lag `LagAwareRBPF` & zero-reweight-bias `LagAwareSMC2` (`commit_finalized!`), stochastic turnaround `delay_weights` & MCAR `drop_prob` in `IndividualTestingChannel` (`max_turnaround_delay`), non-retroactive causal isolation replay, `exclude_pending` lab-queue deduplication, and `:posterior_threshold` vs. `:positive_on_release` closed-loop surveillance counterfactuals",
+                "33, 34",
+            ),
         ],
     ),
 ]
@@ -309,7 +316,7 @@ const MATURITY_TABLE = """
 | Continuous waning (`SellkeWaning`), low-rank mixing (`LowRankContact`, `build_epn`), Volterra FLLN/FCLT | 9, 13, 18 | Validated individual-based solvers and mean-field/Gaussian scaling limits on their documented model classes (acyclic DAGs for FCLT; finite-step `dt`/`dt_max` numerical discretization) |
 | Coupling, Sobol' GSA, expectation gradients, cavity, rare-event IS | 14, 19–23 | Unbiased score (autonomous Markov), auxiliary-path, cavity, and RB-IS estimators plus `O(h²)`-biased coupled FD and non-Markov FD score on supported model families; see each vignette for scope guards |
 | Non-centered, centered & ASIS Sellke MCMC / SMC | 25, 26, 28 | Research-grade inference workflows; `centered_da_mcmc` & `asis_sellke_mcmc` target single-driven-class closed Markovian models (`SellkeOrderStat`), while `ncp_elliptical_slice`, `ncp_smc` & `discrete_episode_mcmc` target closed homogeneous models mapped onto threshold, dwell & branch lanes (with strict runtime lane enforcement) |
-| `Sellke.Experimental` (`LowRankMixing`, `DSASpec`, `MarkedPopulationProblem`, `@marked_rules`, Sharkey closures, `ForwardSIR`/`CTForwardSIR`, `cutset_dmp_estimate`, `rbpf_filter`, `DualTrajectory` / `run_dual_trajectory`) | 13, 24, 30, 33, 34 | Prototype, mean-field, continuous-mark, individual state-probability, and compositional dual-trajectory modules (clearly namespaced under `Sellke.Experimental`) |
+| `Sellke.Experimental` (`LowRankMixing`, `DSASpec`, `MarkedPopulationProblem`, `@marked_rules`, Sharkey closures, `ForwardSIR`/`CTForwardSIR`, `cutset_dmp_estimate`, `rbpf_filter`, `DualTrajectory` / `LagAwareRBPF` / `LagAwareSMC2`) | 13, 24, 30, 33, 34, 35 | Prototype, mean-field, continuous-mark, individual state-probability, and compositional/lag-aware dual-trajectory modules (clearly namespaced under `Sellke.Experimental`) |
 
 ## Which Engine or Method Should I Use?
 

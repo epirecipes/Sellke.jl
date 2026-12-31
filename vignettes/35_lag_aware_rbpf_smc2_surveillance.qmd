@@ -1,0 +1,250 @@
+---
+title: "35. Lag-Aware RBPF & Online SMC² Under Delayed, Corrupted Surveillance Streams"
+subtitle: "Exact fixed-lag rewind-and-replay Rao–Blackwellized filtering, zero-reweight-bias online SMC², stochastic lab turnaround delays, specimen dropout, and real-time posterior-threshold isolation (Sellke.Experimental / ADR-014)"
+engine: julia
+---
+
+## Overview
+
+In Vignette 34, `IndividualTestingChannel` introduced lab turnaround delays (`turnaround_delay > 0`), while `RBPFTestIsolateController` and `SMC2TestIsolateController` operated under zero-lag immediate testing. Real hospital and outbreak surveillance systems face three simultaneous channel corruptions:
+
+1. **Fixed or stochastic lab turnaround delays** (`delay_weights` over lags $0, \dots, d_{\max}$), causing results collected at earlier steps $s \le k$ to arrive out of order at release step $k$.
+2. **Missing-completely-at-random (MCAR) specimen loss** (`drop_prob`), where a fraction of swabs fail QC or never return.
+3. **Causal intervention lag:** isolating a host upon receiving a delayed positive result at step $k$ only blocks transmission on $k \to k + 1$ and later — *never* retroactively during $s \to k$ when the host was still unisolated!
+
+`Sellke.Experimental` closes this loop with two exact lag-aware Bayesian engines wired directly into `DualTrajectory`:
+
+- **`LagAwareRBPF`:** Maintains a monotonically advancing committed `OnlineRBPFSurveillance` anchor at finalized step $t_0 = k - d_{\max}$ plus an exact $O(d_{\max})$ lookahead replay over $(t_0, k]$ that assimilates every test at its true collection step $s$ while applying historical isolations strictly at their true execution steps $t \to t + 1$.
+- **`LagAwareSMC2`:** Advances a committed `OnlineSMC2Surveillance` backbone monotonically one finalized step at a time (preserving exact Chopin–Jacob–Papaspiliopoulos incremental likelihoods and PMMH rejuvenation with **zero ratio-of-estimators bias**), while scoring early-arrived results inside the open lookahead window $(t_0, k]$ via exact non-mutating importance reweighting.
+- **Enhanced `RBPFTestIsolateController` & `SMC2TestIsolateController`:** Accept `max_delay >= 0`, `exclude_pending = true` ($\mathcal{F}_{k-1}^{\text{obs}}$-adapted pending-swab deduplication with automatic expiration after `max_delay`), and `isolation_policy ∈ (:positive_on_release, :posterior_threshold, :none)`.
+
+---
+
+## 1. Exact Delayed-HMM Validation & Non-Retroactive Causal Isolation
+
+When a positive test collected at step $s = 1$ arrives at step $k = 3$ and triggers isolation on $3 \to 4$, a naive filter that treats the test as a step-$3$ observation — or applies isolation retroactively at step $1$ — produces biased posteriors. Here we verify `LagAwareRBPF` against an independent brute-force $3^N$ delayed-HMM oracle under out-of-order arrivals and delayed isolation:
+
+```{julia}
+using Sellke, Distributions, Random, Statistics, Printf
+const Exp = Sellke.Experimental
+
+# Cyclic 4-node network
+P4 = [0.0  0.45 0.0  0.30;
+      0.45 0.0  0.40 0.0;
+      0.0  0.40 0.0  0.50;
+      0.30 0.0  0.50 0.0]
+rec4 = [0.25, 0.20, 0.30, 0.25]
+
+# Brute-force 3^N oracle with step-indexed observations AND step-indexed real-time isolations
+function exact_delayed_oracle(P, rec, founders, K, obs_by_step, iso_by_step)
+    N = size(P, 1)
+    n_states = 3^N
+    dec = Matrix{Int8}(undef, N, n_states)
+    for idx in 1:n_states
+        v = idx - 1
+        for i in 1:N; dec[i, idx] = Int8(v % 3); v ÷= 3; end
+    end
+    init_idx = 1 + sum(3^(f - 1) for f in founders)
+    dist = zeros(Float64, n_states); dist[init_idx] = 1.0
+    log_ev = 0.0
+    for k in 0:K
+        if k > 0
+            iso = iso_by_step[k]
+            nxt = zeros(Float64, n_states)
+            for s in 1:n_states
+                ps = dist[s]; ps <= 0.0 && continue
+                p0 = Vector{Float64}(undef, N); p1 = similar(p0); p2 = similar(p0)
+                for i in 1:N
+                    xi = dec[i, s]
+                    if xi == 0
+                        q = iso[i] ? 1.0 : prod((1.0 - P[i, j]) for j in 1:N if !iso[j] && dec[j, s] == 1; init = 1.0)
+                        p0[i] = q; p1[i] = 1.0 - q; p2[i] = 0.0
+                    elseif xi == 1
+                        p0[i] = 0.0; p1[i] = 1.0 - rec[i]; p2[i] = rec[i]
+                    else
+                        p0[i] = 0.0; p1[i] = 0.0; p2[i] = 1.0
+                    end
+                end
+                for t in 1:n_states
+                    tp = 1.0
+                    for i in 1:N
+                        ti = dec[i, t]
+                        tp *= (ti == 0 ? p0[i] : (ti == 1 ? p1[i] : p2[i]))
+                        tp == 0.0 && break
+                    end
+                    tp > 0.0 && (nxt[t] += ps * tp)
+                end
+            end
+            dist = nxt
+        end
+        for o in obs_by_step[k + 1]
+            ls, li, lr = o.likelihood
+            for idx in 1:n_states
+                dist[idx] <= 0.0 && continue
+                xi = dec[o.node, idx]
+                dist[idx] *= (xi == 0 ? ls : (xi == 1 ? li : lr))
+            end
+            Z = sum(dist); log_ev += log(Z); dist ./= Z
+        end
+    end
+    I_m = [sum(dist[idx] for idx in 1:n_states if dec[i, idx] == 1) for i in 1:N]
+    return (I = I_m, log_evidence = log_ev)
+end
+
+# Fixed turnaround d = 2: step-1 positive arrives at step 3 & triggers isolation on 3 -> 4
+o1 = Exp.IndividualTestObs(1, 2, true;  sensitivity = 0.9, specificity = 0.95)
+o2 = Exp.IndividualTestObs(2, 3, false; sensitivity = 0.9, specificity = 0.95)
+o3 = Exp.IndividualTestObs(3, 4, true;  sensitivity = 0.9, specificity = 0.95)
+obs_all = [Exp.IndividualTestObs[], [o1], [o2], [o3], Exp.IndividualTestObs[], Exp.IndividualTestObs[]]
+iso0 = falses(4); iso2 = BitVector([false, true, false, false])
+ex = exact_delayed_oracle(P4, rec4, [1], 5, obs_all, [iso0, iso0, iso0, iso2, iso2])
+
+f = Exp.LagAwareRBPF(P4, rec4, [1]; max_delay = 2, n_particles = 1024)
+rng = MersenneTwister(9101)
+for k in 0:5
+    k > 0 && Exp.step_predict!(f, rng)
+    if k == 3
+        Exp.assimilate_tests!(f, [o1], rng; isolate_nodes = [2])
+    elseif k == 4
+        Exp.assimilate_tests!(f, [o2], rng)
+    elseif k == 5
+        Exp.assimilate_tests!(f, [o3], rng)
+    else
+        Exp.assimilate_tests!(f, Exp.IndividualTestObs[], rng)
+    end
+end
+Exp.commit_finalized!(f, rng)
+m = Exp.posterior_marginals(f)
+
+@printf("Exact 3^N oracle  log Z = %7.4f | P(I_1..4) = %s\n", ex.log_evidence, string(round.(ex.I; digits = 4)))
+@printf("LagAwareRBPF      log Z = %7.4f | P(I_1..4) = %s\n", f.live_filt.log_evidence, string(round.(m.I; digits = 4)))
+@printf("Max absolute error on P(I) at step 5: %.4f (committed_step = %d)\n",
+        maximum(abs.(m.I .- ex.I)), f.committed_step)
+```
+
+---
+
+## 2. Zero-Reweight-Bias `LagAwareSMC2` Under Stochastic Turnaround Delays
+
+Under stochastic turnaround delays (`delay_weights = [0.3, 0.4, 0.3]`), early-arrived tests from steps $(k - d_{\max}, k]$ inform the real-time live cloud immediately via exact non-mutating importance reweighting, while the committed SMC² backbone only steps forward monotonically as collection steps finalize. Here we verify `LagAwareSMC2` against exact 1D numerical quadrature over `p_edge ~ Beta(2, 2)`:
+
+```{julia}
+A3 = [0.0 1.0 0.0; 1.0 0.0 1.0; 0.0 1.0 0.0]
+rec3 = fill(0.25, 3)
+os1 = Exp.IndividualTestObs(1, 2, true;  sensitivity = 0.9, specificity = 0.95)  # arrives at step 3 (lag 2)
+os2 = Exp.IndividualTestObs(2, 3, true;  sensitivity = 0.9, specificity = 0.95)  # arrives at step 2 (lag 0)
+os3 = Exp.IndividualTestObs(3, 2, false; sensitivity = 0.9, specificity = 0.95)  # arrives at step 3 (lag 0)
+obs_q = [Exp.IndividualTestObs[], [os1], [os2], [os3]]
+iso_q = [falses(3), falses(3), falses(3)]
+
+# Exact midpoint quadrature over Beta(2, 2)
+n_q = 300; h_q = 1.0 / n_q; d_beta = Beta(2.0, 2.0)
+z_ex = 0.0; num_ex = 0.0
+for q in 1:n_q
+    pe = (q - 0.5) * h_q
+    ex_q = exact_delayed_oracle(pe .* A3, rec3, [1], 3, obs_q, iso_q)
+    wq = pdf(d_beta, pe) * exp(ex_q.log_evidence) * h_q
+    z_ex += wq; num_ex += pe * wq
+end
+pe_ex = num_ex / z_ex
+
+smc2 = Exp.LagAwareSMC2(A3, [1]; max_delay = 2, n_theta = 160, n_state = 32,
+                        p_edge_prior = (2.0, 2.0), fixed_rec = rec3, seed = 9201)
+rng_s = MersenneTwister(9202)
+Exp.assimilate_tests!(smc2, Exp.IndividualTestObs[], rng_s)
+Exp.step_predict!(smc2, rng_s)
+Exp.assimilate_tests!(smc2, Exp.IndividualTestObs[], rng_s)
+Exp.step_predict!(smc2, rng_s)
+Exp.assimilate_tests!(smc2, [os2], rng_s)           # early lookahead at step 2
+Exp.step_predict!(smc2, rng_s)
+Exp.assimilate_tests!(smc2, [os1, os3], rng_s)      # lag-2 + lag-0 arrive together at step 3
+Exp.commit_finalized!(smc2, rng_s)
+pp = Exp.smc2_parameter_posterior(smc2)
+
+@printf("Exact quadrature: E[p_edge | Y] = %.4f | marginal Z = %.5f\n", pe_ex, z_ex)
+@printf("LagAwareSMC2:     E[p_edge | Y] = %.4f | live Z     = %.5f (committed_step = %d)\n",
+        pp.mean[1], exp(smc2.live_log_evidence), smc2.committed_step)
+```
+
+---
+
+## 3. Closed-Loop Keyed Counterfactuals: Delayed Triage vs. Lag-Aware RBPF & SMC²
+
+Wiring `IndividualTestingChannel(; delay_weights = [0.2, 0.5, 0.3], drop_prob = 0.15)` into `compare_surveillance_counterfactuals` lets us compare four surveillance/control architectures on the **exact same keyed network epidemics** and **decoupled assay substreams**:
+
+1. `:no_control`: open-loop baseline,
+2. `:delayed_triage`: random swabbing + isolate positives on release (`DelayedTriageController`),
+3. `:rbpf_pos_release`: lag-aware RBPF (`max_delay = 2`, `exclude_pending = true`, `:max_downstream_risk`) isolating positives on release,
+4. `:rbpf_post_thresh`: lag-aware RBPF (`:posterior_threshold`, $\tau_{\text{iso}} = 0.55$) avoiding wasted isolation of already-recovered delayed positives while proactively isolating high-risk contacts,
+5. `:smc2_risk`: lag-aware SMC² learning `(p_edge, p_rec)` online while targeting high-risk nodes!
+
+```{julia}
+N_w = 14
+A_w = zeros(Float64, N_w, N_w)
+for i in 1:(N_w - 1); A_w[i + 1, i] = 1.0; A_w[i, i + 1] = 1.0; end
+A_w[4, 1] = 1.0; A_w[1, 4] = 1.0
+A_w[9, 5] = 1.0; A_w[5, 9] = 1.0
+A_w[13, 10] = 1.0; A_w[10, 13] = 1.0
+P_w = 0.48 .* A_w
+rec_w = fill(0.24, N_w)
+
+make_epi = s -> Exp.NetworkSIRMachine(P_w, rec_w, [1]; init_seed = s)
+make_ch  = s -> Exp.IndividualTestingChannel(; sensitivity = 0.9, specificity = 0.99,
+                                             delay_weights = [0.2, 0.5, 0.3],
+                                             drop_prob = 0.15)
+# Diffuse prior: controller knows ~1 patient is initially infected, NOT who the founder is!
+prior_diff = hcat(fill(1.0 - 1.0 / N_w, N_w), fill(1.0 / N_w, N_w), zeros(N_w))
+
+scenarios = [
+    :no_control => (
+        make_ch,
+        s -> Exp.NoControlController(),
+    ),
+    :delayed_triage => (
+        make_ch,
+        s -> Exp.DelayedTriageController(N_w; budget = 2, test_steps = 1:8),
+    ),
+    :rbpf_pos_release => (
+        make_ch,
+        s -> Exp.RBPFTestIsolateController(P_w, rec_w, Int[];
+                                           prior = prior_diff,
+                                           budget = 2, policy = :max_downstream_risk,
+                                           max_delay = 2, exclude_pending = true,
+                                           isolation_policy = :positive_on_release,
+                                           test_steps = 1:8, n_particles = 48),
+    ),
+    :rbpf_post_thresh => (
+        make_ch,
+        s -> Exp.RBPFTestIsolateController(P_w, rec_w, Int[];
+                                           prior = prior_diff,
+                                           budget = 2, policy = :max_downstream_risk,
+                                           max_delay = 2, exclude_pending = true,
+                                           isolation_policy = :posterior_threshold,
+                                           isolation_threshold = 0.45,
+                                           test_steps = 1:8, n_particles = 48),
+    ),
+    :smc2_risk => (
+        make_ch,
+        s -> Exp.SMC2TestIsolateController(A_w, Int[];
+                                           prior = prior_diff,
+                                           budget = 2, policy = :max_downstream_risk,
+                                           p_edge_prior = (2.0, 2.0), p_rec_prior = (2.0, 2.0),
+                                           max_delay = 2, exclude_pending = true,
+                                           isolation_policy = :positive_on_release,
+                                           test_steps = 1:8, n_theta = 24, n_state = 16,
+                                           init_seed = s),
+    ),
+]
+
+cmp = Exp.compare_surveillance_counterfactuals(
+    make_epi, scenarios, 8,
+    tr -> Float64(N_w - tr.true_states[end].counts.S);
+    replicates = 20, base_seed = 9300)
+
+println("Delayed & Corrupted Surveillance Counterfactuals (20 paired outbreaks, N = 14, lag ∈ {0,1,2}, 15% dropout):")
+for (j, nm) in enumerate(cmp.names)
+    @printf("  %-18s | mean ever-infected = %5.2f ± %4.2f | Δ vs no_control = %+5.2f ± %4.2f\n",
+            string(nm), cmp.means[j], cmp.ses[j],
+            cmp.diff_vs_first[j], cmp.se_diff_vs_first[j])
+end
+```
