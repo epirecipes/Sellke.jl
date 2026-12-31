@@ -1,5 +1,5 @@
 #!/usr/bin/env julia
-# Single-source manifest for the Sellke.jl 9-part, 35-vignette curriculum.
+# Single-source manifest for the Sellke.jl 9-part, 36-vignette curriculum.
 # Running `julia vignettes/manifest.jl` validates file presence and regenerates
 # both `vignettes/index.qmd` and `docs/src/vignettes.md`.
 
@@ -302,6 +302,13 @@ const VIGNETTE_PARTS = [
                 "Exact fixed-lag `LagAwareRBPF` & zero-reweight-bias `LagAwareSMC2` (`commit_finalized!`), stochastic turnaround `delay_weights` & missing-at-random `drop_prob` in `IndividualTestingChannel`, non-retroactive causal isolation replay, `exclude_pending` lab-queue deduplication, `:posterior_threshold` vs. `:positive_on_release` counterfactuals",
                 "33, 34",
             ),
+            VignetteEntry(
+                36,
+                "36_structural_causal_counterfactuals",
+                "Counterfactual Outbreak Replay, Direct vs. Herd Effects & Causal Attribution",
+                "Exact zero-rejection threshold bridge (`sellke_bridge_pmf`, `sample_sellke_bridge_thresholds`), Rung-3 abduction & replay (`abduct_final_size`, `abduct_timeseries`, `abduct_network_trajectory`, `counterfactual_replay`), finite-population direct vs. herd-immunity decomposition (`decompose_direct_indirect`), Probabilities of Causation & coupling audits (`probabilities_of_causation`, `causal_coupling_audit`)",
+                "3, 6, 12, 19–20, 25",
+            ),
         ],
     ),
 ]
@@ -314,7 +321,7 @@ const GUIDE_SECTION = """
 | Core continuous & discrete simulation (`SellkeOrderStat`, `SellkeIndividual`, `SellkeHybrid`, `SellkeRTC`, `SellkeNetwork`, `SellkeDiscrete`, `SellkeChainBinomial`) | 1–2, 4–12, 15, 27, 29, 32 | Exact stochastic simulation on their documented model classes, verified against exact small-population transition-matrix checks (`03`, `28`, `31`) |
 | Exact small-population checks, Ball (1986) final sizes & policy-loss oracles | 3, 28, 31 | Exact finite-state probability distributions, sensitivities, and Bellman reward moments (`BigFloat` support for Ball final size) |
 | Continuous waning (`SellkeWaning`), low-rank mixing (`LowRankContact`, `build_epn`), Volterra limits | 9, 13, 18 | Validated individual-based solvers and large-population mean/Gaussian limits on their documented model classes (acyclic pathways for fluctuation bands; finite-step `dt`/`dt_max` numerical discretization) |
-| Coupling, Sobol' sensitivity, parameter gradients, cavities & rare-event sampling | 14, 19–23 | Unbiased score (autonomous Markov), auxiliary-path, cavity, and Rao–Blackwellized importance-sampling estimators, plus `O(h²)`-biased coupled finite differences; each vignette documents exact scope guards |
+| Coupling, Sobol' sensitivity, parameter gradients, cavities, rare-event sampling & structural causal counterfactuals | 14, 19–23, 36 | Unbiased score (autonomous Markov), auxiliary-path, cavity, and Rao–Blackwellized importance-sampling estimators, `O(h²)`-biased coupled finite differences, exact zero-rejection threshold-bridge abduction, mechanistic direct/indirect interference decomposition, and Fréchet–Hoeffding / Tian–Pearl attribution bounds |
 | Bayesian inference (non-centered, centered & interwoven MCMC / SMC) | 25, 26, 28 | `centered_da_mcmc` and `asis_sellke_mcmc` target closed single-driven-class Markovian models (`SellkeOrderStat`); `ncp_elliptical_slice`, `ncp_smc`, and `discrete_episode_mcmc` target closed homogeneous models mapped onto threshold, dwell, and branch random streams |
 | Marked lineages, network state-probability solvers & closed-loop delayed surveillance | 13, 24, 30, 33, 34, 35 | Specialized extensions for continuous-trait lineages, Dynamic Survival Analysis, Sharkey closures, ancestral-cutset message passing, exact network particle filtering, and coupled true/observed surveillance trajectories |
 
@@ -329,6 +336,7 @@ const GUIDE_SECTION = """
 - **Daily/discrete-time or Reed–Frost chain-binomial outbreaks:** `SellkeDiscrete()` or `SellkeChainBinomial()` (Vignettes 15, 27–28, 31–32).
 - **Fast deterministic curves or Gaussian fluctuation bands for large populations:** `to_volterra_flln` / `to_volterra_fclt`, `laplace_sellke_ode`, `DeterministicSellke`, or `qmc_ensemble` (Vignettes 16–18).
 - **Real-time network filtering and closed-loop testing/isolation under delayed lab results:** `rbpf_filter`, `DualTrajectory`, `LagAwareRBPF`, or `LagAwareSMC2` (Vignettes 33–35).
+- **Retrospective outbreak counterfactuals, direct vs. herd-immunity decomposition & causal attribution:** `abduct_final_size`, `abduct_timeseries`, `counterfactual_replay`, `decompose_direct_indirect`, or `causal_coupling_audit` (Vignette 36).
 """
 
 function validate_manifest(vignettes_dir::AbstractString)

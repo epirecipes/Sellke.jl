@@ -1,0 +1,309 @@
+---
+title: "36. Counterfactual Outbreak Replay, Direct vs. Herd Effects & Causal Attribution"
+subtitle: "Answer 'what if we had acted earlier on this outbreak?' and separate direct vaccine protection from herd immunity—using the exact same Sellke model"
+engine: julia
+julia:
+  exeflags: ["--project=."]
+execute:
+  warning: false
+  freeze: auto
+---
+
+## Overview
+
+Epidemic modeling routinely asks **prospective** policy questions (*"On average across future outbreaks, how many cases will vaccination prevent?"*). Public health decision-makers and outbreak investigators also need answers to two much harder **causal** questions:
+
+1. **Retrospective counterfactuals (Pearl's Rung 3):** *"Given the noisy outbreak we actually observed, what is the probability that locking down five days earlier would have stopped it from becoming a major wave?"*
+2. **Interference decomposition (direct vs. herd immunity):** *"When we vaccinate half a population—or target central hubs in a contact network—how much of the drop in cases comes from directly protecting treated people versus indirectly shielding everyone else through herd immunity?"*
+
+In a standard Gillespie simulator, retrospective counterfactuals are awkward to even define because every random draw is tied to the global event order and total rate. In **`Sellke.jl`**, every individual already has their own intrinsic exposure threshold $Q_i \sim \mathrm{Exp}(1)$ and intrinsic waiting time $D_j$, separated cleanly from the transmission rates and `@interventions`. That means **your existing Sellke model is already a Structural Causal Model**:
+
+- **`abduct_final_size` & `abduct_timeseries`:** Infer the posterior distribution of latent thresholds, waiting times, and parameters $(Q, D, \theta) \mid Y_{\text{obs}}$ given an observed outbreak—using an exact zero-rejection threshold bridge for exact or under-reported final sizes and tempered non-centered SMC for noisy incidence time series.
+- **`counterfactual_replay`:** Replay those exact abducted latent worlds under any counterfactual `@interventions` or parameter change to compute posterior causal effects and the probability that an intervention would have prevented a major wave.
+- **`decompose_direct_indirect`:** Hold the factual cumulative force of infection $\Lambda_{-i}^{(0)}$ fixed to partition any protective intervention into **Natural Direct Effect** (direct protection), **Natural Indirect Effect** (herd immunity), and four exact individual causal strata—on both well-mixed non-exponential models and contact networks/households.
+- **`probabilities_of_causation` & `causal_coupling_audit`:** Compute Probabilities of Necessity and Sufficiency (`PN`, `PS`, `PNS`) alongside exact Fréchet–Hoeffding / Tian–Pearl partial-identification bounds, transparently auditing which causal conclusions are forced by monotonicity and which depend on the latent noise coupling.
+
+```{julia}
+using Catalyst, Distributions, Graphs, Random, SciMLBase, Sellke, Statistics
+```
+
+---
+
+## 1. Exact Zero-Rejection Threshold Bridge & Abduction Consistency
+
+Suppose an outbreak has already occurred in a closed population, and we observe its final size $Z = z_{\text{obs}}$ (or an under-reported case count $Y_{\text{obs}} \sim \mathrm{Binomial}(Z, \rho)$). Given candidate infectious durations $D$ generating cumulative force-of-infection levels $L_0 \le L_1 \le \dots \le L_{S_0}$, the event $\{Z = z\}$ is equivalent to:
+
+$$
+Q_{(1)} \le L_0,\; Q_{(2)} \le L_1,\; \dots,\; Q_{(z)} \le L_{z-1}, \quad \text{and} \quad Q_{(z+1)} > L_z.
+$$
+
+Instead of rejecting millions of simulated outbreaks until one matches $z_{\text{obs}}$, `sellke_bridge_pmf` and `sample_sellke_bridge_thresholds` use a strictly nonnegative log-space Binomial dynamic program to compute the exact probability $P(Z = z \mid D)$ and backward-sample the exact conditional order statistics $Q_{(1)} < \dots < Q_{(S_0)}$ with **100% acceptance**.
+
+Let us verify this directly via the **Law of Total Counterfactual Expectation** on a small SIR population ($S_0 = 8, I_0 = 1$) where `ball_final_size_exact` gives the exact final-size probabilities $P_{a_0}(Z = z)$ and exact counterfactual mean $\mathbb{E}[Z(a_1)]$:
+
+$$
+\sum_{z=0}^{S_0} P_{a_0}(Z = z)\,\mathbb{E}\!\bigl[Z(a_1) \mid Z(a_0) = z\bigr] \;=\; \mathbb{E}\bigl[Z(a_1)\bigr].
+$$
+
+```{julia}
+sir = @reaction_network begin
+    β / N, S + I --> 2I
+    γ, I --> R
+end
+
+S0, I0 = 8, 1
+u0 = [:S => S0, :I => I0, :R => 0]
+prob_base = SellkeProblem(sir, u0, (0.0, Inf), [:β => 0.45, :γ => 0.25, :N => Float64(S0 + I0)])
+prob_cf   = remake(prob_base; p = [:β => 0.25])
+
+ball_base = ball_final_size_exact(S0, I0, 0.45, Float64(S0 + I0), Exponential(4.0))
+ball_cf   = ball_final_size_exact(S0, I0, 0.25, Float64(S0 + I0), Exponential(4.0))
+exact_E_cf = sum(z * ball_cf[z + 1] for z in 0:S0)
+
+weighted_cf = let acc = 0.0
+    println("z_obs | P_exact(Z=z) | Bridge P̂(Z=z) | E[Z_cf | Z_fact=z]")
+    println("------+--------------+---------------+-------------------")
+    for z in 0:S0
+        abd = abduct_final_size(prob_base, z; n_particles = 250, esscher_tilt = false, seed = 100 + z)
+        cf  = counterfactual_replay(abd, prob_cf, sol -> S0 - sol[:S][end]; alg = SellkeOrderStat())
+        acc += ball_base[z + 1] * cf.counterfactual_mean
+        println(lpad(z, 5), " | ",
+                lpad(round(ball_base[z + 1]; digits = 4), 12), " | ",
+                lpad(round(exp(abd.log_evidence); digits = 4), 13), " | ",
+                lpad(round(cf.counterfactual_mean; digits = 3), 17))
+    end
+    acc
+end
+println("\nLaw of Total Counterfactual Expectation check:")
+println("  ∑_z P_base(z) * E[Z_cf | Z_fact=z] = ", round(weighted_cf; digits = 4))
+println("  Exact Ball (1986) E[Z_cf]          = ", round(exact_E_cf; digits = 4))
+```
+
+Notice two things:
+1. Every row's marginal likelihood `exp(abd.log_evidence)` matches the exact Ball (1986) probability, with zero rejection.
+2. Averaging the abducted counterfactual expectation over all factual outcomes $z = 0 \dots 8$ recovers the exact Rung-2 counterfactual mean $\mathbb{E}[Z(a_1)]$.
+
+---
+
+## 2. Retrospective Counterfactual on an Under-Reported Non-Exponential SEIR Outbreak
+
+Now suppose a realistic Gamma–Weibull SEIR outbreak occurs in a facility of 30 people ($S_0 = 29, I_0 = 1$), and surveillance only detects each case with probability $\rho = 0.6$ (`BinomialReporting(0.6)`), reporting **9 cases** (`y_obs = 9`) while the true transmission rate $\beta$ is uncertain ($\beta \sim \mathrm{Uniform}(0.25, 0.85)$).
+
+With `abduct_final_size` and `counterfactual_replay`, we simultaneously infer the posterior over $(\beta, Z, Q, D) \mid Y_{\text{obs}} = 9$ and ask: **what would have happened if a 65% transmission reduction had started on day 5?**
+
+```{julia}
+seir = @sellke_network begin
+    @parameters β σ k_E α_I λ_I N
+    β / N, S + I --> E + I
+    ~ Gamma(k_E, 1 / (k_E * σ)), E --> I
+    ~ Weibull(α_I, λ_I), I --> R
+end
+
+u0_s = [:S => 29, :E => 0, :I => 1, :R => 0]
+p_s  = [:β => 0.50, :σ => 0.4, :k_E => 3.0, :α_I => 2.2, :λ_I => 4.0, :N => 30.0]
+prob_seir = SellkeProblem(seir, u0_s, (0.0, 200.0), p_s)
+
+abd_seir = abduct_final_size(
+    prob_seir, 9;
+    obs_model = BinomialReporting(0.6),
+    param_priors = [:β => Uniform(0.25, 0.85)],
+    n_particles = 300,
+    seed = 42,
+)
+
+post_β = sum(abd_seir.weights[i] * abd_seir.param_samples[i, 1] for i in 1:300)
+post_Z = sum(abd_seir.weights[i] * abd_seir.worlds[i].factual_final_size for i in 1:300)
+println(abd_seir)
+println("Posterior E[β | Y_obs = 9] = ", round(post_β; digits = 3))
+println("Posterior E[Z | Y_obs = 9] = ", round(post_Z; digits = 2), " true infections")
+
+iv_day5 = @interventions begin
+    early_control = scale_param(:β, 0.35; during = (5.0, 200.0))
+end
+
+cf_seir = counterfactual_replay(
+    abd_seir, iv_day5,
+    sol -> 29 - sol[:S][end];
+    event_fn = sol -> (29 - sol[:S][end]) >= 12,
+)
+println()
+println(cf_seir)
+```
+
+---
+
+## 3. Abducting Latent Worlds from Noisy Case-Count Time Series
+
+When you have a **time series** of noisy surveillance counts rather than just a final tally, `abduct_timeseries` runs adaptively tempered non-centered SMC over `GaussianSellkeNoise` and returns replayable posterior latent worlds. You can then apply any alternative timed intervention to those exact abducted trajectories:
+
+```{julia}
+u0_ts = [:S => 24, :I => 2, :R => 0]
+p_ts  = [:β => 0.65, :γ => 0.20, :N => 26.0]
+prob_ts = SellkeProblem(sir, u0_ts, (0.0, 20.0), p_ts)
+obs_model = BinomialReporting(0.75)
+edges = collect(0.0:4.0:20.0)
+
+sol_actual = solve(prob_ts, SellkeOrderStat(); noise = SellkeNoise(314, 1))
+obs_data = observe(obs_model, sol_actual; times = edges, species = :S, mode = :incidence, rng = Xoshiro(314))
+println("Observed 4-day reported case counts: ", obs_data.counts,
+        " (true final size = ", 24 - sol_actual[:S][end], ")")
+
+abd_ts = abduct_timeseries(
+    prob_ts, obs_model, obs_data;
+    species = :S, mode = :incidence,
+    n_particles = 64, n_rejuv = 1, seed = 11,
+)
+
+iv_day3 = @interventions begin
+    day3_control = scale_param(:β, 0.30; during = (3.0, 20.0))
+end
+cf_ts = counterfactual_replay(abd_ts, iv_day3, sol -> 24 - sol[:S][end])
+println(cf_ts)
+```
+
+---
+
+## 4. Separating Direct Protection from Herd Immunity (`decompose_direct_indirect`)
+
+In infectious disease epidemiology, vaccinating person $j$ also shields unvaccinated person $i$ by lowering the external force of infection $\Lambda_{-i}(t)$ (causal **interference**). On every simulated world $u$, `Sellke.jl` evaluates four exact indicators for each susceptible individual $i$:
+
+- $Y_i^{(0,0)} = \mathbf{1}\{s_i^{(0)} \Lambda_{-i}^{(0)} \ge Q_i\}$ (factual world),
+- $Y_i^{(1,0)} = \mathbf{1}\{s_i^{(1)} \Lambda_{-i}^{(0)} \ge Q_i\}$ (direct protection only, holding external exposure fixed at $\Lambda_{-i}^{(0)}$),
+- $Y_i^{(0,1)} = \mathbf{1}\{s_i^{(0)} \Lambda_{-i}^{(1)} \ge Q_i\}$ (herd immunity only, holding personal susceptibility at $s_i^{(0)}$),
+- $Y_i^{(1,1)} = \mathbf{1}\{s_i^{(1)} \Lambda_{-i}^{(1)} \ge Q_i\}$ (full counterfactual world).
+
+This yields the exact finite-population pathwise identity:
+
+$$
+\underbrace{Y_i^{(1,1)} - Y_i^{(0,0)}}_{\text{Total Effect (TE)}}
+= \underbrace{Y_i^{(1,0)} - Y_i^{(0,0)}}_{\text{Natural Direct (NDE)}}
++ \underbrace{Y_i^{(1,1)} - Y_i^{(1,0)}}_{\text{Natural Indirect / Herd (NIE)}},
+$$
+
+and partitions every susceptible person into four mutually exclusive causal strata: **always-escaper**, **directly protected**, **indirectly protected (herd-saved)**, and **always-infected** (with zero defiers under monotone protection).
+
+### 4a. Well-Mixed Population vs. Exact Analytical Large-$N$ Fixed Point
+
+```{julia}
+R0, v, ve_s, ve_i = 2.5, 0.5, 0.6, 0.3
+N_big, I0_big = 1500, 15
+S0_big = N_big - I0_big
+prob_big = SellkeProblem(sir, [:S => S0_big, :I => I0_big, :R => 0], (0.0, Inf),
+                         [:β => R0 * 0.2, :γ => 0.2, :N => Float64(N_big)])
+
+dec_wm = decompose_direct_indirect(prob_big; coverage = v, ve_sus = ve_s, ve_inf = ve_i,
+                                   n_replicates = 200, seed = 42)
+println(dec_wm)
+
+# Compare against exact large-N Sellke fixed-point equations
+f_init, f_sus = I0_big / N_big, S0_big / N_big
+Λ0_ex, Λ1_ex = let L0 = 1.0, L1 = 1.0
+    for _ in 1:60
+        L0 = R0 * (f_init + f_sus * (1 - exp(-L0)))
+        L1 = R0 * (f_init + f_sus * ((1 - v) * (1 - exp(-L1)) +
+                                     v * (1 - ve_i) * (1 - exp(-(1 - ve_s) * L1))))
+    end
+    (L0, L1)
+end
+println("Analytical large-N check:")
+println("  Treated NDE   : sim = ", round(dec_wm.treated.nde; digits = 4),
+        "  vs exact = ", round((1 - exp(-(1 - ve_s) * Λ0_ex)) - (1 - exp(-Λ0_ex)); digits = 4))
+println("  Treated NIE   : sim = ", round(dec_wm.treated.nie; digits = 4),
+        "  vs exact = ", round((1 - exp(-(1 - ve_s) * Λ1_ex)) - (1 - exp(-(1 - ve_s) * Λ0_ex)); digits = 4))
+println("  Untreated NIE : sim = ", round(dec_wm.untreated.nie; digits = 4),
+        "  vs exact = ", round((1 - exp(-Λ1_ex)) - (1 - exp(-Λ0_ex)); digits = 4),
+        "  (untreated NDE = ", dec_wm.untreated.nde, " identically)")
+```
+
+### 4b. Targeted Hub Vaccination vs. Spoke Vaccination on a Contact Network
+
+The exact same function works on explicit contact networks (`NetworkContact`) and `Households`. Here we build a 30-node hub-and-ring network (node 1 is the central hub connected to everyone, nodes 2–30 also form a ring) with an outbreak starting at spoke node 2, and compare **vaccinating just 1 person**: the central hub (`[1]`) vs. a distant spoke (`[15]`):
+
+```{julia}
+sir_net = @reaction_network begin
+    β, S + I --> 2I
+    γ, I --> R
+end
+
+N_hub = 30
+g_hub = star_graph(N_hub)
+for i in 2:(N_hub - 1)
+    add_edge!(g_hub, i, i + 1)
+end
+add_edge!(g_hub, N_hub, 2)
+c_hub = NetworkContact(g_hub)
+
+prob_hub = SellkeProblem(sir_net, [:S => N_hub - 1, :I => 1, :R => 0], (0.0, Inf),
+                         [:β => 0.35, :γ => 0.25])
+
+dec_hub   = decompose_direct_indirect(prob_hub; contact = c_hub, initial_infected = [2],
+                                      treated = [1], ve_sus = 0.9, n_replicates = 300, seed = 88)
+dec_spoke = decompose_direct_indirect(prob_hub; contact = c_hub, initial_infected = [2],
+                                      treated = [15], ve_sus = 0.9, n_replicates = 300, seed = 88)
+
+println("Single-dose targeting comparison on 30-node hub-and-ring network:")
+println("  Vaccinate HUB   [1]  -> Total ΔAR = ", round(100 * dec_hub.total_effect; digits = 1),
+        "%, untreated herd spillover (NIE) = ", round(100 * dec_hub.untreated.nie; digits = 1), "%")
+println("  Vaccinate SPOKE [15] -> Total ΔAR = ", round(100 * dec_spoke.total_effect; digits = 1),
+        "%, untreated herd spillover (NIE) = ", round(100 * dec_spoke.untreated.nie; digits = 1), "%")
+```
+
+Vaccinating a single central hub cuts attack rates across all 28 **unvaccinated** people dramatically through pure indirect herd spillover, whereas vaccinating a peripheral spoke mainly protects only that one individual.
+
+---
+
+## 5. Probabilities of Causation & Auditing Coupling Sensitivity
+
+For any binary outbreak event $E$ (such as *"major outbreak: $Z \ge 8$"*), Rung-2 marginal probabilities $(p_0, p_1)$ alone only bound Pearl's Probabilities of Causation (`PNS`, `PN`, `PS`) inside the exact **Fréchet–Hoeffding / Tian–Pearl interval**:
+
+$$
+\max(0, p_0 - p_1) \;\le\; \mathrm{PNS} \;\le\; \min(p_0, 1 - p_1).
+$$
+
+Under monotone interventions, Sellke couplings (`:order_stat`, `:individual`) enforce pathwise monotonicity ($P(\text{defier}) = 0$), collapsing `PNS`, `PN`, and `PS` to their exact lower bounds. `causal_coupling_audit` runs all four couplings side by side so you can verify **Rung-2 coupling invariance** ($p_0, p_1, \text{ATE}$) while explicitly checking how Rung-3 attribution behaves across couplings:
+
+```{julia}
+prob_b = SellkeProblem(sir, [:S => 20, :I => 1, :R => 0], (0.0, Inf),
+                       [:β => 0.55, :γ => 0.25, :N => 21.0])
+prob_a = remake(prob_b; p = [:β => 0.32])
+major_outbreak = u -> (20 - u[1]) >= 8
+
+audit = causal_coupling_audit(
+    prob_b, prob_a, major_outbreak;
+    couplings = [:order_stat, :individual, :split, :independent],
+    n_replicates = 500, seed = 33,
+)
+
+println("Coupling     |   p0   |   p1   |  ATE   |  PNS   | Tian-Pearl PNS bounds |   PN   | P(defier)")
+println("-------------+--------+--------+--------+--------+-----------------------+--------+----------")
+for row in audit
+    r = row.result
+    println(rpad(string(row.coupling), 12), " | ",
+            lpad(round(r.p0; digits = 3), 6), " | ",
+            lpad(round(r.p1; digits = 3), 6), " | ",
+            lpad(round(r.ate; digits = 3), 6), " | ",
+            lpad(round(r.pns; digits = 3), 6), " | [",
+            lpad(round(r.pns_bounds[1]; digits = 3), 6), ", ",
+            lpad(round(r.pns_bounds[2]; digits = 3), 6), "]      | ",
+            lpad(round(r.pn; digits = 3), 6), " | ",
+            lpad(round(r.p_defier; digits = 3), 9))
+end
+```
+
+---
+
+## Summary & Scope Notes
+
+- **`abduct_final_size`** uses the exact $O(z^3)$ log-space Binomial threshold bridge for autonomous single-driven-class closed homogeneous models (SIR, non-exponential SEIR, multi-stage chains, `@branch`, exact or noisy final-size reporting, fixed or uncertain parameters). For time-varying factual models or incidence time series, use **`abduct_timeseries`**.
+- **`abduct_network_trajectory`** abducts exact per-node thresholds on time-homogeneous `NetworkContact` and `Households` trajectories (point-mass thresholds in continuous time, truncated exponentials in discrete time).
+- **`decompose_direct_indirect`** works on well-mixed models (including non-exponential waiting times and intrinsic `[susceptibility]` heterogeneity) and on `NetworkContact` and `Households`, subtracting each individual's own infectious contribution so finite-population cross-world evaluations never allow self-infection.
+- **`causal_coupling_audit`** makes structural assumptions transparent: Rung-2 quantities (`p0`, `p1`, `ATE`) are invariant across couplings, while Rung-3 quantities (`PNS`, `PN`, `PS`) depend on monotonicity and are always reported alongside their exact Fréchet–Hoeffding / Tian–Pearl bounds.
+
+## References
+
+- Ball, F. (1986). A unified approach to the distribution of total size and total area under the trajectory of infectives in epidemic models. *Advances in Applied Probability*, 18(2), 289–310.
+- Halloran, M. E., & Struchiner, C. J. (1995). Causal inference in infectious diseases. *Epidemiology*, 6(2), 142–151.
+- Hudgens, M. G., & Halloran, M. E. (2008). Toward causal inference with interference. *Journal of the American Statistical Association*, 103(482), 832–842.
+- Pearl, J. (2009). *Causality: Models, Reasoning, and Inference* (2nd ed.). Cambridge University Press.
+- Sellke, T. (1983). On the asymptotic distribution of the size of a stochastic epidemic. *Journal of Applied Probability*, 20(2), 390–394.
+- Tian, J., & Pearl, J. (2000). Probabilities of causation: Bounds and identification. *Annals of Mathematics and Artificial Intelligence*, 28(1–4), 287–313.

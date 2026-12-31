@@ -52,6 +52,7 @@ include("oracles.jl")
 include("gradients.jl")
 include("discrete_methods.jl")
 include("discrete_oracle_control.jl")
+include("causal_scm.jl")
 include("plotting.jl")
 include("experimental.jl")
 
@@ -160,6 +161,13 @@ export SellkeMetadataKey, SellkeSystemMetadata, FlowSpec,
        discrete_boundary_gradient, discrete_score_gradient, discrete_weak_derivative_gradient,
        draw_truncated_exp, discrete_competing_exit, discrete_episode_mcmc,
        discrete_dkw_band, verify_discrete_dkw_coverage, discrete_fluctuation_covariance,
-       discrete_network_sir_cavity
+       discrete_network_sir_cavity,
+       sellke_bridge_logprob, sellke_bridge_pmf, sample_sellke_bridge_thresholds,
+       AbductedSellkeNoise, AbductedWorld, AbductionResult, Rung3CounterfactualResult,
+       abduct_final_size, abduct_timeseries, abduct_network_trajectory,
+       counterfactual_replay,
+       InterferenceDecompositionResult, decompose_direct_indirect,
+       CausationProbabilitiesResult, CouplingCausalRow,
+       probabilities_of_causation, causal_coupling_audit
 
 end # module Sellke
