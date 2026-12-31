@@ -1,19 +1,23 @@
 # Sellke.jl Documentation
 
-**Sellke.jl** implements the Sellke construction and its modern extensions for exact stochastic epidemic simulation, variance-reduced coupling, and likelihood-free Bayesian inference on top of **Catalyst.jl** and **SciMLBase.jl**.
+**Sellke.jl** provides **one integrated computational framework** for stochastic epidemic modeling in Julia—built on **Catalyst.jl** and **SciMLBase.jl** using the Sellke construction and its modern extensions.
 
-## Overview Guides
+Instead of maintaining separate codebases for stochastic simulation, deterministic limits, policy counterfactuals, parameter gradients, Bayesian inference, and real-time surveillance control, **Sellke.jl** lets you write your epidemic model once and reuse that exact specification across every analysis.
 
-1. [Non-Markovian Models, `@sellke_network` & Initial Conditions](vignette_nonmarkovian.md)
-2. [Philox4x64 Coupling, `beta_interval`, Transmission Trees & Diagnostics](vignette_coupling_inference.md)
-3. [Continuous-Hazard Hybrid/CHV Inversion & Structured Populations](vignette_networks_hybrid.md)
+## Quick Overview Guides
 
-## Problem Converters & Target Inspection
+Start here for compact, copy-paste examples of the core workflows:
 
-When a model permits a faster non-Sellke representation (such as a well-mixed Markov CTMC via `JumpProcesses.jl`, an $O(1)$-in-$N$ chain-binomial `DiscreteProblem`, a mean-field `ODEProblem`, a chemical Langevin `SDEProblem`, or a `PDMPProblem`), inspect eligible targets with `convertible_types(prob)`:
+1. [Non-Exponential Models, `@sellke_network` & Mid-Outbreak Initialization](vignette_nonmarkovian.md)
+2. [Keyed Random Numbers, Paired Counterfactuals, Transmission Trees & Exact Inference](vignette_coupling_inference.md)
+3. [Time-Varying Hazards, Coupled ODEs, Contact Networks & Households](vignette_networks_hybrid.md)
+
+## Converting to Other SciML Solvers
+
+Whenever your model can also run on a faster external SciML solver—such as a well-mixed Markov jump process (`JumpProcesses.jl`), an $O(1)$-in-$N$ chain-binomial `DiscreteProblem`, a mean-field `ODEProblem`, a chemical Langevin `SDEProblem`, or a `PDMPProblem`—inspect eligible targets with `convertible_types(prob)` without rewriting your equations:
 
 ```julia
-rep = convertible_types(prob)          # displays exact, exact (Erlang), approximate & unsupported targets
+rep = convertible_types(prob)          # lists exact, exact (Erlang), approximate & unsupported targets
 jprob = JumpProblem(prob, SortingDirect(); expand_erlang = true)  # requires `using JumpProcesses`
 dprob = DiscreteProblem(prob; dt = 1.0)                           # O(1)-in-N chain-binomial
 sol_d = solve(dprob, SellkeChainBinomial())
@@ -21,10 +25,12 @@ oprob = ODEProblem(prob; expand_erlang = true)                    # mean-field O
 sprob = SDEProblem(prob; expand_erlang = true)                    # chemical Langevin SDE
 ```
 
-## Executable Quarto Vignettes
+## Executable Quarto Vignettes (35 Notebooks in 9 Parts)
 
-Browse the full 29-vignette, 8-part progressive curriculum on the [Vignettes](vignettes.md) page—covering:
-- **Parts I–II (Core Modeling, DSL & Hybrid PDMPs, 01–11):** basic SIR, structural classification, non-exponential DSLs, heterogeneity, `@for`/`@flow`/`@interventions`/`stratify`/observations, open populations & shedding, continuous waning immunity, continuous-hazard PDMPs/CHV, and competing clocks & stochastic Nisbet–Gurney models.
-- **Parts III–IV (Structured Networks, Converters & Scaling Limits, 12–18):** structured networks & households, low-rank mixing & EPNs, network cavity / message passing & exact deterministic scaling, problem converters, deterministic & QMC Sellke, Laplace-Sellke susceptibility calculus, and non-Markovian Volterra FLLN/FCLT.
-- **Parts V–VI (Coupling, Gradients, Rare Events & Inference, 19–26):** Philox4x64 coupling & Rao–Blackwellised final-size inference, global sensitivity & coupled counterfactuals, stochastic gradients & pathwise sensitivities, rare-event importance sampling, transmission trees, diagnostics & residuals, and non-centered Bayesian inference (`NCP-ESS`, `NCP-SMC`, `ASIS`).
-- **Parts VII–VIII (Discrete-Time Sellke & Applied Case Study, 27–29):** exact discrete-time Sellke & chain-binomial duality, discrete oracles, gradients, DKW bands & episode MCMC, and a congregate-facility mass asymptomatic testing & state-triggered control case study (`29_mass_asymptomatic_testing_and_control.qmd`).
+Browse the complete **35-vignette, 9-part** executable curriculum and solver-selection guide on the [Vignettes](vignettes.md) page:
+
+- **Parts I–II (01–11) — Model Building, Automatic Solvers, Waning & Hybrid Models:** SIR basics, automatic solver selection, exact small-population checks, realistic non-exponential waiting times, age/group mixing and individual variation, timed interventions and noisy surveillance, time-dependent durations and mid-flight treatments, waning immunity and shedding, continuous waning and immune boosting, seasonal forcing and coupled ODEs, and ecological resilience models.
+- **Parts III–IV (12–18) — Structured Populations, SciML Converters & Large-Population Limits:** Contact networks, households, multi-layer workplaces, spatial kernels, fast low-rank dense networks, correlated traits and percolation graphs, exact cavities and message passing, SciML converters, deterministic and quasi-Monte Carlo outbreak curves, Laplace-transform susceptibility and vaccine calculus, and exact non-exponential Volterra mean curves and Gaussian fluctuation bands.
+- **Parts V–VI (19–26) — Counterfactuals, Sensitivity, Gradients, Rare Events & Bayesian Inference:** Keyed random numbers and paired counterfactuals, comparing coupling strategies, global sensitivity analysis separating parameter uncertainty from intrinsic randomness, unbiased parameter gradients, rare-event tail probabilities down to $10^{-10}$, transmission trees and goodness-of-fit diagnostics, and Bayesian inference from noisy, delayed case counts (non-centered, centered, and interwoven MCMC / SMC).
+- **Parts VII–VIII (27–30) — Discrete-Time Epidemics, Applied Facility Control & Lineages:** Exact discrete-time and Reed–Frost epidemics from the same model, discrete exact checks, unbiased discrete gradients and discrete MCMC, congregate-facility mass asymptomatic testing and reactive control, and ReMASTER-style individual lineages, continuous traits, and pedigrees.
+- **Part IX (31–35) — Decision Oracles, Structured Discrete Control & Real-Time Closed-Loop Surveillance:** Action-indexed discrete decision oracles and policy losses, targeted channel interventions and exact household transmission trees, individual infection-probability closures (Sharkey ODEs and ancestral-cutset message passing) and exact network particle filtering, coupled true-vs-observed surveillance trajectories, and lag-aware real-time Bayesian surveillance under delayed, out-of-order, or missing lab tests.

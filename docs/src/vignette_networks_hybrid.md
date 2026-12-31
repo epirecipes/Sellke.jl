@@ -1,6 +1,8 @@
-# Vignette 3: Continuous-Hazard Hybrid/CHV Inversion & Structured Populations
+# Guide 3: Time-Varying Hazards, Contact Networks & Households
 
-## 1. Seasonal Forcing, Scheduled Interventions & Continuous PDMP Flows
+## 1. Seasonal Forcing, Scheduled Interventions & Continuous Coupled ODEs
+
+The same reaction-network syntax handles time-varying transmission rates (such as seasonal forcing), scheduled interventions, and coupled continuous ODE variables via `SellkeHybrid`—choosing between exact analytic/calendar inversion, numerical quadrature, or CHV inversion:
 
 ```julia
 using Catalyst, Distributions, QuadGK, Sellke
@@ -17,7 +19,9 @@ sol_quad = solve(prob, SellkeHybrid(QuadratureInversion()))
 sol_chv  = solve(prob, SellkeHybrid(CHVInversion(phantom_rate = 0.2)))
 ```
 
-## 2. Structured Populations: Networks, Two-Level Households & Spatial Kernels
+## 2. Structured Populations: Contact Networks & Two-Level Households
+
+Attach a `Graphs.jl` contact network, spatial kernel, multi-layer workplace/school structure, or two-level household structure to the exact same reaction network using `SellkeNetwork`:
 
 ```julia
 using Graphs

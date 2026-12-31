@@ -1,29 +1,69 @@
 # Sellke.jl
 
-Stochastic epidemic simulation, exact coupling, and likelihood-free inference in Julia via the **Sellke construction** and its modern extensions (non-exponential passage times, multi-type populations, households/networks, continuous-hazard PDMPs & CHV, transmission trees, and Rao–Blackwellised inference), extending **Catalyst.jl** and integrating with **SciMLBase.jl**.
+**One integrated computational framework for stochastic epidemic modeling in Julia**—built on **Catalyst.jl** and **SciMLBase.jl** using the Sellke construction and its modern extensions.
 
-## Key Features
+Most epidemic modeling projects end up split across incompatible scripts: one simulator for stochastic runs, another ODE or renewal solver for large populations, ad-hoc glue code for interventions and noisy surveillance, and a completely separate codebase for Bayesian inference or real-time control. **Sellke.jl** lets you **write your epidemic model once** and reuse that exact specification across every stage of an analysis—without rewriting equations or silently breaking assumptions.
 
-- **`@sellke_network` DSL extension of Catalyst.jl:** Strict superset of `Catalyst.@reaction_network` supporting multi-line `@parameters`/`@species` blocks (including numeric defaults, `[bounds = (lo, hi)]` validation, and parameters named `gamma`), compile-time `@for` indexed loops, `@description`, `@observables` indexing (`sol[:obs]`), declarative `@flow` continuous ODE states, `=>` (`only_use_rate`) arrows, non-exponential passage times (`~ Gamma`, `~ Weibull`, `~ LogNormal`, `~ Dirac`, mean/SD & mean/CV helpers `gamma_mean_cv`/`weibull_mean_sd`/`lognormal_mean_sd`, enabling-time-dependent `~ Dist(t)`, custom distributions), unified `(rate, ~ Dist)` / `[threshold = Dist]` physiological clocks, explicit branching-then-sojourn (`@branch`), species susceptibility/infectivity heterogeneity (`[susceptibility = ...]`, `[infectivity = ...]`), auxiliary counters (`[sellke_species = :counter]`), embedded `@interventions`, and age-of-infection kernels (`@infectivity`). Outputs a genuine `Catalyst.ReactionSystem` whose rates form a **moment-and-routing-matched Markovian surrogate** (preserving exact $R_0$ and deterministic final size for single-exit and `@branch` compartments without external competing exits, under constant within-compartment infectivity and closed homogeneous mixing—excluding age-dependent `@infectivity` kernels).
-- **Composable interventions, programmatic stratification & observation models:** Categorical-style `@interventions` / `InterventionProgram` (`scale_param`, `set_param`, `add_param`, `cap_param`, `floor_param`, `transfer_pop`, `pulse_pop`, algebraic overlap conflict checking with `compose_interventions`, automatic baseline restoration, and `lift_interventions`), programmatic multi-stratum model lifting (`stratify`, `stratify_map`) preserving non-exponential metadata and `@branch` routing, and declarative surveillance observation models (`BinomialReporting`, `PoissonReporting`, `NegativeBinomialReporting`, `PrevalenceSurvey`, `DelayedReporting`, `observe`, and AD-safe `observation_loglikelihood`).
-- **Zero-macro `[misc = (dwell = ...)]` tier:** Attach `:gamma`, `:weibull`, `:lognormal`, `:fixed`, or `:exponential` dwells directly on standard Catalyst `@reaction_network` models.
-- **Two-pass structural & parametric classifier (`classify` / `analyze_sellke` / `explain`):** Symbolically certifies Level-1 final-size eligibility (`L1.0`–`L1.7`), conservation-law normalizers, zero-pruning with `remake` revalidation (supporting partial parameter updates like `remake(prob; p = [:β => 0.8])`), proved shed-species extensions (`allow_shed_species = true`), non-downgraded equivalence contracts (`:counts`, `:labelled`, `:coupled`), and one-call diagnostic reports via `explain(prob)`.
-- **Seven exact simulation engines:**
-  1. `SellkeFinalSize()` — time-free $O(Z)$ lazy Rényi least-closure final size, severity, closed-form `beta_interval`, and unbiased Rao–Blackwellised `rao_blackwell_posterior`.
-  2. `SellkeIndividual()` — general well-mixed / multi-type trajectory engine with exact Level-1/Level-2 shared-noise replay, deterministic event-count rebasing, cause-conditioned Fenwick `TransmissionTree` (`to_newick`), and non-`:fresh` initial conditions (`GrowthAge(r)`, `:equilibrium`, `AgeDensity`, `InitialHistory`).
-  3. `SellkeOrderStat()` — $O(1)$-threshold-memory `:counts`-contract engine scaling to $N = 10^7+$.
-  4. `SellkeRTC()` — reference Anderson MNRM Random Time Change backend for general autonomous pure-jump Markov networks (`2X --> Y`, etc.).
-  5. `SellkeHybrid(inv)` / `SellkeRenewal(inv)` — continuous-hazard / PDMP / Kermack–McKendrick renewal engine with `CalendarTimeInversion`, `AnalyticInversion`, Veltz (2015) `CHVInversion`, `ThinningInversion`, `QuadratureInversion`, `ContinuousFlow`, and `ScheduledIntervention`.
-  6. `SellkeNetwork(contact)` — Bootsma & van Boven (2026) indexed min-heap engine for `NetworkContact` (`Graphs.jl`), `SpatialKernel`, `MultiLayer`, and exact two-level `Households`.
-  7. `SellkeDiscrete(; dt, hazard_mode, contact)` — exact discrete-time Sellke engine (Reed–Frost / chain-binomial `:probability` mode and `:exp_survival` mode with guaranteed nonnegative populations $u(t) \ge 0$, discrete renewal, open demography, `ScheduledIntervention`, `TransmissionTree`, and structured networks/households).
-- **Philox4x64 keyed quantile noise tape (`SellkeNoise`):** Zero-allocation 384-bit counter-based PRNG verified bit-for-bit against official Random123 KAT golden vectors with tail-safe `invlogccdf(d, -E)` dwell mapping.
-- **Problem converters & compatibility inspection (`convertible_types`):** Inspect which faster external SciML/ecosystem problem types a `SellkeProblem` can be converted to (`convertible_types(prob)` / `can_convert(prob, Target)`), with strict semantic guardrails and optional exact Erlang linear-chain (`expand_erlang = true`, for continuous-time targets) or moment-matched surrogate lowering via explicit constructors: `JumpProblem(prob, alg)` + `solve(prob, SortingDirect())` (via `JumpProcesses.jl` weakdep extension), `ODEProblem(prob)` (mean-field fluid limit + optional `ContinuousFlow`), `SDEProblem(prob)` (chemical Langevin), `DiscreteProblem(prob; dt)` + thread-safe `SellkeChainBinomial()` ($O(1)$-in-$N$ vectorized chain-binomial / Reed–Frost; $O(\mathrm{dt})$ negative-binomial approximation under `expand_erlang = true`), and `to_pdmp_problem(prob)` (with `phantom_rate` regularization via `PiecewiseDeterministicMarkovProcesses.jl`).
-- **Diagnostics & ecosystem bridges:** Right-censored `sellke_residuals`, exact CTMC `loglikelihood_jump_path`, differentiable non-Markovian individual-labelled `loglikelihood_sellke_path`, mid-flight quantile-carry `ScheduledIntervention(...; carry_autonomous = true)`, `SciMLBase` (`SellkeProblem`, `solve`, `remake`, zero-boilerplate `EnsembleProblem(prob)` with automatic Philox4x64 replicate advancement), `SymbolicIndexingInterface` (including multi-species indexing `sol[[:S, :I]]`), `RecipesBase`, and weak-dependency extensions for `JumpProcesses.jl`, `Graphs.jl`, `QuadGK.jl`, `OrdinaryDiffEqCore.jl`, `Phylodynamics.jl`, `ReproductiveNumbers.jl`, and `PiecewiseDeterministicMarkovProcesses.jl`.
-- **Experimental research modules (`Sellke.Experimental`):** Explicitly namespaced low-rank separable geometric clocks (`LowRankMixing`, `lowrank_final_size`) and mean-field Dynamic Survival Analysis (`DSASpec`, `dsa_survival_curve`, `dsa_loglikelihood`).
+## What You Can Do With One Model
 
-## Vignettes (Quarto + Julia)
+- **Write realistic models concisely (`@sellke_network`):** A strict superset of `Catalyst.@reaction_network` with Gamma, Weibull, LogNormal, fixed, or time-dependent waiting times (`~ Dist`, `~ Dist(t)`), explicit outcome branching (`@branch`), age/group loops (`@for`) and programmatic stratification (`stratify`), individual susceptibility and infectivity variation, continuous waning immunity (`@susceptibility`), viral-load curves (`@infectivity`), coupled continuous ODE variables (`@flow`), scheduled or state-triggered interventions (`@interventions`), ReMASTER-style parent–child lineage syntax, and noisy delayed surveillance models (`observe`, AD-safe `observation_loglikelihood`). Standard Catalyst models also work directly via `[misc = (dwell = ...)]`.
+- **Automatic solver selection & exact verification:** `SellkeAuto()` inspects your model (`explain(prob)`) and picks the fastest exact solver—from time-free exact final sizes (`final_size`), large-population count solvers (`SellkeOrderStat`, scaling to $N = 10^7+$), and individual-tracking solvers (`SellkeIndividual`), to time-varying/coupled-ODE hybrid solvers (`SellkeHybrid`), continuous waning (`SellkeWaning`), contact networks/households/spatial kernels/low-rank dense matrices (`SellkeNetwork`, `simulate_lowrank`), and exact discrete-time or Reed–Frost outbreaks (`SellkeDiscrete`). Small-population exact CTMC, DTMC, Ball (1986) final-size, and Bellman policy-loss checks let you verify every simulator directly against exact probability distributions.
+- **Deterministic limits & SciML interoperability without rewriting:** Derive exact large-population mean curves and Gaussian fluctuation bands for non-exponential models (`to_volterra_flln`, `to_volterra_fclt`), compute herd immunity and vaccine impact via Laplace transforms (`laplace_final_size`, `laplace_sellke_ode`), eliminate simulation noise with deterministic or quasi-Monte Carlo Sellke trajectories (`DeterministicSellke`, `qmc_ensemble`), or inspect and convert safely (`convertible_types(prob)`) to `JumpProblem` (`JumpProcesses.jl`), `ODEProblem`, `SDEProblem`, `DiscreteProblem` (`SellkeChainBinomial`), and `PDMPProblem`.
+- **Paired counterfactuals, sensitivity, gradients & rare events:** Keyed Philox4x64 random numbers (`SellkeNoise`) make ensembles thread-invariant and let you compare interventions on the exact same simulated outbreaks (`compare_interventions`, `retrospective_counterfactual`, split coupling). From the same model you can separate parameter uncertainty from intrinsic outbreak randomness (`sellke_sobol`), compute unbiased parameter gradients (`score_function_gradient`, `auxiliary_path_gradient`, `discrete_weak_derivative_gradient`), and estimate ultra-rare spillover or tail probabilities down to $10^{-10}$ in seconds (`rare_event_final_size`).
+- **Transmission trees, Bayesian inference & real-time closed-loop surveillance:** Record who-infected-whom transmission trees without perturbing simulations (`to_newick`, `Phylodynamics.jl`), check model fit with right-censored residuals (`sellke_residuals`), and fit stochastic non-exponential models directly to noisy, delayed case counts (`rao_blackwell_posterior`, `ncp_elliptical_slice`, `ncp_smc`, `centered_da_mcmc`, `asis_sellke_mcmc`, `discrete_episode_mcmc`). On contact networks, bridge fast individual infection-probability closures (Sharkey ODEs and ancestral-cutset message passing) with exact network particle filtering (`rbpf_filter`, `LagAwareRBPF`, `LagAwareSMC2`) and modular coupled true-vs-observed surveillance trajectories (`DualTrajectory`) that handle delayed, out-of-order, or missing lab tests.
 
-A 29-vignette, 8-part progressive executable Quarto curriculum (`vignettes/01_sir_basics.qmd` through `vignettes/29_mass_asymptomatic_testing_and_control.qmd`) walks from basic SIR modeling, non-exponential DSLs, heterogeneity, waning immunity, and hybrid PDMPs/CHV to structured networks & households, converters, deterministic/QMC & Laplace-Sellke theory, Volterra FLLN/FCLT scaling limits, coupling & global sensitivity, gradient estimation & cavity marginalization, rare-event importance sampling, transmission trees, non-centered Bayesian inference (`ncp_elliptical_slice`, `ncp_smc`, `centered_da_mcmc`, `asis_sellke_mcmc`), discrete-time Sellke theory & inference, and an applied congregate-facility mass asymptomatic testing & state-triggered control case study. See `vignettes/index.qmd` for the full curriculum and prerequisites. To render locally:
+## Quick Start
+
+Write an SEIR model with realistic Gamma latent and Weibull infectious periods once, then run exact final-size calculation, full individual simulation with a transmission tree, and exact Bayesian inference on the same model:
+
+```julia
+using Catalyst, Distributions, Sellke
+
+# 1. Define the non-exponential SEIR model once
+seir = @sellke_network begin
+    @parameters β σ k_E α_I λ_I N
+    β / N, S + I --> E + I
+    ~ Gamma(k_E, 1 / (k_E * σ)), E --> I
+    ~ Weibull(α_I, λ_I), I --> R
+end
+
+u0 = [:S => 95, :E => 0, :I => 5, :R => 0]
+p  = [:β => 0.5, :σ => 0.3, :k_E => 3.0, :α_I => 2.0, :λ_I => 4.0, :N => 100.0]
+
+# 2. Exact time-free final size (no need to simulate event times)
+noise = SellkeNoise(42, 1)
+fs = final_size(seir, u0, p; noise = noise)
+
+# 3. Pathwise-identical full outbreak trajectory + transmission tree
+prob = SellkeProblem(seir, u0, (0.0, Inf), p; noise = noise, equivalence = :coupled)
+sol  = solve(prob, SellkeIndividual(); save_transmission_tree = true)
+nwk  = to_newick(sol.transmission_tree)
+
+# 4. Exact Bayesian posterior on β from an observed final size (zero ABC tolerance error)
+rb = rao_blackwell_posterior(seir, u0, p, fs.total_infected, Uniform(0.05, 1.5), 2_000)
+```
+
+## Technical Guarantees & Ecosystem Integration
+
+- **Exactness & guardrails:** `@sellke_network` lowers to a genuine `Catalyst.ReactionSystem` whose rates form a moment-and-routing-matched Markovian surrogate (preserving exact $R_0$ and deterministic final size for single-exit and `@branch` compartments without external competing exits under constant within-compartment infectivity and closed homogeneous mixing). Converters (`convertible_types(prob)`) enforce strict semantic checks before exporting to `JumpProcesses.jl`, `ODEProblem`, `SDEProblem`, or `DiscreteProblem`, with explicit opt-in for exact Erlang stage expansion (`expand_erlang = true`) or Markov surrogates.
+- **Reproducible keyed randomness:** Every native solver consumes a zero-allocation 384-bit Philox4x64 random stream (`SellkeNoise`, verified bit-for-bit against Random123 test vectors) with tail-safe quantile inversion, enabling exact solver-to-solver coupling and thread-invariant `EnsembleProblem` runs.
+- **SciML & Julia ecosystem bridges:** Integrates cleanly with `SciMLBase` (`SellkeProblem`, `solve`, `remake`, `EnsembleProblem`), `SymbolicIndexingInterface` (`sol[:S]`, `sol[[:S, :I]]`), `RecipesBase`, and weak-dependency extensions for `JumpProcesses.jl`, `Graphs.jl`, `QuadGK.jl`, `OrdinaryDiffEqCore.jl`, `Phylodynamics.jl`, `ReproductiveNumbers.jl`, and `PiecewiseDeterministicMarkovProcesses.jl`.
+
+## Vignettes (35 Executable Quarto Notebooks)
+
+A **35-vignette, 9-part** executable Quarto curriculum (`vignettes/01_sir_basics.qmd` through `vignettes/35_lag_aware_rbpf_smc2_surveillance.qmd`) walks step by step through the entire framework:
+
+- **Part I (01–06):** Foundations, automatic solver selection, exact small-population checks, realistic non-exponential waiting times, heterogeneity, interventions, stratification & surveillance reporting.
+- **Part II (07–11):** Time-dependent waiting times, mid-flight treatments, waning immunity, demography, environmental shedding, continuous waning & immune boosting, time-varying hazards, coupled ODEs & ecological resilience.
+- **Part III (12–14):** Contact networks, households, multi-layer workplaces, spatial kernels, fast low-rank dense matrices, correlated traits, percolation graphs, exact cavities & message passing.
+- **Part IV (15–18):** Converting to other SciML solvers (`JumpProcesses`, ODEs, SDEs), deterministic & quasi-Monte Carlo outbreak curves, Laplace-transform susceptibility & vaccine calculus, and large-population Volterra mean curves & fluctuation bands.
+- **Part V (19–23):** Keyed random numbers, paired policy counterfactuals, coupling strategies, global sensitivity analysis, unbiased parameter gradients & rare-event probabilities down to $10^{-10}$.
+- **Part VI (24–26):** Transmission trees, goodness-of-fit diagnostics, survival likelihoods & Bayesian inference from noisy, delayed case counts (non-centered, centered, and interwoven MCMC / SMC).
+- **Part VII (27–28):** Discrete-time and Reed–Frost epidemics from the same model, exact discrete checks, unbiased discrete gradients, finite-sample bounds & discrete MCMC.
+- **Part VIII (29–30):** Applied facility mass-testing & reactive control workflows, and individual lineages, continuous traits & pedigrees.
+- **Part IX (31–35):** Exact discrete decision oracles & policy losses, targeted interventions on discrete networks and households, individual infection-probability closures & network particle filtering, coupled true-vs-observed surveillance trajectories, and real-time Bayesian surveillance under delayed and dropped lab tests.
+
+See `vignettes/index.qmd` for the full curriculum table and solver guide. To render the vignettes locally:
 
 ```bash
 cd vignettes
@@ -44,35 +84,6 @@ julia --project=benchmark/env_pdmp  benchmark/run_pdmp_ref.jl
 julia --project=benchmark/env_delay -e 'using Pkg; Pkg.instantiate()'
 julia --project=benchmark/env_delay benchmark/run_delay_ref.jl
 julia --project=. -e 'using Pkg; Pkg.test(; test_args = ["../benchmark/run_sellke_ref.jl"])'
-```
-
-## Quick Start
-
-```julia
-using Catalyst, Distributions, Sellke
-
-# Non-exponential SEIR via @sellke_network
-seir = @sellke_network begin
-    @parameters β σ k_E α_I λ_I N
-    β / N, S + I --> E + I
-    ~ Gamma(k_E, 1 / (k_E * σ)), E --> I
-    ~ Weibull(α_I, λ_I), I --> R
-end
-
-u0 = [:S => 95, :E => 0, :I => 5, :R => 0]
-p  = [:β => 0.5, :σ => 0.3, :k_E => 3.0, :α_I => 2.0, :λ_I => 4.0, :N => 100.0]
-
-# 1. Exact O(Z) final size & severity
-noise = SellkeNoise(42, 1)
-fs = final_size(seir, u0, p; noise = noise)
-
-# 2. Pathwise-identical individual trajectory + transmission tree
-prob = SellkeProblem(seir, u0, (0.0, Inf), p; noise = noise, equivalence = :coupled)
-sol  = solve(prob, SellkeIndividual(); save_transmission_tree = true)
-nwk  = to_newick(sol.transmission_tree)
-
-# 3. Exact Rao–Blackwellised Bayesian inference on β given observed final size z_obs
-rb = rao_blackwell_posterior(seir, u0, p, fs.total_infected, Uniform(0.05, 1.5), 2_000)
 ```
 
 ## License

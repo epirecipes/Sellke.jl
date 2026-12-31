@@ -1,8 +1,10 @@
-# Vignette 1: Non-Markovian Epidemics, `@sellke_network` & Initial Conditions
+# Guide 1: Non-Exponential Epidemics, `@sellke_network` & Mid-Outbreak Initialization
 
-## 1. Non-Exponential SEIR & `@branch` Routing
+## 1. Realistic Non-Exponential Waiting Times & `@branch` Routing
 
-`@sellke_network` extends `Catalyst.@reaction_network` with `~ Dist` passage times and `@branch` (`BranchingSojourn`) blocks while lowering to a genuine `Catalyst.ReactionSystem`. For single-exit and `@branch` compartments (without additional external competing exits, under constant within-compartment infectivity and closed homogeneous mixing—excluding age-dependent `@infectivity` kernels), the lowered Markovian surrogate rates preserve exact $R_0$ and deterministic final size; when a compartment has simultaneously active competing exits, exact surrogate rates are computed by `surrogate_rates_competing`, and when a `@branch` block also competes with external exits (such as background mortality `I --> ∅` below), exact surrogate rates are computed by `Sellke.surrogate_rates_composite` and the problem converters when explicitly opting into approximation on `:fresh` or `:equilibrium` initial conditions (e.g. `ODEProblem(remake(prob_grow; initial_condition = :fresh); approximate = :markov_surrogate)`, noting that switching from `GrowthAge` to `:fresh` replaces the ongoing-outbreak initial age distribution):
+`@sellke_network` extends `Catalyst.@reaction_network` with non-exponential waiting times (`~ Gamma`, `~ Weibull`, `~ LogNormal`, `~ Dirac`) and explicit outcome branching (`@branch`), while still producing a genuine `Catalyst.ReactionSystem`.
+
+For single-exit and `@branch` compartments (without additional external competing exits, under constant within-compartment infectivity and closed homogeneous mixing—excluding age-dependent `@infectivity` kernels), the automatically lowered Markovian surrogate preserves exact $R_0$ and deterministic final size. When a compartment also has external competing exits (such as background mortality `I --> ∅` below), exact surrogate rates are computed by `surrogate_rates_competing` / `Sellke.surrogate_rates_composite` and used by problem converters whenever you explicitly opt into approximation on `:fresh` or `:equilibrium` initial conditions (for example, `ODEProblem(remake(prob_grow; initial_condition = :fresh); approximate = :markov_surrogate)`):
 
 ```julia
 using Catalyst, Distributions, SciMLBase, Sellke
@@ -19,9 +21,9 @@ hosp_seir = @sellke_network begin
 end
 ```
 
-## 2. Zero-Macro `[misc = (dwell = ...)]` Tier
+## 2. Standard Catalyst Syntax (`[misc = (dwell = ...)]`)
 
-For standard `@reaction_network` users:
+If you already have a standard `Catalyst.@reaction_network`, you can attach non-exponential waiting times directly with metadata—no extra macro required:
 
 ```julia
 rn = @reaction_network begin
@@ -31,9 +33,9 @@ rn = @reaction_network begin
 end
 ```
 
-## 3. Ongoing Outbreak Initialization (`GrowthAge(r)`, `:equilibrium`, `InitialHistory`)
+## 3. Starting Mid-Outbreak (`GrowthAge(r)`, `:equilibrium`, `InitialHistory`)
 
-Under peaked or deterministic infectious periods, `:fresh` initialization of a large initial cohort (`I0 >> 1`) induces cohort synchronization. For ongoing outbreaks, pass an explicit ADR-006 policy:
+When waiting times are tightly peaked or fixed, starting a large initial infected cohort all at age zero (`:fresh`) causes artificial waves of synchronized recoveries. For ongoing outbreaks, pass an explicit initial-age policy directly to `SellkeProblem`:
 
 ```julia
 u0 = [:S => 90, :E => 5, :I => 5, :H => 0, :R => 0]
