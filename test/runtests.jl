@@ -75,6 +75,7 @@ const ALL_TEST_FILES = [
     "test_differentiable_abm.jl",
     "test_differentiable_inference.jl",
     "test_differentiable_timeseries_inference.jl",
+    "test_differentiable_extensions_1to4.jl",
 ]
 
 selected = isempty(ARGS) ? ALL_TEST_FILES : ARGS

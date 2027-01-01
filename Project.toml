@@ -26,6 +26,7 @@ Phylodynamics = "7a4e8c92-3b1f-4d8a-9c56-1e8f0a2b3c4d"
 PiecewiseDeterministicMarkovProcesses = "86206cdf-4603-54e0-bd58-22a2dcbf57aa"
 QuadGK = "1fd47b50-473d-5c70-9696-f719f8f3bcdc"
 ReproductiveNumbers = "b9a1f4c2-6d3e-4f8a-9c0b-2e7d5a1f3c68"
+LogDensityProblems = "6fdf6af0-433a-55f7-b3ed-c6c6e0b8df7c"
 
 [extensions]
 SellkeGraphsExt = "Graphs"
@@ -35,6 +36,7 @@ SellkePhylodynamicsExt = "Phylodynamics"
 SellkePDMPExt = "PiecewiseDeterministicMarkovProcesses"
 SellkeQuadGKExt = "QuadGK"
 SellkeReproductiveNumbersExt = "ReproductiveNumbers"
+SellkeLogDensityProblemsExt = "LogDensityProblems"
 
 [compat]
 Catalyst = "17"
@@ -42,6 +44,7 @@ DataStructures = "0.19"
 Distributions = "0.25"
 Graphs = "1"
 JumpProcesses = "9, 10"
+LogDensityProblems = "2"
 ModelingToolkitBase = "1"
 OrdinaryDiffEqCore = "1, 2, 3, 4"
 PiecewiseDeterministicMarkovProcesses = "0.0.12"

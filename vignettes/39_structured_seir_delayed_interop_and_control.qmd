@@ -1,0 +1,150 @@
+---
+title: "39. Structured SEIR Inference, Delayed Reporting, Ecosystem Interop, and Optimal Control"
+subtitle: "Four practical extensions of smooth differentiable Sellke modeling: household SEIR shedding with daily-binned removals, delayed reporting-triangle nowcasting, Laplace/LogDensityProblems interop, and gradient-based vaccine allocation and NPI control"
+engine: julia
+julia:
+  exeflags: ["--project=."]
+execute:
+  warning: false
+  freeze: auto
+---
+
+## Overview
+
+Smooth threshold-marginalized posteriors unlock gradient-based Bayesian inference (HMC and NUTS) for final outbreak sizes (Vignette 37) and homogeneous time series (Vignette 38). Real outbreak analysis and decision-making immediately raise four practical questions:
+
+1. **What if transmission happens at two levels (within households and across the community), with a pre-infectious latent period and daily-rounded removal dates?**
+   `SellkeStructuredSEIRPosterior` extends smooth causal shedding to general compactly supported $C^1$ `Beta(a, b)` profiles ($a, b \ge 3$), explicit latent periods $E_k$ (SEIR staging), two-level household + community transmission $(\beta_H, \beta_C)$, and exact continuous latent removal times inside daily bins.
+2. **What if surveillance in a large population ($N \gg 200$) is both incomplete and delayed?**
+   `SellkeDelayedBridgePosterior` models multi-lag finite-population epidemics with imperfect reporting $\rho$, learnable reporting-delay kernels $d_0, \dots, d_{D_{\max}}$, and right-truncated reporting triangles—both in fast deterministic `:mean_field` mode and in stochastic `:latent_incidence` mode using an exact normalized stick-breaking Beta transition.
+3. **How do I plug Sellke posteriors into standard Julia samplers or warm-start high-dimensional chains quickly?**
+   All six smooth posteriors subtype `AbstractSellkePosterior` and automatically support `LogDensityProblems.jl` via a package extension (`AdvancedHMC`, `DynamicHMC`, `Pathfinder`, `Turing`). Built-in L-BFGS mode finding (`sellke_map`), Laplace approximations (`sellke_laplace`), and warm-started multi-chain NUTS (`sellke_warmstart_nuts`) locate the high-probability region in milliseconds.
+4. **Can we use the same exact Sellke gradients to choose optimal vaccines and interventions rather than just fit parameters?**
+   Yes. Flipping exact reverse-mode Sellke bridge gradients from inference to decision-making lets us optimize constrained vaccine allocations across heterogeneous cohorts (`optimize_vaccine_allocation`, targeting expected size, exceedance probability, or exact discrete $\mathrm{CVaR}_\alpha$) and time-varying intervention schedules (`optimize_npi_schedule`, including posterior-ensemble robust control).
+
+```{julia}
+using Distributions, LinearAlgebra, Printf, Random, Sellke, Sellke.Experimental, Statistics
+```
+
+---
+
+## 1. Two-Level Structured SEIR with Asymmetric Shedding and Daily-Binned Removals
+
+In real outbreaks—such as household cohorts or closed village communities—people spend a pre-infectious latent period $E_k$ exposed before becoming infectious on $(O_k, R_k)$ ($O_k = R_k - D_k$), transmit more intensely inside their household ($\beta_H$) than across the wider community ($\beta_C$), and have their recovery or isolation recorded only to the nearest day.
+
+`StructuredSEIROutbreak` and `SellkeStructuredSEIRPosterior` handle all three features with exact reverse-mode gradients:
+
+```{julia}
+# Simulate a 3-household SEIR outbreak with right-skewed Beta(4.5, 3.2) shedding
+# and daily-rounded (bin_width = 1.0) removal intervals
+sim_seir = simulate_structured_seir_outbreak(
+    [5, 5, 5], [1], 0.35, 0.95, :weibull, 5.0, 3.0;
+    latent_family = :gamma, latent_scale = 1.5, latent_shape = 2.5,
+    shed_a = 4.5, shed_b = 3.2, λ_ext = 0.02, t0 = 0.0, T_end = 30.0,
+    bin_width = 1.0, seed = 4101,
+)
+
+p_seir = SellkeStructuredSEIRPosterior(
+    sim_seir.outbreak;
+    inf_family = :weibull, latent_family = :gamma,
+    shed_a = 4.5, shed_b = 3.2, two_level_mixing = true,
+    infer_inf_scale = true, infer_inf_shape = false, fixed_inf_shape = 3.0,
+    infer_latent_scale = false, fixed_latent_scale = 1.5, fixed_latent_shape = 2.5,
+    λ_ext = 0.02,
+)
+
+@printf("Structured SEIR outbreak: %d cases across 3 households, posterior dim = %d (incl. %d daily-bin removal latents).\n",
+        length(sim_seir.removal_times), posterior_dim(p_seir), p_seir.n_ηR)
+```
+
+---
+
+## 2. Large-Population Delayed Reporting-Triangle Nowcasting
+
+When surveillance tracks a large community ($N = 10,000$) with incomplete reporting ($\rho = 0.60$) and reporting delays up to $D_{\max} = 3$ intervals, recent infections are right-truncated in the reporting triangle. `SellkeDelayedBridgePosterior` jointly infers transmission $\beta$, reporting fraction $\rho$, and the reporting-delay scale directly from the 2D reporting triangle:
+
+```{julia}
+sim_del = simulate_delayed_outbreak(
+    10_000, 50, fill(1.8, 12);
+    kernel = :gamma, L_max = 5, kernel_scale = 1.4, kernel_shape = 2.5,
+    D_max = 3, delay_scale = 1.2, delay_shape = 2.0,
+    ρ = 0.60, obs_model = :poisson, obs_bg = 0.1, seed = 4202,
+)
+
+p_del = SellkeDelayedBridgePosterior(
+    sim_del.outbreak;
+    mode = :mean_field, use_triangle = true, obs_model = :poisson,
+    kernel = :gamma, L_max = 5, D_max = 3, time_varying = false,
+    infer_rho = true, infer_delay_scale = true, infer_delay_shape = false,
+    fixed_kernel_scale = 1.4, fixed_kernel_shape = 2.5, fixed_delay_shape = 2.0,
+    obs_bg = 0.1, prior_log_β = (log(1.5), 1.0), prior_rho_beta = (2.0, 2.0),
+    prior_log_delay_scale = (log(1.0), 1.0),
+)
+
+res_del = sellke_warmstart_nuts(p_del, [log(1.4), 0.0, log(1.0)];
+                                n_chains = 2, n_samples = 250, n_warmup = 150,
+                                init = :laplace, seed = 4203)
+
+β_est = mean(exp.(view(res_del.samples, :, 1)))
+ρ_est = mean(1.0 ./ (1.0 .+ exp.(-view(res_del.samples, :, 2))))
+d_est = mean(exp.(view(res_del.samples, :, 3)))
+@printf("Reporting-triangle NUTS (max R̂ = %.3f): β = %.2f (truth 1.80), ρ = %.2f (truth 0.60), delay scale = %.2f (truth 1.20).\n",
+        res_del.max_rhat, β_est, ρ_est, d_est)
+```
+
+---
+
+## 3. Fast Laplace Approximations and `LogDensityProblems.jl` Ecosystem Interop
+
+Every smooth posterior in `Sellke` (`SellkeBridgePosterior`, `SellkeSaltationPosterior`, `SellkeTimeIndexedBridgePosterior`, `SellkeSmoothHazardPosterior`, `SellkeStructuredSEIRPosterior`, and `SellkeDelayedBridgePosterior`) subtypes `AbstractSellkePosterior`.
+
+- Calling `sellke_map` finds the posterior mode $q^\star$ using a self-contained two-loop L-BFGS optimizer.
+- Calling `sellke_laplace` computes the negative Hessian $H = -\nabla^2 \log \pi(q^\star \mid y)$ via central differences of exact gradients, validates positive curvature (`hessian_valid`), and returns both a positive-definite Gaussian approximation and the Laplace log marginal evidence.
+- Loading `LogDensityProblems.jl` automatically activates `SellkeLogDensityProblemsExt`, exposing `capabilities`, `dimension`, `logdensity`, and `logdensity_and_gradient` so any `Sellke` posterior plugs directly into `AdvancedHMC`, `DynamicHMC`, `Pathfinder`, or `Turing`.
+
+```{julia}
+lap = sellke_laplace(p_del, [log(1.4), 0.0, log(1.0)]; cov_type = :full)
+@printf("Laplace approximation: converged = %s, hessian_valid = %s, log_marginal = %.2f, mode β = %.2f.\n",
+        string(lap.converged), string(lap.hessian_valid), lap.log_marginal_approx, exp(lap.mode[1]))
+```
+
+---
+
+## 4. Differentiable Optimal Control: Tail-Risk Vaccine Allocation and Robust NPI Scheduling
+
+Because the unpruned forward Sellke bridge computes the **exact** final-size distribution $p(0), \dots, p(S_0)$ and its reverse-mode derivatives with zero Monte Carlo variance, we can optimize constrained vaccine budgets directly against expected outbreak size, exceedance probability $\mathbb{P}(Z \ge r_{\mathrm{crit}})$, or exact discrete Conditional Value-at-Risk ($\mathrm{CVaR}_{0.90}$):
+
+```{julia}
+cohorts = [
+    CohortControlSpec(15, 1, 3.2, 1.0; cost = 15.0, weight = 1.0, r_crit = 8, label = "High-R0 school"),
+    CohortControlSpec(12, 1, 2.0, 1.0; cost = 12.0, weight = 1.0, r_crit = 6, label = "Moderate ward"),
+    CohortControlSpec(10, 1, 1.3, 1.0; cost = 10.0, weight = 1.0, r_crit = 5, label = "Low-R0 ward"),
+    CohortControlSpec(8,  1, 2.8, 1.0; cost = 8.0,  weight = 1.5, r_crit = 4, label = "Vulnerable care home"),
+]
+
+opt_exp  = optimize_vaccine_allocation(cohorts, 18.0; objective = :expected_size)
+opt_cvar = optimize_vaccine_allocation(cohorts, 18.0; objective = :cvar, cvar_alpha = 0.90)
+
+@printf("Expected-size optimum: risk %.2f -> %.2f | coverages = %s\n",
+        opt_exp.baseline_value, opt_exp.objective_value, string(round.(opt_exp.coverage; digits = 2)))
+@printf("CVaR_0.90 optimum:     risk %.2f -> %.2f | coverages = %s\n",
+        opt_cvar.baseline_value, opt_cvar.objective_value, string(round.(opt_cvar.coverage; digits = 2)))
+```
+
+Finally, we close the full **Inference $\to$ Decision** loop by passing posterior parameter draws directly into `optimize_npi_schedule` as an ensemble of `NPIScenario` objects, choosing a smooth time-varying intervention trajectory $u_1, \dots, u_K \in [0, 0.7]$ that keeps expected peak incidence near hospital capacity while accounting for posterior parameter uncertainty:
+
+```{julia}
+# Build a 10-scenario posterior ensemble directly from our delayed-bridge NUTS chain
+step_draw = max(1, div(size(res_del.samples, 1), 10))
+ensemble = [NPIScenario(1000, 20, exp(res_del.samples[1 + (s - 1) * step_draw, 1]);
+                        kernel = :gamma, L_max = 5, kernel_scale = 1.4, kernel_shape = 2.5)
+            for s in 1:10]
+
+opt_npi = optimize_npi_schedule(ensemble, 14; u_max = 0.7,
+                                w_inf = 1.0, w_peak = 0.3, capacity = 30.0,
+                                c_linear = 5.0, c_quad = 80.0, c_smooth = 30.0)
+
+@printf("Posterior-robust NPI control: cost %.1f -> %.1f | peak incidence %.1f -> %.1f cases/day.\n",
+        opt_npi.baseline_value, opt_npi.objective_value,
+        maximum(opt_npi.baseline_incidence), maximum(opt_npi.expected_incidence))
+```

@@ -90,6 +90,7 @@ export LowRankMixing, lowrank_final_size,
        simulate_multiclock_isolation_abm, multiclock_isolation_gradient,
        wellmixed_saltation_linear_adjoint, sellke_bridge_banded_and_adjoint,
        # Differentiable Bayesian inference: TM-HMC/NUTS, Rényi-Saltation NUTS & ADVI
+       AbstractSellkePosterior,
        ClusterOutbreak, SellkeBridgePosterior, SellkeSaltationPosterior,
        posterior_dim, logdensity_and_gradient, simulate_renyi_windowed_burden,
        effective_sample_size, split_rhat, vehtari_rhat,
@@ -99,7 +100,20 @@ export LowRankMixing, lowrank_final_size,
        TimeSeriesOutbreak, SellkeTimeIndexedBridgePosterior,
        simulate_time_indexed_outbreak,
        RemovalTimeOutbreak, SellkeSmoothHazardPosterior,
-       simulate_smooth_hazard_outbreak
+       simulate_smooth_hazard_outbreak,
+       # 1. Structured continuous-time SEIR, asymmetric C^1 shedding & interval-censored removals
+       StructuredSEIROutbreak, SellkeStructuredSEIRPosterior,
+       simulate_structured_seir_outbreak,
+       # 2. Scalable delayed, right-truncated & imperfectly reported multi-lag time series
+       DelayedTimeSeriesOutbreak, SellkeDelayedBridgePosterior,
+       simulate_delayed_outbreak,
+       # 3. Ecosystem interop, fast L-BFGS MAP, Laplace approximation & warm-started NUTS
+       SellkeMAPResult, sellke_map,
+       SellkeLaplaceResult, sellke_laplace, sample_laplace,
+       sellke_warmstart_nuts,
+       # 4. Differentiable stochastic epidemic optimal control & vaccine allocation
+       sellke_bridge_risk_and_grad, CohortControlSpec, optimize_vaccine_allocation,
+       NPIScenario, npi_schedule_objective_and_grad, optimize_npi_schedule
 
 # ---------------------------------------------------------------------------
 # 1. Low-Rank Separable Geometric Clocks (w_i' * H(t) >= Q_i in R^R)
@@ -456,5 +470,9 @@ include("dual_trajectories.jl")
 include("differentiable_abm.jl")
 include("differentiable_inference.jl")
 include("differentiable_timeseries_inference.jl")
+include("differentiable_structured_seir.jl")
+include("differentiable_delayed_timeseries.jl")
+include("differentiable_ecosystem_interop.jl")
+include("differentiable_optimal_control.jl")
 
 end # module Experimental

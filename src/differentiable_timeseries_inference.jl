@@ -235,7 +235,7 @@ Note: because the discrete generation-interval kernel `w` is normalized (`sum(w)
 `β_m` represents the total transmission multiplier per case distributed across lags
 `1..L_max` (effective reproduction number `R_t = β_m` when `S ≈ N`).
 """
-struct SellkeTimeIndexedBridgePosterior
+struct SellkeTimeIndexedBridgePosterior <: AbstractSellkePosterior
     outbreaks::Vector{TimeSeriesOutbreak}
     kernel::Symbol
     L_max::Int
@@ -1107,7 +1107,7 @@ Convention:
   for `:dirac` with known founder times because the observed founder duration fixes
   the Dirac scale identically).
 """
-struct SellkeSmoothHazardPosterior
+struct SellkeSmoothHazardPosterior <: AbstractSellkePosterior
     outbreaks::Vector{RemovalTimeOutbreak}
     family::Symbol
     infer_scale::Bool

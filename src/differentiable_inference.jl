@@ -25,6 +25,8 @@
 
 using SpecialFunctions: erfcx, digamma
 
+abstract type AbstractSellkePosterior end
+
 # ---------------------------------------------------------------------------
 # 0. Numerically Exact Non-Centered Gaussian -> Exponential / Dwell Transforms
 # ---------------------------------------------------------------------------
@@ -355,7 +357,7 @@ Prior specification on unconstrained coordinates:
 - `prior_rho_beta::Tuple{Float64, Float64}`: Beta `(α, β)` prior on `ρ ∈ (0, 1)`
   (includes exact logit-transform log-Jacobian `log ρ + log(1 - ρ)`).
 """
-struct SellkeBridgePosterior
+struct SellkeBridgePosterior <: AbstractSellkePosterior
     clusters::Vector{ClusterOutbreak}
     family::Symbol
     obs_model::Symbol
@@ -684,7 +686,7 @@ Unconstrained parameter vector `q` packs:
 4. `z_Q[1..S0]` (if `infer_latents`; standard Gaussian Rényi spacing latents)
 5. `z_D[1..(I0+S0)]` (if `infer_latents && family !== :dirac`; dwell latents)
 """
-struct SellkeSaltationPosterior
+struct SellkeSaltationPosterior <: AbstractSellkePosterior
     S0::Int
     I0::Int
     t_edges::Vector{Float64}
