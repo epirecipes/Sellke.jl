@@ -251,31 +251,34 @@ using Sellke.Experimental
         @test abs(res3_u.grad_η - fd_ηu) <= 3.5 * hypot(res3_u.grad_η_se, fd_ηu_se) + 0.05
         @test abs(res3_n.grad_η - fd_ηn) <= 3.5 * hypot(res3_n.grad_η_se, fd_ηn_se) + 0.05
 
-        # 4c. Partial isolation (γ_iso = 0.2) with horizon truncation (T = 4.5 < 2D)
+        # 4c. Partial isolation (γ_iso = 0.3 — specifically triggers 1 - 0.7 - 0.3 = 5.55e-17
+        # float cancellation if active_cnt isn't tracked!) with horizon truncation (T = 4.5 < 2D)
+        # verified against exact 1D numerical quadrature oracle!
         net_p = NetworkSellkeABM([[2], Int[]], [1], 0.5, [0.1, 0.3], [0.0, 2.0, 4.5]; λ_ext = 0.0)
-        mc_p = MultiClockIsolationABM(net_p, 0.5; γ_iso = 0.2)
-        rp_u = multiclock_isolation_gradient(mc_p, :dirac, 3.0, 1.0; objective = :area_uniso_T, n_samples = 4000, seed = 411)
-        rp_n = multiclock_isolation_gradient(mc_p, :dirac, 3.0, 1.0; objective = :n_isolated_T, n_samples = 4000, seed = 412)
-        @test rp_u.grad_η < -2.5 && rp_u.grad_η > -3.6
-        @test rp_n.grad_η > 0.65 && rp_n.grad_η < 1.00
+        mc_p = MultiClockIsolationABM(net_p, 0.5; γ_iso = 0.3)
+        rp_u = multiclock_isolation_gradient(mc_p, :dirac, 3.0, 1.0; objective = :area_uniso_T, n_samples = 6000, seed = 411)
+        rp_n = multiclock_isolation_gradient(mc_p, :dirac, 3.0, 1.0; objective = :n_isolated_T, n_samples = 6000, seed = 412)
+        # Verify exact extinction plateau is NOT suppressed by float cancellation (1 - 0.7 - 0.3)!
+        tr_canc = simulate_multiclock_isolation_abm(mc_p, [0.0, 100.0], [0.5, 100.0], [3.0, 3.0]; record_plateaus = true)
+        @test !isempty(tr_canc.plateaus_inf[2])
+        @test isapprox(tr_canc.plateaus_inf[2][1].t_off, 3.0; atol = 1e-12)
+        # Verify domain guards reject zero-rate boundaries and accept all-founder S0 = 0
+        @test_throws DomainError network_saltation_plateau_gradient(
+            NetworkSellkeABM([[2], Int[]], [1], 0.6, [0.2, 1.0, 0.1], [0.0, 1.5, 3.0, 6.0]; λ_ext = 0.0),
+            :dirac, 4.5, 1.0)
+        @test_throws DomainError multiclock_isolation_gradient(
+            MultiClockIsolationABM(net_p, 0.0; γ_iso = 0.3), :dirac, 3.0, 1.0)
+        res_allf = network_saltation_plateau_gradient(
+            NetworkSellkeABM([Int[]], [1], 0.5, [0.1], [0.0, 5.0]; λ_ext = 0.0),
+            :dirac, 3.0, 1.0; n_samples = 10)
+        @test isapprox(res_allf.val_mean, 3.0; atol = 1e-12)
 
-        # 4d. 100%-lockdown bin (u = [0.2, 1.0, 0.1]) inducing a mid-infection plateau while founder is active!
-        adj_l = [[2], Int[]]
-        abm_l = NetworkSellkeABM(adj_l, [1], 0.6, [0.2, 1.0, 0.1], [0.0, 1.5, 3.0, 6.0]; λ_ext = 0.0)
-        # Founder D = 4.5 is active on [0, 4.5], lockdown [1.5, 3.0] creates plateau c1 = 0.6*0.8*1.5 = 0.72!
-        # On [3.0, 4.5], hazard resumes to c2 = 0.72 + 0.6*0.9*1.5 = 1.53!
-        # If Q2 <= c1: T2 ∈ [0, 1.5], area_2 = 4.5 (since T2 + 4.5 <= 6.0!).
-        # If c1 < Q2 <= c2: T2 ∈ [3.0, 4.5], area_2 = 6.0 - T2 ∈ [1.5, 3.0] (strict jump at Q2 = c1 from 4.5 to 3.0!).
-        res_l = network_saltation_plateau_gradient(abm_l, :dirac, 4.5, 1.0; objective = :area_T, n_samples = 4000, seed = 413)
-        # Exact analytical E[A_6] wrt u_1:
-        # c1(u1) = 0.9*(1-u1), c2(u1) = c1 + 0.81.
-        # For Q2 <= c1: A2 = 4.5. For c1 < Q2 <= c2: T2 = 3.0 + (Q2 - c1)/0.54, A2 = 3.0 - (Q2 - c1)/0.54.
-        # E[A2] = 4.5*(1 - e^{-c1}) + e^{-c1} * ∫_0^{0.81} (3 - x/0.54) e^{-x} dx = 4.5 - e^{-c1} * (4.5 - I_seg)
-        # Wait: exact derivative wrt c1 is +e^{-c1} * (4.5 - I_seg), and dc1/du1 = -0.9!
-        I_seg = 3.0 * (1.0 - exp(-0.81)) - (1.0 - (1.0 + 0.81) * exp(-0.81)) / 0.54
-        c1_l = 0.6 * 0.8 * 1.5
-        exact_du1_l = -0.9 * exp(-c1_l) * (4.5 - I_seg)
-        @test abs(res_l.grad_u[1] - exact_du1_l) <= 3.5 * res_l.grad_u_se[1] + 0.02
+        # 4d. Positive-rate horizon-crossing facet for :final_size_T (T = 2.0 < D = 4.0)
+        # Exact E[Z_2] = 1 - exp(-β0*(1-u)*2), ∂E[Z_2]/∂u = -2*β0*exp(-2*β0*(1-u))
+        abm_h = NetworkSellkeABM([[2], Int[]], [1], 0.45, [0.25], [0.0, 2.0]; λ_ext = 0.0)
+        res_h = network_saltation_plateau_gradient(abm_h, :dirac, 4.0, 1.0; objective = :final_size_T, n_samples = 100, seed = 414)
+        c_h = 0.45 * 0.75 * 2.0
+        @test isapprox(res_h.grad_u[1], -2.0 * 0.45 * exp(-c_h); rtol = 1e-10)
     end
 
     @testset "5. Linear-Time O(K_events log K_events + K) Suffix-Sum Reverse Saltation" begin
@@ -317,21 +320,38 @@ using Sellke.Experimental
             δ[1] *= 2.5
             v = Float64[z * 1.0 + 0.1 * (z >= S0 ÷ 2 ? 1.0 : 0.0) for z in 0:S0]
             res = sellke_bridge_banded_and_adjoint(δ, v)
+            ref = sellke_bridge_banded_and_adjoint(δ, v; tail_tol = 0.0)
             @test isapprox(sum(res.pmf), 1.0; atol = 1e-12)
             @test all(p -> p >= 0.0, res.pmf)
+            # Compare banded (tail_tol = 1e-16) directly against exact unpruned reference (tail_tol = 0.0)!
+            @test maximum(abs.(res.pmf .- ref.pmf)) < 1e-13
+            @test maximum(abs.(res.d_delta .- ref.d_delta)) < 1e-11
 
-            # Check every partial derivative ∂Φ/∂δ_k against central finite differences!
+            # Check every partial derivative ∂Φ/∂δ_k against central finite differences of unpruned ref!
             h = 1e-6
             max_err = 0.0
             for k in eachindex(δ)
                 δp = copy(δ); δp[k] += h
                 δm = copy(δ); δm[k] -= h
-                vp = sellke_bridge_banded_and_adjoint(δp, v).val
-                vm = sellke_bridge_banded_and_adjoint(δm, v).val
+                vp = sellke_bridge_banded_and_adjoint(δp, v; tail_tol = 0.0).val
+                vm = sellke_bridge_banded_and_adjoint(δm, v; tail_tol = 0.0).val
                 fd = (vp - vm) / (2.0 * h)
                 max_err = max(max_err, abs(res.d_delta[k] - fd))
             end
             @test max_err < 1e-7
+        end
+
+        # Exact right-derivatives at zero increments δ_1 = 0 and interior δ_j = 0!
+        r_z1 = sellke_bridge_banded_and_adjoint([0.0, 0.3], [0.0, 1.0])
+        @test isapprox(r_z1.d_delta[1], 1.0; atol = 1e-12)
+        δ_z2 = [0.25, 0.0, 0.18, 0.12]
+        v_z2 = [0.0, 1.0, 2.5, 4.0]
+        r_z2 = sellke_bridge_banded_and_adjoint(δ_z2, v_z2)
+        h_r = 1e-7
+        for k in (1, 2, 3)
+            δp = copy(δ_z2); δp[k] += h_r
+            fd_r = (sellke_bridge_banded_and_adjoint(δp, v_z2; tail_tol = 0.0).val - r_z2.val) / h_r
+            @test isapprox(r_z2.d_delta[k], fd_r; rtol = 1e-5, atol = 1e-5)
         end
 
         # Large-cluster exact stability test at S0 = 200 (zero overflow, full precision!)

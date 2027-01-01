@@ -245,8 +245,11 @@ function simulate_network_sellke_abm(abm::NetworkSellkeABM,
     t_inf = fill(Inf, N)
     t_rec = fill(Inf, N)
     H = zeros(Float64, N)
-    # Active incoming weight sum W_in_active[i] = ∑_{j ∈ N_in(i) ∩ I(t)} w_{ji} * ι_j
+    # Active incoming weight sum W_act[i] and exact integer count of positive contributors
+    # (prevents floating-point cancellation drift such as 1 - 0.7 - 0.3 = 5.5e-17 from
+    # suppressing an extinction plateau!)
     W_act = zeros(Float64, N)
+    active_cnt = zeros(Int, N)
 
     sec_order = Int[]
     dot_H_inf = Float64[]
@@ -269,7 +272,11 @@ function simulate_network_sellke_abm(abm::NetworkSellkeABM,
             t_rec[f] = D[f]
             im_f = abm.i_mult[f]
             @inbounds for (idx, nb) in enumerate(abm.out_adj[f])
-                W_act[nb] += abm.out_w[f][idx] * im_f
+                contrib = abm.out_w[f][idx] * im_f
+                if contrib > 0.0
+                    W_act[nb] += contrib
+                    active_cnt[nb] += 1
+                end
             end
         end
     end
@@ -311,7 +318,11 @@ function simulate_network_sellke_abm(abm::NetworkSellkeABM,
                 push!(dot_H_inf, r_f)
                 im_f = abm.i_mult[i_f]
                 @inbounds for (idx, nb) in enumerate(abm.out_adj[i_f])
-                    W_act[nb] += abm.out_w[i_f][idx] * im_f
+                    contrib = abm.out_w[i_f][idx] * im_f
+                    if contrib > 0.0
+                        W_act[nb] += contrib
+                        active_cnt[nb] += 1
+                    end
                 end
             end
             continue
@@ -392,7 +403,11 @@ function simulate_network_sellke_abm(abm::NetworkSellkeABM,
                 push!(dot_H_inf, r_f)
                 im_f = abm.i_mult[i_f]
                 @inbounds for (idx, nb) in enumerate(abm.out_adj[i_f])
-                    W_act[nb] += abm.out_w[i_f][idx] * im_f
+                    contrib = abm.out_w[i_f][idx] * im_f
+                    if contrib > 0.0
+                        W_act[nb] += contrib
+                        active_cnt[nb] += 1
+                    end
                 end
             end
         elseif inf_node != 0 && t_next_inf <= t_next_rec + tol_t && t_next_inf <= t_bin_end + tol_t
@@ -404,13 +419,21 @@ function simulate_network_sellke_abm(abm::NetworkSellkeABM,
             push!(dot_H_inf, r_i)
             im_i = abm.i_mult[inf_node]
             @inbounds for (idx, nb) in enumerate(abm.out_adj[inf_node])
-                W_act[nb] += abm.out_w[inf_node][idx] * im_i
+                contrib = abm.out_w[inf_node][idx] * im_i
+                if contrib > 0.0
+                    W_act[nb] += contrib
+                    active_cnt[nb] += 1
+                end
             end
         elseif rec_node != 0 && t_next_rec <= t_bin_end + tol_t
             state[rec_node] = Int8(2)
             im_r = abm.i_mult[rec_node]
             @inbounds for (idx, nb) in enumerate(abm.out_adj[rec_node])
-                W_act[nb] = max(0.0, W_act[nb] - abm.out_w[rec_node][idx] * im_r)
+                contrib = abm.out_w[rec_node][idx] * im_r
+                if contrib > 0.0
+                    active_cnt[nb] = max(0, active_cnt[nb] - 1)
+                    W_act[nb] = active_cnt[nb] == 0 ? 0.0 : max(0.0, W_act[nb] - contrib)
+                end
             end
         else
             bin_idx = min(K_bins, bin_idx + 1)
@@ -451,7 +474,8 @@ end
     network_saltation_reverse_sweep(abm, traj, T_bar_init, D_bar_init,
                                     u_bar_init, β0_bar_init)
 
-Sparse `O(K_events * d̄ + K)` reverse-mode saltation adjoint sweep on any recorded
+Sparse `O(K_events * d̄ * (log K + b̄))` reverse-mode saltation adjoint sweep (where `d̄` is
+mean in-degree and `b̄` is mean control bins overlapped per active edge) on any recorded
 `NetworkABMTrajectory`, propagating arbitrary terminal adjoints `(T_bar, D_bar, u_bar, β0_bar)`
 through the lower-triangular network guard system `H_i(T_i; u, β0, D) = Q_i`.
 """
@@ -501,21 +525,18 @@ function network_saltation_reverse_sweep(abm::NetworkSellkeABM,
             end_t = min(Rj, Ti)
             # ∂H_i / ∂u_m = -w_eff * β0 * length([Tj, end_t] ∩ bin_m)
             _abm_add_bin_overlaps!(u_bar, Tj, end_t, -μ_k * w_eff * abm.β0, t_edges)
-            # ∂H_i / ∂β0 = w_eff * ∫_{Tj}^{end_t} (1 - u(s)) ds
-            if abm.β0 > 0.0
-                # Exact integral via bin overlaps
-                m_lo = clamp(searchsortedlast(t_edges, Tj), 1, K_bins)
-                int_1mu = 0.0
-                for m in m_lo:K_bins
-                    lo = max(Tj, t_edges[m])
-                    hi = min(end_t, t_edges[m + 1])
-                    if hi > lo
-                        int_1mu += (1.0 - abm.u_sched[m]) * (hi - lo)
-                    end
-                    t_edges[m + 1] >= end_t && break
+            # ∂H_i / ∂β0 = w_eff * ∫_{Tj}^{end_t} (1 - u(s)) ds (valid even at β0 == 0!)
+            m_lo = clamp(searchsortedlast(t_edges, Tj), 1, K_bins)
+            int_1mu = 0.0
+            for m in m_lo:K_bins
+                lo = max(Tj, t_edges[m])
+                hi = min(end_t, t_edges[m + 1])
+                if hi > lo
+                    int_1mu += (1.0 - abm.u_sched[m]) * (hi - lo)
                 end
-                β0_bar += μ_k * w_eff * int_1mu
+                t_edges[m + 1] >= end_t && break
             end
+            β0_bar += μ_k * w_eff * int_1mu
 
             # ∂H_i / ∂T_j (only if j is secondary, not founder) and ∂H_i / ∂D_j
             β_Rj = Rj < Ti ? _abm_beta_at(Rj, t_edges, β_bins) : 0.0
@@ -624,6 +645,12 @@ function network_saltation_plateau_gradient(abm::NetworkSellkeABM,
                                             seed::Int = 1)
     (objective === :area_T || objective === :final_size_T) ||
         throw(ArgumentError("objective must be :area_T or :final_size_T."))
+    # Two-sided exact differentiation requires strictly positive transmission rates on all bins
+    # (u_m == 1.0 or β0 == 0 with λ_ext == 0 creates a one-sided activation integral over zero-rate intervals).
+    (abm.β0 > 0.0 || abm.λ_ext > 0.0) ||
+        throw(DomainError(abm.β0, "Requires β0 > 0 (or λ_ext > 0) for two-sided saltation/plateau gradients."))
+    all(u -> u < 1.0, abm.u_sched) ||
+        throw(DomainError(abm.u_sched, "Requires u_sched[m] < 1.0 on all bins for two-sided gradients (u_m == 1.0 has a one-sided activation derivative inside the locked bin)."))
     N = abm.N
     T = abm.t_edges[end]
     K_bins = length(abm.u_sched)
@@ -632,10 +659,10 @@ function network_saltation_plateau_gradient(abm::NetworkSellkeABM,
     fset = Set(abm.founders)
     sus_nodes = Int[i for i in 1:N if !(i in fset)]
     S0 = length(sus_nodes)
-    use_mb = batch_size !== nothing && batch_size < S0
-    B = use_mb ? batch_size : S0
-    (B >= 1 && B <= S0) || throw(ArgumentError("batch_size must lie in 1:$S0."))
-    ht_weight = Float64(S0) / Float64(B)
+    use_mb = batch_size !== nothing && S0 > 0 && batch_size < S0
+    B = S0 == 0 ? 0 : (use_mb ? batch_size : S0)
+    (S0 == 0 || (B >= 1 && B <= S0)) || throw(ArgumentError("batch_size must lie in 1:$S0."))
+    ht_weight = S0 == 0 ? 0.0 : Float64(S0) / Float64(B)
 
     rng = Random.Xoshiro(UInt64(seed) ⊻ 0x9e3779b97f4a7c15)
 
@@ -835,6 +862,7 @@ function simulate_multiclock_isolation_abm(abm::MultiClockIsolationABM,
     t_rec = fill(Inf, N)
     H_inf = zeros(Float64, N)
     W_act = zeros(Float64, N)
+    active_cnt = zeros(Int, N)
 
     sec_order = Int[]
     dot_H_inf = Float64[]
@@ -848,10 +876,10 @@ function simulate_multiclock_isolation_abm(abm::MultiClockIsolationABM,
         state[i] = Int8(1)
         t_inf[i] = t_now
         t_rec[i] = t_now + D[i]
-        # Exact analytical isolation time under constant hazard η_iso > 0!
+        # Exact analytical isolation time under constant hazard η_iso > 0 (Inf if >= min(t_rec, T))!
         if η > 0.0
             ti_iso = t_now + Q_iso[i] / η
-            t_iso[i] = ti_iso < t_rec[i] ? ti_iso : Inf
+            t_iso[i] = ti_iso < min(t_rec[i], T) ? ti_iso : Inf
         end
         if is_sec
             push!(sec_order, i)
@@ -859,7 +887,11 @@ function simulate_multiclock_isolation_abm(abm::MultiClockIsolationABM,
         end
         im_i = net.i_mult[i]
         @inbounds for (idx, nb) in enumerate(net.out_adj[i])
-            W_act[nb] += net.out_w[i][idx] * im_i
+            contrib = net.out_w[i][idx] * im_i
+            if contrib > 0.0
+                W_act[nb] += contrib
+                active_cnt[nb] += 1
+            end
         end
     end
 
@@ -976,16 +1008,31 @@ function simulate_multiclock_isolation_abm(abm::MultiClockIsolationABM,
             _infect_node!(inf_node, t, true, r_i)
         elseif iso_node != 0 && t_next_iso <= min(t_next_rec, t_bin_end) + tol_t
             state[iso_node] = Int8(2)
-            # Prune onward infectivity from ι_i down to γ_iso * ι_i
+            # Prune onward infectivity from ι_i down to γ_iso * ι_i; if γ_iso == 0, decrement active_cnt!
             drop = (1.0 - γ_iso) * net.i_mult[iso_node]
             @inbounds for (idx, nb) in enumerate(net.out_adj[iso_node])
-                W_act[nb] = max(0.0, W_act[nb] - net.out_w[iso_node][idx] * drop)
+                w_edge = net.out_w[iso_node][idx]
+                if w_edge > 0.0 && net.i_mult[iso_node] > 0.0
+                    if γ_iso == 0.0
+                        active_cnt[nb] = max(0, active_cnt[nb] - 1)
+                        W_act[nb] = active_cnt[nb] == 0 ? 0.0 : max(0.0, W_act[nb] - w_edge * drop)
+                    else
+                        W_act[nb] = max(0.0, W_act[nb] - w_edge * drop)
+                    end
+                end
             end
         elseif rec_node != 0 && t_next_rec <= t_bin_end + tol_t
-            mult_rem = state[rec_node] == 1 ? net.i_mult[rec_node] : (γ_iso * net.i_mult[rec_node])
+            was_uniso = (state[rec_node] == 1)
+            mult_rem = was_uniso ? net.i_mult[rec_node] : (γ_iso * net.i_mult[rec_node])
             state[rec_node] = Int8(3)
             @inbounds for (idx, nb) in enumerate(net.out_adj[rec_node])
-                W_act[nb] = max(0.0, W_act[nb] - net.out_w[rec_node][idx] * mult_rem)
+                w_edge = net.out_w[rec_node][idx]
+                if w_edge > 0.0 && net.i_mult[rec_node] > 0.0
+                    if was_uniso || γ_iso > 0.0
+                        active_cnt[nb] = max(0, active_cnt[nb] - 1)
+                        W_act[nb] = active_cnt[nb] == 0 ? 0.0 : max(0.0, W_act[nb] - w_edge * mult_rem)
+                    end
+                end
             end
         else
             bin_idx = min(K_bins, bin_idx + 1)
@@ -1202,6 +1249,10 @@ function multiclock_isolation_gradient(abm::MultiClockIsolationABM,
                                        n_samples::Int = 400, seed::Int = 1)
     (objective === :area_uniso_T || objective === :area_total_T || objective === :n_isolated_T) ||
         throw(ArgumentError("Unsupported objective :$objective."))
+    abm.η_iso > 0.0 ||
+        throw(DomainError(abm.η_iso, "Requires η_iso > 0 for two-sided multi-clock isolation gradients (η_iso == 0 has a one-sided right derivative)."))
+    all(u -> u < 1.0, abm.net.u_sched) ||
+        throw(DomainError(abm.net.u_sched, "Requires u_sched[m] < 1.0 on all bins for two-sided gradients."))
     net = abm.net
     N = net.N
     T = net.t_edges[end]
@@ -1444,11 +1495,7 @@ function wellmixed_saltation_linear_adjoint(Q_ord::Vector{Float64}, D::Vector{Fl
         w_k = r_sec[k] > T ? -1.0 : 0.0
         s_all = M_suf[k + 1]
         # Every l with t_sec[l] > r_sec[k] strictly satisfies l > k (since r_sec[k] > t_sec[k])!
-        idx_after = searchsortedfirst(t_sec, r_sec[k])
-        # Handle exact equality edge: need strictly T_l > R_k
-        while idx_after <= n_sec && t_sec[idx_after] <= r_sec[k]
-            idx_after += 1
-        end
+        idx_after = searchsortedlast(t_sec, r_sec[k]) + 1
         s_after = idx_after <= n_sec ? M_suf[idx_after] : 0.0
         β_Tk = _abm_beta_at(t_sec[k], t_edges, β_bins)
         β_Rk = idx_after <= n_sec ? _abm_beta_at(r_sec[k], t_edges, β_bins) : 0.0
@@ -1489,16 +1536,11 @@ end
 """
     sellke_bridge_banded_and_adjoint(δ_seq, v; tail_tol = 1e-16)
 
-Chernoff-banded `O(S_0^2)` forward lattice + single reverse-mode adjoint for the
-Rao–Blackwellized well-mixed Sellke bridge (`S_0` up to `500+` with zero overflow
-and full machine precision).
-
-At each shell `j` with `δ_j = O(1/S_0)`, the binomial transition `B(m, d; δ_j)` is
-unimodal around `d* = floor((m + 1) * (1 - e^{-δ_j}))` with variance `m p_j (1 - p_j) = O(1)`.
-Expanding outward from `d*` until `B(m, d; δ_j) < tail_tol * B(m, d*; δ_j)` (with active
-forward support pruning `α[j-1][r_prev] < tail_tol * max(α[j-1])`) achieves exact
-machine-precision accuracy in `O(S_0^2)` operations instead of `O(S_0^3)` while avoiding
-the factorial dynamic-range overflow that destabilizes naive FFT convolution for `S_0 > 25`.
+Chernoff-banded `O(S_0^2)` (assuming bounded per-shell mean `m * (1 - e^{-δ_j}) = O(1)` and
+fixed `tail_tol`) forward lattice + single reverse-mode adjoint for the Rao–Blackwellized
+well-mixed Sellke bridge (`S_0` up to `500+` with zero overflow; set `tail_tol = 0.0` for
+exact unpruned `O(S_0^3)` reference). Supports exact right-derivatives at zero increments
+`δ_j == 0` via `B'(m, 0; 0^+) = -m` and `B'(m, 1; 0^+) = +m`.
 """
 function sellke_bridge_banded_and_adjoint(δ_seq::AbstractVector{Float64},
                                           v::AbstractVector{Float64};
@@ -1515,7 +1557,6 @@ function sellke_bridge_banded_and_adjoint(δ_seq::AbstractVector{Float64},
 
     lfact = Float64[loggamma(k + 1) for k in 0:S0]
     α = [zeros(Float64, S0 - j + 1) for j in 1:S0]
-    # Store active r range [r_lo_j, r_hi_j] per step j for O(S_0^2) forward & reverse sweeps!
     active_lo = fill(S0 + 1, S0)
     active_hi = fill(0, S0)
 
@@ -1533,13 +1574,13 @@ function sellke_bridge_banded_and_adjoint(δ_seq::AbstractVector{Float64},
             val_r = exp(_abm_logbinom_pmf(lfact, S0, r, logp1, logq1))
             α[1][r] = val_r
             hi = r
-            val_r < thresh && break
+            tail_tol > 0.0 && val_r < thresh && break
         end
         for r in (d_star - 1):-1:1
             val_r = exp(_abm_logbinom_pmf(lfact, S0, r, logp1, logq1))
             α[1][r] = val_r
             lo = r
-            val_r < thresh && break
+            tail_tol > 0.0 && val_r < thresh && break
         end
         active_lo[1] = lo
         active_hi[1] = hi
@@ -1582,25 +1623,22 @@ function sellke_bridge_banded_and_adjoint(δ_seq::AbstractVector{Float64},
             r_s < lo_new && (lo_new = r_s)
             r_s > hi_new && (hi_new = r_s)
 
-            # Expand upward from d_star
             for d in (d_star + 1):m
                 tr = exp(_abm_logbinom_pmf(lfact, m, d, logpj, logqj))
                 r = r_prev + d
                 cur[r - j + 1] += ap * tr
                 r > hi_new && (hi_new = r)
-                tr < thresh && break
+                tail_tol > 0.0 && tr < thresh && break
             end
-            # Expand downward from d_star
             for d in (d_star - 1):-1:d_min
                 tr = exp(_abm_logbinom_pmf(lfact, m, d, logpj, logqj))
                 r = r_prev + d
                 cur[r - j + 1] += ap * tr
                 r < lo_new && (lo_new = r)
-                tr < thresh && break
+                tail_tol > 0.0 && tr < thresh && break
             end
         end
-        # Prune negligible tails of cur for next step
-        if lo_new <= hi_new
+        if tail_tol > 0.0 && lo_new <= hi_new
             cmax = 0.0
             for r in lo_new:hi_new
                 v_r = cur[r - j + 1]
@@ -1634,26 +1672,46 @@ function sellke_bridge_banded_and_adjoint(δ_seq::AbstractVector{Float64},
         end
     end
 
-    # Banded reverse sweep j = S0 down to 2 (mirrors exact forward band!)
+    # Banded reverse sweep j = S0 down to 2 (also supports exact right-derivative at δ_j == 0!)
+    # Note: if an earlier step had δ_l == 0, `α_bar[j-1]` must still be propagated from `j` down
+    # so that the emerging d=1 transition at δ_l == 0 receives exact downstream sensitivity!
     @inbounds for j in S0:-1:2
-        prev_lo = active_lo[j - 1]
-        prev_hi = active_hi[j - 1]
-        prev_lo > prev_hi && continue
         δj = max(0.0, δ_seq[j])
         prev = α[j - 1]
         prev_bar = α_bar[j - 1]
         cur_bar = α_bar[j]
         if δj == 0.0
-            for r in max(j, prev_lo):prev_hi
-                prev_bar[r - (j - 1) + 1] += cur_bar[r - j + 1]
+            # B(m, 0; 0) = 1, B'(m, 0; 0^+) = -m, B'(m, 1; 0^+) = +m, B'(m, d>=2; 0^+) = 0
+            acc_dδ = 0.0
+            for r_prev in (j - 1):S0
+                m = S0 - r_prev
+                cb0 = r_prev >= j ? cur_bar[r_prev - j + 1] : 0.0
+                cb1 = (r_prev + 1 <= S0) ? cur_bar[(r_prev + 1) - j + 1] : 0.0
+                if r_prev >= j
+                    prev_bar[r_prev - (j - 1) + 1] += cb0
+                end
+                ap = prev[r_prev - (j - 1) + 1]
+                if ap != 0.0 && m > 0
+                    acc_dδ += ap * Float64(m) * (cb1 - cb0)
+                end
             end
+            d_delta[j] += acc_dδ
             continue
         end
+        # If any earlier increment δ_1..δ_{j-1} is zero, propagate over full r_prev range so
+        # α_bar[l] is exact for the emerging d = 1 derivative at δ_l == 0!
+        prev_lo = active_lo[j - 1]
+        prev_hi = active_hi[j - 1]
+        has_zero_before = any(l -> δ_seq[l] <= 0.0, 1:(j - 1))
+        rp_lo = has_zero_before ? (j - 1) : prev_lo
+        rp_hi = has_zero_before ? S0 : prev_hi
+        rp_lo > rp_hi && continue
+
         pj = -expm1(-δj)
         logpj = δj > 1.0 ? log1p(-exp(-δj)) : log(pj)
         logqj = -δj
         acc_dδ = 0.0
-        for r_prev in prev_lo:prev_hi
+        for r_prev in rp_lo:rp_hi
             ap = prev[r_prev - (j - 1) + 1]
             m = S0 - r_prev
             d_min = max(0, j - r_prev)
@@ -1662,7 +1720,6 @@ function sellke_bridge_banded_and_adjoint(δ_seq::AbstractVector{Float64},
             thresh = tail_tol * max(peak, 1e-300)
 
             pb = 0.0
-            # Center d_star
             cb_s = cur_bar[r_prev + d_star - j + 1]
             if cb_s != 0.0
                 pb += cb_s * peak
@@ -1670,7 +1727,6 @@ function sellke_bridge_banded_and_adjoint(δ_seq::AbstractVector{Float64},
                     acc_dδ += cb_s * ap * peak * _abm_binom_score(m, d_star, δj)
                 end
             end
-            # Upward from d_star
             for d in (d_star + 1):m
                 tr = exp(_abm_logbinom_pmf(lfact, m, d, logpj, logqj))
                 cb = cur_bar[r_prev + d - j + 1]
@@ -1680,9 +1736,8 @@ function sellke_bridge_banded_and_adjoint(δ_seq::AbstractVector{Float64},
                         acc_dδ += cb * ap * tr * _abm_binom_score(m, d, δj)
                     end
                 end
-                tr < thresh && break
+                tail_tol > 0.0 && tr < thresh && break
             end
-            # Downward from d_star
             for d in (d_star - 1):-1:d_min
                 tr = exp(_abm_logbinom_pmf(lfact, m, d, logpj, logqj))
                 cb = cur_bar[r_prev + d - j + 1]
@@ -1692,14 +1747,14 @@ function sellke_bridge_banded_and_adjoint(δ_seq::AbstractVector{Float64},
                         acc_dδ += cb * ap * tr * _abm_binom_score(m, d, δj)
                     end
                 end
-                tr < thresh && break
+                tail_tol > 0.0 && tr < thresh && break
             end
             prev_bar[r_prev - (j - 1) + 1] += pb
         end
         d_delta[j] += acc_dδ
     end
 
-    # Reverse pass at j = 1
+    # Reverse pass at j = 1 (including exact right-derivative B'(S0, 1; 0^+) = S0 when δ1 == 0!)
     if δ1 > 0.0 && active_lo[1] <= active_hi[1]
         p1 = -expm1(-δ1)
         logp1 = δ1 > 1.0 ? log1p(-exp(-δ1)) : log(p1)
@@ -1712,6 +1767,9 @@ function sellke_bridge_banded_and_adjoint(δ_seq::AbstractVector{Float64},
             acc_d1 += cb * tr * _abm_binom_score(S0, r, δ1)
         end
         d_delta[1] += acc_d1
+    elseif δ1 == 0.0
+        # Terminal pullback already added -S0 * v[1]; emerging d = 1 adds +S0 * α_bar[1][1]
+        d_delta[1] += Float64(S0) * α_bar[1][1]
     end
 
     return (val = val, pmf = pmf, d_delta = d_delta)
