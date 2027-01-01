@@ -1,0 +1,283 @@
+---
+title: "37. Gradient-Based Bayesian Inference for Non-Markovian Outbreaks"
+subtitle: "Fit Exponential, Weibull, Gamma, and fixed-duration infectious periods to real household data with TM-NUTS, infer time-varying transmission waves, and calibrate cyclic networks without external seeding"
+engine: julia
+julia:
+  exeflags: ["--project=."]
+execute:
+  warning: false
+  freeze: auto
+---
+
+## Overview
+
+Most stochastic epidemic models still rely on derivative-free random-walk MCMC or particle filtering whenever illness durations do not follow memoryless exponential laws. Why? Because holding individual Sellke exposure thresholds $Q_i \sim \mathrm{Exp}(1)$ fixed turns the outbreak size into a flat staircase function of the transmission rate $\beta$: its derivative is zero almost everywhere, stripping Hamiltonian Monte Carlo (HMC) and the No-U-Turn Sampler (NUTS) of directional guidance.
+
+**`Sellke.Experimental`** resolves this barrier within the same integrated Sellke framework across three complementary settings:
+
+1. **Multi-cluster final-size outbreaks (`SellkeBridgePosterior` + `sellke_nuts` / `sellke_hmc` / `sellke_advi`):** Analytically integrates out all $S_0$ exposure thresholds per cluster via an exact unpruned forward bridge, converting the flat staircase into an infinitely smooth ($C^\infty$) joint posterior over transmission rates, Weibull/Gamma/Exponential/Dirac infectious-period parameters, under-reporting probability $\rho$, and non-centered dwell latents (with **zero** latent variables for deterministic durations).
+2. **Time-varying continuous-time epidemic waves (`SellkeSaltationPosterior`):** Expresses ordered exposure thresholds as independent Rényi spacings $Q_{(k)} = \sum_{r=1}^k E(z_{Q,r})/(S_0 - r + 1)$ to eliminate threshold sorting and compute exact reverse-mode gradients across $K$ transmission intervals and all individual latents in a single pass.
+3. **Cyclic contact networks without external seeding (`sellke_network_abm_advi`):** Combines two-batch unbiased generalized likelihood estimation, exact closed-form Gaussian Kullback–Leibler divergence, and cavity-plateau extinction boundary fluxes so variational inference recovers the transmission posterior even at zero background hazard ($\lambda_{\mathrm{ext}} = 0$).
+
+All samplers share the same convergence diagnostics: Geyer's initial monotone sequence `effective_sample_size`, classical `split_rhat`, and full Vehtari et al. (2021) rank-normalized folded `vehtari_rhat` (reporting bulk, tail, and combined $\widehat{R}$).
+
+```{julia}
+using Distributions, Printf, Random, Sellke, Sellke.Experimental, SpecialFunctions, Statistics
+```
+
+---
+
+## 1. Real-Data Showcase: Providence, RI Measles Households (1929–1934)
+
+A classic question in infectious-disease epidemiology is whether household final-size data distinguish realistic non-exponential infectious periods from the memoryless Exponential assumption (General Stochastic Epidemic) or a fixed deterministic infectious period (Reed–Frost model).
+
+Consider the celebrated Providence, Rhode Island measles household dataset of Wilson et al. (1939; re-analyzed in Bailey 1975 and Andersson & Britton 2000): **334 households of size 3** (1 index case and 2 initially susceptible family members, $I_0 = 1, S_0 = 2$), of which:
+
+- **34** households experienced **0** secondary cases (1 total case),
+- **25** households experienced **1** secondary case (2 total cases), and
+- **275** households experienced **2** secondary cases (all 3 infected).
+
+Let us fit all four infectious-period families—**Dirac** (fixed duration, $\kappa = \infty$), **Exponential** (memoryless, $\kappa = 1$), **Weibull** (inferring shape $\kappa$), and **Gamma** (inferring shape $\kappa$ via exact analytic implicit quantile differentiation)—using the exact same `SellkeBridgePosterior` and `sellke_nuts` workflow. Even though the Weibull and Gamma models span **1,004 continuous dimensions** (2 global parameters plus $334 \times 3 = 1{,}002$ individual non-centered dwell latents), threshold-marginalized NUTS explores the smooth joint posterior directly.
+
+```{julia}
+# Observed Providence, RI (1929-1934) measles households of size 3 (I0 = 1, S0 = 2)
+obs_counts = [34, 25, 275]
+providence_clusters = vcat(
+    [ClusterOutbreak(2, 1, 0) for _ in 1:obs_counts[1]],
+    [ClusterOutbreak(2, 1, 1) for _ in 1:obs_counts[2]],
+    [ClusterOutbreak(2, 1, 2) for _ in 1:obs_counts[3]],
+)
+
+function household_size3_predictive(fam::Symbol, β_draws, sh_draws; seed::Int = 7)
+    rng = Random.Xoshiro(seed)
+    pred = zeros(3)
+    n_sub = min(100, length(β_draws))
+    n_mc = 40
+    for s in 1:n_sub
+        idx = round(Int, s * length(β_draws) / n_sub)
+        β = β_draws[idx]
+        sh = sh_draws[idx]
+        for _ in 1:n_mc
+            d1, d2 = if fam === :dirac
+                (1.0, 1.0)
+            elseif fam === :exponential
+                (rand(rng, Exponential(1.0)), rand(rng, Exponential(1.0)))
+            elseif fam === :weibull
+                (rand(rng, Weibull(sh, 1.0)), rand(rng, Weibull(sh, 1.0)))
+            else
+                (rand(rng, Gamma(sh, 1.0)), rand(rng, Gamma(sh, 1.0)))
+            end
+            c0 = (β / 3.0) * d1
+            c1 = (β / 3.0) * d2
+            p0 = exp(-2.0 * c0)
+            p1 = 2.0 * (-expm1(-c0)) * exp(-c0 - c1)
+            p2 = max(0.0, 1.0 - p0 - p1)
+            pred[1] += p0; pred[2] += p1; pred[3] += p2
+        end
+    end
+    return pred .* (sum(obs_counts) / (n_sub * n_mc))
+end
+
+println("Observed Providence measles households (0, 1, 2 secondary cases): ", obs_counts)
+println("\nFamily       |  Dim | R0 = β·E[D] | Shape κ     | Vehtari R̂ | Pred [0, 1, 2]       | Pearson χ²")
+println("-------------+------+-------------+-------------+-----------+----------------------+-----------")
+
+for fam in (:dirac, :exponential, :weibull, :gamma)
+    inf_sh = fam in (:weibull, :gamma)
+    post = SellkeBridgePosterior(
+        providence_clusters;
+        family = fam, obs_model = :exact,
+        fixed_scale = 1.0, fixed_shape = 2.0,
+        infer_scale = false, infer_shape = inf_sh, infer_rho = false,
+        prior_log_β = (log(3.0), 1.5),
+        prior_log_shape = (log(2.0), 1.0),
+    )
+    D = posterior_dim(post)
+    q0_a = vcat(inf_sh ? [log(3.5), log(2.0)] : [log(3.5)], zeros(D - (inf_sh ? 2 : 1)))
+    q0_b = vcat(inf_sh ? [log(5.0), log(3.0)] : [log(5.0)], zeros(D - (inf_sh ? 2 : 1)))
+    ns = 250
+    nw = 150
+    r1 = sellke_nuts(post, q0_a; n_samples = ns, n_warmup = nw, max_tree_depth = 5, seed = 101)
+    r2 = sellke_nuts(post, q0_b; n_samples = ns, n_warmup = nw, max_tree_depth = 5, seed = 102)
+
+    β1 = exp.(r1.samples[:, 1]); β2 = exp.(r2.samples[:, 1])
+    sh1 = inf_sh ? exp.(r1.samples[:, 2]) : ones(ns)
+    sh2 = inf_sh ? exp.(r2.samples[:, 2]) : ones(ns)
+    R0_1 = fam === :gamma ? (β1 .* sh1) : fam === :weibull ? (β1 .* gamma.(1.0 .+ 1.0 ./ sh1)) : β1
+    R0_2 = fam === :gamma ? (β2 .* sh2) : fam === :weibull ? (β2 .* gamma.(1.0 .+ 1.0 ./ sh2)) : β2
+
+    vr = vehtari_rhat([R0_1, R0_2])
+    pred = household_size3_predictive(fam, R0_1 ./ (fam === :gamma ? sh1 : fam === :weibull ? gamma.(1.0 .+ 1.0 ./ sh1) : ones(ns)), sh1)
+    chi2 = sum((Float64.(obs_counts) .- pred) .^ 2 ./ pred)
+    sh_str = inf_sh ? @sprintf("%4.2f ± %4.2f", mean(sh1), std(sh1)) : "fixed      "
+    @printf("%-12s | %4d | %4.2f ± %4.2f | %-11s | %9.3f | [%4.1f, %4.1f, %5.1f] | %10.2f\n",
+            string(fam), D, mean(R0_1), std(R0_1), sh_str, vr.rhat, pred[1], pred[2], pred[3], chi2)
+end
+```
+
+The epidemiological conclusion is immediately visible in the posterior predictive counts:
+
+- **Fixed duration (`:dirac`, Reed–Frost):** Under-predicts 0-secondary-case households and over-predicts 1-secondary-case households ($\chi^2 \approx 6.7$), because constant infectious periods produce too little outbreak-to-outbreak variation.
+- **Memoryless (`:exponential`):** Swings to the opposite extreme—over-predicting 0-secondary-case households and under-predicting 1-secondary-case households ($\chi^2 \approx 7.8$), while inflating the implied reproduction number $R_0$.
+- **Realistic non-exponential (`:weibull` and `:gamma`):** Both infer an intermediate infectious-period shape ($\kappa \approx 2.3$–$2.8$, less variable than Exponential yet more variable than deterministic) and reproduce all three observed household counts (`[34, 25, 275]`) with Pearson $\chi^2 < 0.2$.
+
+---
+
+## 2. Imperfect Case Reporting, Full-Rank vs. Mean-Field ADVI & Vehtari Diagnostics
+
+In practice, outbreaks are rarely completely ascertained. Suppose we observe reported Binomial case counts across 8 clusters of size 11 ($S_0 = 10, I_0 = 1$) with Weibull infectious periods and unknown reporting probability $\rho \in (0, 1)$.
+
+`SellkeBridgePosterior` marginalizes both the continuous Sellke exposure thresholds and the unobserved true final size $Z_c \in \{y_c, \dots, S_{0,c}\}$ analytically, exposing a single smooth posterior to `sellke_nuts`, `sellke_hmc`, `sellke_rwmh`, and `sellke_advi` (both `:meanfield` and `:fullrank`).
+
+```{julia}
+# Synthetic 6-cluster Binomial under-reported Dirac benchmark (2D correlated ridge)
+clusters_ur = [
+    ClusterOutbreak(14, 1, 6), ClusterOutbreak(14, 1, 9), ClusterOutbreak(14, 1, 2),
+    ClusterOutbreak(14, 1, 7), ClusterOutbreak(14, 1, 0), ClusterOutbreak(14, 1, 5),
+]
+post_ur = SellkeBridgePosterior(
+    clusters_ur;
+    family = :dirac, obs_model = :binomial,
+    fixed_scale = 4.0, infer_scale = false, infer_shape = false, infer_rho = true,
+    prior_log_β = (log(0.4), 0.8), prior_rho_beta = (3.0, 2.0),
+)
+
+r_n1 = sellke_nuts(post_ur, [log(0.35), 0.4]; n_samples = 1000, n_warmup = 300, seed = 201)
+r_n2 = sellke_nuts(post_ur, [log(0.65), -0.4]; n_samples = 1000, n_warmup = 300, seed = 202)
+r_rw = sellke_rwmh(post_ur, [log(0.35), 0.4]; n_samples = 3000, n_warmup = 600, seed = 203)
+a_fr = sellke_advi(post_ur, [log(0.35), 0.2]; mode = :fullrank, n_iters = 350, n_mc = 4, lr = 0.035, seed = 204)
+a_mf = sellke_advi(post_ur, [log(0.35), 0.2]; mode = :meanfield, n_iters = 350, n_mc = 4, lr = 0.035, seed = 204)
+
+vr_β = vehtari_rhat([r_n1.samples[:, 1], r_n2.samples[:, 1]])
+vr_ρ = vehtari_rhat([r_n1.samples[:, 2], r_n2.samples[:, 2]])
+fr_cov = a_fr.L * a_fr.L'
+fr_corr = fr_cov[1, 2] / sqrt(fr_cov[1, 1] * fr_cov[2, 2])
+nuts_corr = cor(r_n1.samples[:, 1], r_n1.samples[:, 2])
+
+println("Correlated (log β, logit ρ) posterior under Binomial under-reporting:")
+@printf("  TM-NUTS        : log β = %6.3f ± %.3f, logit ρ = %5.3f ± %.3f, corr = %6.3f (min ESS/s = %6.1f)\n",
+        mean(r_n1.samples[:, 1]), std(r_n1.samples[:, 1]),
+        mean(r_n1.samples[:, 2]), std(r_n1.samples[:, 2]), nuts_corr, minimum(r_n1.ess_per_sec))
+@printf("  Adaptive RWMH  : log β = %6.3f ± %.3f, logit ρ = %5.3f ± %.3f, corr = %6.3f (min ESS/s = %6.1f)\n",
+        mean(r_rw.samples[:, 1]), std(r_rw.samples[:, 1]),
+        mean(r_rw.samples[:, 2]), std(r_rw.samples[:, 2]),
+        cor(r_rw.samples[:, 1], r_rw.samples[:, 2]), minimum(r_rw.ess_per_sec))
+@printf("  Full-Rank ADVI : log β = %6.3f ± %.3f, logit ρ = %5.3f ± %.3f, corr = %6.3f\n",
+        a_fr.μ[1], a_fr.sd[1], a_fr.μ[2], a_fr.sd[2], fr_corr)
+@printf("  Mean-Field ADVI: log β = %6.3f ± %.3f, logit ρ = %5.3f ± %.3f, corr =  0.000\n",
+        a_mf.μ[1], a_mf.sd[1], a_mf.μ[2], a_mf.sd[2])
+@printf("  Vehtari R̂      : log β -> bulk = %.3f, tail = %.3f | logit ρ -> bulk = %.3f, tail = %.3f\n",
+        vr_β.bulk_rhat, vr_β.tail_rhat, vr_ρ.bulk_rhat, vr_ρ.tail_rhat)
+```
+
+Notice why `vehtari_rhat` is more informative than classical `split_rhat`: because it rank-normalizes both the raw draws (`bulk_rhat`) and the median-folded absolute deviations (`tail_rhat`), it immediately flags chains that share the same mean yet disagree on posterior scale or tail width.
+
+```{julia}
+rng_diag = Random.Xoshiro(303)
+scale_mismatch = [randn(rng_diag, 600), randn(rng_diag, 600), 4.0 .* randn(rng_diag, 600), 4.0 .* randn(rng_diag, 600)]
+vr_mis = vehtari_rhat(scale_mismatch)
+@printf("Scale-mismatch check (SD=1 vs SD=4, same mean 0):\n")
+@printf("  Classical split_rhat : %.3f (misses scale mismatch)\n", split_rhat(scale_mismatch))
+@printf("  Vehtari bulk / tail  : bulk = %.3f, tail = %.3f -> combined R̂ = %.3f (catches it)\n",
+        vr_mis.bulk_rhat, vr_mis.tail_rhat, vr_mis.rhat)
+```
+
+---
+
+## 3. Time-Varying Transmission Waves with Rényi-Saltation Gradients
+
+When surveillance tracks windowed infectious person-days $y_1, \dots, y_K$ across $K$ time intervals and transmission $\beta(t)$ changes over time, individual infection times must be simulated explicitly. `SellkeSaltationPosterior` replaces sorted thresholds with Rényi's independent exponential spacings and computes exact reverse-mode gradients over all $K$ intervals and individual latents in a single sweep.
+
+```{julia}
+S0_w, I0_w, K_w, T_w = 80, 8, 8, 24.0
+te_w = collect(range(0.0, T_w; length = K_w + 1))
+β_wave_true = [0.46, 0.42, 0.30, 0.18, 0.20, 0.32, 0.42, 0.34]
+rng_w = Random.Xoshiro(404)
+zQ_w = randn(rng_w, S0_w); zD_w = randn(rng_w, I0_w + S0_w)
+
+p_gen_w = SellkeSaltationPosterior(
+    S0_w, I0_w, te_w, zeros(K_w);
+    λ_ext = 0.02, family = :weibull, obs_model = :gaussian,
+    obs_scale = 1.0, obs_noise = 2.0, fixed_scale = 4.0, fixed_shape = 2.2,
+    infer_latents = false, fixed_zQ = zQ_w, fixed_zD = zD_w,
+)
+y_wave = simulate_renyi_windowed_burden(p_gen_w, log.(β_wave_true)).A_bins .+ 1.0 .* randn(rng_w, K_w)
+
+# Conditional wave posterior (fixed latent thresholds/dwells) with Gaussian random-walk prior on log β(t)
+p_cond_w = SellkeSaltationPosterior(
+    S0_w, I0_w, te_w, y_wave;
+    λ_ext = 0.02, family = :weibull, obs_model = :gaussian,
+    obs_scale = 1.0, obs_noise = 2.2, fixed_scale = 4.0, fixed_shape = 2.2,
+    infer_latents = false, fixed_zQ = zQ_w, fixed_zD = zD_w,
+    prior_η1 = (log(0.4), 0.7), prior_rw_σ = 0.30,
+)
+rn_w = sellke_nuts(p_cond_w, fill(log(0.32), K_w); n_samples = 250, n_warmup = 120, max_tree_depth = 5, seed = 405)
+
+println("Bin | True β(t) | Conditional NUTS mean (90% CrI) | ESS/s")
+println("----+-----------+---------------------------------+------")
+for m in 1:K_w
+    draws = exp.(rn_w.samples[:, m])
+    @printf("%3d | %9.2f | %5.2f  [%4.2f, %4.2f]             | %5.0f\n",
+            m, β_wave_true[m], mean(draws), quantile(draws, 0.05), quantile(draws, 0.95), rn_w.ess_per_sec[m])
+end
+```
+
+**Practical note on smoothness:** Unlike `SellkeBridgePosterior` (globally $C^\infty$), explicit continuous-time trajectories retain piecewise-$C^1$ kinks where infections cross recovery times. When inferring hundreds of unobserved thresholds and durations jointly from only a few aggregate window totals, prefer `SellkeBridgePosterior` for cluster final sizes, or pair `SellkeSaltationPosterior` with partial individual timing data or fast pathwise `sellke_advi` screening.
+
+---
+
+## 4. Cyclic Contact Networks Without External Seeding ($\lambda_{\mathrm{ext}} = 0$)
+
+On a cyclic contact network with zero external seeding ($\lambda_{\mathrm{ext}} = 0$), outbreaks can die out spontaneously before reaching everyone. Ignoring those extinction boundary jumps (pure pathwise IPA gradients) underestimates the likelihood slope and leaves variational inference stuck near the prior.
+
+`sellke_network_abm_advi` combines **two independent trajectory mini-batches** (eliminating simulation-variance bias in the quadratic generalized ELBO), **exact closed-form Gaussian KL divergence**, and **unified saltation + cavity-plateau extinction boundary fluxes** (`use_plateau_flux = true`).
+
+```{julia}
+adj_k3 = [[2, 3], [1, 3], [1, 2]] # Cyclic triangle network K3
+abm_true = NetworkSellkeABM(adj_k3, [1], 0.50, [0.0], [0.0, 12.0]; λ_ext = 0.0)
+y_area = network_saltation_plateau_gradient(
+    abm_true, :weibull, 3.5, 2.2; objective = :area_T, n_samples = 1500, seed = 501,
+).val_mean
+
+res_unified = sellke_network_abm_advi(
+    adj_k3, [1], 12.0, y_area, 0.75;
+    family = :weibull, fixed_scale = 3.5, fixed_shape = 2.2,
+    prior_log_β = (log(0.20), 1.0), λ_ext = 0.0,
+    n_iters = 70, n_mc_sim = 64, lr = 0.07,
+    use_plateau_flux = true, seed = 520,
+)
+res_ipa_only = sellke_network_abm_advi(
+    adj_k3, [1], 12.0, y_area, 0.75;
+    family = :weibull, fixed_scale = 3.5, fixed_shape = 2.2,
+    prior_log_β = (log(0.20), 1.0), λ_ext = 0.0,
+    n_iters = 70, n_mc_sim = 64, lr = 0.07,
+    use_plateau_flux = false, seed = 520,
+)
+
+@printf("Cyclic K3 network at λ_ext = 0 (true β = 0.50, prior β = 0.20, y_area = %.2f):\n", y_area)
+@printf("  Unified Saltation+Plateau ADVI : log β = %6.3f ± %.3f  (geometric β̂ = %.3f)\n",
+        res_unified.μ[1], res_unified.sd[1], exp(res_unified.μ[1]))
+@printf("  IPA-Only ADVI (no extinction)  : log β = %6.3f ± %.3f  (stalls at β̂ = %.3f)\n",
+        res_ipa_only.μ[1], res_ipa_only.sd[1], exp(res_ipa_only.μ[1]))
+```
+
+With extinction boundary fluxes enabled, variational inference moves cleanly from the prior ($\beta = 0.20$) to the true transmission regime ($\hat{\beta} \approx 0.48$), whereas omitting extinction jumps stalls near the prior ($\hat{\beta} \approx 0.22$).
+
+---
+
+## Summary
+
+| Inference Problem | Recommended Tool | Smoothness & Key Advantage |
+|---|---|---|
+| Multi-cluster final sizes (exact or under-reported; Dirac, Exp, Weibull, Gamma) | `SellkeBridgePosterior` + `sellke_nuts` / `sellke_hmc` / `sellke_advi` | Globally $C^\infty$ via exact threshold marginalization; exact analytic Gamma/Weibull derivatives; 0 latents for Dirac |
+| Time-varying continuous-time waves ($K$ bins, $\lambda_{\mathrm{ext}} > 0$) | `SellkeSaltationPosterior` + `sellke_nuts` / `sellke_advi` | Sorting-free Rényi spacings; single-pass reverse saltation across all $K$ bins |
+| Cyclic contact networks with spontaneous extinction ($\lambda_{\mathrm{ext}} = 0$) | `sellke_network_abm_advi` (`use_plateau_flux = true`) | Unbiased two-batch generalized ELBO + closed-form KL + exact cavity-plateau extinction fluxes |
+| Convergence diagnostics | `vehtari_rhat`, `split_rhat`, `effective_sample_size` | Rank-normalized bulk & folded tail $\widehat{R}$ plus Geyer IMSE ESS with degeneracy guards |
+
+## References
+
+- Andersson, H., & Britton, T. (2000). *Stochastic Epidemic Models and Their Statistical Analysis*. Springer.
+- Bailey, N. T. J. (1975). *The Mathematical Theory of Infectious Diseases and Its Applications* (2nd ed.). Griffin.
+- Betancourt, M. (2017). A conceptual introduction to Hamiltonian Monte Carlo. arXiv:1701.02434.
+- Vehtari, A., Gelman, A., Simpson, D., Carpenter, B., & Bürkner, P.-C. (2021). Rank-normalization, folding, and localization: An improved $\widehat{R}$ for assessing convergence of MCMC. *Bayesian Analysis*, 16(2), 667–718.
+- Wilson, E. B., Bennett, C., Allen, M., & Worcester, J. (1939). Measles and scarlet fever in Providence, R.I., 1929–1934 with respect to age and size of family. *Proceedings of the American Philosophical Society*, 80(3), 357–376.

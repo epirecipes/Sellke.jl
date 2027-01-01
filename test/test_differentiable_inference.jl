@@ -295,10 +295,132 @@ using Sellke.Experimental
         @test isapprox(r_1node.μ[1], -4.0; atol = 1e-12)
 
         # 7g. NUTS detailed balance across energy cliff (finite large ΔH stays symmetric, logged as divergent)
-        cliff_target = (; _tag = :cliff)
         # Check ADVI n_invalid field is 0 on smooth target
         p_sm = SellkeBridgePosterior([ClusterOutbreak(8, 1, 3)]; family = :dirac, obs_model = :exact, infer_scale = false)
         res_sm = sellke_advi(p_sm, [log(0.4)]; n_iters = 20, n_mc = 2, seed = 1)
         @test res_sm.n_invalid == 0
+    end
+
+    # -----------------------------------------------------------------------
+    # 8. Exact Analytic Implicit Gamma Quantile Shape Derivative (All 3 Regimes)
+    # -----------------------------------------------------------------------
+    @testset "Exact analytic implicit Gamma shape derivative" begin
+        # Compare analytic _gamma_unit_quantile_dlogk against high-accuracy central FD
+        # across all 3 branches: (1) x <= min(k+1, 80), (2) x > k+1, (3) 80 < x <= k+1
+        cases = [
+            # Branch 1: lower tail x <= min(k+1, 80) including small k
+            (0.05, -0.5), (0.25, -1.5), (0.25, 0.0), (1.0, -1.0), (1.0, 0.2),
+            (3.5, -2.0), (3.5, 0.0), (25.0, -1.5), (25.0, 0.0),
+            # Branch 2: upper tail x > k+1 (including extreme upper z = 4.0)
+            (0.05, 2.0), (0.5, 2.5), (2.0, 2.0), (2.0, 4.0), (15.0, 2.5), (120.0, 2.0),
+            # Branch 3: large-shape lower tail 80 < x <= k+1
+            (120.0, -2.0), (120.0, -0.5), (120.0, 0.0), (500.0, -1.5), (500.0, 0.0),
+        ]
+        dh = 1e-6
+        for (k, z) in cases
+            sc = 2.7
+            r = Sellke.Experimental._ncp_dwell_and_derivs(:gamma, sc, k, z)
+            @test isfinite(r.D) && r.D > 0.0
+            @test isfinite(r.d_log_shape) && r.d_log_shape > 0.0
+            @test isfinite(r.d_z) && r.d_z > 0.0
+            rp = Sellke.Experimental._ncp_dwell_and_derivs(:gamma, sc, k * exp(dh), z)
+            rm = Sellke.Experimental._ncp_dwell_and_derivs(:gamma, sc, k * exp(-dh), z)
+            fd_sh = (rp.D - rm.D) / (2.0 * dh)
+            @test isapprox(r.d_log_shape, fd_sh; rtol = 1e-8, atol = 1e-10)
+            rzp = Sellke.Experimental._ncp_dwell_and_derivs(:gamma, sc, k, z + dh)
+            rzm = Sellke.Experimental._ncp_dwell_and_derivs(:gamma, sc, k, z - dh)
+            fd_z = (rzp.D - rzm.D) / (2.0 * dh)
+            @test isapprox(r.d_z, fd_z; rtol = 1e-7, atol = 1e-10)
+        end
+
+        # Verify analytic Gamma gradient inside SellkeBridgePosterior & SellkeSaltationPosterior
+        clusters = [ClusterOutbreak(6, 1, 4), ClusterOutbreak(5, 1, 2)]
+        p_bg = SellkeBridgePosterior(
+            clusters; family = :gamma, obs_model = :binomial,
+            infer_scale = true, infer_shape = true, infer_rho = true,
+        )
+        rng = Random.Xoshiro(808)
+        q_bg = vcat([log(0.45), log(1.8), log(2.5), 0.7], 0.35 .* randn(rng, posterior_dim(p_bg) - 4))
+        res_bg = logdensity_and_gradient(p_bg, q_bg)
+        fd_bg = fd_grad(p_bg, q_bg; h = 1e-6)
+        @test isapprox(res_bg.grad, fd_bg; rtol = 1e-6, atol = 1e-7)
+
+        p_sg = SellkeSaltationPosterior(
+            6, 1, [0.0, 4.0, 8.0, 12.0], [3.0, 5.0, 2.0];
+            λ_ext = 0.03, family = :gamma, obs_model = :gaussian,
+            infer_scale = true, infer_shape = true, infer_latents = true,
+        )
+        q_sg = vcat([log(0.4), log(0.35), log(0.3), log(1.5), log(2.2)], 0.25 .* randn(rng, posterior_dim(p_sg) - 5))
+        res_sg = logdensity_and_gradient(p_sg, q_sg)
+        fd_sg = fd_grad(p_sg, q_sg; h = 1e-6)
+        @test isapprox(res_sg.grad, fd_sg; rtol = 1e-5, atol = 1e-6)
+    end
+
+    # -----------------------------------------------------------------------
+    # 9. Vehtari et al. (2021) Rank-Normalized Folded R̂ (`vehtari_rhat`)
+    # -----------------------------------------------------------------------
+    @testset "Vehtari et al. (2021) rank-normalized folded R̂" begin
+        rng = Random.Xoshiro(909)
+
+        # 9a. Well-mixed normal chains -> bulk, tail, and combined R̂ all close to 1.0
+        good = [randn(rng, 1000) for _ in 1:4]
+        vr_good = vehtari_rhat(good)
+        @test vr_good.bulk_rhat < 1.02
+        @test vr_good.tail_rhat < 1.02
+        @test vr_good.rhat == max(vr_good.bulk_rhat, vr_good.tail_rhat)
+        @test split_rhat(good; rank_normalize = true) == vr_good.rhat
+
+        # 9b. Scale-mismatch killer test (same mean 0, SD = 1 vs SD = 4):
+        # classical split_rhat is ~1.0 (misses scale difference!), while Vehtari tail_rhat catches it!
+        scale_chains = [randn(rng, 800), randn(rng, 800), 4.0 .* randn(rng, 800), 4.0 .* randn(rng, 800)]
+        @test split_rhat(scale_chains; rank_normalize = false) < 1.05
+        vr_scale = vehtari_rhat(scale_chains)
+        @test vr_scale.tail_rhat > 1.20
+        @test vr_scale.rhat > 1.20
+        @test split_rhat(scale_chains; rank_normalize = true) > 1.20
+
+        # 9c. Monotone transformation invariance (bulk_rhat invariant under strictly increasing exp)
+        exp_chains = [exp.(ch) for ch in good]
+        vr_exp = vehtari_rhat(exp_chains)
+        @test isapprox(vr_exp.bulk_rhat, vr_good.bulk_rhat; atol = 1e-12)
+
+        # 9d. Heavy-tailed Cauchy chains (well-mixed vs shifted)
+        cauchy_good = [rand(rng, Cauchy(0.0, 1.0), 1000) for _ in 1:4]
+        @test vehtari_rhat(cauchy_good).rhat < 1.05
+        cauchy_shift = [rand(rng, Cauchy(0.0, 1.0), 800), rand(rng, Cauchy(0.0, 1.0), 800),
+                        rand(rng, Cauchy(3.0, 1.0), 800), rand(rng, Cauchy(3.0, 1.0), 800)]
+        @test vehtari_rhat(cauchy_shift).bulk_rhat > 1.12
+
+        # 9e. Ties, odd chain length, and degeneracy guards
+        odd_chains = [randn(rng, 101) for _ in 1:2]
+        @test isfinite(vehtari_rhat(odd_chains).rhat)
+        tied_chains = [Float64.(rand(rng, 0:3, 200)) for _ in 1:3]
+        @test isfinite(vehtari_rhat(tied_chains).rhat) && vehtari_rhat(tied_chains).rhat < 1.05
+        @test vehtari_rhat([zeros(20), ones(20)]).rhat == Inf
+        @test isnan(vehtari_rhat([ones(20), ones(20)]).rhat)
+        @test isnan(vehtari_rhat([[NaN; randn(rng, 19)], randn(rng, 20)]).rhat)
+        @test_throws ArgumentError vehtari_rhat([randn(rng, 10), randn(rng, 12)])
+        # Symmetric ±1 alternating chains have constant |x - med| -> tail_rhat = NaN, rhat = bulk_rhat
+        sym2 = [Float64[isodd(i) ? -1.0 : 1.0 for i in 1:20] for _ in 1:2]
+        vr_sym = vehtari_rhat(sym2)
+        @test isfinite(vr_sym.bulk_rhat) && isnan(vr_sym.tail_rhat) && vr_sym.rhat == vr_sym.bulk_rhat
+
+        # 9f. GPT-6.3 Astra regression suite for Gamma boundary layers & Vehtari R̂ edge cases
+        @test isapprox(Sellke.Experimental._gamma_unit_quantile_dlogk(1e5, 100.0), 691.4674894663; rtol = 1e-6)
+        @test isapprox(Sellke.Experimental._gamma_unit_quantile_dlogk(1e9, 2e9), 1.3862943613e9; rtol = 1e-6)
+        r_ext_g = Sellke.Experimental._ncp_dwell_and_derivs(:gamma, 1.0, 1.0, 40.0)
+        @test isapprox(r_ext_g.D, 804.609; rtol = 1e-3) && isapprox(r_ext_g.d_z, 40.025; rtol = 1e-3)
+        # Constant fill(0.1, 6) chains -> NaN (no IEEE averaging artifact)
+        @test isnan(split_rhat([fill(0.1, 6), fill(0.1, 6)]))
+        @test isnan(vehtari_rhat([fill(0.1, 4), fill(0.1, 4), fill(0.1, 4)]).rhat)
+        # Scale-invariance even at 1e-200 scaling
+        tiny_ch = [[1e-200, 4e-200, 2e-200, 3e-200], [5e-200, 3e-200, 2e-200, 4e-200]]
+        @test isfinite(vehtari_rhat(tiny_ch).rhat)
+        # Separated two-point constant chains [zeros(20), ones(20)]: bulk=Inf, tail=NaN, rhat=Inf
+        vr_sep = vehtari_rhat([zeros(20), ones(20)])
+        @test vr_sep.bulk_rhat == Inf && isnan(vr_sep.tail_rhat) && vr_sep.rhat == Inf
+        # Exact tie-preserving central-order-statistic folding
+        vr_tie = vehtari_rhat([[0.1, 0.2, 0.1, 0.2], [0.0, 1.0, 0.0, 1.0]])
+        @test isapprox(vr_tie.tail_rhat, 2.10541152277; rtol = 1e-7)
     end
 end

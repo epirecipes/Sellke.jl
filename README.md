@@ -49,9 +49,9 @@ rb = rao_blackwell_posterior(seir, u0, p, fs.total_infected, Uniform(0.05, 1.5),
 - **Reproducible keyed randomness:** Every native solver consumes a zero-allocation 384-bit Philox4x64 random stream (`SellkeNoise`, verified bit-for-bit against Random123 test vectors) with tail-safe quantile inversion, enabling exact solver-to-solver coupling and thread-invariant `EnsembleProblem` runs.
 - **SciML & Julia ecosystem bridges:** Integrates cleanly with `SciMLBase` (`SellkeProblem`, `solve`, `remake`, `EnsembleProblem`), `SymbolicIndexingInterface` (`sol[:S]`, `sol[[:S, :I]]`), `RecipesBase`, and weak-dependency extensions for `JumpProcesses.jl`, `Graphs.jl`, `QuadGK.jl`, `OrdinaryDiffEqCore.jl`, `Phylodynamics.jl`, `ReproductiveNumbers.jl`, and `PiecewiseDeterministicMarkovProcesses.jl`.
 
-## Vignettes (36 Executable Quarto Notebooks)
+## Vignettes (37 Executable Quarto Notebooks)
 
-A **36-vignette, 9-part** executable Quarto curriculum (`vignettes/01_sir_basics.qmd` through `vignettes/36_structural_causal_counterfactuals.qmd`) walks step by step through the entire framework:
+A **37-vignette, 9-part** executable Quarto curriculum (`vignettes/01_sir_basics.qmd` through `vignettes/37_differentiable_bayesian_inference.qmd`) walks step by step through the entire framework:
 
 - **Part I (01–06):** Foundations, automatic solver selection, exact small-population checks, realistic non-exponential waiting times, heterogeneity, interventions, stratification & surveillance reporting.
 - **Part II (07–11):** Time-dependent waiting times, mid-flight treatments, waning immunity, demography, environmental shedding, continuous waning & immune boosting, time-varying hazards, coupled ODEs & ecological resilience.
@@ -61,7 +61,7 @@ A **36-vignette, 9-part** executable Quarto curriculum (`vignettes/01_sir_basics
 - **Part VI (24–26):** Transmission trees, goodness-of-fit diagnostics, survival likelihoods & Bayesian inference from noisy, delayed case counts (non-centered, centered, and interwoven MCMC / SMC).
 - **Part VII (27–28):** Discrete-time and Reed–Frost epidemics from the same model, exact discrete checks, unbiased discrete gradients, finite-sample bounds & discrete MCMC.
 - **Part VIII (29–30):** Applied facility mass-testing & reactive control workflows, and individual lineages, continuous traits & pedigrees.
-- **Part IX (31–36):** Exact discrete decision oracles & policy losses, targeted interventions on discrete networks and households, individual infection-probability closures & network particle filtering, coupled true-vs-observed surveillance trajectories, real-time Bayesian surveillance under delayed and dropped lab tests, and retrospective Rung-3 counterfactual replay, direct vs. herd-immunity decomposition & causal attribution.
+- **Part IX (31–37):** Exact discrete decision oracles & policy losses, targeted interventions on discrete networks and households, individual infection-probability closures & network particle filtering, coupled true-vs-observed surveillance trajectories, real-time Bayesian surveillance under delayed and dropped lab tests, retrospective Rung-3 counterfactual replay & direct vs. herd-immunity decomposition, and gradient-based Bayesian inference (TM-NUTS, Rényi-Saltation gradients, zero-background-hazard network VI & Vehtari rank-normalized $\widehat{R}$).
 
 See `vignettes/index.qmd` for the full curriculum table and solver guide. To render the vignettes locally:
 

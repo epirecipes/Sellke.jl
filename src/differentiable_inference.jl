@@ -23,7 +23,7 @@
 #      - Geyer IPS effective sample size (`effective_sample_size`) & split-R̂ (`split_rhat`)
 # ===========================================================================
 
-using SpecialFunctions: erfcx
+using SpecialFunctions: erfcx, digamma
 
 # ---------------------------------------------------------------------------
 # 0. Numerically Exact Non-Centered Gaussian -> Exponential / Dwell Transforms
@@ -67,15 +67,174 @@ for `z ~ N(0, 1)`, together with its exact derivative `dE/dz = φ(z) / Φ(-z)`
     end
 end
 
+# Standard 15-point Gauss-Kronrod (G7-K15) nodes & weights on [-1, 1] (symmetric half)
+const _GK15_X = (
+    0.0,
+    0.207784955007898467600689403773245,
+    0.405845151377397166906606412076961,
+    0.586087235467691130294144838258730,
+    0.741531185599394439863864773280788,
+    0.864864423359769072789712788640926,
+    0.949107912342758524526189684047851,
+    0.991455371120812639206854697526329,
+)
+const _GK15_W = (
+    0.209482141084727828012999174891714,
+    0.204432940075298892414161999234649,
+    0.190350578064785409913256402421014,
+    0.169004726639267902826583426598550,
+    0.140653259715525918745189590510238,
+    0.104790010322250183839876322541518,
+    0.063092092629978553290700663189204,
+    0.022935322010529224963732008058970,
+)
+const _G7_W = (
+    0.417959183673469387755102040816327,
+    0.0,
+    0.381830050505118944950369775488975,
+    0.0,
+    0.279705391489276667901467771423780,
+    0.0,
+    0.129484966168869693270611432679082,
+    0.0,
+)
+
+@inline function _gk15_panel(f::F, lo::Float64, hi::Float64) where {F}
+    mid = 0.5 * (lo + hi)
+    half = 0.5 * (hi - lo)
+    f0 = f(mid)
+    k15 = _GK15_W[1] * f0
+    g7 = _G7_W[1] * f0
+    @inbounds for i in 2:8
+        dx = half * _GK15_X[i]
+        fs = f(mid - dx) + f(mid + dx)
+        k15 += _GK15_W[i] * fs
+        if _G7_W[i] != 0.0
+            g7 += _G7_W[i] * fs
+        end
+    end
+    return (val = half * k15, err = half * abs(k15 - g7))
+end
+
+function _gk15_recurse(f::F, lo::Float64, hi::Float64, est::Float64, err::Float64,
+                       tol::Float64, rtol::Float64, depth::Int, max_depth::Int)::Float64 where {F}
+    if err <= tol || depth >= max_depth || (hi - lo) <= 1e-14 * max(1.0, abs(lo) + abs(hi))
+        return est
+    end
+    mid = 0.5 * (lo + hi)
+    L = _gk15_panel(f, lo, mid)
+    R = _gk15_panel(f, mid, hi)
+    tot = L.val + R.val
+    local_tol = max(tol, rtol * abs(tot))
+    if (L.err + R.err) <= local_tol
+        return tot
+    end
+    half_tol = 0.5 * local_tol
+    return _gk15_recurse(f, lo, mid, L.val, L.err, half_tol, rtol, depth + 1, max_depth) +
+           _gk15_recurse(f, mid, hi, R.val, R.err, half_tol, rtol, depth + 1, max_depth)
+end
+
+@inline function _gk15_integrate(f::F, a::Float64, b::Float64;
+                                 rtol::Float64 = 1e-11, atol::Float64 = 1e-14,
+                                 max_depth::Int = 10)::Float64 where {F}
+    p0 = _gk15_panel(f, a, b)
+    tol0 = max(atol, rtol * abs(p0.val))
+    return _gk15_recurse(f, a, b, p0.val, p0.err, tol0, rtol, 0, max_depth)
+end
+
+struct _GammaUpperIntegrand
+    k::Float64
+    x::Float64
+    ψk::Float64
+end
+
+@inline function (g::_GammaUpperIntegrand)(s::Float64)::Float64
+    expo = (g.k - 1.0) * log1p(s / g.x) - s
+    return (log(g.x + s) - g.ψk) * exp(expo)
+end
+
+struct _GammaLowerIntegrand
+    k::Float64
+    x::Float64
+    logx::Float64
+    ψk::Float64
+end
+
+@inline function (g::_GammaLowerIntegrand)(s::Float64)::Float64
+    r = s / g.x
+    r >= 1.0 && return 0.0
+    expo = (g.k - 1.0) * log1p(-r) + s
+    return (g.ψk - (g.logx + log1p(-r))) * exp(expo)
+end
+
+"""
+    _gamma_unit_quantile_dlogk(k::Float64, x::Float64) -> Float64
+
+Exact analytic implicit derivative `∂x / ∂(log k) = k * ∂x / ∂k` of the unit-scale
+Gamma quantile `x = G_k^{-1}(u)` with respect to `log k`, free of `g_k(x)` underflow
+or overflow across all `k > 0` and `x > 0`:
+- For `x <= min(k + 1, 80)`: exact cancelled lower-tail power series
+  `-k * ∑_{n>=0} [x^{n+1} / (k(k+1)...(k+n))] * (log x - ψ(k + n + 1))`.
+- For `x > k + 1`: exact cancelled upper-tail integral
+  `k * ∫_0^∞ (log(x + s) - ψ(k)) * (1 + s/x)^{k - 1} * exp(-s) ds`
+  integrated with non-singular split G7-K15 quadrature scaled to boundary width `α`.
+- For `80 < x <= k + 1`: exact cancelled lower-tail integral
+  `k * ∫_0^x (ψ(k) - log(x - s)) * (1 - s/x)^{k - 1} * exp(s) ds`.
+"""
+function _gamma_unit_quantile_dlogk(k::Float64, x::Float64)::Float64
+    (isfinite(k) && k > 0.0 && isfinite(x) && x > 0.0) || return 0.0
+    if x <= k + 1.0 && x <= 80.0
+        logx = log(x)
+        ψ = digamma(k + 1.0)
+        R = x / k
+        acc = R * (logx - ψ)
+        n = 1
+        while n <= 500
+            kn = k + Float64(n)
+            R *= x / kn
+            ψ += 1.0 / kn
+            term = R * (logx - ψ)
+            acc += term
+            if n >= 2 && abs(term) <= 1e-15 * max(1e-300, abs(acc)) && (x / kn) < 0.99
+                break
+            end
+            n += 1
+        end
+        return -k * acc
+    elseif x > k + 1.0
+        ψk = digamma(k)
+        # Boundary-layer scale α: for k <= 1 decay is at least exp(-s); for k > 1 width is x/(sqrt(k)+x-k+1)
+        α = k <= 1.0 ? 1.0 : (x / (sqrt(k) + (x - k) + 1.0))
+        s_mid = 8.0 * α
+        s_max = 55.0 * α
+        f = _GammaUpperIntegrand(k, x, ψk)
+        return k * (_gk15_integrate(f, 0.0, s_mid) + _gk15_integrate(f, s_mid, s_max))
+    else
+        # Large-shape lower tail: 80 < x <= k + 1
+        ψk = digamma(k)
+        logx = log(x)
+        α = x / (sqrt(k) + max(k - 1.0 - x, 0.0))
+        s_mid = min(x, 8.0 * α)
+        s_max = min(x, 55.0 * α)
+        f = _GammaLowerIntegrand(k, x, logx, ψk)
+        val = _gk15_integrate(f, 0.0, s_mid)
+        if s_max > s_mid
+            val += _gk15_integrate(f, s_mid, s_max)
+        end
+        return k * val
+    end
+end
+
 """
     _ncp_dwell_and_derivs(family::Symbol, scale_p::Float64, shape_p::Float64, z::Float64)
 
 Non-centered dwell duration `D(scale, shape, z)` driven by `z ~ N(0, 1)` together with
-exact derivatives w.r.t. `(log_scale, log_shape, z)`.
+exact analytic derivatives w.r.t. `(log_scale, log_shape, z)`.
 Supports `:dirac`, `:exponential`, `:weibull`, and `:gamma`.
 """
 @inline function _ncp_dwell_and_derivs(family::Symbol, scale_p::Float64,
-                                       shape_p::Float64, z::Float64)
+                                       shape_p::Float64, z::Float64;
+                                       need_shape_deriv::Bool = true)
     if family === :dirac
         return (D = scale_p, d_log_scale = scale_p, d_log_shape = 0.0, d_z = 0.0)
     elseif family === :exponential
@@ -104,18 +263,31 @@ Supports `:dirac`, `:exponential`, `:weibull`, and `:gamma`.
             return (D = D, d_log_scale = D, d_log_shape = -D * inv_k * logE, d_z = dD_dz)
         end
     elseif family === :gamma
-        u = clamp(0.5 * erfc(-z * _INF_INV_SQRT2), nextfloat(0.0), prevfloat(1.0))
-        gdist = Gamma(shape_p, scale_p)
-        D = Float64(quantile(gdist, u))
-        # Exact quantile derivative w.r.t. z: dD/dz = (dD/du) * φ(z) = φ(z) / pdf(Gamma(k, θ), D)
+        gunit = Gamma(shape_p, 1.0)
+        # Log-space normal tail probabilities avoid probability clamping even at |z| = 40+
+        x = try
+            if z >= 0.0
+                log_p_right = -0.5 * z * z - _INF_LOG2 + log(erfcx(z * _INF_INV_SQRT2))
+                Float64(invlogccdf(gunit, log_p_right))
+            else
+                log_p_left = -0.5 * z * z - _INF_LOG2 + log(erfcx(-z * _INF_INV_SQRT2))
+                Float64(invlogcdf(gunit, log_p_left))
+            end
+        catch
+            NaN
+        end
+        if !isfinite(x)
+            return (D = NaN, d_log_scale = NaN, d_log_shape = NaN, d_z = NaN)
+        elseif x <= 0.0
+            return (D = 0.0, d_log_scale = 0.0, d_log_shape = 0.0, d_z = 0.0)
+        end
+        D = scale_p * x
+        # Exact quantile derivative w.r.t. z: dD/dz = scale_p * φ(z) / g_k(x) (no artificial floor clamp)
         log_phi = -0.5 * log(2.0 * pi) - 0.5 * z * z
-        log_pdf_g = logpdf(gdist, D)
-        dD_dz = isfinite(log_pdf_g) ? exp(clamp(log_phi - log_pdf_g, -700.0, 50.0)) : 0.0
-        # Relative central difference in log-shape coordinates (accurate even for tiny shape_p << 1!)
-        dh = 1e-5
-        Dp = Float64(quantile(Gamma(shape_p * exp(dh), scale_p), u))
-        Dm = Float64(quantile(Gamma(shape_p * exp(-dh), scale_p), u))
-        d_log_sh = (Dp - Dm) / (2.0 * dh)
+        log_pdf_u = logpdf(gunit, x)
+        dD_dz = isfinite(log_pdf_u) ? (scale_p * exp(log_phi - log_pdf_u)) : 0.0
+        # Exact analytic implicit derivative w.r.t. log(shape): ∂D/∂(log k) = scale_p * ∂x/∂(log k)
+        d_log_sh = need_shape_deriv ? (scale_p * _gamma_unit_quantile_dlogk(shape_p, x)) : 0.0
         return (D = D, d_log_scale = D, d_log_shape = d_log_sh, d_z = dD_dz)
     else
         throw(ArgumentError("Unsupported dwell family :$family (expected :dirac, :exponential, :weibull, or :gamma)."))
@@ -387,7 +559,10 @@ function logdensity_and_gradient(post::SellkeBridgePosterior, q::AbstractVector{
 
         @inbounds for j in 1:n_hosts
             zj = post.family === :dirac ? 0.0 : Float64(q[off + j])
-            r = _ncp_dwell_and_derivs(post.family, sc, sh, zj)
+            r = _ncp_dwell_and_derivs(post.family, sc, sh, zj; need_shape_deriv = post.infer_shape)
+            if !(isfinite(r.D) && isfinite(r.d_log_scale) && isfinite(r.d_log_shape) && isfinite(r.d_z))
+                return (logp = -Inf, grad = zeros(Float64, D_tot))
+            end
             D_vec[j] = r.D
             dD_lsc[j] = r.d_log_scale
             dD_lsh[j] = r.d_log_shape
@@ -744,7 +919,10 @@ function logdensity_and_gradient(post::SellkeSaltationPosterior, q::AbstractVect
     dD_z = Vector{Float64}(undef, n_hosts)
     @inbounds for j in 1:n_hosts
         zj = (post.infer_latents && post.family !== :dirac) ? Float64(q[post.n_global + post.n_zQ + j]) : post.fixed_zD[j]
-        dr = _ncp_dwell_and_derivs(post.family, sc, sh, zj)
+        dr = _ncp_dwell_and_derivs(post.family, sc, sh, zj; need_shape_deriv = post.infer_shape)
+        if !(isfinite(dr.D) && isfinite(dr.d_log_scale) && isfinite(dr.d_log_shape) && isfinite(dr.d_z))
+            return (logp = -Inf, grad = zeros(Float64, D_tot))
+        end
         D[j] = dr.D
         dD_lsc[j] = dr.d_log_scale
         dD_lsh[j] = dr.d_log_shape
@@ -960,40 +1138,44 @@ function effective_sample_size(x::AbstractVector{<:Real})::Float64
     return clamp(n / τ, 1.0, 2.0 * Float64(n))
 end
 
-"""
-    split_rhat(chains::AbstractVector{<:AbstractVector{<:Real}}) -> Float64
-
-Classical split-`R̂` convergence diagnostic (Gelman et al. 2013) splitting each equal-length
-chain into two halves (dropping the central draw if odd length). Returns `Inf` when
-within-chain variance `W == 0` and between-chain variance `B > 0`, and `NaN` when
-`W == B == 0` or any entry is non-finite. Throws `ArgumentError` if chain lengths differ.
-"""
-function split_rhat(chains::AbstractVector{<:AbstractVector{<:Real}})::Float64
-    isempty(chains) && throw(ArgumentError("At least one chain is required for split_rhat."))
-    n_orig = length(chains[1])
-    all(ch -> length(ch) == n_orig, chains) ||
-        throw(ArgumentError("All chains passed to split_rhat must have equal length."))
-    h = div(n_orig, 2)
-    h >= 2 || throw(ArgumentError("Each chain must have length >= 4 for split_rhat."))
-    halves = Vector{Vector{Float64}}()
-    for ch in chains
-        all(isfinite, ch) || return NaN
-        # Drop central observation when n_orig is odd: 1:h and (n_orig - h + 1):n_orig
-        push!(halves, Float64.(ch[1:h]))
-        push!(halves, Float64.(ch[(n_orig - h + 1):n_orig]))
-    end
+function _classical_split_rhat_halves(halves::Vector{Vector{Float64}})::Float64
     m = length(halves)
-    n = h
+    n = length(halves[1])
+    # Exact elementwise constant-half detection (prevents IEEE averaging artifacts on fill(0.1, 6))
+    all_halves_const = true
+    for i in 1:m
+        hv = halves[i]
+        v0 = hv[1]
+        @inbounds for j in 2:n
+            if hv[j] != v0
+                all_halves_const = false
+                break
+            end
+        end
+        !all_halves_const && break
+    end
+    if all_halves_const
+        v_first = halves[1][1]
+        all_identical = all(hv -> hv[1] == v_first, halves)
+        return all_identical ? NaN : Inf
+    end
+
     means = Float64[sum(hv) / n for hv in halves]
     vars = Vector{Float64}(undef, m)
     for i in 1:m
-        μ = means[i]
-        s = 0.0
-        for v in halves[i]
-            d = v - μ
-            s += d * d
+        hv = halves[i]
+        v0 = hv[1]
+        if all(==(v0), hv)
+            vars[i] = 0.0
+        else
+            μ = means[i]
+            s = 0.0
+            @inbounds for v in hv
+                d = v - μ
+                s += d * d
+            end
+            vars[i] = s / (n - 1)
         end
-        vars[i] = s / (n - 1)
     end
     W = sum(vars) / m
     μ_all = sum(means) / m
@@ -1003,6 +1185,161 @@ function split_rhat(chains::AbstractVector{<:AbstractVector{<:Real}})::Float64
     end
     var_hat = ((n - 1) / n) * W + (1.0 / n) * B
     return sqrt(var_hat / W)
+end
+
+function _extract_split_halves(chains::AbstractVector{<:AbstractVector{<:Real}})
+    isempty(chains) && throw(ArgumentError("At least one chain is required for split_rhat."))
+    n_orig = length(chains[1])
+    all(ch -> length(ch) == n_orig, chains) ||
+        throw(ArgumentError("All chains passed to split_rhat must have equal length."))
+    h = div(n_orig, 2)
+    h >= 2 || throw(ArgumentError("Each chain must have length >= 4 for split_rhat."))
+    halves = Vector{Vector{Float64}}()
+    for ch in chains
+        all(isfinite, ch) || return nothing
+        # Drop central observation when n_orig is odd: 1:h and (n_orig - h + 1):n_orig
+        push!(halves, Float64.(ch[1:h]))
+        push!(halves, Float64.(ch[(n_orig - h + 1):n_orig]))
+    end
+    return halves
+end
+
+function _rank_normalize_halves(halves::Vector{Vector{Float64}})::Vector{Vector{Float64}}
+    m = length(halves)
+    h = length(halves[1])
+    S = m * h
+    pooled = Vector{Float64}(undef, S)
+    pos = 1
+    for i in 1:m
+        hv = halves[i]
+        @inbounds for j in 1:h
+            pooled[pos] = hv[j]
+            pos += 1
+        end
+    end
+    perm = sortperm(pooled)
+    ranks = Vector{Float64}(undef, S)
+    idx = 1
+    while idx <= S
+        j = idx
+        v = pooled[perm[idx]]
+        while j < S && pooled[perm[j + 1]] == v
+            j += 1
+        end
+        avg_r = 0.5 * (Float64(idx) + Float64(j))
+        @inbounds for k in idx:j
+            ranks[perm[k]] = avg_r
+        end
+        idx = j + 1
+    end
+    # Blom normal scores: Φ^{-1}((r - 3/8) / (S + 1/4)) (Vehtari et al. 2021)
+    denom = Float64(S) + 0.25
+    stdnorm = Normal(0.0, 1.0)
+    out = [Vector{Float64}(undef, h) for _ in 1:m]
+    pos = 1
+    for i in 1:m
+        hv = out[i]
+        @inbounds for j in 1:h
+            hv[j] = Float64(quantile(stdnorm, (ranks[pos] - 0.375) / denom))
+            pos += 1
+        end
+    end
+    return out
+end
+
+"""
+    vehtari_rhat(chains::AbstractVector{<:AbstractVector{<:Real}}) -> (rhat, bulk_rhat, tail_rhat)
+
+Rank-normalized folded split-`R̂` convergence diagnostic (Vehtari et al. 2021,
+*Bayesian Analysis* 16(2):667–718). Splits each equal-length chain into two equal halves
+(dropping the central draw on odd lengths), computes Blom rank-normalized split-`R̂` on
+the raw draws (`bulk_rhat`) and on draws folded around the pooled median `|x - median(x)|`
+(`tail_rhat`), and returns `rhat = max(bulk_rhat, tail_rhat)`.
+
+Degeneracy guards: returns `Inf` when all split halves are individually constant (`W == 0`)
+at differing values (`B > 0`), and `NaN` when all draws are identical (`W == B == 0`) or
+any entry is non-finite. Throws `ArgumentError` if chain lengths differ or are `< 4`.
+"""
+function _vehtari_component_rhat(halves::Vector{Vector{Float64}})::Float64
+    # Exact elementwise constant-half detection (scale-invariant; no raw-moment underflow)
+    m = length(halves)
+    n = length(halves[1])
+    all_halves_const = true
+    for i in 1:m
+        hv = halves[i]
+        v0 = hv[1]
+        @inbounds for j in 2:n
+            if hv[j] != v0
+                all_halves_const = false
+                break
+            end
+        end
+        !all_halves_const && break
+    end
+    if all_halves_const
+        v_first = halves[1][1]
+        return all(hv -> hv[1] == v_first, halves) ? NaN : Inf
+    end
+    return _classical_split_rhat_halves(_rank_normalize_halves(halves))
+end
+
+function vehtari_rhat(chains::AbstractVector{<:AbstractVector{<:Real}})
+    halves = _extract_split_halves(chains)
+    halves === nothing && return (rhat = NaN, bulk_rhat = NaN, tail_rhat = NaN)
+
+    bulk_rhat = _vehtari_component_rhat(halves)
+
+    # Fold around central order statistics (a, b) of pooled split draws:
+    # For odd S, a = b = median and folded distance is |v - a|.
+    # For even S, v <= a ? (a - v) : (v - b) shifts every exact |v - (a+b)/2| by the
+    # same constant -(b - a)/2 while preserving exact ties between central order statistics
+    # without midpoint rounding error.
+    m = length(halves); h = length(halves[1])
+    pooled = Vector{Float64}(undef, m * h)
+    pos = 1
+    for i in 1:m, j in 1:h
+        pooled[pos] = halves[i][j]
+        pos += 1
+    end
+    sort!(pooled)
+    S = length(pooled)
+    a_med = isodd(S) ? pooled[(S + 1) >>> 1] : pooled[S >>> 1]
+    b_med = isodd(S) ? a_med : pooled[(S >>> 1) + 1]
+
+    folded = [Float64[v <= a_med ? (a_med - v) : (v >= b_med ? (v - b_med) : 0.0) for v in hv] for hv in halves]
+    tail_rhat = _vehtari_component_rhat(folded)
+
+    rhat = if isnan(bulk_rhat)
+        NaN
+    elseif isinf(bulk_rhat) || isinf(tail_rhat)
+        Inf
+    elseif isnan(tail_rhat)
+        # Symmetric two-point chains (e.g. ±1 alternating) have constant folded distances
+        bulk_rhat
+    else
+        max(bulk_rhat, tail_rhat)
+    end
+    return (rhat = rhat, bulk_rhat = bulk_rhat, tail_rhat = tail_rhat)
+end
+
+"""
+    split_rhat(chains::AbstractVector{<:AbstractVector{<:Real}}; rank_normalize::Bool = false) -> Float64
+
+Split-`R̂` convergence diagnostic splitting each equal-length chain into two equal halves
+(dropping the central draw on odd lengths). When `rank_normalize = false` (default),
+computes classical split-`R̂` (Brooks & Gelman 1998); when `rank_normalize = true`,
+returns the Vehtari et al. (2021) rank-normalized folded `max(bulk_rhat, tail_rhat)`
+(see [`vehtari_rhat`](@ref)). Returns `Inf` when `W == 0, B > 0` and `NaN` when
+`W == B == 0` or any entry is non-finite. Throws `ArgumentError` if chain lengths differ.
+"""
+function split_rhat(chains::AbstractVector{<:AbstractVector{<:Real}};
+                    rank_normalize::Bool = false)::Float64
+    if rank_normalize
+        return vehtari_rhat(chains).rhat
+    end
+    halves = _extract_split_halves(chains)
+    halves === nothing && return NaN
+    return _classical_split_rhat_halves(halves)
 end
 
 # ---------------------------------------------------------------------------

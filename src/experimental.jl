@@ -92,7 +92,7 @@ export LowRankMixing, lowrank_final_size,
        # Differentiable Bayesian inference: TM-HMC/NUTS, Rényi-Saltation NUTS & ADVI
        ClusterOutbreak, SellkeBridgePosterior, SellkeSaltationPosterior,
        posterior_dim, logdensity_and_gradient, simulate_renyi_windowed_burden,
-       effective_sample_size, split_rhat,
+       effective_sample_size, split_rhat, vehtari_rhat,
        SellkeMCMCResult, sellke_hmc, sellke_nuts, sellke_rwmh,
        SellkeADVIResult, sellke_advi, sellke_network_abm_advi
 

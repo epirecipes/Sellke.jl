@@ -1,5 +1,5 @@
 #!/usr/bin/env julia
-# Single-source manifest for the Sellke.jl 9-part, 36-vignette curriculum.
+# Single-source manifest for the Sellke.jl 9-part, 37-vignette curriculum.
 # Running `julia vignettes/manifest.jl` validates file presence and regenerates
 # both `vignettes/index.qmd` and `docs/src/vignettes.md`.
 
@@ -309,6 +309,13 @@ const VIGNETTE_PARTS = [
                 "Exact zero-rejection threshold bridge (`sellke_bridge_pmf`, `sample_sellke_bridge_thresholds`), Rung-3 abduction & replay (`abduct_final_size`, `abduct_timeseries`, `abduct_network_trajectory`, `counterfactual_replay`), finite-population direct vs. herd-immunity decomposition (`decompose_direct_indirect`), Probabilities of Causation & coupling audits (`probabilities_of_causation`, `causal_coupling_audit`)",
                 "3, 6, 12, 19–20, 25",
             ),
+            VignetteEntry(
+                37,
+                "37_differentiable_bayesian_inference",
+                "Gradient-Based Bayesian Inference for Non-Markovian Outbreaks",
+                "Exact threshold-marginalized HMC/NUTS (`SellkeBridgePosterior`, `sellke_nuts`, `sellke_hmc`, `sellke_advi`) with analytic Gamma/Weibull dwell derivatives on Providence measles households, Rényi-reparameterized time-varying wave gradients (`SellkeSaltationPosterior`), unbiased zero-background-hazard cyclic-network VI (`sellke_network_abm_advi`), and Vehtari et al. (2021) rank-normalized folded `vehtari_rhat`",
+                "3–4, 12, 22, 25, 36",
+            ),
         ],
     ),
 ]
@@ -322,7 +329,7 @@ const GUIDE_SECTION = """
 | Exact small-population checks, Ball (1986) final sizes & policy-loss oracles | 3, 28, 31 | Exact finite-state probability distributions, sensitivities, and Bellman reward moments (`BigFloat` support for Ball final size) |
 | Continuous waning (`SellkeWaning`), low-rank mixing (`LowRankContact`, `build_epn`), Volterra limits | 9, 13, 18 | Validated individual-based solvers and large-population mean/Gaussian limits on their documented model classes (acyclic pathways for fluctuation bands; finite-step `dt`/`dt_max` numerical discretization) |
 | Coupling, Sobol' sensitivity, parameter gradients, cavities, rare-event sampling & structural causal counterfactuals | 14, 19–23, 36 | Unbiased score (autonomous Markov), auxiliary-path, cavity, and Rao–Blackwellized importance-sampling estimators, `O(h²)`-biased coupled finite differences, exact zero-rejection threshold-bridge abduction, mechanistic direct/indirect interference decomposition, and Fréchet–Hoeffding / Tian–Pearl attribution bounds |
-| Bayesian inference (non-centered, centered & interwoven MCMC / SMC) | 25, 26, 28 | `centered_da_mcmc` and `asis_sellke_mcmc` target closed single-driven-class Markovian models (`SellkeOrderStat`); `ncp_elliptical_slice`, `ncp_smc`, and `discrete_episode_mcmc` target closed homogeneous models mapped onto threshold, dwell, and branch random streams |
+| Bayesian inference (non-centered, centered, interwoven MCMC/SMC & gradient-based HMC/NUTS/ADVI) | 25, 26, 28, 37 | `centered_da_mcmc` and `asis_sellke_mcmc` target closed single-driven-class Markovian models (`SellkeOrderStat`); `ncp_elliptical_slice`, `ncp_smc`, and `discrete_episode_mcmc` target closed homogeneous models mapped onto threshold, dwell, and branch random streams; `SellkeBridgePosterior`, `SellkeSaltationPosterior`, `sellke_nuts`, `sellke_hmc`, `sellke_advi`, and `sellke_network_abm_advi` add exact gradient-based inference for non-Markovian clusters, waves, and cyclic networks |
 | Marked lineages, network state-probability solvers & closed-loop delayed surveillance | 13, 24, 30, 33, 34, 35 | Specialized extensions for continuous-trait lineages, Dynamic Survival Analysis, Sharkey closures, ancestral-cutset message passing, exact network particle filtering, and coupled true/observed surveillance trajectories |
 
 ## Which Solver Should I Use?
@@ -337,6 +344,7 @@ const GUIDE_SECTION = """
 - **Fast deterministic curves or Gaussian fluctuation bands for large populations:** `to_volterra_flln` / `to_volterra_fclt`, `laplace_sellke_ode`, `DeterministicSellke`, or `qmc_ensemble` (Vignettes 16–18).
 - **Real-time network filtering and closed-loop testing/isolation under delayed lab results:** `rbpf_filter`, `DualTrajectory`, `LagAwareRBPF`, or `LagAwareSMC2` (Vignettes 33–35).
 - **Retrospective outbreak counterfactuals, direct vs. herd-immunity decomposition & causal attribution:** `abduct_final_size`, `abduct_timeseries`, `counterfactual_replay`, `decompose_direct_indirect`, or `causal_coupling_audit` (Vignette 36).
+- **Gradient-based Bayesian inference for non-Markovian households, time-varying waves & zero-background cyclic networks:** `SellkeBridgePosterior`, `SellkeSaltationPosterior`, `sellke_nuts`, `sellke_hmc`, `sellke_advi`, `sellke_network_abm_advi`, and `vehtari_rhat` (Vignette 37).
 """
 
 function validate_manifest(vignettes_dir::AbstractString)
