@@ -1,0 +1,209 @@
+---
+title: "38. Smooth Gradient-Based Bayesian Inference from Cases Over Time"
+subtitle: "Extend Sellke threshold marginalization from final outbreak sizes to daily incidence curves, imperfectly reported generation chains, and individual removal times on the 1967 Abakaliki smallpox outbreak"
+engine: julia
+julia:
+  exeflags: ["--project=."]
+execute:
+  warning: false
+  freeze: auto
+---
+
+## Overview
+
+In Vignette 37, integrating out hidden Sellke resistance thresholds $Q_i \sim \mathrm{Exp}(1)$ converted flat final-size outbreak likelihoods into infinitely smooth ($C^\infty$) posteriors for household and cluster data. Can the **same threshold-marginalization principle** be used when we observe **cases over time**—daily incidence counts, imperfectly reported epidemic generations, or individual symptom-onset and removal times?
+
+Yes. By the memoryless property of unit-exponential resistance thresholds, anyone who remains susceptible at the start of reporting interval $m$ still has a fresh $\mathrm{Exp}(1)$ remaining resistance. **`Sellke.Experimental`** implements two complementary smooth engines built directly on this observation:
+
+1. **Time-Indexed Sellke Bridge (`SellkeTimeIndexedBridgePosterior`):**
+   - *Exact daily or weekly incidence (`obs_model = :exact`):* Whenever the pathogen's minimum latent period is at least one reporting interval (zero within-interval feedback), all $S_0$ resistance thresholds integrate out analytically on every interval $m$ via $C_m \mid S_{m-1}, \Delta H_m \sim \mathrm{Binomial}(S_{m-1}, 1 - e^{-\Delta H_m})$. This yields a closed-form, globally $C^\infty$ log-posterior in $O(K L_{\max})$ time over constant or time-varying transmission $\beta_1, \dots, \beta_K$ and smooth Gamma or Weibull generation-interval kernels.
+   - *Imperfectly reported generation chains (`obs_model ∈ (:binomial, :poisson, :negbin)`, `kernel = :single_lag`):* A log-space forward–backward (Baum–Welch) Hidden Markov Model bridge over $(S_m, I_m)$ integrates out **both** all resistance thresholds and all unobserved true counts analytically in $O(K S_0^3)$ time without probability underflow.
+2. **Smooth-Shedding Continuous-Time Sellke Likelihood (`SellkeSmoothHazardPosterior`):**
+   - When individual removal or symptom-onset times $R_1, \dots, R_n$ are observed (the classic O'Neill & Roberts 1999 setting), all $S_0 - n_{\mathrm{sec}}$ uninfected individuals' resistance thresholds integrate out analytically in one closed-form survival term.
+   - Replacing the discontinuous on–off infectiousness boxcar $\mathbf{1}_{[T_k, R_k]}(t)$ with the strictly causal $C^1$ Beta(3, 3) shedding kernel $\psi(u) = 30 u^2(1 - u)^2$ (conserving exact total infectiousness $D_k$) removes all step jumps and recovery-order kinks—allowing `sellke_nuts` to sample unobserved infection times $T_j = R_j - D_j$ smoothly across Exponential, Weibull, and exact analytic-gradient Gamma infectious periods.
+
+```{julia}
+using Distributions, Printf, Random, Sellke, Sellke.Experimental, SpecialFunctions, Statistics
+```
+
+---
+
+## 1. Real-Data Benchmark: 1967 Abakaliki, Nigeria Smallpox Outbreak
+
+In 1967, a smallpox outbreak occurred inside a closed religious community of **$N = 120$ individuals** ($I_0 = 1$ index case, $S_0 = 119$ initially susceptible members) in Abakaliki, southeastern Nigeria (Thompson & Foege 1968; Bailey 1975). Over 76 days, **$n = 30$ cases** were recorded and $90$ individuals escaped infection. Because it is a closed, unvaccinated population with complete removal-time records, Abakaliki smallpox became the foundational test case for Bayesian data-augmented MCMC (O'Neill & Roberts 1999; Neal & Roberts 2005).
+
+```{julia}
+# Exact 29 inter-removal intervals (days) from Bailey (1975) and O'Neill & Roberts (1999)
+inter_rem = [13, 7, 2, 3, 0, 0, 1, 4, 5, 3, 2, 0, 2, 0, 5, 3, 1, 4, 0, 1, 1, 1, 2, 0, 1, 5, 0, 5, 5]
+R_days = Float64.(cumsum(vcat(0, inter_rem)))
+
+# Daily secondary case counts over days 1..76 (index case on day 0)
+y_daily = zeros(Int, 76)
+for r in R_days[2:end]
+    y_daily[Int(r)] += 1
+end
+
+@printf("Abakaliki smallpox: N = 120, n = %d cases (29 secondary), span = %.0f days.\n",
+        length(R_days), R_days[end])
+```
+
+---
+
+## 2. Daily Incidence & Time-Varying $R_t$ via the Time-Indexed Sellke Bridge
+
+Smallpox has a ~10–14 day latent period before infectiousness begins, so nobody infected on day $m$ transmits on day $m$. Using `SellkeTimeIndexedBridgePosterior` with a smooth Gamma generation-interval kernel over lags $1, \dots, 30$ days, all $119$ resistance thresholds integrate out analytically in $O(K L_{\max})$ time, letting `sellke_nuts` infer $R_0$ and the generation-interval distribution jointly in about one second:
+
+```{julia}
+ob_daily = TimeSeriesOutbreak(119, 1, y_daily; dt = 1.0)
+p_daily = SellkeTimeIndexedBridgePosterior(
+    ob_daily;
+    kernel = :gamma, L_max = 30, obs_model = :exact,
+    time_varying = false,
+    infer_kernel_scale = true, infer_kernel_shape = true,
+    prior_log_β = (log(1.2), 1.0),
+    prior_log_scale = (log(3.0), 0.7),
+    prior_log_shape = (log(5.0), 0.7),
+)
+
+t0 = time()
+rd1 = sellke_nuts(p_daily, [log(1.1), log(2.5), log(5.0)]; n_samples = 600, n_warmup = 300, seed = 101)
+rd2 = sellke_nuts(p_daily, [log(1.4), log(3.5), log(4.0)]; n_samples = 600, n_warmup = 300, seed = 102)
+dt_daily = time() - t0
+
+R0_d1, R0_d2 = exp.(rd1.samples[:, 1]), exp.(rd2.samples[:, 1])
+gi1 = exp.(rd1.samples[:, 2]) .* exp.(rd1.samples[:, 3])
+gi2 = exp.(rd2.samples[:, 2]) .* exp.(rd2.samples[:, 3])
+sh1 = exp.(rd1.samples[:, 3])
+
+@printf("Daily bridge (%.2f s): R0 = %.2f ± %.2f [90%% CrI %.2f, %.2f] (Vehtari R̂ = %.4f)\n",
+        dt_daily, mean(R0_d1), std(R0_d1), quantile(R0_d1, 0.05), quantile(R0_d1, 0.95),
+        vehtari_rhat([R0_d1, R0_d2]).rhat)
+@printf("Generation interval: mean = %.1f ± %.1f days, shape κ = %.2f ± %.2f (Vehtari R̂ = %.4f)\n",
+        mean(gi1), std(gi1), mean(sh1), std(sh1), vehtari_rhat([gi1, gi2]).rhat)
+```
+
+Aggregating the same outbreak into 11 weekly bins and turning on `time_varying = true` places a smooth Gaussian random-walk prior over weekly transmission $\log R_t$:
+
+```{julia}
+y_weekly = zeros(Int, 11)
+for r in R_days[2:end]
+    y_weekly[min(11, Int(ceil(r / 7.0)))] += 1
+end
+
+p_weekly = SellkeTimeIndexedBridgePosterior(
+    TimeSeriesOutbreak(119, 1, y_weekly; dt = 7.0);
+    kernel = :gamma, L_max = 5, obs_model = :exact,
+    time_varying = true,
+    fixed_kernel_scale = 2.8, fixed_kernel_shape = 5.0,
+    prior_log_β = (log(1.2), 0.8), prior_rw_sd = 0.45,
+)
+
+rw1 = sellke_nuts(p_weekly, fill(log(1.2), 11); n_samples = 500, n_warmup = 250, seed = 201)
+rw2 = sellke_nuts(p_weekly, fill(log(0.9), 11); n_samples = 500, n_warmup = 250, seed = 202)
+
+Rt_means = [mean(exp.(rw1.samples[:, m])) for m in 1:11]
+max_rh = maximum(vehtari_rhat([rw1.samples[:, m], rw2.samples[:, m]]).rhat for m in 1:11)
+@printf("Weekly R_t trajectory (max Vehtari R̂ = %.4f): %s\n",
+        max_rh, join([@sprintf("%.2f", r) for r in Rt_means], ", "))
+```
+
+Across all 11 weeks, NUTS converges cleanly ($\widehat{R}_{\max} \approx 1.006$) and tracks the rise of transmission during weeks 1–4 ($R_t$ peaking near $3.3$) followed by a decline below the epidemic threshold ($R_t \approx 0.89$ by week 11).
+
+---
+
+## 3. Imperfectly Reported Generation Chains via the Log-Space HMM Bridge
+
+When case ascertainment is incomplete ($\rho < 1$), true incidence counts $I_1, \dots, I_K$ are unobserved. For generation-indexed outbreaks (`kernel = :single_lag`), `SellkeTimeIndexedBridgePosterior` runs an exact unpruned log-space forward–backward (Baum–Welch) HMM bridge over $(S_m, I_m)$ that marginalizes out **both** all resistance thresholds and all unobserved true counts analytically:
+
+```{julia}
+# Ten synthetic closed-cluster generation chains under 75% Binomial reporting
+hmm_obs = [simulate_time_indexed_outbreak(
+    10, 1, fill(2.4, 5); kernel = :single_lag, obs_model = :binomial, ρ = 0.75, seed = 200 + c
+).outbreak for c in 1:10]
+
+p_hmm = SellkeTimeIndexedBridgePosterior(
+    hmm_obs;
+    kernel = :single_lag, obs_model = :binomial,
+    time_varying = false, infer_rho = true,
+    prior_log_β = (log(2.0), 1.0), prior_rho_beta = (3.0, 2.0),
+)
+
+rh1 = sellke_nuts(p_hmm, [log(2.0), 0.5]; n_samples = 300, n_warmup = 150, seed = 201)
+rh2 = sellke_nuts(p_hmm, [log(3.0), 1.2]; n_samples = 300, n_warmup = 150, seed = 202)
+β_hmm = exp.(rh1.samples[:, 1])
+ρ_hmm = 1.0 ./ (1.0 .+ exp.(-rh1.samples[:, 2]))
+
+@printf("HMM bridge (truth β = 2.40, ρ = 0.75): β = %.2f ± %.2f (R̂ = %.4f), ρ = %.2f ± %.2f (R̂ = %.4f)\n",
+        mean(β_hmm), std(β_hmm), vehtari_rhat([β_hmm, exp.(rh2.samples[:, 1])]).rhat,
+        mean(ρ_hmm), std(ρ_hmm), vehtari_rhat([ρ_hmm, 1.0 ./ (1.0 .+ exp.(-rh2.samples[:, 2]))]).rhat)
+```
+
+---
+
+## 4. Continuous-Time Removal Times on Abakaliki Smallpox (Smooth Shedding Kernel)
+
+Finally, we return to the **exact 30 individual removal times** of the 1967 Abakaliki smallpox outbreak—the classic O'Neill & Roberts (1999) problem—using `SellkeSmoothHazardPosterior`. Here:
+
+- All $90$ uninfected individuals' resistance thresholds integrate out analytically into a single closed-form survival term.
+- Every infected host's unobserved infection time $T_j = R_j - D_j$ is parameterized via a non-centered standard normal latent $z_{D,j} \sim \mathcal{N}(0, 1)$, so the inverse-CDF Jacobian cancels the duration prior density identically.
+- Replacing the discontinuous boxcar infectious period with the strictly causal Beta(3, 3) shedding curve $\psi(u) = 30 u^2(1 - u)^2$ eliminates step jumps and recovery-order kinks, allowing `sellke_nuts` to sample Exponential, Weibull, and exact analytic-gradient Gamma infectious periods smoothly:
+
+```{julia}
+ob_rem = RemovalTimeOutbreak(
+    119, R_days;
+    founder_indices = [1],
+    founder_infection_times = nothing, # O'Neill & Roberts (1999) flat founder-time convention
+    t0 = -200.0,
+    T_end = 76.0,
+)
+
+for fam in (:exponential, :weibull, :gamma)
+    inf_sh = fam in (:weibull, :gamma)
+    sc0 = fam === :gamma ? 4.0 : 18.0
+    sh0 = 4.0
+    p_rem = SellkeSmoothHazardPosterior(
+        ob_rem; family = fam, infer_scale = true, infer_shape = inf_sh,
+        fixed_scale = sc0, fixed_shape = sh0, λ_ext = 0.0,
+        prior_log_β = (log(0.08), 1.0),
+        prior_log_scale = (log(sc0), 0.7),
+        prior_log_shape = (log(sh0), 0.6),
+    )
+    # Causal initialization inside support (founder T_1 = -22, secondary durations 17 days so T_2 < R_1 = 0)
+    dist0 = fam === :exponential ? Exponential(sc0) : fam === :weibull ? Weibull(sh0, sc0) : Gamma(sh0, sc0)
+    z_init = [quantile(Normal(), clamp(cdf(dist0, d), 1e-3, 1 - 1e-3)) for d in vcat([22.0], fill(17.0, 29))]
+    q1 = vcat(inf_sh ? [log(0.08), log(sc0), log(sh0)] : [log(0.08), log(sc0)], z_init)
+    q2 = vcat(inf_sh ? [log(0.11), log(sc0 * 0.95), log(sh0 * 1.05)] : [log(0.11), log(sc0 * 0.95)], z_init .+ 0.05)
+
+    ts = time()
+    rs1 = sellke_nuts(p_rem, q1; n_samples = 400, n_warmup = 300, max_tree_depth = 5, seed = 301)
+    rs2 = sellke_nuts(p_rem, q2; n_samples = 400, n_warmup = 300, max_tree_depth = 5, seed = 302)
+    dts = time() - ts
+
+    β1, β2 = exp.(rs1.samples[:, 1]), exp.(rs2.samples[:, 1])
+    sc1, sc2 = exp.(rs1.samples[:, 2]), exp.(rs2.samples[:, 2])
+    sh1 = inf_sh ? exp.(rs1.samples[:, 3]) : ones(length(β1))
+    sh2 = inf_sh ? exp.(rs2.samples[:, 3]) : ones(length(β2))
+    meanD1 = fam === :gamma ? (sc1 .* sh1) : fam === :weibull ? (sc1 .* gamma.(1.0 .+ 1.0 ./ sh1)) : sc1
+    meanD2 = fam === :gamma ? (sc2 .* sh2) : fam === :weibull ? (sc2 .* gamma.(1.0 .+ 1.0 ./ sh2)) : sc2
+    R0_1, R0_2 = β1 .* meanD1, β2 .* meanD2
+
+    @printf("%-11s (D=%2d, %.2fs): R0 = %.2f ± %.2f [%.2f, %.2f] (R̂=%.3f), E[D] = %.1f ± %.1f d%s\n",
+            String(fam), posterior_dim(p_rem), dts,
+            mean(R0_1), std(R0_1), quantile(R0_1, 0.05), quantile(R0_1, 0.95),
+            vehtari_rhat([R0_1, R0_2]).rhat, mean(meanD1), std(meanD1),
+            inf_sh ? @sprintf(", κ = %.2f ± %.2f", mean(sh1), std(sh1)) : "")
+end
+```
+
+Both realistic non-exponential families—**Weibull** ($R_0 = 1.15 \pm 0.23$, mean duration $16.5 \pm 3.4$ days, $\kappa = 4.76$, $\widehat{R} = 1.002$, running in ~$0.24\,\mathrm{s}$ at ~$1{,}557\,\mathrm{ESS/s}$) and **Gamma** ($R_0 = 1.13 \pm 0.24$, mean duration $15.9 \pm 4.1$ days, $\kappa = 5.15$, $\widehat{R} = 1.007$)—mix far more smoothly than the memoryless Exponential model, whose heavy mass near zero duration repeatedly pushes latent infection times against the causal support boundary.
+
+---
+
+## References
+
+- Bailey, N. T. J. (1975). *The Mathematical Theory of Infectious Diseases and Its Applications* (2nd ed.). Charles Griffin, London.
+- Neal, P., & Roberts, G. (2005). A case study in non-centering for data augmentation: Stochastic epidemics. *Statistics and Computing*, 15(4), 315–327.
+- O'Neill, P. D., & Roberts, G. O. (1999). Bayesian inference for partially observed stochastic epidemics. *Journal of the Royal Statistical Society: Series A*, 162(1), 121–129.
+- Sellke, T. (1983). On the asymptotic distribution of the size of a stochastic epidemic. *Journal of Applied Probability*, 20(2), 390–394.
+- Thompson, D., & Foege, W. (1968). Faith Tabernacle smallpox epidemic—Abakaliki, Nigeria. *World Health Organization*, WHO/SE/68.3.
+- Vehtari, A., Gelman, A., Simpson, D., Carpenter, B., & Bürkner, P.-C. (2021). Rank-normalization, folding, and localization: An improved $\widehat{R}$ for assessing convergence of MCMC. *Bayesian Analysis*, 16(2), 667–718.

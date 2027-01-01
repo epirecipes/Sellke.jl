@@ -94,7 +94,12 @@ export LowRankMixing, lowrank_final_size,
        posterior_dim, logdensity_and_gradient, simulate_renyi_windowed_burden,
        effective_sample_size, split_rhat, vehtari_rhat,
        SellkeMCMCResult, sellke_hmc, sellke_nuts, sellke_rwmh,
-       SellkeADVIResult, sellke_advi, sellke_network_abm_advi
+       SellkeADVIResult, sellke_advi, sellke_network_abm_advi,
+       # Smooth time-series & removal-time Sellke Bayesian inference
+       TimeSeriesOutbreak, SellkeTimeIndexedBridgePosterior,
+       simulate_time_indexed_outbreak,
+       RemovalTimeOutbreak, SellkeSmoothHazardPosterior,
+       simulate_smooth_hazard_outbreak
 
 # ---------------------------------------------------------------------------
 # 1. Low-Rank Separable Geometric Clocks (w_i' * H(t) >= Q_i in R^R)
@@ -450,5 +455,6 @@ include("lag_aware_surveillance.jl")
 include("dual_trajectories.jl")
 include("differentiable_abm.jl")
 include("differentiable_inference.jl")
+include("differentiable_timeseries_inference.jl")
 
 end # module Experimental
