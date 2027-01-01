@@ -82,13 +82,19 @@ export LowRankMixing, lowrank_final_size,
        LagAwareRBPF, LagAwareSMC2, commit_finalized!,
        run_dual_trajectory, compare_surveillance_counterfactuals,
        # Differentiable continuous-time ABMs: unified saltation + cavity-plateau SPA,
-       # multi-clock adaptive isolation, linear-time suffix saltation & tilted FFT bridge
+       # multi-clock adaptive isolation, linear-time suffix saltation & banded bridge
        NetworkSellkeABM, HazardPlateau, NetworkABMTrajectory,
        simulate_network_sellke_abm, network_saltation_reverse_sweep,
        network_saltation_plateau_gradient,
        MultiClockIsolationABM, MultiClockTrajectory,
        simulate_multiclock_isolation_abm, multiclock_isolation_gradient,
-       wellmixed_saltation_linear_adjoint, sellke_bridge_banded_and_adjoint
+       wellmixed_saltation_linear_adjoint, sellke_bridge_banded_and_adjoint,
+       # Differentiable Bayesian inference: TM-HMC/NUTS, Rényi-Saltation NUTS & ADVI
+       ClusterOutbreak, SellkeBridgePosterior, SellkeSaltationPosterior,
+       posterior_dim, logdensity_and_gradient, simulate_renyi_windowed_burden,
+       effective_sample_size, split_rhat,
+       SellkeMCMCResult, sellke_hmc, sellke_nuts, sellke_rwmh,
+       SellkeADVIResult, sellke_advi, sellke_network_abm_advi
 
 # ---------------------------------------------------------------------------
 # 1. Low-Rank Separable Geometric Clocks (w_i' * H(t) >= Q_i in R^R)
@@ -443,5 +449,6 @@ include("state_probabilities_extensions.jl")
 include("lag_aware_surveillance.jl")
 include("dual_trajectories.jl")
 include("differentiable_abm.jl")
+include("differentiable_inference.jl")
 
 end # module Experimental
