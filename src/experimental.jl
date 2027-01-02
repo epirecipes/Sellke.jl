@@ -113,7 +113,15 @@ export LowRankMixing, lowrank_final_size,
        sellke_warmstart_nuts,
        # 4. Differentiable stochastic epidemic optimal control & vaccine allocation
        sellke_bridge_risk_and_grad, CohortControlSpec, optimize_vaccine_allocation,
-       NPIScenario, npi_schedule_objective_and_grad, optimize_npi_schedule
+       NPIScenario, npi_schedule_objective_and_grad, optimize_npi_schedule,
+       # 5. Composable autodiff primitives (ChainRulesCore / ForwardDiff) &
+       #    covariate / hierarchical multi-outbreak posteriors
+       sellke_finalsize_loglik_and_grad, sellke_timeseries_loglik_and_grad,
+       sellke_hmm_loglik_and_grad,
+       sellke_finalsize_loglik, sellke_finalsize_risk,
+       sellke_timeseries_loglik, sellke_hmm_loglik,
+       sellke_npi_objective, sellke_posterior_logdensity,
+       SellkeCovariateTimeSeriesPosterior, SellkeHierarchicalTimeSeriesPosterior
 
 # ---------------------------------------------------------------------------
 # 1. Low-Rank Separable Geometric Clocks (w_i' * H(t) >= Q_i in R^R)
@@ -474,5 +482,6 @@ include("differentiable_structured_seir.jl")
 include("differentiable_delayed_timeseries.jl")
 include("differentiable_ecosystem_interop.jl")
 include("differentiable_optimal_control.jl")
+include("differentiable_composable_ad.jl")
 
 end # module Experimental

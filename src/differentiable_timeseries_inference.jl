@@ -350,7 +350,7 @@ function _ts_obs_logw_and_dlogit(obs_model::Symbol, y::Int, c::Int,
         lw = _ts_logbinomial(c, y) +
              (y > 0 ? Float64(y) * log_ρ : 0.0) +
              (c > y ? Float64(c - y) * log_1mρ : 0.0)
-        dlw = Float64(y) - Float64(c) * ρ
+        dlw = Float64(y) * (1.0 - ρ) - Float64(c - y) * ρ
         return (lw, dlw)
     elseif obs_model === :poisson
         μ = obs_bg + ρ * Float64(c)
@@ -607,7 +607,7 @@ function _hmm_single_lag_loglik_and_grad!(grad::Vector{Float64},
                 pair_w = exp(lt - max_lt) * inv_den
                 ξ_prev[s_prev + 1, i + 1] += pair_w
                 if i > 0 && ΔH_i[i + 1] > 0.0
-                    dlogT_ddh = Float64(c) * dlq_i[i + 1] - Float64(s_next)
+                    dlogT_ddh = (c > 0 ? Float64(c) * dlq_i[i + 1] : 0.0) - Float64(s_next)
                     g_logβ += pair_w * dlogT_ddh * ((βm / N) * Float64(i))
                 end
             end
@@ -634,7 +634,8 @@ function _hmm_single_lag_loglik_and_grad!(grad::Vector{Float64},
             for c in 0:S0
                 x1 = ξ[S0 - c + 1, c + 1]
                 x1 == 0.0 && continue
-                g_logβ1 += x1 * (Float64(c) * dlq1 - Float64(S0 - c)) * d_dh1_dlogβ
+                dlogT1 = (c > 0 ? Float64(c) * dlq1 : 0.0) - Float64(S0 - c)
+                g_logβ1 += x1 * dlogT1 * d_dh1_dlogβ
             end
             grad[1] += g_logβ1
         end

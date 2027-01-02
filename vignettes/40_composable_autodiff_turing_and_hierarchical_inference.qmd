@@ -1,0 +1,163 @@
+---
+title: "40. Composable Autodiff, Covariate Models, and Hierarchical Multi-Outbreak Inference"
+subtitle: "Using exact Sellke likelihood and risk primitives inside ForwardDiff, ChainRulesCore/Zygote, Turing.jl, covariate-driven transmission regressions, and non-centered multi-outbreak pooling"
+engine: julia
+julia:
+  exeflags: ["--project=."]
+execute:
+  warning: false
+  freeze: auto
+---
+
+## Overview
+
+Epidemiological inference rarely stops at a single homogeneous transmission rate. Analysts routinely want to:
+
+1. **Explain how transmission changes with real-world covariates**—such as school closures, mobility indices, or seasonal weather—using generalized linear models ($\log \beta_m = X_m \gamma$), smooth splines, or neural networks.
+2. **Pool information across multiple outbreaks**—such as several schools, hospital wards, or towns—so small cohorts borrow strength from larger ones without losing cohort-specific variation.
+3. **Plug exact stochastic epidemic likelihoods directly into standard Julia probabilistic programming and autodiff tools**—such as `Turing.jl`, `ForwardDiff.jl`, `Zygote.jl`, or `Optimization.jl`—without re-deriving chain rules by hand.
+
+`Sellke.jl` makes all three workflows straightforward by exposing **pure scalar-valued differentiable primitives** (`sellke_finalsize_loglik`, `sellke_finalsize_risk`, `sellke_timeseries_loglik`, `sellke_hmm_loglik`, `sellke_npi_objective`, `sellke_posterior_logdensity`) backed by exact log-space reverse-mode adjoints and two lightweight package extensions:
+
+- **`SellkeForwardDiffExt`** (loaded automatically when `using ForwardDiff`): propagates `ForwardDiff.Dual` numbers cleanly through exact analytical Sellke gradients—powering `Turing.jl`'s default `AutoForwardDiff()` NUTS sampler with zero tape overhead.
+- **`SellkeChainRulesCoreExt`** (loaded automatically when `using ChainRulesCore` / `using Zygote`): registers exact `rrule` and `frule` pullbacks/pushforwards with `ProjectTo` tangent projection—powering `Zygote.jl`, `Flux`/`Lux` neural-hybrid transmission models, and `Turing.jl` with `AutoZygote()`.
+
+Alongside these AD primitives, `Sellke.jl` provides two built-in, zero-dependency posteriors—`SellkeCovariateTimeSeriesPosterior` and `SellkeHierarchicalTimeSeriesPosterior`—that run out of the box with `sellke_map`, `sellke_laplace`, and `sellke_warmstart_nuts`.
+
+```{julia}
+using LinearAlgebra, Printf, Random, Sellke, Sellke.Experimental, Statistics
+```
+
+---
+
+## 1. Pure Differentiable Sellke Primitives
+
+Every core Sellke likelihood and stochastic risk functional is available as a pure scalar function of continuous parameters, paired with an exact `*_and_grad` engine:
+
+```{julia}
+# Exact log-space final-size log-likelihood (no underflow even for rare outcomes)
+r_fs = sellke_finalsize_loglik_and_grad(20, 1, 14, 2.4, 1.0)
+@printf("Final-size loglik(Z=14 | β=2.4) = %.4f,  ∂ℓ/∂β = %.4f,  ∂ℓ/∂D₀ = %.4f\n",
+        r_fs.loglik, r_fs.grad_β, r_fs.grad_D0)
+
+# Exact time-indexed Sellke Binomial log-likelihood for an arbitrary β_vec(t)
+sim = simulate_time_indexed_outbreak(
+    300, 5, fill(2.1, 18);
+    kernel = :gamma, L_max = 6, kernel_scale = 1.5, kernel_shape = 2.4, seed = 4001,
+)
+r_ts = sellke_timeseries_loglik_and_grad(
+    sim.outbreak, fill(2.0, 18), 1.6, 2.2; kernel = :gamma, L_max = 6,
+)
+@printf("Time-series loglik = %.4f,  ∑ ∂ℓ/∂β_m = %.4f,  ∂ℓ/∂scale = %.4f,  ∂ℓ/∂shape = %.4f\n",
+        r_ts.loglik, sum(r_ts.grad_β), r_ts.grad_scale, r_ts.grad_shape)
+
+# Exact log-space HMM log-likelihood under imperfect Binomial reporting
+obs_hmm = TimeSeriesOutbreak(30, 2, [2, 4, 3, 2, 1, 0]; dt = 1.0)
+r_hmm = sellke_hmm_loglik_and_grad(obs_hmm, 1.9, 0.70; obs_model = :binomial)
+@printf("HMM loglik = %.4f,  ∂ℓ/∂β = %.4f,  ∂ℓ/∂p_report = %.4f\n",
+        r_hmm.loglik, r_hmm.grad_β, r_hmm.grad_p_report)
+```
+
+---
+
+## 2. Covariate-Driven Transmission Inference (`SellkeCovariateTimeSeriesPosterior`)
+
+Suppose a community outbreak unfolds over 28 days, and a public health intervention takes effect on day 12 alongside a smooth mobility decline. Rather than estimating an unstructured transmission rate on every day, we model log-transmission directly through a covariate design matrix $X$:
+$$\log \beta_m = \gamma_0 + \gamma_1\,\mathbf{1}_{\{m \ge 12\}} + \gamma_2\,\mathrm{mobility}_m,$$
+jointly inferring the regression coefficients $\gamma = (\gamma_0, \gamma_1, \gamma_2)$ and the Gamma serial-interval kernel parameters $(\lambda_w, \kappa_w)$:
+
+```{julia}
+K = 28
+X = hcat(
+    ones(K),
+    [m >= 12 ? 1.0 : 0.0 for m in 1:K],
+    [(m - 14.5) / 12.0 for m in 1:K],
+)
+γ_true = [0.95, -0.70, -0.20]
+sim_cov = simulate_time_indexed_outbreak(
+    500, 8, exp.(X * γ_true);
+    kernel = :gamma, L_max = 8, kernel_scale = 1.5, kernel_shape = 2.5, seed = 4002,
+)
+
+post_cov = SellkeCovariateTimeSeriesPosterior(
+    sim_cov.outbreak, X;
+    kernel = :gamma, L_max = 8,
+    infer_kernel_scale = true, infer_kernel_shape = true,
+)
+
+q0_cov = [0.5, -0.2, 0.0, log(1.8), log(2.0)]
+lap_cov = sellke_laplace(post_cov, q0_cov)
+nuts_cov = sellke_warmstart_nuts(post_cov, q0_cov; n_chains = 4, n_samples = 250, n_warmup = 150, seed = 4003)
+
+names_cov = ["γ₀ (baseline log β)", "γ₁ (intervention effect)", "γ₂ (mobility slope)", "log scale", "log shape"]
+truth_cov = [γ_true[1], γ_true[2], γ_true[3], log(1.5), log(2.5)]
+for i in eachindex(names_cov)
+    @printf("%-24s  true = %+.3f  Laplace = %+.3f (±%.3f)  NUTS = %+.3f (±%.3f)  R̂ = %.4f\n",
+            names_cov[i], truth_cov[i], lap_cov.mode[i], lap_cov.std[i],
+            nuts_cov.mean[i], nuts_cov.std[i], nuts_cov.vehtari_rhat[i])
+end
+```
+
+Setting `include_rw = true` adds a zero-mean Gaussian random-walk residual $\eta_m^{\mathrm{rw}}$ on top of $X \gamma$ to capture unmeasured time-varying fluctuations while preserving exact $O(K(P + L_{\max}))$ analytical gradients.
+
+---
+
+## 3. Non-Centered Hierarchical Multi-Outbreak Pooling (`SellkeHierarchicalTimeSeriesPosterior`)
+
+When data arrive from $G$ separate closed settings (such as five schools or hospital wards), fitting each outbreak independently produces noisy estimates in smaller clusters, while pooling all clusters into a single $\beta$ ignores genuine heterogeneity. `SellkeHierarchicalTimeSeriesPosterior` uses a **non-centered parameterization**
+$$\log \beta_g = \mu_\beta + e^{\eta_\tau} z_g, \qquad z_g \stackrel{\text{i.i.d.}}{\sim} \mathcal{N}(0, 1) \quad (g = 1, \dots, G),$$
+which avoids Neal's funnel geometry during HMC/NUTS sampling and jointly learns a shared discrete lag kernel across all $G$ outbreaks:
+
+```{julia}
+rng = MersenneTwister(4004)
+μ_true = log(1.9); τ_true = 0.25; G = 5
+β_groups_true = [exp(μ_true + τ_true * randn(rng)) for _ in 1:G]
+
+outbreaks = [
+    simulate_time_indexed_outbreak(
+        180, 3, fill(β_groups_true[g], 16);
+        kernel = :gamma, L_max = 6, kernel_scale = 1.4, kernel_shape = 2.4, seed = 4100 + g,
+    ).outbreak for g in 1:G
+]
+
+post_hier = SellkeHierarchicalTimeSeriesPosterior(
+    outbreaks; kernel = :gamma, L_max = 6,
+    infer_kernel_scale = true, infer_kernel_shape = true,
+)
+
+q0_h = vcat([log(1.5), log(0.3)], zeros(G), [log(1.5), log(2.0)])
+nuts_h = sellke_warmstart_nuts(post_hier, q0_h; n_chains = 4, n_samples = 250, n_warmup = 150, seed = 4005)
+
+@printf("Population median β:  true = %.2f,  posterior = %.2f (max R̂ = %.4f)\n",
+        exp(μ_true), exp(nuts_h.mean[1]), nuts_h.max_rhat)
+for g in 1:G
+    β_g_draws = exp.(nuts_h.samples[:, 1] .+ exp.(nuts_h.samples[:, 2]) .* nuts_h.samples[:, 2 + g])
+    @printf("  Outbreak %d:  true β = %.2f,  pooled posterior = %.2f (±%.2f)\n",
+            g, β_groups_true[g], mean(β_g_draws), std(β_g_draws))
+end
+```
+
+---
+
+## 4. Drop-In Composition with `Turing.jl`, `ForwardDiff.jl`, and `Zygote.jl`
+
+Because `SellkeForwardDiffExt` and `SellkeChainRulesCoreExt` load automatically whenever `ForwardDiff` or `ChainRulesCore`/`Zygote` are imported, any pure `Sellke` likelihood primitive works directly inside a `Turing.jl` `@model` via `Turing.@addlogprob!` (always use the pure likelihood primitives like `sellke_timeseries_loglik` inside `@model` rather than `sellke_posterior_logdensity`, which already includes built-in priors):
+
+```julia
+using Turing, Distributions, LinearAlgebra, ForwardDiff, Zygote, Sellke, Sellke.Experimental
+
+@model function covariate_sellke_model(obs, X)
+    γ ~ MvNormal(zeros(size(X, 2)), 2.0 * I)
+    log_scale ~ Normal(log(1.5), 0.5)
+    β_vec = exp.(X * γ)
+    Turing.@addlogprob! sellke_timeseries_loglik(
+        obs, β_vec, exp(log_scale), 2.5; kernel = :gamma, L_max = 6,
+    )
+end
+
+# Works seamlessly with Turing's default ForwardDiff backend OR Zygote:
+chn_fd = sample(covariate_sellke_model(obs, X), NUTS(; adtype = AutoForwardDiff()), 1000)
+chn_zy = sample(covariate_sellke_model(obs, X), NUTS(; adtype = Turing.ADTypes.AutoZygote()), 1000)
+```
+
+The exact same primitives also differentiate directly through arbitrary neural-network transmission parameterizations ($\beta_m = \exp(f_\phi(x_m))$) or parametric NPI schedules (`sellke_npi_objective`) under both `ForwardDiff.gradient` and `Zygote.gradient` with exact analytical derivatives and zero inner-loop AD taping.
