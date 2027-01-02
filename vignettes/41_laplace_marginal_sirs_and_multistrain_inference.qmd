@@ -1,0 +1,187 @@
+---
+title: "41. Large-Population Laplace Marginalization, Multi-Wave SIRS, and Multi-Strain Cross-Immunity Inference"
+subtitle: "Scaling partially observed stochastic epidemic inference to city-sized populations, seasonal waning immunity, and competing pathogen variants"
+engine: julia
+julia:
+  exeflags: ["--project=."]
+execute:
+  warning: false
+  freeze: auto
+---
+
+## Overview
+
+Real-world epidemics frequently push beyond small, single-wave, single-pathogen outbreaks:
+
+1. **Large populations with incomplete, delayed reporting.** Exact discrete Hidden Markov Models (HMMs) integrate out every possible latent case count at cost $O(K S_0^3)$, which is ideal for small cohorts ($S_0 \le 200$) and near-extinction chains, but infeasible for a city of $S_0 = 500{,}000$ residents.
+2. **Waning immunity and seasonal reinfection.** Endemic respiratory viruses (influenza, RSV, SARS-CoV-2) drive recurring seasonal waves where cumulative infections eventually exceed the initial susceptible population.
+3. **Competing variants with asymmetric cross-immunity.** When two or more strains co-circulate or replace one another, infection by Strain 1 may confer strong protection against Strain 2 ($\chi_{12} = 0.75$), while infection by Strain 2 provides much weaker protection against Strain 1 ($\chi_{21} = 0.25$).
+
+`Sellke.jl` extends its single differentiable Sellke framework to all three settings:
+
+- **`SellkeLaplaceMarginalPosterior`** replaces the $O(K S_0^3)$ discrete state sum with an inner Laplace marginalization over unconstrained latent incidence trajectories ($u \in \mathbb{R}^{K_{\mathrm{eff}}}$), using a globally smooth Binomial saddlepoint transition density, analytical elimination of trailing unobserved bins, and implicit differentiation of the Laplace log-determinant. Its cost depends only on the time horizon $K_{\mathrm{eff}}$—not on $S_0$—and matches the exact HMM closely in active outbreaks while scaling to $S_0 = 10^8+$.
+- **`SellkeSIRSBridgePosterior`** propagates a deterministic mean-field Sellke bridge with $n_{\mathrm{wane}}$-stage discrete Erlang waning immunity, optional harmonic seasonal forcing, exact total-population conservation (including founder cases), and Poisson or Negative Binomial observation likelihoods.
+- **`SellkeMultiStrainBridgePosterior`** extends the differentiable Sellke bridge to $M \ge 2$ competing strains with normalized competing-risk hazard transitions, learnable symmetric or asymmetric cross-immunity ($\chi_{ab}$), optional waning, and exact total-population conservation.
+
+All three posteriors inherit `AbstractSellkePosterior`, so they work seamlessly with `sellke_map`, `sellke_laplace`, `sellke_warmstart_nuts`, and the composable autodiff wrapper `sellke_posterior_logdensity` (`ForwardDiff`, `ChainRulesCore`/`Zygote`, and `Turing.jl`).
+
+```{julia}
+using LinearAlgebra, Printf, Random, Sellke, Sellke.Experimental, Statistics
+```
+
+---
+
+## 1. Large-Population Partially Observed & Delayed Inference (`SellkeLaplaceMarginalPosterior`)
+
+### 1.1 Cross-Check Against the Exact $O(K S_0^3)$ HMM
+
+On a moderate active outbreak ($S_0 = 150$, $K = 5$), we can evaluate both the exact discrete HMM (`sellke_hmm_loglik_and_grad`) and `SellkeLaplaceMarginalPosterior` side by side. The Laplace approximation tracks both the exact marginal log-likelihood and its gradients closely while avoiding any $O(S_0^3)$ state enumeration:
+
+```{julia}
+sim_hmm = simulate_time_indexed_outbreak(
+    150, 10, fill(2.2, 5);
+    kernel = :single_lag, L_max = 1, obs_model = :poisson, ρ = 0.60, obs_bg = 0.1, seed = 205,
+)
+p_hmm_lap = SellkeLaplaceMarginalPosterior(
+    sim_hmm.outbreak; obs_model = :poisson, kernel = :single_lag, L_max = 1,
+    infer_rho = true, obs_bg = 0.1,
+)
+
+r_hmm = sellke_hmm_loglik_and_grad(
+    sim_hmm.outbreak, fill(2.2, 5), 0.60; obs_model = :poisson, obs_bg = 0.1,
+)
+r_lap = laplace_marginal_loglik_and_grad(p_hmm_lap, [log(2.2), log(0.60 / 0.40)])
+
+@printf("Exact HMM loglik = %.4f,  Laplace marginal loglik = %.4f  (diff = %+.4f)\n",
+        r_hmm.loglik, r_lap.loglik, r_lap.loglik - r_hmm.loglik)
+@printf("∂ℓ/∂log β:   HMM = %+.4f,  Laplace = %+.4f\n",
+        sum(r_hmm.grad_β) * 2.2, r_lap.grad[1])
+@printf("∂ℓ/∂logit ρ: HMM = %+.4f,  Laplace = %+.4f\n",
+        r_hmm.grad_p_report * 0.60 * 0.40, r_lap.grad[2])
+```
+
+> **When to choose Exact HMM vs. Laplace Marginalization.** In very small cohorts where exact discrete extinction ($C_m = 0$) dominates, use `sellke_hmm_loglik_and_grad`. In moderate-to-large populations where exact state enumeration is impossible, `SellkeLaplaceMarginalPosterior` delivers accurate marginal likelihoods and gradients in milliseconds, alongside built-in diagnostics (`cond_est`, `min_shape_a`, `min_shape_b`, `grad_norm`, `step_norm`).
+
+### 1.2 City-Scale ($S_0 = 500{,}000$) Partially Observed Outbreak
+
+Now we scale up by more than three orders of magnitude to a city of $S_0 = 500{,}000$ susceptibles with $I_0 = 100$ initial cases, only $35\%$ case ascertainment ($\rho = 0.35$), and a 5-day Gamma generation interval. Fitting with `sellke_laplace` uses the implicit-differentiation Laplace marginal gradient directly:
+
+```{julia}
+sim_big = simulate_time_indexed_outbreak(
+    500_000, 100, fill(2.1, 20);
+    kernel = :gamma, L_max = 5, kernel_scale = 1.5, kernel_shape = 2.4,
+    obs_model = :poisson, ρ = 0.35, obs_bg = 0.5, seed = 202,
+)
+
+p_big = SellkeLaplaceMarginalPosterior(
+    sim_big.outbreak;
+    obs_model = :poisson, kernel = :gamma, L_max = 5,
+    fixed_scale = 1.5, fixed_shape = 2.4,
+    infer_rho = true, obs_bg = 0.5,
+)
+
+lap_big = sellke_laplace(p_big, [log(1.8), 0.0])
+β_hat = exp(lap_big.mode[1])
+ρ_hat = 1.0 / (1.0 + exp(-lap_big.mode[2]))
+@printf("City-scale (S0 = 500,000) Laplace fit converged = %s\n", string(lap_big.converged))
+@printf("  β: true = 2.100,  MAP = %.3f\n", β_hat)
+@printf("  ρ: true = 0.350,  MAP = %.3f\n", ρ_hat)
+```
+
+`SellkeLaplaceMarginalPosterior` also accepts multi-day reporting delay weights `delay_weights` and report-date completeness weights `completeness` ($\in [0, 1]$), automatically marginalizing out any trailing latent steps whose reports fall beyond the observation window.
+
+---
+
+## 2. Multi-Wave Seasonal Waning Immunity (`SellkeSIRSBridgePosterior`)
+
+In `SellkeSIRSBridgePosterior`, immunity wanes through $n_{\mathrm{wane}} \ge 1$ discrete stages—advancing at most one stage per step with probability $p_w = 1 - e^{-n_{\mathrm{wane}} \omega \Delta t}$ (a discrete negative-binomial waiting time whose mean approaches $1/\omega$ as $n_{\mathrm{wane}} \omega \Delta t \to 0$)—while transmission follows harmonic seasonal forcing:
+$$\beta_m = \beta_0 \exp\!\left(a_1 \cos\frac{2\pi m \Delta t}{T} + b_1 \sin\frac{2\pi m \Delta t}{T}\right).$$
+
+Here we simulate an 80-step seasonal outbreak in $S_0 = 800$ susceptibles ($I_0 = 20$) where reinfection drives total incidence above $S_0$, and recover $(\beta_0, \omega, a_1, b_1)$ using `sellke_laplace` followed by `sellke_warmstart_nuts`:
+
+```{julia}
+sim_mw = simulate_sirs_outbreak(
+    800, 20, 2.5, 80;
+    waning_rate = 0.05, n_wane = 2,
+    seasonal_cos = 0.30, seasonal_sin = 0.0, period = 40.0,
+    kernel = :gamma, L_max = 5, kernel_scale = 1.4, kernel_shape = 2.4,
+    obs_model = :poisson, ρ = 1.0, obs_bg = 0.05, seed = 302,
+)
+@printf("Simulated multi-wave SIRS total infections = %d (exceeds S0 = 800)\n",
+        sum(sim_mw.true_cases))
+
+p_mw = SellkeSIRSBridgePosterior(
+    sim_mw.outbreak;
+    n_wane = 2, seasonal = true, period = 40.0,
+    kernel = :gamma, L_max = 5, fixed_scale = 1.4, fixed_shape = 2.4,
+    obs_model = :poisson, fixed_rho = 1.0, infer_rho = false,
+    obs_bg = 0.05, R0_init = sim_mw.R0_init,
+)
+
+lap_mw = sellke_laplace(p_mw, [log(2.0), log(0.04), 0.1, 0.0])
+nuts_mw = sellke_warmstart_nuts(
+    p_mw, lap_mw.mode; n_chains = 2, n_samples = 200, n_warmup = 150, seed = 303,
+)
+
+names_sirs = ["log β₀", "log ω", "a₁ (cos)", "b₁ (sin)"]
+truth_sirs = [log(2.5), log(0.05), 0.30, 0.0]
+for i in eachindex(names_sirs)
+    @printf("%-10s  true = %+.3f  Laplace = %+.3f (±%.3f)  NUTS = %+.3f (±%.3f)  R̂ = %.4f\n",
+            names_sirs[i], truth_sirs[i], lap_mw.mode[i], lap_mw.std[i],
+            nuts_mw.mean[i], nuts_mw.std[i], nuts_mw.vehtari_rhat[i])
+end
+```
+
+---
+
+## 3. Multi-Strain Competing Risks & Asymmetric Cross-Immunity (`SellkeMultiStrainBridgePosterior`)
+
+When $M \ge 2$ strains circulate simultaneously, naive susceptibles face competing Sellke hazards $\Delta_{m,1}, \dots, \Delta_{m,M}$ with per-strain infection probabilities $q_{m,b} = \frac{\Delta_{m,b}}{D_m}(1 - e^{-D_m})$, while hosts previously infected by strain $a$ face reduced susceptibility $(1 - \chi_{ab})\Delta_{m,b}$ to challenge strain $b \neq a$. (For $M \ge 3$, individuals infected by two distinct strains enter a shared multi-infection immune class until waning.)
+
+Here we simulate two co-circulating strains with strongly asymmetric cross-immunity ($\chi_{12} = 0.75$ vs. $\chi_{21} = 0.25$) and infer both transmission rates and the directional cross-immunity parameters:
+
+```{julia}
+χ_true = [1.0 0.75; 0.25 1.0]
+sim_ms = simulate_multistrain_outbreak(
+    2_000, [15, 3], [2.4, 2.8], χ_true, 35;
+    waning_rate = 0.02, kernel = :gamma, L_max = 5, kernel_scale = 1.5, kernel_shape = 2.4,
+    obs_model = :poisson, ρ = 0.80, obs_bg = 0.05, seed = 401,
+)
+@printf("Multi-strain total cases: Strain 1 = %d, Strain 2 = %d (conserved N = %d)\n",
+        sum(sim_ms.true_cases[:, 1]), sum(sim_ms.true_cases[:, 2]),
+        sim_ms.final_states.S_naive + sum(sim_ms.final_states.S_strain) + sim_ms.final_states.R_multi)
+
+p_ms = SellkeMultiStrainBridgePosterior(
+    sim_ms.outbreak;
+    symmetric_cross_immunity = false,
+    infer_waning = false, fixed_waning = 0.02,
+    kernel = :gamma, L_max = 5, fixed_scale = 1.5, fixed_shape = 2.4,
+    obs_model = :poisson, fixed_rho = 0.80, infer_rho = false, obs_bg = 0.05,
+)
+
+lap_ms = sellke_laplace(p_ms, [log(2.2), log(2.6), 0.0, 0.0])
+nuts_ms = sellke_warmstart_nuts(
+    p_ms, lap_ms.mode; n_chains = 4, n_samples = 300, n_warmup = 200, seed = 402,
+)
+
+β1_hat = exp(nuts_ms.mean[1]); β2_hat = exp(nuts_ms.mean[2])
+χ12_hat = 1.0 / (1.0 + exp(-nuts_ms.mean[3]))
+χ21_hat = 1.0 / (1.0 + exp(-nuts_ms.mean[4]))
+@printf("β₁:   true = 2.400,  NUTS posterior mean = %.3f  (R̂ = %.4f)\n", β1_hat, nuts_ms.vehtari_rhat[1])
+@printf("β₂:   true = 2.800,  NUTS posterior mean = %.3f  (R̂ = %.4f)\n", β2_hat, nuts_ms.vehtari_rhat[2])
+@printf("χ₁₂:  true = 0.750,  NUTS posterior mean = %.3f  (R̂ = %.4f)\n", χ12_hat, nuts_ms.vehtari_rhat[3])
+@printf("χ₂₁:  true = 0.250,  NUTS posterior mean = %.3f  (R̂ = %.4f)\n", χ21_hat, nuts_ms.vehtari_rhat[4])
+```
+
+Note that `SellkeSIRSBridgePosterior` and `SellkeMultiStrainBridgePosterior` evaluate deterministic mean-field Sellke bridges under Poisson or Negative Binomial observation models (making them very fast for multi-wave and multi-strain inference, while omitting latent demographic process variance).
+
+---
+
+## Summary
+
+| Model | Primary Use Case | Latent Stochasticity | Complexity |
+| :--- | :--- | :--- | :--- |
+| `sellke_hmm_loglik_and_grad` | Small cohorts, near-extinction chains | Exact discrete HMM sum | $O(K S_0^3)$ |
+| `SellkeLaplaceMarginalPosterior` | Moderate-to-large $S_0$ ($10^2$–$10^{10}$), delayed / incomplete reporting | Inner Laplace marginalization + implicit diff | $O(K_{\mathrm{eff}}^3)$ (independent of $S_0$) |
+| `SellkeSIRSBridgePosterior` | Multi-wave seasonal endemic waning immunity | Mean-field bridge + Poisson / NegBin obs | $O(K(L_{\max} + n_{\mathrm{wane}}))$ |
+| `SellkeMultiStrainBridgePosterior` | $M \ge 2$ competing variants, symmetric/asymmetric cross-immunity | Mean-field bridge + Poisson / NegBin obs | $O(K(M^2 + M L_{\max}))$ |

@@ -121,7 +121,12 @@ export LowRankMixing, lowrank_final_size,
        sellke_finalsize_loglik, sellke_finalsize_risk,
        sellke_timeseries_loglik, sellke_hmm_loglik,
        sellke_npi_objective, sellke_posterior_logdensity,
-       SellkeCovariateTimeSeriesPosterior, SellkeHierarchicalTimeSeriesPosterior
+       SellkeCovariateTimeSeriesPosterior, SellkeHierarchicalTimeSeriesPosterior,
+       # 6. Implicit-differentiation Laplace marginalization for large-S0 partially observed epidemics
+       SellkeLaplaceMarginalPosterior, laplace_marginal_loglik_and_grad,
+       # 7. Multi-wave Erlang-waning SIRS & multi-strain competing-risk cross-immunity bridges
+       simulate_sirs_outbreak, SellkeSIRSBridgePosterior,
+       MultiStrainOutbreak, simulate_multistrain_outbreak, SellkeMultiStrainBridgePosterior
 
 # ---------------------------------------------------------------------------
 # 1. Low-Rank Separable Geometric Clocks (w_i' * H(t) >= Q_i in R^R)
@@ -483,5 +488,7 @@ include("differentiable_delayed_timeseries.jl")
 include("differentiable_ecosystem_interop.jl")
 include("differentiable_optimal_control.jl")
 include("differentiable_composable_ad.jl")
+include("differentiable_laplace_marginal.jl")
+include("differentiable_sirs_multistrain.jl")
 
 end # module Experimental
