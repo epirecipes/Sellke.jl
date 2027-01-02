@@ -224,23 +224,24 @@ end
     optimize_vaccine_allocation(cohorts::AbstractVector{CohortControlSpec}, budget::Real;
                                 objective = :expected_size,
                                 cvar_alpha = 0.9,
-                                multistart = (objective === :cvar),
+                                multistart = true,
                                 max_iters = 200,
                                 tol = 1e-7)
 
 Solve the constrained stochastic vaccine-allocation problem across `G`
 heterogeneous cohorts using exact reverse-mode Sellke bridge gradients,
-Spectral Projected Gradient, and an independently scaled KKT projected-gradient
+Spectral Projected Gradient, and a step-size-independent KKT projected-gradient
 convergence check (`‖P_C(v - g) - v‖₂ <= tol`). When `multistart = true`
-(default for `:cvar`), also evaluates concentrated greedy initializations to
-escape flat CVaR plateaus and returns the best local optimum found.
+(default), evaluates uniform, benefit-per-dose greedy, single-cohort, and
+(for `G <= 8`) pairwise priority starts to escape flat plateaus and non-convex
+local basins, returning the best KKT-certified solution found.
 """
 function optimize_vaccine_allocation(
     cohorts::AbstractVector{CohortControlSpec},
     budget::Real;
     objective::Symbol = :expected_size,
     cvar_alpha::Real = 0.9,
-    multistart::Bool = (objective === :cvar),
+    multistart::Bool = true,
     max_iters::Integer = 200,
     tol::Real = 1e-7,
 )
@@ -360,7 +361,7 @@ function optimize_vaccine_allocation(
             rem_B -= take * costs[g]
         end
         push!(starts, v_greedy)
-        # Concentrated starts focusing on top individual cohorts
+        # Concentrated single-cohort starts
         for g in ord[1:min(G, 6)]
             v_one = zeros(Float64, G)
             v_one[g] = min(vmaxs[g], B / costs[g])
@@ -372,6 +373,28 @@ function optimize_vaccine_allocation(
                 rem -= take * costs[g2]
             end
             push!(starts, v_one)
+        end
+        # Pairwise priority starts (catches two-cohort secondary-spill basins)
+        if G >= 2 && G <= 8
+            for g1 in 1:G, g2 in 1:G
+                g1 == g2 && continue
+                v_pair = zeros(Float64, G)
+                t1 = min(vmaxs[g1], B / costs[g1])
+                v_pair[g1] = t1
+                rem = B - t1 * costs[g1]
+                if rem > 0.0
+                    t2 = min(vmaxs[g2], rem / costs[g2])
+                    v_pair[g2] = t2
+                    rem -= t2 * costs[g2]
+                end
+                for g3 in ord
+                    (g3 == g1 || g3 == g2 || rem <= 0.0) && continue
+                    t3 = min(vmaxs[g3], rem / costs[g3])
+                    v_pair[g3] = t3
+                    rem -= t3 * costs[g3]
+                end
+                push!(starts, v_pair)
+            end
         end
     end
 
@@ -625,12 +648,16 @@ function optimize_npi_schedule(
 
     base = npi_schedule_objective_and_grad(scenarios, zeros(Float64, Kf); kw_eval...)
     cur = npi_schedule_objective_and_grad(scenarios, u; kw_eval...)
+    u_best = copy(u)
+    cur_best = cur
 
     kkt_res = norm(clamp.(u .- cur.grad, 0.0, umax) .- u)
+    kkt_best = kkt_res
     converged = kkt_res <= tol
     α_bb = 1.0 / max(1.0, norm(cur.grad))
+    f_hist = Float64[cur.objective]
     iters = 0
-    for it in 1:Int(max_iters)
+    for it in 1:Int(max(max_iters, 500))
         converged && break
         iters = it
         u_cand = clamp.(u .- α_bb .* cur.grad, 0.0, umax)
@@ -645,14 +672,15 @@ function optimize_npi_schedule(
             end
         end
 
+        f_ref = maximum(f_hist)
         step = 1.0
         accepted = false
         u_new = similar(u)
         next = cur
-        for _ in 1:25
+        for _ in 1:30
             @. u_new = u + step * d
             cand = npi_schedule_objective_and_grad(scenarios, u_new; kw_eval...)
-            if cand.objective <= cur.objective + 1e-4 * step * gd
+            if cand.objective <= f_ref + 1e-4 * step * gd
                 next = cand
                 accepted = true
                 break
@@ -669,7 +697,14 @@ function optimize_npi_schedule(
 
         u .= u_new
         cur = next
+        push!(f_hist, cur.objective)
+        length(f_hist) > 10 && popfirst!(f_hist)
         kkt_res = norm(clamp.(u .- cur.grad, 0.0, umax) .- u)
+        if cur.objective < cur_best.objective
+            u_best = copy(u)
+            cur_best = cur
+            kkt_best = kkt_res
+        end
         if kkt_res <= tol
             converged = true
             break
@@ -677,6 +712,12 @@ function optimize_npi_schedule(
         if norm(s) <= 1e-14
             break
         end
+    end
+
+    if cur.objective > cur_best.objective
+        u .= u_best
+        cur = cur_best
+        kkt_res = kkt_best
     end
 
     return (
